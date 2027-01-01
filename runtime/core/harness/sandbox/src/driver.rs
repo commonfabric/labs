@@ -40,7 +40,6 @@ pub(super) struct Driver {
     runtime: Arc<Runtime>,
     pub mounts: Mounts,
     mode: EnforcementMode,
-    release: Option<Label>,
     scratch: TempDir,
     terminals: BTreeMap<String, Terminal>,
     sequence: u64,
@@ -52,7 +51,6 @@ impl Driver {
         mounts: Mounts,
         mode: EnforcementMode,
         work: &Path,
-        release: Option<Label>,
     ) -> Result<Self, Fault> {
         let scratch = tempfile::Builder::new()
             .prefix("runsc-")
@@ -65,7 +63,6 @@ impl Driver {
             runtime,
             mounts,
             mode,
-            release,
             scratch,
             terminals: BTreeMap::new(),
             sequence: 0,
@@ -288,6 +285,20 @@ impl Driver {
         })
     }
 
+    /// Both the gate and the native invocation account for all earlier
+    /// inputs still held in a named terminal.
+    pub fn inputs(&self, request: &Request) -> Label {
+        let mut label = request.label.clone();
+        if let Some(terminal) = request
+            .terminal
+            .as_ref()
+            .and_then(|name| self.terminals.get(name))
+        {
+            harness_loop::include_inputs(&mut label, &terminal.inputs);
+        }
+        label
+    }
+
     pub async fn run(
         &mut self,
         mut request: Request,
@@ -295,18 +306,7 @@ impl Driver {
         tool: &str,
         stop: &Canceled,
     ) -> Result<Option<Output>, Fault> {
-        // Mounts and earlier terminal inputs are known only here. Check the
-        // complete label before starting a container or modifying its state.
-        if let Some(terminal) = request
-            .terminal
-            .as_ref()
-            .and_then(|name| self.terminals.get(name))
-        {
-            harness_loop::include_inputs(&mut request.label, &terminal.inputs);
-        }
-        if !cfc::admits(&request.label, &call.ceiling, self.release.as_ref()) {
-            return Ok(None);
-        }
+        request.label = self.inputs(&request);
         self.sequence += 1;
         let (dir, id, cwd) = if let Some(name) = &request.terminal {
             // An exec result is a snapshot. Background processes can still

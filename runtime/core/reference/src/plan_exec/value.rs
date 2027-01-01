@@ -1,7 +1,7 @@
 //! Values and references crossing the reference interpreter boundary.
 
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::BTreeMap,
     fmt,
     rc::{Rc, Weak},
@@ -40,6 +40,9 @@ pub(super) struct LocalCollection {
     pub datum: Datum,
     pub index: Option<Box<CollectionIndex>>,
     pub capacity: usize,
+    /// One deepest element explains the array's cached height, even after a pop.
+    pub deepest: Option<Datum>,
+    pub depth: OnceCell<Rc<Value>>,
 }
 
 impl LocalCollection {
@@ -49,11 +52,26 @@ impl LocalCollection {
             Value::Map(items) => items.len(),
             _ => unreachable!(),
         };
+        let deepest = match &*datum.value {
+            Value::Array(items) => items.iter().max_by_key(|item| item.height).cloned(),
+            _ => None,
+        };
         Self {
             datum,
+            deepest,
+            depth: OnceCell::new(),
             index: None,
             capacity,
         }
+    }
+
+    pub fn append_child(&mut self, child: &Datum) {
+        if child.height >= self.datum.height {
+            self.deepest = Some(child.clone());
+            self.depth.take();
+            self.datum.height = child.height + 1;
+        }
+        self.datum.nested_aliases |= child.has_aliases();
     }
 }
 
@@ -254,11 +272,6 @@ impl Datum {
         self.nested_aliases = self.value.children().any(Datum::has_aliases);
     }
 
-    pub(super) fn append_child(&mut self, child: &Datum) {
-        self.height = self.height.max(child.height + 1);
-        self.nested_aliases |= child.has_aliases();
-    }
-
     pub(super) fn has_aliases(&self) -> bool {
         self.alias.is_some() || self.nested_aliases
     }
@@ -307,12 +320,6 @@ impl Value {
             Value::Reference(Reference::Pattern { bindings, .. }) => Box::new(bindings.values()),
             _ => Box::new(std::iter::empty()),
         }
-    }
-
-    /// Bounds the height of newly assembled trees before they can be nested again.
-    pub(super) fn exceeds_depth(&self) -> bool {
-        self.children()
-            .any(|child| child.height >= commonfabric_core_oplib::collections::MAX_DEPTH)
     }
 }
 

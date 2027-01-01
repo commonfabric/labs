@@ -25,6 +25,7 @@ import {
   FrameWriter,
   MAX_FRAME_BYTES,
 } from "../protocol/binary.ts";
+import { type SessionKey, type Signs, signWith } from "./device-key.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -291,7 +292,7 @@ export function scopeWithin(child: Scope, parent: Scope) {
 /** A statement before the proof is attached. */
 type Unsigned = Omit<Delegation, "issuerKey" | "signature">;
 
-/** RULING-PENDING(IDENT-11) Checks the sole perpetual form. */
+/** Checks the sole perpetual form. */
 export function isControl(link: Unsigned) {
   const s = link.scope;
   return link.kind === "represents" && link.expires === undefined &&
@@ -550,7 +551,7 @@ export async function issueRecordedDelegation(
 }
 
 /**
- * RULING-PENDING(IDENT-11) Creates a profile and retains only its statement.
+ * Creates a profile and retains only its statement.
  * The controller supplies the private recording destination.
  */
 export function createProfile(
@@ -612,21 +613,21 @@ export function revocationBytes(
 }
 
 /** Signs a revocation as the issuer or its live representative (IDENT-7). */
-export function signRevocation(
-  key: SigningKey,
+export function signRevocation<K extends SessionKey>(
+  key: K,
   issuer: string,
   target: Revocation["target"],
   chain: readonly Delegation[] = [],
   time = BigInt(Date.now()),
-): Revocation {
+): Signs<K, Revocation> {
   const authority = verifyChain(chain, key.did, undefined, time, () => false);
   requireValid(!authority.actsFor && authority.principal === issuer);
-  return {
-    issuer,
-    target,
-    key: key.publicKey,
-    signature: key.signCose(revocationBytes({ issuer, target })),
-  };
+  const { publicKey } = key;
+  return signWith(
+    key,
+    revocationBytes({ issuer, target }),
+    (signature) => ({ issuer, target, key: publicKey, signature }),
+  );
 }
 
 /** Writes the `COSE_Sign1` and then the revoker's key. */
@@ -672,7 +673,6 @@ export function verifyChain(
   revoked: (link: Delegation) => boolean,
 ) {
   requireValid(links.length <= 4);
-  // RULING-PENDING(IDENT-9) RULING-PENDING(IDENT-12)
   const issuer = links[0]?.issuer ?? did(signer);
   let principal = issuer;
   let expected = issuer;
@@ -690,7 +690,6 @@ export function verifyChain(
         verifyDelegation(link, time) && scopeWithin(link.scope, scope) &&
         !revoked(link),
     );
-    // RULING-PENDING(IDENT-13)
     if (link.kind === "acts-for") {
       principal = link.delegate;
       actsFor = true;

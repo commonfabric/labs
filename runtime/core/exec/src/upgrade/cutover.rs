@@ -377,8 +377,7 @@ impl<'s> UpgradeSpace<'s> {
             }
             _ => return Err(Error::StalePlan),
         };
-        let mut classes = labels::Classes::open(home)?;
-        classes.defaults(&plan)?;
+        let classes = labels::Classes::open(home)?;
         Ok(Self {
             home,
             space_id,
@@ -487,7 +486,7 @@ impl<'s> UpgradeSpace<'s> {
                 ))
             })?;
             if let Some(mut row) = row {
-                self.classes.project(&self.plan, relation, &mut row)?;
+                labels::project(&self.plan, relation, &mut row)?;
                 return Ok(Some(row));
             }
             if deleted {
@@ -496,7 +495,7 @@ impl<'s> UpgradeSpace<'s> {
         }
         let row = base.reader()?.read(|s| s.get(self.key(relation), &id))?;
         row.map(|mut row| {
-            self.classes.project(&self.plan, relation, &mut row)?;
+            labels::project(&self.plan, relation, &mut row)?;
             Ok(row)
         })
         .transpose()
@@ -703,7 +702,7 @@ impl<'s> UpgradeSpace<'s> {
             coarse_time_ms: now,
             write_plane: Some(Box::new(move |writer, _| {
                 let hash = writer.retain_executable(candidate)?;
-                writer.advance_instances(candidate, hash)?;
+                writer.advance_instances(candidate, hash, &[])?;
                 writer.install_root_candidate(anchor)?;
                 writer.handle_state(head(lineage), owner, &pointer, |_, _| Ok(pointer.clone()))
             })),
@@ -719,6 +718,7 @@ impl<'s> UpgradeSpace<'s> {
             evidence: Some(descriptor),
             admitted_at_ms: now,
             random_seed: [0; 32],
+            provenance: None,
         };
         // An indeterminate sync may already have published the pointer.
         let unpublished = stage.cleanup.0.take();

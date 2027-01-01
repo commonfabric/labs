@@ -6,16 +6,18 @@
  *
  *   deno task test-gap [--dry-run] [--base <ref>] [--seconds <n>]
  *
- * A pull request's lanes run the units the change edits and a budget of
- * tests chosen by score, so a test that imports a changed module can go
- * unrun until the default branch runs everything. This reads which test
- * files the change reaches through their imports, and which Rust tests it
- * reaches through the crates they are built from, packs the pull request's
- * plan with the lanes' own code, and takes away every test that plan runs.
+ * A pull request's lanes run the units the change edits, those the topology
+ * maps it onto, and a budget of tests chosen by score, so a test that imports
+ * a changed module can go unrun until the default branch runs everything. This
+ * reads which test files the change reaches through their imports or the data
+ * files they open, and which Rust tests it reaches through the crates they are
+ * built from. It packs the pull request's plan with the lanes' own code, and
+ * takes away every test that plan runs.
  * What is left is chosen nearest the change first, passing over each unit
  * that would take the run past `--seconds` of what the manifest says the
  * work costs. The run ends with a summary of what ran, what failed, and what was
- * left out, naming every unit left out.
+ * left out, naming every unit left out. It exits with 3 where it could start
+ * none of the tests the pull request leaves out.
  *
  * The change is everything the working tree differs from the merge base
  * by, committed or not, since that is what the pull request will carry.
@@ -58,6 +60,7 @@ import {
   spoolRecords,
   stopOnSignals,
 } from "@commonfabric/ci/lane";
+import { fileReaders } from "./file-reads.ts";
 import { defaultBase, gitIn } from "./repository-files.ts";
 import {
   finishRunRecording,
@@ -103,8 +106,8 @@ export const GAP_SECONDS = 600;
 
 const USAGE = `usage: test-gap [--dry-run] [--base <ref>] [--seconds <n>]
 
-Runs the tests the change in this working tree reaches, through imports or
-through Rust crates, that a pull request's default CI selection would not run,
+Runs the tests the change in this working tree reaches, through imports, data
+files or Rust crates, that a pull request's default CI selection would not run,
 nearest the change first, passing over each test unit that would take the run
 past <n> seconds of work as the test-selection manifest prices it (default
 ${GAP_SECONDS}).
@@ -577,8 +580,9 @@ function byHand(
 
 /**
  * The lines naming every unit left out: those the budget left out, and those
- * a workstation runs none of, under the reason. The last line counts both, so
- * that the end of a long output says how much did not run.
+ * a workstation runs none of, under the reason. The last line counts both,
+ * repeats the reasons, and says where no test runs at all, so that the end of a
+ * long output says how much did not run and why.
  */
 function leftOutLines(gap: Gap, suites: readonly Suite[]): string[] {
   if (gap.over.length + gap.apart.length === 0) {
@@ -607,7 +611,9 @@ function leftOutLines(gap: Gap, suites: readonly Suite[]): string[] {
         ]),
       ];
     }),
-    `test-gap: neither the pull request nor this run covers ` +
+    `test-gap: ${
+      gap.chosen.length === 0 ? "no test runs. Neither" : "neither"
+    } the pull request nor this run covers ` +
     `${sizeOf([...gap.over, ...gap.apart.map(({ unit }) => unit)])}: ` +
     [
       ...(gap.over.length === 0
@@ -615,10 +621,15 @@ function leftOutLines(gap: Gap, suites: readonly Suite[]): string[] {
         : [`${sizeOf(gap.over)} left out for the time limit`]),
       ...(gap.apart.length === 0 ? [] : [
         `${sizeOf(gap.apart.map(({ unit }) => unit))} that test-gap does ` +
-        `not run on this machine`,
+        `not run on this machine (${[...byReason.keys()].join("; ")})`,
       ]),
     ].join(", and ") + ".",
   ];
+}
+
+/** How many units the pull request leaves tests out of. */
+function leftByPullRequest(gap: Gap): number {
+  return gap.chosen.length + gap.over.length + gap.apart.length;
 }
 
 /** What a run would do, as the lines a dry run prints and a run begins with. */
@@ -632,16 +643,20 @@ export function describeGap(
     `test-gap: the change touches ${changed} file(s) against ${base}, and ` +
     `reaches ${gap.reached} test unit(s). The pull ` +
     `request's default CI selection runs every test of ${gap.covered} of ` +
-    `them, and leaves out tests of ${
-      gap.chosen.length + gap.over.length + gap.apart.length
-    }.`,
+    `them, and leaves out tests of ${leftByPullRequest(gap)}.`,
   ];
-  const running = gap.chosen.length === 0 ? ["test-gap: nothing to run."] : [
-    `test-gap: running ${gap.chosen.length} test unit(s), projected at ` +
-    `${duration(gap.projectedSeconds)} of the ` +
-    `${duration(gap.budgetSeconds)} budget, chosen nearest the change first:`,
-    ...gap.chosen.map(unitLine),
-  ];
+  const running = gap.chosen.length === 0
+    ? [
+      leftByPullRequest(gap) === 0
+        ? "test-gap: nothing to run."
+        : "test-gap: running none of them.",
+    ]
+    : [
+      `test-gap: running ${gap.chosen.length} test unit(s), projected at ` +
+      `${duration(gap.projectedSeconds)} of the ` +
+      `${duration(gap.budgetSeconds)} budget, chosen nearest the change first:`,
+      ...gap.chosen.map(unitLine),
+    ];
   return [...lines, ...running, ...leftOutLines(gap, suites)];
 }
 
@@ -1025,7 +1040,8 @@ export interface GapDeps extends Pick<LaneDeps, "manifest"> {
 
 /**
  * Runs the command, and returns the status it exits with: two for a
- * command line this cannot read, one for a run that failed, and zero
+ * command line this cannot read, one for a run that failed, three for a run
+ * that could start none of the tests the pull request leaves out, and zero
  * otherwise, a dry run included. What stops it from planning, such as a
  * manifest store it cannot read, is thrown.
  */
@@ -1073,7 +1089,11 @@ export async function main(
   // with coverage on. This run measures nothing, so it prices none so.
   const manifest = pricedForRun(read, suites, () => false).manifest;
   const sources = unitSources(root, suites);
-  const reach = await changeReach(root, () => sourceModules(sources));
+  const reach = await changeReach(
+    root,
+    () => sourceModules(sources),
+    fileReaders(root),
+  );
   const gap = gapOf({
     manifest,
     suites,
@@ -1091,7 +1111,8 @@ export async function main(
   for (const line of describeGap(gap, changed.size, base, suites)) {
     console.log(line);
   }
-  if (options.dryRun || gap.chosen.length === 0) return 0;
+  if (options.dryRun) return 0;
+  if (gap.chosen.length === 0) return leftByPullRequest(gap) === 0 ? 0 : 3;
   const recording = await deps.recording();
   let run: GapRun;
   try {

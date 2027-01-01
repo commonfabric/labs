@@ -127,6 +127,29 @@ the five bound fields, the split between the two paths, and the refusal for a
 surface that can supply neither. The render-replay steps themselves stay in
 §18.3.1; a harness implementing a UI surface reads them there.
 
+A harness that serves a pattern host never sees the page. The host verifies the
+person's press and stores `PromptSlotBound` evidence with the text that the
+press wrote. The harness worker takes this evidence as the capture record that
+`AH-CFC-3` asks of a surface without a page. It compares the digest with the
+bytes of the prompt part, compares the subject with the person the run is for,
+and then binds the slot itself. This also meets `AH-CFC-5`, because the
+authority of the run comes from the worker's own binding and not from the copy
+of the text. Under §18.3.1.1 of `18-runtime-implementation-profiles.md`,
+“A gesture authorizes one turn.” The host sends evidence only for a press
+that began the run’s chain of events. The harness records the capture with
+the turn and treats a repeated capture as context. The host rules are in
+[`LABEL-129`](../compiled-row-runtime/08-labels-and-policy.md) and
+[`RUN-15`](../compiled-row-runtime/28-harness-runs-and-records.md).
+
+For an input that carries a prompt caveat, the single-loop observation
+policy uses the permission in §18.3 of `18-runtime-implementation-profiles.md`
+to “admit caveated text.” Every reader clause still has to fit. The role is
+`quote` even if the surface also presents a capture. The loop checks the
+effective label, including the host declaration and the captured input. Replay
+checks the recorded role. The observation leaves the source clauses on the
+conversation and its writes. It supplies no screening evidence (§8.10.5)
+and changes no audit clause.
+
 ### `AH-CFC-12` and `AH-CFC-12a` split attenuation in two
 
 §18.2.4.3 attenuates a delegation along two axes at once, and separating them
@@ -147,7 +170,11 @@ child receives, what it may observe, and what it may hand back.
 The host supplies a prompt declaration under §14.2.2. An empty declaration
 means public. An absent one leaves a write incomplete. The loop includes the
 declaration in prompt admission and joins it with all observations and held
-inputs at a declared sink. Retries, messages and follow-ups cannot change
+inputs before a transfer. Unless checks are disabled, the kernel's
+`Recipient::may_leave` checks the recipient and
+any stated release before it tests authority for an outside change. The
+audit replays that decision from the call, recipient, label and bindings
+([specs#166](https://github.com/commonfabric/specs/pull/166)). Retries, messages and follow-ups cannot change
 that declaration ([specs#132](https://github.com/commonfabric/specs/pull/132)).
 Every delegated goal carries the parent's known confidentiality and any
 assumption mark, including goals sent to a checker or reader.

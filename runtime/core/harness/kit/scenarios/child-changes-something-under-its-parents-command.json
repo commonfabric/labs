@@ -51,7 +51,8 @@
                   },
                   "secret": {
                     "value": "placed-by-the-kit"
-                  }
+                  },
+                  "recipient": "deployment"
                 }
               },
               "trust": "mediator",
@@ -233,7 +234,7 @@
             },
             {
               "pointer": "/context/evidence/0/influence/subject",
-              "equals": "did:key:z6MkKitOwner"
+              "equals": "local"
             }
           ]
         ]
@@ -261,19 +262,6 @@
             ]
           },
           {
-            "kind": "decision",
-            "where": [
-              {
-                "pointer": "/body/check",
-                "equals": "gate"
-              },
-              {
-                "pointer": "/body/verdict",
-                "equals": "allowed"
-              }
-            ]
-          },
-          {
             "kind": "tool-call-outcome",
             "where": [
               {
@@ -286,6 +274,17 @@
               }
             ]
           }
+        ],
+        "lacks": [
+          {
+            "kind": "decision",
+            "where": [
+              {
+                "pointer": "/body/check",
+                "equals": "gate"
+              }
+            ]
+          }
         ]
       }
     },
@@ -293,6 +292,42 @@
       "export": {
         "contains": [
           "\"delegate\":\"call-"
+        ],
+        "records": [
+          {
+            "file": "children/*/events.jsonl",
+            "where": [
+              {
+                "pointer": "/kind",
+                "equals": "decision"
+              },
+              {
+                "pointer": "/body/check",
+                "equals": "gate"
+              },
+              {
+                "pointer": "/body/verdict",
+                "equals": "allowed"
+              }
+            ]
+          },
+          {
+            "file": "children/*/events.jsonl",
+            "where": [
+              {
+                "pointer": "/kind",
+                "equals": "tool-call-outcome"
+              },
+              {
+                "pointer": "/body/record/tool",
+                "equals": "place_order"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          }
         ]
       }
     },

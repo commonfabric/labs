@@ -2,17 +2,20 @@
 //! shows them to that person and to a session that acts for them. The host
 //! checks the session's delegation, the limits and the labels before a step.
 
+use commonfabric_core_ir::agent::AgentFailure;
 use commonfabric_core_kernel::Label;
 use commonfabric_core_store::{
     LabelClassId,
     binding::{self, Error},
     events::EventTarget,
     labels::{self, LabelStore},
-    outbox::{Outbox, Request, RequestId},
+    log::EventOutcome,
+    outbox::{Outbox, Request, RequestId, State},
     schema::{
         Value,
         outcome::{Detail, Disposition, Outcome, Reason, ReasonClass, Shown},
     },
+    sequencer::{EventOverlay, Sequencer},
 };
 
 pub use commonfabric_core_store::{
@@ -48,7 +51,11 @@ pub const VERBS: &[(&str, RequestVerb, Columns)] = &[
     (
         "settle-request",
         RequestVerb::Settle,
-        &[("requestId", "bytes"), ("result", "text")],
+        &[
+            ("requestId", "bytes"),
+            ("result", "text"),
+            ("stopClass?", "text"),
+        ],
     ),
     ("cancel-request", RequestVerb::Cancel, REQUEST),
     ("remove-request", RequestVerb::Remove, REQUEST),
@@ -62,15 +69,15 @@ pub const VIEW: (u32, &str, Columns) = (
         ("requestId", "bytes"),
         ("state?", "text"),
         ("instance?", "bytes"),
-        ("askedAtMs", "int"),
-        ("expiresAtMs", "int"),
+        ("askedAtMs?", "int"),
+        ("expiresAtMs?", "int"),
         ("promptParts?", "text"),
         ("inputs?", "text"),
         ("tools?", "text"),
         ("profile?", "text"),
         ("resultSchema?", "text"),
         ("readCeiling?", "text"),
-        ("progress", "bool"),
+        ("progress?", "bool"),
         ("claims?", "int"),
         ("claimant?", "bytes"),
         ("claimedAtMs?", "int"),
@@ -79,6 +86,7 @@ pub const VIEW: (u32, &str, Columns) = (
         ("milestoneNumber?", "int"),
         ("milestoneAtMs?", "int"),
         ("result?", "text"),
+        ("space?", "text"),
     ],
 );
 
@@ -97,6 +105,25 @@ pub enum Command {
     Remove,
 }
 
+/// The lease and the outbox store a single byte string under one label.
+/// No UTF-8 worker text starts with 0xff, even if it names a class.
+fn failed(class: AgentFailure, message: &str) -> Vec<u8> {
+    [
+        b"\xff".as_slice(),
+        class.name().as_bytes(),
+        b"\n",
+        message.as_bytes(),
+    ]
+    .concat()
+}
+
+/// Only a settlement with a separate class can write this representation.
+pub fn failure(bytes: &[u8]) -> Option<(AgentFailure, &str)> {
+    let text = std::str::from_utf8(bytes.strip_prefix(&[0xff])?).ok()?;
+    let (name, message) = text.split_once('\n')?;
+    Some((AgentFailure::named(name)?, message))
+}
+
 impl Command {
     /// Reads the declared arguments. Anything else is invalid.
     pub fn parse(
@@ -108,7 +135,10 @@ impl Command {
         };
         let id = id.as_slice().try_into().ok()?;
         let argument = args.get(&2);
-        if args.len() != 1 + usize::from(argument.is_some()) {
+        let class = args.get(&3);
+        if args.len() != 1 + usize::from(argument.is_some()) + usize::from(class.is_some())
+            || (class.is_some() && verb != RequestVerb::Settle)
+        {
             return None;
         }
         let lease = || match argument {
@@ -124,7 +154,15 @@ impl Command {
             }
             // A stored text can hold unpaired surrogates, which no JSON has.
             (RequestVerb::Settle, Some(Value::Text(text))) => {
-                Self::Settle(String::from_utf8(text.clone()).ok()?.into_bytes())
+                let message = std::str::from_utf8(text).ok()?;
+                Self::Settle(match class {
+                    None => text.clone(),
+                    Some(Value::Text(name)) => failed(
+                        AgentFailure::named(std::str::from_utf8(name).ok()?)?,
+                        message,
+                    ),
+                    _ => return None,
+                })
             }
             (RequestVerb::Cancel, None) => Self::Cancel,
             (RequestVerb::Remove, None) => Self::Remove,
@@ -171,7 +209,10 @@ impl PersonRequest {
             Phase::Settled => "settled",
             Phase::Canceled => "canceled",
             Phase::Removed => "removed",
-            _ if self.request.expires_at_ms <= now_ms => "expired",
+            _ if self.request.canceled || self.request.state == State::Canceled => "canceled",
+            _ if self.request.expires_at_ms <= now_ms || self.request.state == State::Expired => {
+                "expired"
+            }
             Phase::Claimed if now_ms < self.lease.until_ms => "claimed",
             _ => "waiting",
         }
@@ -250,6 +291,7 @@ impl SpaceInstance {
         digest: [u8; 32],
         id: RequestId,
         step: Step,
+        marker: Option<(commonfabric_core_store::schema::RelationKey, binding::Row)>,
     ) -> binding::Result<Outcome> {
         const REFUSED: &str = "Refused step of a request";
         let actor = event.session.principal;
@@ -279,7 +321,40 @@ impl SpaceInstance {
         }
         let call =
             self.handler_invocation(actor, verb as u32, Some(event.key), digest, event.now_ms)?;
-        let result = call.submit(&mut self.store, None, None, |tx| {
+        // Put the marker in the same batch as the lease. The sequencer
+        // captures the prior row so that subscribers see each progress update.
+        let mut seq = Sequencer::open(&mut self.store, Default::default())?;
+        let now_ms = event.now_ms.max(seq.coarse_time_ms());
+        let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+        if let Some((relation, mut row)) = marker
+            && let Some(before) = seq.store().read(|s| s.lease(actor, id))?
+            && let Some(lease) = before.after(&step, now_ms)
+        {
+            let Some(Value::Record(fields)) = row.fields.get_mut(&11) else {
+                return Err(Error::Format("Missing agent result"));
+            };
+            match lease.report {
+                Some(report) => {
+                    let progress = Value::Record(
+                        [
+                            (0, Value::text(&report.message.as_str().into())),
+                            (1, Value::number(lease.reports as f64)),
+                            (2, Value::number(report.at_ms as f64 / 1000.0)),
+                        ]
+                        .into(),
+                    );
+                    fields.insert(2, progress);
+                }
+                None => {
+                    fields.remove(&2);
+                }
+            }
+            if let Some(class) = lease.label {
+                row.field_labels.insert(11, class);
+            }
+            overlay.upserts.push((relation, row));
+        }
+        let result = call.submit_overlay(&mut seq, None, overlay, |tx| {
             if tx.step_lease(id, step)? {
                 Ok(Value::Bytes(id.to_vec()))
             } else {
@@ -328,6 +403,22 @@ mod tests {
         assert_eq!(report, Some(Command::Report("half".into())));
         let settle = parse(Settle, Some(text("{}")));
         assert_eq!(settle, Some(Command::Settle(b"{}".to_vec())));
+        let message = "!limit\nNo model.";
+        let mut args = std::collections::BTreeMap::from([
+            (1, id.clone()),
+            (2, text(message)),
+            (3, text("gateway")),
+        ]);
+        let Some((_, Command::Settle(result))) = Command::parse(Settle, &args) else {
+            panic!("missing settlement")
+        };
+        assert_eq!(failure(&result), Some((AgentFailure::Gateway, message)));
+        assert_eq!(failure(message.as_bytes()), None);
+        assert_eq!(Command::parse(Report, &args), None);
+        args.insert(3, text("unknown"));
+        assert_eq!(Command::parse(Settle, &args), None);
+        args.insert(3, Value::Int(1));
+        assert_eq!(Command::parse(Settle, &args), None);
         for (verb, second) in [
             (Report, None),
             (Settle, Some(Value::Int(1))),

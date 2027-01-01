@@ -386,13 +386,13 @@ impl Run {
         // The child's goal comes from the parent's context and the
         // child's instructions come from its own profile. Bind both at
         // preflight so the turn and its eventual return carry both.
-        let inherited = labels::write_label(
+        let inherited = labels::inputs(
             &head.conversation,
             parent.prompt_confidentiality.as_ref(),
             head.label_assumed,
             &[],
         );
-        let inherited = labels::write_label(
+        let inherited = labels::inputs(
             &inherited.label,
             child.prompt_confidentiality.as_ref(),
             inherited.complete == Some(false),
@@ -461,11 +461,7 @@ impl Run {
         let (draft, class, inline) = match &stored {
             Some(stored) => {
                 let snapshot = &stored.snapshot;
-                let offered = snapshot
-                    .providers
-                    .iter()
-                    .flat_map(|provider| &provider.tools)
-                    .filter(|tool| snapshot.tools.contains(&tool.name));
+                let offered = snapshot.offered_by_providers();
                 let inline = snapshot
                     .profile_name
                     .is_none()
@@ -671,7 +667,6 @@ impl Run {
         let store = self.h.setup().store.clone();
         let call = prepared.call.call.clone();
         let session = plan.session.clone();
-        let class = plan.class;
         let open_error = match plan.draft {
             Some(draft) => self
                 .h
@@ -814,7 +809,6 @@ impl Run {
                 active_deadline: self.active_deadline,
                 bindings: self.bindings().to_vec(),
                 delegate: call,
-                class,
                 costs: costs.to_vec(),
             };
             drive(self.h.clone(), session.clone(), grant)
@@ -970,6 +964,7 @@ fn decision(
         class: (verdict != Verdict::Allowed).then_some(class),
         verdict,
         raw: Some(DecisionBasis {
+            recipient: None,
             labels,
             evidence: Vec::new(),
         }),

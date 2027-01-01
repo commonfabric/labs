@@ -49,6 +49,51 @@ pub fn discloses_digest(bindings: &[Binding<'_>], hash: Hash) -> Option<Digest> 
     Some(hash(&canonical(bindings, false)?))
 }
 
+/// The canonical terms shown to a person. Invitation terms include only the
+/// digest of the secret. The caller supplies the authenticated space.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Act {
+    pub space: Digest,
+    pub verb: u32,
+    pub terms: Vec<u8>,
+}
+
+impl Act {
+    fn append(&self, out: &mut Vec<u8>) {
+        out.extend(self.space);
+        out.extend(self.verb.to_le_bytes());
+        blob(out, &self.terms);
+    }
+}
+
+/// A session signature covers these fields together with the event stamp.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignedAct {
+    pub act: Act,
+    pub surface: u8,
+    pub until_ms: u64,
+}
+
+pub const ACT_LIFETIME_MS: u64 = 86_400_000;
+
+/// The space supplies the current role and authenticates the session. A
+/// membership intent covers one exact change (§3.6.3).
+pub fn permits(change: &Act, owner: bool, shown: &[Act]) -> Result<(), ActRefusal> {
+    if !owner {
+        return Err(ActRefusal::Role);
+    }
+    if !shown.contains(change) {
+        return Err(ActRefusal::Evidence);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActRefusal {
+    Role,
+    Evidence,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Review {
     pub template_hash: Digest,
@@ -61,6 +106,7 @@ pub struct Review {
     pub snapshot_digest: Digest,
     pub discloses_digest: Digest,
     pub inputs_digest: Digest,
+    pub acts: Vec<Act>,
 }
 
 impl Review {
@@ -79,6 +125,12 @@ impl Review {
         out.extend(self.snapshot_digest);
         out.extend(self.discloses_digest);
         out.extend(self.inputs_digest);
+        if !self.acts.is_empty() {
+            out.extend((self.acts.len() as u32).to_le_bytes());
+        }
+        for act in &self.acts {
+            act.append(&mut out);
+        }
         out
     }
 }
@@ -93,7 +145,10 @@ pub enum Refusal {
 pub struct Delivery<'a> {
     pub expected: &'a Review,
     pub rendered_at_ms: u64,
-    pub validity_ms: u64,
+
+    /// Until when the action can commit (CLIENT-68).
+    pub valid_until_ms: u64,
+
     pub acts_for: bool,
 }
 
@@ -105,14 +160,11 @@ impl Delivery<'_> {
         current: &[Binding<'_>],
         hash: Hash,
     ) -> Result<(), Refusal> {
-        if self.acts_for || self.expected != review {
+        if self.acts_for || self.expected != review || now_ms < self.rendered_at_ms {
             return Err(Refusal::Invalid);
         }
-        if now_ms
-            .checked_sub(self.rendered_at_ms)
-            .ok_or(Refusal::Invalid)?
-            > self.validity_ms
-        {
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/177
+        if now_ms > self.valid_until_ms {
             return Err(Refusal::StaleRender);
         }
         if snapshot_digest(current, hash) != Some(review.snapshot_digest)
@@ -143,7 +195,13 @@ impl Stamp<'_> {
         out.extend(self.created_at_ms.to_be_bytes());
     }
 
-    pub fn space_gesture(&self, verb: u32, args_digest: Digest, surface: u8) -> Option<Vec<u8>> {
+    /// Signs a space verb for a session without the signed-acts feature.
+    pub fn space_confirmation(
+        &self,
+        verb: u32,
+        args_digest: Digest,
+        surface: u8,
+    ) -> Option<Vec<u8>> {
         if !(1..=3).contains(&surface) {
             return None;
         }
@@ -152,6 +210,21 @@ impl Stamp<'_> {
         out.extend(args_digest);
         self.append(&mut out);
         out.push(surface);
+        Some(out)
+    }
+
+    pub fn space_gesture(&self, signed: &SignedAct, args_digest: Digest) -> Option<Vec<u8>> {
+        if !(1..=3).contains(&signed.surface)
+            || signed.until_ms != self.created_at_ms.checked_add(ACT_LIFETIME_MS)?
+        {
+            return None;
+        }
+        let mut out = self.start(b"cf-space-gesture-v3\0");
+        signed.act.append(&mut out);
+        out.extend(args_digest);
+        self.append(&mut out);
+        out.push(signed.surface);
+        out.extend(signed.until_ms.to_le_bytes());
         Some(out)
     }
 
@@ -229,6 +302,7 @@ impl Verifier {
                 | b"cf-guest-event-v2"
                 | b"cf-gesture-v2"
                 | b"cf-space-gesture-v2"
+                | b"cf-space-gesture-v3"
                 | b"cf-save-v2"
                 | b"cf-batch-sig-v2"
         ) && slot == self.slot
@@ -236,5 +310,63 @@ impl Verifier {
             && body.starts_with(&self.anchor)
             && body[32..].starts_with(&self.space_digest)
             && verify_raw(payload, signature)
+    }
+}
+
+#[test]
+fn permitted_act_names_the_exact_change_and_needs_the_current_owner() {
+    let act = Act {
+        space: [1; 32],
+        verb: 1,
+        terms: vec![3, 4],
+    };
+    let mut other = act.clone();
+    other.terms[1] = 5;
+    let shown = [other, act.clone()];
+    assert_eq!(permits(&act, true, &shown), Ok(()));
+    assert_eq!(permits(&act, false, &shown), Err(ActRefusal::Role));
+    assert_eq!(permits(&act, true, &[]), Err(ActRefusal::Evidence));
+    for change in [
+        Act {
+            space: [2; 32],
+            ..act.clone()
+        },
+        Act {
+            verb: 2,
+            ..act.clone()
+        },
+        Act {
+            terms: vec![4, 4],
+            ..act.clone()
+        },
+        Act {
+            terms: vec![3, 6],
+            ..act.clone()
+        },
+    ] {
+        assert_eq!(permits(&change, true, &shown), Err(ActRefusal::Evidence));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_press_has_one_snapshot_for_any_order_of_distinct_bindings() {
+        let binding = |name, label| Binding {
+            name,
+            value: b"order bread",
+            label,
+            provenance: b"author",
+            threshold: b"one",
+        };
+        let original = snapshot_bytes(&[binding(b"item", b"a"), binding(b"note", b"b")]).unwrap();
+        let swapped = snapshot_bytes(&[binding(b"note", b"b"), binding(b"item", b"a")]).unwrap();
+        assert_eq!(swapped, original);
+
+        let relabeled = snapshot_bytes(&[binding(b"item", b"b"), binding(b"note", b"b")]).unwrap();
+        assert_ne!(relabeled, original);
+        assert!(snapshot_bytes(&[binding(b"item", b"a"), binding(b"item", b"b")]).is_none());
     }
 }

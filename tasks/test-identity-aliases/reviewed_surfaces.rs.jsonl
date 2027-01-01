@@ -1,0 +1,1 @@
+{"date": "2026-12-27", "from": {"k": "unit", "s": "core", "n": "runtime/core/server/tests/reviewed_surfaces.rs::t_label_32_an_endorsement_covers_only_its_plan_after_a_save_and_restart"}, "to": {"k": "unit", "s": "core", "n": "runtime/core/server/tests/reviewed_surfaces.rs::t_label_32_a_gesture_covers_only_its_plan_after_a_save_and_restart"}}

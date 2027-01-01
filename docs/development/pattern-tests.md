@@ -80,6 +80,18 @@ export const vote = test("a writer votes for the first flavor", (t) => {
 });
 ```
 
+A test draws the view of the pattern, but not the patterns that the view applies
+as elements, such as `<Card />`. It cannot press a control inside such a part.
+`lacks`, a `count` of zero and an empty `all` fail if a part of the page can show
+a control with this role and name, also if it does so only under a condition.
+The message names the part. This covers names that are fixed in the source. If
+the part computes the name, `lacks` passes. It also passes if the page selects
+the part from a value, as in `<Shown />` with a stored pattern reference, because
+the test does not look into such a part. A `count` above zero leaves out the
+controls in parts. If a step does not find a control and no part has one with
+this fixed name, the message lists all parts that can have it. Test the control
+in a test of the part itself.
+
 Each test has its own space and generated keys. Declare the founding
 `t.owner(name)` first. Add principals with `t.writer(name)`, `t.reader(name)`,
 `t.sender(name)`, or `t.stranger(name)`. A stranger has no membership.
@@ -110,7 +122,8 @@ It uses the core's admission, handler, commit, and labeled read paths.
 - `fills`, `presses`, and `lacks` select controls by role and accessible name
   in the principal's rendered template. Use `field(name)`, `button(name)`, or
   `control(role, name)`. With several instances, pass the instance last, as in
-  `button("Add flavor", poll)`. The runner evaluates bindings. Filling a
+  `button("Add flavor", poll)`. `ada.presses(button("Map"), { at: [0.25, 0.8] })`
+  presses at a place in the control. The runner evaluates bindings. Filling a
   `cf-input` or `cf-textarea` sends its `oncf-input` event and then its
   `onInput` event, if it binds both. Pressing an enabled paired control signs
   the event for its template, action, row and projected disclosures. Use
@@ -236,8 +249,8 @@ ada.sees(shop.cards, [{ pending: false, result: { text: "Sweet and dark" } }]),
   who may write can start it. What the step of somebody else makes due starts
   after the next step of a person who may write. With `agent<PerUser<Result>>`
   each of them has a run. A test cannot show the label that a run's own reading
-  would add to its result, or that a deployment refuses to send a labeled prompt
-  to its harness.
+  would add to its result, that a deployment refuses to send a labeled prompt to
+  its harness, or which text of a prompt is a command (LABEL-129).
 - A refused event reads as `error` in the call's value and is not sent again.
   If the refusal depends on something that a person may not read, that person
   may not read the error either. If a later step of the test fails, its

@@ -3,19 +3,22 @@ import { expect } from "@std/expect";
 import { minOf } from "@commonfabric/collections/math";
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { findCause } from "./bench-cause.ts";
 import {
   checkEnvironment,
   commitsSince,
   compareRuns,
   confirmed,
   describeLimits,
+  describeProcessors,
   finding,
-  hasSlowdown,
   lastRelated,
   readOptions,
   type Run,
   runVersions,
+  slownessOf,
   table,
+  timeLimits,
 } from "./bench-guard.ts";
 
 describe("bench-guard", () => {
@@ -167,29 +170,32 @@ describe("bench-guard", () => {
     });
   });
 
-  describe("hasSlowdown()", () => {
-    it("tells which version the combined time is nearer to", () => {
+  describe("slownessOf()", () => {
+    it("places a version's combined time between the two versions", () => {
       const [glaze] = compare([timed(1000)], [timed(1400)]);
-      const slow = (...runs: Run[]) => hasSlowdown(benchmark, glaze, runs, []);
-      expect(slow(timed(1300), timed(1190))).toBe(false);
-      expect(slow(timed(1300), timed(1210))).toBe(true);
+      const slowness = (...runs: Run[]) =>
+        slownessOf(benchmark, glaze, runs, []);
+      expect(slowness(timed(1300), timed(1100))).toEqual([0.25]);
+      expect(slowness(timed(1300), timed(1400))).toEqual([0.75]);
     });
 
     it("judges only by the measures that are over their limit", () => {
       const bytes = (value: number) => timed(1000, 100, value);
       const [glaze] = compare([bytes(1000)], [bytes(1100)]);
-      expect(hasSlowdown(benchmark, glaze, [timed(5000, 100, 1040)], []))
-        .toBe(false);
-      expect(hasSlowdown(benchmark, glaze, [bytes(1060)], [])).toBe(true);
+      expect(slownessOf(benchmark, glaze, [timed(5000, 100, 1040)], []))
+        .toEqual([0.4]);
     });
 
     it("judges a version by the slow version that ran beside it", () => {
       const [glaze] = compareRuns(together, [timed(1000)], [timed(1400)]);
       // The machine is twice as slow as when the two versions were compared.
-      const slow = (ms: number) =>
-        hasSlowdown(together, glaze, [timed(ms)], [timed(2800)]);
-      expect(slow(2380)).toBe(false);
-      expect(slow(2420)).toBe(true);
+      const [slowness] = slownessOf(
+        together,
+        glaze,
+        [timed(2200)],
+        [timed(2800)],
+      );
+      expect(slowness).toBeCloseTo(0.25);
     });
   });
 
@@ -274,6 +280,23 @@ describe("bench-guard", () => {
     it("adds the actions with a limit of their own", () => {
       expect(describeLimits(lenient)[1])
         .toBe('2% for socket bytes (10% for "Fry a donut")');
+    });
+  });
+
+  describe("describeProcessors()", () => {
+    it("names a model once, with the number of processors", () => {
+      expect(describeProcessors([{ model: "Oven 9 " }, { model: "Oven 9 " }]))
+        .toBe("Oven 9, logical processors: 2");
+    });
+
+    it("names each model of a machine that has several", () => {
+      expect(describeProcessors([{ model: "Oven 9" }, { model: "Grill 2" }]))
+        .toBe("Oven 9 and Grill 2, logical processors: 2");
+    });
+
+    it("says when the model is unknown", () => {
+      expect(describeProcessors([{ model: "" }]))
+        .toBe("unknown processor, logical processors: 1");
     });
   });
 
@@ -377,7 +400,7 @@ describe("bench-guard", () => {
     it("returns the accepted version and a search limit by default", () => {
       expect(readOptions({ "report-only": false }, accepted)).toEqual({
         baseline: accepted,
-        searchMinutes: 150,
+        searchMinutes: 190,
         reportOnly: false,
       });
     });
@@ -420,6 +443,43 @@ describe("bench-guard", () => {
         "| Fry a donut, socket bytes | 1000 B | 1000 B | +0.0% |",
       );
       expect(text.split("\n")).toHaveLength(6);
+    });
+  });
+
+  describe("timeLimits()", () => {
+    /** Searches `count` commits when each version takes `minutes` to time. */
+    async function search(count: number, minutes: number) {
+      const versionMinutes = 25;
+      const limits = timeLimits({ versionMinutes }, 190);
+      const commits = Array.from({ length: count }, (_, i) => "c" + i);
+      let elapsed = 0;
+      const timer = (limit: number) => ({
+        slowness: (commit: string) => {
+          elapsed += minutes;
+          return Promise.resolve([commits.indexOf(commit) >= 40 ? 1 : 0]);
+        },
+        hasTime: () => elapsed + versionMinutes <= limit,
+      });
+      const cause = await findCause(
+        { accepted: "a", commits, passed: "c0" },
+        timer(limits.search),
+        timer(limits.check),
+      );
+      return { cause, elapsed };
+    }
+
+    it("leaves time to confirm a commit that took seven timings to find", async () => {
+      const { cause, elapsed } = await search(64, 19);
+      expect(cause).toEqual({ after: "c39", commits: ["c40"] });
+      expect(elapsed).toBe(9 * 19);
+    });
+
+    it("leaves time to confirm when the search used all of its own", async () => {
+      expect(timeLimits({ versionMinutes: 25 }, 190))
+        .toEqual({ search: 190, check: 240 });
+      const { cause, elapsed } = await search(64, 190 / 7);
+      expect(cause.commits).toEqual(["c40"]);
+      expect(elapsed).toBeGreaterThan(190);
     });
   });
 });

@@ -1,12 +1,13 @@
 /** Disposable Chrome and build helpers for the client integration suite. */
 
+import { expect } from "@std/expect";
 import { fromFileUrl, join } from "@std/path";
-import type { Page } from "playwright-core";
+import type { Locator, Page } from "playwright-core";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { localSessions } from "../demo/session.ts";
 import { testBinDir } from "../scripts/native-fixture.ts";
 
-export type { Page, WebSocketRoute } from "playwright-core";
+export type { ConsoleMessage, Page, WebSocketRoute } from "playwright-core";
 
 /** The member's unit tests run without subprocesses. The full
  * integration command uses deno test -A and must have a working browser. */
@@ -77,10 +78,35 @@ export async function bindFixture(
   }, { origin: new URL(url).origin, value: credentials });
 }
 
+/**
+ * Requires one attribution in `scope`: the byline that the label gives, and
+ * the nickname that the author chose. The author sees "You". Anyone else sees
+ * the author's principal.
+ */
+export async function checkAuthor(
+  scope: Locator,
+  label: string,
+  nickname: string,
+  author: { identity: string },
+  viewer: { identity: string },
+) {
+  const byline = scope.getByRole("note", { name: label, exact: true });
+  // The component draws the name in its shadow root.
+  const drawn = byline.locator("bdi").filter({ hasText: /\S/ });
+  await drawn.waitFor();
+  expect(await drawn.innerText()).toBe(
+    viewer.identity === author.identity ? "You" : author.identity,
+  );
+  await scope.getByText("Nickname: " + nickname, { exact: true }).first()
+    .waitFor();
+}
+
 /** Builds the startup module with the same exports as the browser shell. */
 export async function browserWasm() {
-  const path = await Deno.makeTempFile({ suffix: ".wasm" });
+  // The build also writes the names of the functions beside the module.
+  const dir = await Deno.makeTempDir();
   try {
+    const path = join(dir, "browser.wasm");
     await run(
       "bash",
       ["wasm/build-browser.sh", path],
@@ -88,7 +114,7 @@ export async function browserWasm() {
     );
     return await Deno.readFile(path);
   } finally {
-    await Deno.remove(path);
+    await Deno.remove(dir, { recursive: true });
   }
 }
 
