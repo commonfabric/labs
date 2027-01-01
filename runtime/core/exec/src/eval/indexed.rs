@@ -1066,6 +1066,61 @@ impl<'a> InstanceIndex<'a> {
     }
 }
 
+/// Ordered IDs of a short, unfiltered window with just the public key class.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub struct InstancePrefix {
+    relation: RelationKey,
+    scope: RowScope,
+    index: Index,
+    count: usize,
+    ids: Vec<commonfabric_core_ir::identity::Id>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl InstancePrefix {
+    pub fn index(&self) -> Index {
+        self.index
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Evaluator<'_> {
+    /// Returns the physical seek made by `instance_window_ids()`. Parameter
+    /// filters and comparison functions must run against the live index.
+    pub fn instance_prefix(&self) -> Option<InstancePrefix> {
+        let mount = self.mounted?;
+        let prefix = mount.prefix?.get()?;
+        (prefix.prefix.is_empty() && !prefix.sorted && prefix.count <= 64).then_some(())?;
+        Some(InstancePrefix {
+            relation: mount.access.source.relation(),
+            scope: mount.scope?,
+            index: prefix.index,
+            count: prefix.count,
+            ids: prefix.ids.clone(),
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl InstanceIndex<'_> {
+    /// Supplies a seek whose order, classes and live membership the host
+    /// has established for this snapshot. The evaluator checks the query,
+    /// membership label and arguments for each reader.
+    pub fn use_prefix(&self, prefix: &InstancePrefix, now: i64) {
+        if self.relation == prefix.relation && self.scope == prefix.scope {
+            let _ = self.prefix.set(PublicPrefix {
+                index: prefix.index,
+                now,
+                count: prefix.count,
+                prefix: Vec::new(),
+                sorted: false,
+                ids: prefix.ids.clone(),
+            });
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct PublicPrefix {
     pub index: Index,

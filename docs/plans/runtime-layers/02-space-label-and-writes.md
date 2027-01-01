@@ -221,7 +221,9 @@ this plan. +250 −350. Depends on 3a.
 - `use_label` and `inspect` add to the branch label only where a value decides:
   a condition, a lookup, a loop bound, an operand whose value can make an
   operation fail. Only there does `use_label` refuse, so Ben's "sort" no longer
-  fails on Ana's row.
+  fails on Ana's row. Inside a function that a policy names it refuses
+  only a list from which `AllowListingSkip` left rows out
+  ([plan 17](17-approved-functions.md), change 2).
 - Passing a value on, also into a store or a new record, charges a constant and
   adds nothing to `fuel_label`. For a stored field it is large enough that the
   fuel ends before the page bound (estimate: 128 units; measure it).

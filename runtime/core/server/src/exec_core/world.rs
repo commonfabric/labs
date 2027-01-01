@@ -58,8 +58,8 @@ pub struct Worlds {
     unread: Option<BTreeSet<StoredKey>>,
 }
 
-// Keep only decoded storage rows. Every read still seeks the live prefix,
-// checks visibility and references, and builds a disposable execution world.
+// Each reader checks visibility and references and builds a disposable
+// execution world from the stored rows.
 // An edit rebuilds the projection or updates the activated list and its
 // stored rows together. A loaded relation takes its rows from the root.
 #[derive(Default)]
@@ -160,10 +160,58 @@ pub(super) struct ReleasedPage {
     relation: RelationKey,
     owner: [u8; 32],
     count: usize,
+    prefix: Option<Prefix>,
     pages: PageRows,
 }
 
+/// The facts of a single inspection. They stay with its projection until
+/// the sequencer can establish that an edit preserves them.
+#[derive(Clone)]
+pub(super) struct Prefix {
+    relation: RelationKey,
+    plan: PlanHash,
+    writer: (u64, i64),
+    time: u64,
+    seek: Option<commonfabric_core_exec::eval::indexed::InstancePrefix>,
+}
+
+impl Prefix {
+    // SQLite data versions are comparable only on the same connection.
+    // The store numbers its writer again on every unlogged row change.
+    fn writer(store: &Store) -> Option<(u64, i64)> {
+        Some((
+            store.unlogged_row_writes(),
+            store.plan_cache_position().ok()?.2,
+        ))
+    }
+
+    fn unchanged(&self, store: &Store, relation: RelationKey) -> Option<Self> {
+        if self.relation != relation || self.writer != Self::writer(store)? {
+            return None;
+        }
+        let index = self.seek.as_ref()?.index();
+        // The caller has compared every header, including occurrence,
+        // ownership, all labels and the visibility of every index.
+        let indexes = store.image_indexes(relation).ok()?;
+        indexes
+            .get(&index)?
+            .iter()
+            .all(|k| !matches!(k.column, image::OrderColumn::Field(_)))
+            .then(|| self.clone())
+    }
+}
+
 impl ReleasedPage {
+    pub(super) fn prefix(
+        &self,
+        plan: PlanHash,
+        time: u64,
+    ) -> Option<&commonfabric_core_exec::eval::indexed::InstancePrefix> {
+        let proof = self.prefix.as_ref()?;
+        (proof.plan == plan && proof.time <= time).then_some(())?;
+        proof.seek.as_ref()
+    }
+
     pub(super) fn at(&self, root: &image::Root, k: RelationKey, owner: &[u8; 32]) -> bool {
         let pos = root.positions();
         self.head == (pos.generation, pos.batch) && self.relation == k && &self.owner == owner
@@ -311,6 +359,7 @@ pub(super) struct Projection {
     // Complete for this reader only. No partial window belongs in this set.
     pub(super) activated: BTreeSet<RelationId>,
     pub(super) inspected: BTreeMap<RelationId, usize>,
+    pub(super) prefix: Option<Prefix>,
     references: BTreeMap<[u8; 32], RelationId>,
     // A session edit can retain its whole class set even when other
     // collections carry unrelated private labels.
@@ -882,7 +931,37 @@ impl Projected<'_> {
         let mut fallback = BTreeSet::new();
         let mut expiry = ProviderExpiry::default();
         let time = query.policy.time;
-        query.store.read_accounted(|s| {
+        if !binding::is_unwanted()
+            && let Some(page) = &query.host.released_page
+            && let Some(plan) = self.projection.as_ref().and_then(|entry| entry.plan)
+            && page.prefix(plan, time).is_some()
+            && relations.contains(&page.relation.relation)
+            && page.at(
+                query.root,
+                key(self.plan, page.relation.relation),
+                &directory.collection_instance(page.relation.relation),
+            )
+        {
+            let r = page.relation.relation;
+            counts.insert(r, page.count());
+            classes.borrow_mut().insert(0);
+            relations.remove(&r);
+            self.projection
+                .as_deref_mut()
+                .expect("live projection")
+                .prefix
+                .clone_from(&page.prefix);
+        }
+        let writer = (relations.len() == 1
+            && !self.plan.interface.index_reads.is_empty()
+            && relations
+                .iter()
+                .all(|r| matches!(self.plan.relations[r].scope, Scope::PerSpace)))
+        .then(|| Prefix::writer(query.store))
+        .flatten();
+        let mut candidate = None;
+        let needs_inspection = !relations.is_empty();
+        let inspect = |s: &binding::Snapshot| {
             for r in relations {
                 let k = key(self.plan, r);
                 let scope = directory.collection_scope(
@@ -904,6 +983,14 @@ impl Projected<'_> {
                     true
                 })?;
                 counts.insert(r, query.collection_len(s, k, scope)?);
+                if end.is_none()
+                    && scope.partition == 0
+                    && scope.owner == query.policy.instance
+                    && writer.is_some()
+                    && classes.borrow().iter().eq([&0])
+                {
+                    candidate = Some(k);
+                }
                 // A candidate-only page can hide a dangling reference on a
                 // rejected row. Check every required link before narrowing.
                 for (&id, field) in &self.plan.relations[&r].fields {
@@ -911,12 +998,14 @@ impl Projected<'_> {
                     if demand::include_type_targets(self.plan, vec![field.ty.ty], &mut targets)
                         .is_none()
                     {
+                        candidate = None;
                         fallback.insert(r);
                         break;
                     }
                     if targets.is_empty() {
                         continue;
                     }
+                    candidate = None;
                     let target = *targets.first().expect("nonempty targets");
                     if targets.len() != 1
                         || r == target
@@ -944,8 +1033,20 @@ impl Projected<'_> {
                 }
             }
             Ok(())
-        })?;
+        };
+        if needs_inspection {
+            query.store.read_accounted(inspect)?;
+        }
         let projection = self.projection.as_deref_mut().expect("live projection");
+        if let (Some(relation), Some(plan), Some(writer)) = (candidate, projection.plan, writer) {
+            projection.prefix = Some(Prefix {
+                relation,
+                plan,
+                writer,
+                time,
+                seek: None,
+            });
+        }
         for id in classes.into_inner() {
             projection.others.insert(id);
             if let std::collections::btree_map::Entry::Vacant(e) = projection.classes.entry(id) {
@@ -1212,6 +1313,7 @@ impl Worlds {
         // Secondary indexes may grow even on a read with no changed rows.
         projection.retained_bytes = projection.world.projection_bytes()
             + projection.pages.bytes
+            + projection.prefix.as_ref().map_or(0, |_| 64 * size_of::<Id>())
             // Expired rows are still reference targets even though they
             // have no decoded row in the world.
             + projection.references.len() * size_of::<([u8; 32], RelationId)>()
@@ -1351,8 +1453,8 @@ impl Worlds {
     }
 
     /// Refresh the decoded copy only when the edit leaves all admission
-    /// evidence, ownership, expiry and the inspected count intact. Each view
-    /// still seeks its window. Anything else keeps the ordinary dirty key.
+    /// evidence, ownership, expiry and the inspected count intact. An
+    /// index ordered by payload fields still needs a fresh seek.
     pub(super) fn refresh_pages(
         &mut self,
         store: &Store,
@@ -1388,6 +1490,7 @@ impl Worlds {
                     continue;
                 }
                 let page = shared.get_or_insert_with(|| ReleasedPage {
+                    prefix: entry.prefix.as_ref().and_then(|p| p.unchanged(store, k)),
                     head: entry.head,
                     relation: k,
                     owner: after.owner,
@@ -1735,6 +1838,20 @@ impl Worlds {
             key: cache_key,
             projection: Some(projection),
         })
+    }
+}
+
+impl Prefix {
+    pub(super) fn keep_prefix(
+        &mut self,
+        relation: RelationKey,
+        reader: &commonfabric_core_exec::eval::Evaluator,
+    ) {
+        if self.relation == relation
+            && let Some(seek) = reader.instance_prefix()
+        {
+            self.seek = Some(seek);
+        }
     }
 }
 
@@ -2092,6 +2209,31 @@ mod tests {
             kept.begin(owner, version, writes, &at);
             assert!(kept.read(relation, &row, missing).is_none());
         }
+    }
+
+    #[test]
+    fn a_prefix_expires_on_an_unlogged_write_or_another_connection() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let mut store = Store::open(&path)?;
+        let source = fixture::fixture();
+        store.install_plan(&source)?;
+        let relation = key(&source, fixture::REL);
+        let prior = Prefix::writer(&store).unwrap();
+        let reader = store.projection_reader()?;
+        assert_ne!(Prefix::writer(reader.store()).unwrap(), prior);
+        store.finish_projection(reader);
+
+        let mut row = empty([42; 32], [1; 32], 0, &store.indexes(relation)?);
+        row.version = 1;
+        row.fields.insert(fixture::KEY.0, Stored::Int(1));
+        store.write(|w| w.upsert(relation, &row))?;
+        let written = Prefix::writer(&store).unwrap();
+        assert_ne!(prior, written);
+
+        rusqlite::Connection::open(path)?.execute_batch("PRAGMA user_version = 1")?;
+        assert_ne!(Prefix::writer(&store).unwrap(), written);
+        Ok(())
     }
 
     #[test]
