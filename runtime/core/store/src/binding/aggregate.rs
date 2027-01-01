@@ -570,7 +570,9 @@ impl Combined {
     /// whose table heads agree. `BEGIN IMMEDIATE` excludes another writer
     /// between this observation and the local write.
     pub(super) fn check_external(&self, db: &Database) -> Result<()> {
-        if db.memory {
+        // Until the first reader opens there are no shared orders or
+        // label prefixes to validate. Ingress reservations need no reads.
+        if db.memory || self.next_reader.load(Ordering::Relaxed) == 0 {
             return Ok(());
         }
         if let Some(data) = db.writer_data.borrow().as_ref()
@@ -590,20 +592,20 @@ impl Combined {
     /// Retires the rankings when a reader detects an external commit
     /// between two snapshots of the same local epoch. A pinned reader
     /// of the old epoch can then build only a private order.
-    pub(super) fn external_read(&self, epoch: u64) {
+    /// Only the reader that advances the epoch can use the new value.
+    pub(super) fn external_read(&self, epoch: u64) -> u64 {
         let mut held = self.orders.lock().expect("aggregate orders");
+        let next = epoch.wrapping_add(2);
         if self
             .epoch
-            .compare_exchange(
-                epoch,
-                epoch.wrapping_add(2),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
+            .compare_exchange(epoch, next, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
             held.clear();
             self.external.fetch_max(epoch + 1, Ordering::Release);
+            next
+        } else {
+            epoch
         }
     }
 

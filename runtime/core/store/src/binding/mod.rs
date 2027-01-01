@@ -1828,6 +1828,11 @@ impl Store {
         if let Some(reader) = self.copied_reader() {
             return reader;
         }
+        // Establish the writer's baseline before a reader can cache an
+        // order or a label prefix that survives a local commit.
+        if self.checkpointer.is_some() {
+            self.db.writer_mark()?;
+        }
         let mut reader = Reader::open(
             &self.path,
             self.readers.clone(),
@@ -2847,13 +2852,13 @@ impl Reader {
         self.pinned.as_ref().map(|pin| pin.time)
     }
 
-    // The data version pins the read mark even when every lookup
-    // hits. Only a new snapshot can have a different schema.
+    /// Pins the read mark and returns the data version when the reader
+    /// must start a new snapshot, even if the schema stayed the same.
     fn prepare_catalog(
         db: &Database,
         catalog: &mut Option<(i64, Catalog)>,
         epoch: u64,
-    ) -> Result<()> {
+    ) -> Result<Option<i64>> {
         // A shared memory pager can share its counters with the writer.
         // Only a file reader at the same even epoch can keep its catalog.
         if catalog.is_some()
@@ -2861,7 +2866,7 @@ impl Reader {
             && previous == epoch
             && db.unchanged_since(data)?
         {
-            return Ok(());
+            return Ok(None);
         }
         // The read mark and the schema belong to the same snapshot. Resolve
         // both pragmas outside the durable schema, which can shadow their names.
@@ -2877,8 +2882,7 @@ impl Reader {
         {
             *catalog = Some((schema, Catalog::load(db)?));
         }
-        db.start_snapshot(data, epoch);
-        Ok(())
+        Ok(Some(data))
     }
 
     /// Runs one request inside a read transaction.
@@ -2902,22 +2906,23 @@ impl Reader {
             .is_none()
             .then(|| Transaction::new_unchecked(&self.db.db, TransactionBehavior::Deferred))
             .transpose()?;
-        let epoch = self
+        let mut epoch = self
             .pinned
             .as_ref()
             .map_or_else(|| self.gate.combined.epoch(), |pin| pin.epoch);
-        let combined = Some((&self.gate.combined, epoch, self.reader_id));
         if self.pinned.is_some() && self.db.db.is_autocommit() {
             return Err(Error::Format("SQLite ended the pinned read transaction"));
         }
         if self.pinned.as_ref().is_none_or(|pin| !pin.catalog_ready) {
             let previous = self.db.snapshot_version();
-            Self::prepare_catalog(&self.db, &mut self.catalog, epoch)?;
-            if let (Some((old, before)), Some((data, now))) = (previous, self.db.snapshot_version())
-                && before == now
-                && old != data
-            {
-                self.gate.combined.external_read(now);
+            if let Some(data) = Self::prepare_catalog(&self.db, &mut self.catalog, epoch)? {
+                if let Some((old, before)) = previous
+                    && before == epoch
+                    && old != data
+                {
+                    epoch = self.gate.combined.external_read(epoch);
+                }
+                self.db.start_snapshot(data, epoch);
             }
             if !self.db.memory
                 && (self.db.snapshot_version().is_none()
@@ -2927,12 +2932,13 @@ impl Reader {
                 self.db.labels.take();
             }
             if let Some(pin) = &mut self.pinned {
+                pin.epoch = epoch;
                 pin.catalog_ready = true;
             }
         }
         let (_, catalog) = self.catalog.as_ref().expect("loaded snapshot catalog");
         let result = f(&Snapshot {
-            combined,
+            combined: Some((&self.gate.combined, epoch, self.reader_id)),
             observe: None,
             db: &self.db,
             catalog,

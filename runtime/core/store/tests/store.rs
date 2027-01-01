@@ -64,6 +64,32 @@ fn a_reader_keeps_positions_only_at_the_same_read_mark() -> binding::Result<()> 
 }
 
 #[test]
+fn an_external_commit_leaves_an_older_snapshot_private() -> binding::Result<()> {
+    use std::cell::RefCell;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("epochs");
+    let store = Store::open(&path)?;
+    let other = Connection::open(&path)?;
+    let reader = RefCell::new(store.reader()?);
+    let epoch = || reader.borrow_mut().read(|s| Ok(s.stable_epoch())).unwrap();
+    let before = epoch().unwrap();
+    store.reader()?.read(|older| {
+        assert_eq!(older.stable_epoch(), Some(before));
+        other.execute("INSERT INTO meta VALUES ('marker', X'01')", [])?;
+        let after = Reader::with_snapshot(&reader, 0, || {
+            let after = epoch().unwrap();
+            assert_ne!(after, before);
+            assert_eq!(epoch(), Some(after));
+            after
+        })?;
+        assert_eq!(older.stable_epoch(), None);
+        assert_eq!(epoch(), Some(after));
+        Ok(())
+    })
+}
+
+#[test]
 fn a_pinned_reader_shares_one_catalog_and_instance_until_its_snapshot_ends() {
     use commonfabric_core_ir::{identity::Id, plan::PlanHash};
     use commonfabric_core_store::instances::Instance;
