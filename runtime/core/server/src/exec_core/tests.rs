@@ -2772,10 +2772,10 @@ export const Page = pattern((s: PatternState<State>) => ({
 }
 
 /// A refused address stays out of the view that would lead there. Another view
-/// of the same row gets the row, because its reader may read every field.
-/// A component can require a public value even on the owner's page.
+/// of the same row gets the row, because its reader may read every field. So
+/// does the view of a text control, which the browser can leave blank.
 #[test]
-fn a_checked_value_keeps_only_its_own_view_on_the_server() -> HostResult<()> {
+fn a_refused_address_keeps_only_its_own_view_on_the_server() -> HostResult<()> {
     for (body, protected) in [
         (
             r#"{s.items.map(i => <input value={i.name} />)}{s.items.map(i => <a href={i.url}>Open</a>)}"#,
@@ -2839,13 +2839,12 @@ export const Page = pattern((s: PatternState<State>) => ({
             panic!("Missing page")
         };
         let peer = &core.bindings.peers[&actor.id];
-        // The view with the private value is the only one with a text field.
-        // Nothing asks for the rows of the other list.
-        let held = usize::from(!protected);
-        assert_eq!(peer.recipient.confirmed_rows(1).count(), held);
+        assert_eq!(peer.recipient.confirmed_rows(1).count(), 1);
         let views = peer.recipient.views(1).unwrap();
         let mut shown = views.iter().filter(|((id, _), _)| id.0 != root);
-        assert_eq!(shown.clone().count(), 2 - held);
+        // The browser computes the list with the text fields. Nothing asks for
+        // the rows of the other one.
+        assert_eq!(shown.clone().count(), 1);
         assert!(shown.all(|(_, view)| view.rows.len() == 1));
         let refused = Stored::text(&"javascript:forbidden".into());
         let fields = views.values().flat_map(|view| &view.rows);

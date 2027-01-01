@@ -52,7 +52,7 @@ impl Holds {
         let mut holds = BTreeMap::new();
         let affected = affected_views(plan, policy, demand, &browser.handlers);
         let links = told && abilities.computed_links;
-        let checked = checked_views(verified, policy, demand, links);
+        let checked = checked_views(plan, demand, links);
         for &id in demand.remote.difference(&checked) {
             // Keep unrelated lists as windows. A control can change several
             // views, including a list outside the template of the button.
@@ -367,13 +367,7 @@ pub(crate) struct WholeRows {
 /// such a view reads, because each of these rows needs the clearance of the
 /// person and of the display. `links` says whether the browser can decide where
 /// a link leads.
-fn checked_views(
-    verified: &commonfabric_core_exec::VerifiedPlan,
-    policy: &BrowserPolicy,
-    demand: &Demand,
-    links: bool,
-) -> BTreeSet<ViewId> {
-    let plan = verified.executable();
+fn checked_views(plan: &ExecutablePlan, demand: &Demand, links: bool) -> BTreeSet<ViewId> {
     let templates = plan.templates.iter().filter(|&(&id, template)| {
         template.has_reviewed_event()
             || template.holes.keys().any(|&hole| plan.shared_editor(id, hole).is_some())
@@ -384,15 +378,6 @@ fn checked_views(
                 }
                 SinkClass::InsideLink | SinkClass::OutsideLink => !links,
                 sink => *sink == SinkClass::BlobSource,
-            })
-            || checked_value(&template.root, &|hole| {
-                // A verified draft is read only from this session.
-                !verified.text_editor(id, hole).is_some_and(|editor| {
-                    policy.inputs.get(&editor.input).is_some_and(|field| {
-                        field.field == editor.field
-                            && plan.relations[&field.relation].scope == Scope::PerSession
-                    })
-                })
             })
             // The server draws the parts of this page, or the browser opens
             // each of them by itself.
@@ -730,38 +715,6 @@ fn inputs(
         return None;
     }
     Some(relations)
-}
-
-/// An unbound component can require a public string even when the
-/// display can read a private one. Keep its blank replacement on the server.
-fn checked_value(node: &TemplateNode, checked: &impl Fn(HoleId) -> bool) -> bool {
-    let children = match node {
-        TemplateNode::Fragment { children } => children,
-        TemplateNode::Element {
-            tag,
-            attributes,
-            children,
-            ..
-        }
-        | TemplateNode::Component {
-            component: tag,
-            properties: attributes,
-            children,
-            ..
-        } => {
-            if (!node.uses_native_properties() || tag.index_key().contains(&b'-'))
-                && attributes.iter().any(|(name, value)| {
-                    name.index_key() == b"value" && value.hole().is_some_and(checked)
-                })
-            {
-                return true;
-            }
-            children
-        }
-        TemplateNode::Guest { .. } => return true,
-        _ => return false,
-    };
-    children.iter().any(|child| checked_value(child, checked))
 }
 
 /// Reads just the instance's rows. A directory can serve a window without
