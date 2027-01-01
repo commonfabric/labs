@@ -723,7 +723,8 @@ fn exported_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<&'a
             })?;
         root_prefix(rest)
     });
-    // A pattern without inputs and verbs has only the view that it draws.
+    // A pattern can have no input and no verb. A plan has no view of another
+    // pattern that the lock names.
     let drawn = |(path, n): (&'a String, &u32)| {
         let has = plan.views.contains_key(&ViewId(*n));
         has.then(|| root_prefix(path))?

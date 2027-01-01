@@ -1325,8 +1325,12 @@ const make = handler<void,State>((_,s)=>{
     s.made.push({use:chosen.kind({})});
     s.kinds.remove(chosen);
 });
+const direct = handler<void,State>((_,s)=>{
+    const use:InstanceRef<Drawn> = Rule({});
+    s.made.push({use});
+});
 export const Page = pattern((s:PatternState<State>)=>({
-    rule:rule(s), help:help(s), make:make(s),
+    rule:rule(s), help:help(s), make:make(s), direct:direct(s),
     [UI]:<main>{s.kinds.map(k=><p>{k.name}<k.kind/></p>)}<hr/>{s.made.map(m=><p>made {m.use}</p>)}</main>
 }));
 "#;
@@ -1362,6 +1366,10 @@ async fn a_chosen_pattern_that_has_only_a_view_is_shown() {
     );
     assert!(room.save(&field, &mut saved).await);
     assert_eq!(room.page(&texts).await, [1, 1, 1, 0, 1]);
+    // This one is chosen while the pattern has the field.
+    let n = room.next();
+    call(&mut room.owner, app, "help", n, vec![]).await;
+    assert_eq!(room.page(&texts).await, [1, 2, 1, 0, 2]);
     assert!(
         room.save_without(
             FIXED,
@@ -1370,7 +1378,7 @@ async fn a_chosen_pattern_that_has_only_a_view_is_shown() {
         )
         .await
     );
-    assert_eq!(room.page(&texts).await, [1, 1, 1, 1, 0]);
+    assert_eq!(room.page(&texts).await, [1, 2, 1, 2, 0]);
 
     // The source can also stop having it. Only its place is empty then.
     let less = changed(
@@ -1384,12 +1392,16 @@ async fn a_chosen_pattern_that_has_only_a_view_is_shown() {
         ],
     );
     assert!(room.save_without(&less, &mut saved, &["entry#Help"]).await);
-    assert_eq!(room.page(&texts).await, [1, 1, 1, 0, 0]);
+    assert_eq!(room.page(&texts).await, [1, 2, 1, 0, 0]);
 
     // The handler also takes the row away, so only the instance shows the text.
     let n = room.next();
     call(&mut room.owner, app, "make", n, vec![]).await;
     assert_eq!(room.page(&["first", "made ", "a rule"]).await, [0, 1, 1]);
+    // It can also make one of the pattern itself.
+    let n = room.next();
+    call(&mut room.owner, app, "direct", n, vec![]).await;
+    assert_eq!(room.page(&["first", "made ", "a rule"]).await, [0, 2, 2]);
 }
 
 /// The verb `install`, which takes references to patterns, links the two.
