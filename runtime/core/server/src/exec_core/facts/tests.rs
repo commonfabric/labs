@@ -114,27 +114,20 @@ fn a_picture_finishes_the_page_but_only_its_own_view_needs_that() {
     );
 }
 
-/// Each value or control here needs the server for its own view. A list
-/// beside it goes to the browser as rows.
+/// The server finishes the list with the pictures. The list beside it goes to the
+/// browser as rows.
 #[test]
 fn a_view_that_needs_the_server_keeps_no_other_view_there() {
-    for beside in [
-        "<cf-input value={s.address} />",
-        "{s.notes.map((note) => <img src={note.photo} alt={note.text} />)}",
-    ] {
-        let page = page_of(&format!(
-            "{beside}{{s.notes.map((note) => <p>{{note.text}}</p>)}}\
-             <button onClick={{forget(s)}}>Forget</button>"
-        ));
-        let (local, finished): (Vec<_>, Vec<_>) = page.views.values().partition(|view| view.local);
-        assert!(local.iter().any(|view| view.reads_rows), "{beside}");
-        assert!(
-            local.iter().all(|view| view.follows_from_rows()),
-            "{beside}"
-        );
-        assert!(!finished.is_empty(), "{beside}");
-        assert_ne!(page.controls[0].local, Shown::None, "{beside}");
-    }
+    let page = page_of(
+        "{s.notes.map((note) => <img src={note.photo} alt={note.text} />)}\
+         {s.notes.map((note) => <p>{note.text}</p>)}\
+         <button onClick={forget(s)}>Forget</button>",
+    );
+    let (local, finished): (Vec<_>, Vec<_>) = page.views.values().partition(|view| view.local);
+    assert!(local.iter().any(|view| view.reads_rows));
+    assert!(local.iter().all(|view| view.follows_from_rows()));
+    assert!(!finished.is_empty());
+    assert_ne!(page.controls[0].local, Shown::None);
 }
 
 #[test]

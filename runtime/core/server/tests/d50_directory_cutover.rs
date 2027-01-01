@@ -509,9 +509,10 @@ async fn private_draft_sends_zero_peer_frames_before_the_next_public_edit() {
 async fn ordinary_session_handler_sends_zero_peer_frames() {
     let data = tempfile::tempdir().unwrap();
     let source = r#"
-import {pattern, handler, UI, type Default, type PerSpace, type PerSession, type PatternState} from "@commonfabric/pattern-language";
+import {pattern, handler, UI, type BlobRef, type Default, type PerSpace, type PerSession, type PatternState} from "@commonfabric/pattern-language";
 type State = {
     count: PerSpace<Default<number,0>>;
+    files: PerSpace<Default<{file:BlobRef}[],[]>>;
     hidden: PerSpace<Default<{rank:number}[],[]>>;
     draft: PerSession<Default<string,"draft">>;
 };
@@ -520,11 +521,12 @@ const hide = handler<void,State>((_,s)=>{s.hidden.push({rank:1});});
 const bump = handler<void,State>((_,s)=>{s.count=s.count+1;});
 export const Board=pattern((s:PatternState<State>)=>({
     [UI]:<div>
-        <a href="https://example.com">Link</a>
+        <cf-cfc-render-boundary maxConfidentiality={[]}>{s.count===0?"None":"Some"}</cf-cfc-render-boundary>
         <button onClick={draft(s)}>Edit</button>
         <button onClick={hide(s)}>Hide</button>
         <button onClick={bump(s)}>Bump</button>
         <span>{s.draft} {s.count}</span>
+        {s.files.map(item=><img src={item.file} alt="file"/>)}
     </div>
 }));
 "#;
