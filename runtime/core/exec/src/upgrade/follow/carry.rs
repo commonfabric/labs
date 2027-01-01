@@ -50,7 +50,7 @@ pub fn unfollow(
     owner: PrincipalId,
     members: &Members,
 ) -> bool {
-    if crate::space_instance::role(members, owner, false) != Some(Role::Owner) {
+    if crate::space_instance::role(members, owner) != Some(Role::Owner) {
         return false;
     }
     for installer in installers.values_mut() {
@@ -109,7 +109,7 @@ impl<'a> Carry<'a> {
         crate::pattern_refs::upgrade(writer, self.prior, self.next)
     }
 
-    /// New sinks start unbound. Each request still checks the sink ceiling.
+    /// New sinks start unbound. Each request checks what its sender may send.
     pub fn bindings<T: Clone>(&self, old: &BTreeMap<EffectId, T>) -> BTreeMap<EffectId, T> {
         old.iter()
             .filter(|(id, _)| {

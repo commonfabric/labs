@@ -4,31 +4,51 @@
 /** FabriChat room manager, conversation and thread drawer. */
 
 import {
-  type BlobRef,
   handler,
+  isReady,
+  isUnavailable,
+  members,
   myRole,
+  once,
   pattern,
   type PatternState,
-  type Principal,
-  type RequiresOwner,
+  TITLE,
   UI,
 } from "@commonfabric/pattern-language";
 
 import { FilePreview } from "../fabrifile/main.tsx";
-import { removeMember, revokeAccess } from "./membership.ts";
+import {
+  attach,
+  createNote,
+  drop,
+  recordPins,
+  requireCard,
+  share,
+  togglePiece,
+  unshare,
+} from "./catalog.tsx";
+import {
+  deleteRoom,
+  inviteMember,
+  leaveRoom,
+  pickInvitee,
+  removeAccess,
+} from "./membership.ts";
 
 import {
   bubble,
+  cancel,
   type Card,
   type Change,
   type Chat,
   type Conversation,
+  focus,
   joinAsViewer,
   memberName,
   type Message,
   MessageRow,
   obliterate,
-  type PendingFile,
+  pieceTitle,
   Preview,
   quotedText,
   react,
@@ -36,59 +56,11 @@ import {
   retitleThread,
   saveEdit,
   select,
+  selection,
+  sentAt,
   submit,
   viewDisplayName,
 } from "./rows.tsx";
-
-const granted = handler<
-  RequiresOwner<{ role: string; subject: Principal }>,
-  Pick<Conversation, "invitations" | "direct">
->((event, s) => {
-  if (s.direct === "direct") {
-    throw new Error("Direct chats have two participants.");
-  }
-  const old = s.invitations.find((r) => r.subject === event.subject);
-  if (old !== undefined) old.role = event.role;
-  else s.invitations.push({ role: event.role, subject: event.subject });
-});
-
-const revoked = handler<
-  RequiresOwner<{ role: string; subject: Principal }>,
-  Pick<Conversation, "invitations" | "members" | "current">
->((event, s) => {
-  revokeAccess(s, event.subject);
-});
-
-const left = handler<
-  void,
-  Pick<Conversation, "departed" | "members" | "current">
->((_, s, { issuer }) => {
-  removeMember(s, issuer);
-  s.departed = true;
-});
-const deleted = handler<RequiresOwner<void>, Pick<Conversation, "deleted">>(
-  (_, s) => {
-    s.deleted = true;
-  },
-);
-
-const attach = handler<
-  { files: { file: BlobRef; name: string }[] },
-  Pick<Chat, "uploads">
->(({ files }, s) => {
-  if (files.length + s.uploads.length > 1) {
-    throw new Error("Choose one file per message.");
-  }
-  for (const entry of files) {
-    s.uploads.push({ name: entry.name, file: entry.file });
-  }
-});
-
-const drop = handler<{ entry: PendingFile }, Pick<Chat, "uploads">>(
-  ({ entry }, s) => {
-    if (s.uploads.includes(entry)) s.uploads.remove(entry);
-  },
-);
 
 /** Expands the current session’s timeline up to one hundred messages. */
 export const earlier = handler<{ count: number }, Pick<Chat, "count">>(
@@ -97,66 +69,31 @@ export const earlier = handler<{ count: number }, Pick<Chat, "count">>(
   },
 );
 
-const cancel = handler<void, Pick<Chat, "quote" | "editing" | "pending">>(
-  (_, s) => {
-    s.quote = undefined;
-    s.editing = undefined;
-    s.pending = undefined;
-  },
-);
-/** Removes a pending attachment from the composer. */
-export const detach = handler<void, Pick<Chat, "picked">>((_, s) => {
-  s.picked = undefined;
-});
-const focus = handler<
-  { target: Message; close: boolean },
-  Pick<Chat, "current" | "messages" | "thread">
->(({ target, close }, s) => {
-  if (close) {
-    s.thread = undefined;
-    return;
-  }
-  if (
-    !s.messages.includes(target) || target.root !== undefined ||
-    target.room !== s.current
-  ) {
-    throw new Error("Invalid root.");
-  }
-  s.thread = target;
-});
-
-const togglePiece = handler<
-  { message: Message },
-  Pick<Chat, "messages" | "current">
->(({ message }, s) => {
-  const card = message.card;
-  if (
-    !s.messages.includes(message) || message.room !== s.current ||
-    message.status !== "live" || card === undefined || card.room !== s.current
-  ) {
-    throw new Error("Attachment unavailable.");
-  }
-  const item = card.item;
-  if (item === undefined) throw new Error("No attachment provider.");
-  item.toggle();
-  card.pinChanges = card.pinChanges + 1;
-});
-
 /** Picks a card from the current room. */
 export const choose = handler<
   { card: Card },
   Pick<Chat, "current" | "cards" | "picked">
 >(({ card }, s) => {
-  if (!s.cards.includes(card) || card.room !== s.current) {
-    throw new Error("Attachment unavailable.");
-  }
+  requireCard(s, card);
   s.picked = card;
+});
+
+/** Removes a pending attachment from the composer. */
+export const detach = handler<void, Pick<Chat, "picked">>((_, s) => {
+  s.picked = undefined;
 });
 
 /** Replaces the main draft for this session. */
 export const input = handler<Change, Pick<Chat, "draft">>(({ detail }, s) => {
   s.draft = detail.value;
 });
+
+/** Replaces the text of the message that is being edited. */
+export const revise = handler<Change, Pick<Chat, "revision">>(
+  ({ detail }, s) => {
+    s.revision = detail.value;
+  },
+);
 
 /** Replaces the reply draft for this session. */
 export const keepReply = handler<Change, Pick<Chat, "replyDraft">>(
@@ -204,19 +141,27 @@ export const FabriChat = pattern(
     }
     const direct = s.direct === "direct";
     const role = myRole();
-    const title = s.title;
+    const title = s.title === "" ? s.firstTitle : s.title;
     const owner = role === "owner";
+    const writer = owner || role === "writer";
     const discard = drop(s);
     const visible = main.slice(-s.count);
     const root = s.thread;
     const thread = all.filter((m) => m === root);
     const quote = s.quote;
     const quoted = quote === undefined ? "" : quotedText(quote);
-    const picked = s.picked;
+    const picked = selection(s.picked);
 
     const more = earlier(s);
     const pick = choose(s);
     const pin = togglePiece(s);
+    const record = recordPins(s);
+    const library = s.library;
+    const add = share(s);
+    const withdraw = unshare(s);
+    const cards = s.cards.filter((card) =>
+      card.room === s.current && card.kind !== "removed"
+    );
     const focusThread = focus(s);
     const act = select(s);
     const toggle = react(s);
@@ -232,9 +177,22 @@ export const FabriChat = pattern(
     const remove = obliterate(s);
 
     const participants = s.members.filter((p) => p.room === current);
+    const revoke = removeAccess(s);
+    const admission = {
+      act: "give",
+      subject: s.invitee ?? viewer,
+      role: "writer",
+      space: "here",
+    } as const;
+    const deletion = {
+      act: "delete",
+      members: members().length,
+      space: "here",
+    } as const;
     const join = joinAsViewer(s);
     return {
-      title: s.title,
+      [TITLE]: title,
+      title,
       role,
       profileName: name,
       participants: participants.map((p) => ({
@@ -245,13 +203,26 @@ export const FabriChat = pattern(
       invitations: s.invitations.length,
       retitle: retitle(s),
       retitleThread: retitleThread(s),
-      granted: granted(s),
-      revoked: revoked(s),
-      left: left(s),
-      deleted: deleted(s),
       obliterate: remove,
       submit: post,
       attach: attach(s),
+      share: add,
+      unshare: withdraw,
+      cards,
+      recordPins: record,
+      // A forwarded call is the only change of its event. Copy the count
+      // once the note has committed, even if several presses arrived together.
+      pendingPins: s.cards.map((card) => {
+        const count = card.kind === "piece" ? card.note?.pinChanges : undefined;
+        return once(
+          record,
+          !isUnavailable(count) && count !== undefined &&
+            count > card.pinChanges
+            ? { card }
+            : undefined,
+          count ?? 0,
+        ).pending;
+      }),
       uploads: s.uploads.map((u) => ({ name: u.name, file: u.file })),
       messages: s.messages,
       quoted,
@@ -269,33 +240,105 @@ export const FabriChat = pattern(
             <h4>Conversations</h4>
             <p>{title}</p>
             <h4>Participants · {participants.length}</h4>
-            {participants.map((person) => (
-              <p>
-                ● {memberName(person)} <cf-principal value={person.actor} />
-                {owner && !direct && person.actor !== viewer && (
-                  <cf-space-act
-                    act="revoke"
-                    subject={person.actor}
-                    verb="revoked"
-                  />
-                )}
-              </p>
-            ))}
-            {!unavailable && (owner || role === "writer") &&
+            {participants.map((person) => {
+              const removal = {
+                act: "take",
+                subject: person.actor,
+                space: "here",
+              } as const;
+              return (
+                <p>
+                  ● {memberName(person)} <cf-principal value={person.actor} />
+                  {owner && !direct && person.actor !== viewer && (
+                    <button
+                      type="button"
+                      data-ui-pattern="FabriChat"
+                      data-ui-event-integrity="FabriChat"
+                      data-ui-action="Remove"
+                      discloses={[removal]}
+                      onClick={() => revoke({ subject: removal.subject })}
+                    >
+                      <cf-access value={removal} />
+                    </button>
+                  )}
+                </p>
+              );
+            })}
+            {!unavailable && writer &&
               !participants.some((p) => p.actor === viewer) && (
               <button type="button" onClick={join}>Join participants</button>
             )}
-            {owner && !direct && <p>Manage access in Members.</p>}
+            {owner && !direct && (
+              <details>
+                <summary>Invite a writer</summary>
+                <cf-person-input
+                  placeholder="Find a person"
+                  allowAddress={false}
+                  oncf-pick-principal={pickInvitee(s)}
+                />
+                {s.invitee !== undefined && (
+                  <button
+                    type="button"
+                    data-ui-pattern="FabriChat"
+                    data-ui-event-integrity="FabriChat"
+                    data-ui-action="Invite"
+                    discloses={[admission]}
+                    onClick={inviteMember(s)}
+                  >
+                    <cf-access value={admission} />
+                  </button>
+                )}
+              </details>
+            )}
             {owner
-              ? <cf-space-act act="delete" verb="deleted" />
-              : <cf-space-act act="leave" verb="left" />}
+              ? (
+                <button
+                  type="button"
+                  data-ui-pattern="FabriChat"
+                  data-ui-event-integrity="FabriChat"
+                  data-ui-action="DeleteRoom"
+                  discloses={[deletion]}
+                  onClick={deleteRoom(s)}
+                >
+                  <cf-access value={deletion} />
+                </button>
+              )
+              : <button type="button" onClick={leaveRoom(s)}>Leave</button>}
             <h4>Shared pieces</h4>
-            {s.attachments.map((item) => (
-              <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px">
-                {item}
-                {item.title}
+            {cards.length === 0 && <small>No pieces shared yet.</small>}
+            {cards.map((card) => (
+              <div>
+                <Preview card={card} />
+                <button
+                  type="button"
+                  style={actionStyle}
+                  disabled={!writer}
+                  onClick={() => withdraw({ card })}
+                >
+                  Remove · {pieceTitle(card)}
+                </button>
               </div>
             ))}
+            <details>
+              <summary>Share a piece</summary>
+              <small>Choose a saved piece in Home or create a note here.</small>
+              {isReady(s.library) && library !== undefined &&
+                !isUnavailable(library.title) && (
+                <button
+                  type="button"
+                  disabled={!writer}
+                  onClick={() => add({ item: library })}
+                >
+                  Share · {library.title}
+                </button>
+              )}
+              <cf-input
+                disabled={!writer}
+                aria-label="New shared note"
+                placeholder="New note · press Enter"
+                oncf-submit={createNote(s)}
+              />
+            </details>
             <h4>Your profile</h4>
             <cf-principal value={viewer} />
             <p>
@@ -333,108 +376,120 @@ export const FabriChat = pattern(
                     Show earlier messages
                   </button>
                 ))}
-                {visible.map((m) => (
-                  <div>
-                    <MessageRow content={bubble(m, viewer)} />
-                    {m.status === "live" && m.file !== undefined && (
-                      <FilePreview name={m.file.name} file={m.file.file} />
-                    )}
-                    {m.status === "live" && m.card !== undefined && (
-                      <div style="margin-left:48px;margin-top:8px">
-                        {m.card.item !== undefined && (
-                          <span>
-                            {m.card.item}
+                {visible.map((m) => {
+                  const sent = sentAt(m);
+                  const item = m.card?.item;
+                  return (
+                    <div>
+                      <MessageRow content={bubble(m, viewer)} />
+                      {m.status === "live" && m.file !== undefined && (
+                        <FilePreview name={m.file.name} file={m.file.file} />
+                      )}
+                      {m.status === "live" && m.card !== undefined && (
+                        <div style="margin-left:48px;margin-top:8px">
+                          {item !== undefined && !isUnavailable(item.title) && (
+                            <button
+                              type="button"
+                              onClick={() => item.toggle()}
+                            >
+                              Toggle pin · {pieceTitle(m.card)}
+                            </button>
+                          )}
+                          {m.card.note !== undefined && (
                             <button
                               type="button"
                               onClick={() => pin({ message: m })}
                             >
-                              Toggle pin · {m.card.title}
+                              Toggle pin · {pieceTitle(m.card)}
                             </button>
-                            <small>Pin changes · {m.card.pinChanges}</small>
-                          </span>
+                          )}
+                          <Preview card={m.card} />
+                        </div>
+                      )}
+                      <div style="display:flex;flex-wrap:wrap;gap:5px;margin-left:48px;margin-top:5px">
+                        {m.status === "live" && (
+                          <div
+                            data-ui-pattern="FabriChat"
+                            data-ui-event-integrity="FabriChat"
+                          >
+                            <small>{sent}</small>
+                            <button
+                              type="button"
+                              style={mine.get(m) ? selected : unselected}
+                              disabled={unavailable}
+                              data-ui-action="React"
+                              discloses={[sent]}
+                              onClick={() =>
+                                toggle({ message: m, emoji: "👍" })}
+                            >
+                              👍 {likes.get(m) ?? 0}
+                              {mine.get(m) ? " ✓" : ""}
+                            </button>
+                            <button
+                              type="button"
+                              style={loved.get(m) ? selected : unselected}
+                              disabled={unavailable}
+                              data-ui-action="React"
+                              discloses={[sent]}
+                              onClick={() =>
+                                toggle({ message: m, emoji: "❤️" })}
+                            >
+                              ❤️ {hearts.get(m) ?? 0}
+                              {loved.get(m) ? " ✓" : ""}
+                            </button>
+                            <button
+                              type="button"
+                              style={actionStyle}
+                              onClick={() => act({ mode: "quote", target: m })}
+                            >
+                              Quote
+                            </button>
+                            {m.body?.author === viewer && (
+                              <span>
+                                <button
+                                  type="button"
+                                  style={actionStyle}
+                                  onClick={() =>
+                                    act({ mode: "edit", target: m })}
+                                >
+                                  Edit
+                                </button>
+
+                                <button
+                                  type="button"
+                                  style={actionStyle}
+                                  disabled={unavailable}
+                                  onClick={() =>
+                                    act({ target: m, mode: "delete" })}
+                                >
+                                  Delete
+                                </button>
+                              </span>
+                            )}
+                          </div>
                         )}
-                        <Preview card={m.card} />
-                      </div>
-                    )}
-                    <div style="display:flex;flex-wrap:wrap;gap:5px;margin-left:48px;margin-top:5px">
-                      {m.status === "live" && (
-                        <div
-                          data-ui-pattern="FabriChat"
-                          data-ui-event-integrity="FabriChat"
-                        >
-                          <small>{m.stamp}</small>
-                          <button
-                            type="button"
-                            style={mine.get(m) ? selected : unselected}
-                            disabled={unavailable}
-                            data-ui-action="React"
-                            discloses={[m.stamp]}
-                            onClick={() => toggle({ message: m, emoji: "👍" })}
-                          >
-                            👍 {likes.get(m) ?? 0}
-                            {mine.get(m) ? " ✓" : ""}
-                          </button>
-                          <button
-                            type="button"
-                            style={loved.get(m) ? selected : unselected}
-                            disabled={unavailable}
-                            data-ui-action="React"
-                            discloses={[m.stamp]}
-                            onClick={() => toggle({ message: m, emoji: "❤️" })}
-                          >
-                            ❤️ {hearts.get(m) ?? 0}
-                            {loved.get(m) ? " ✓" : ""}
-                          </button>
+                        {m.status !== "obliterated" &&
+                          owner && (!direct || m.body?.author === viewer) && (
                           <button
                             type="button"
                             style={actionStyle}
-                            onClick={() => act({ mode: "quote", target: m })}
+                            onClick={() => act({ target: m, mode: "strip" })}
                           >
-                            Quote
+                            Obliterate
                           </button>
-                          {m.body?.author === viewer && (
-                            <span>
-                              <button
-                                type="button"
-                                style={actionStyle}
-                                onClick={() => act({ mode: "edit", target: m })}
-                              >
-                                Edit
-                              </button>
-
-                              <button
-                                type="button"
-                                style={actionStyle}
-                                disabled={unavailable}
-                                onClick={() =>
-                                  act({ target: m, mode: "delete" })}
-                              >
-                                Delete
-                              </button>
-                            </span>
-                          )}
-                        </div>
-                      )}
-                      {m.status !== "obliterated" &&
-                        owner && (!direct || m.body?.author === viewer) && (
+                        )}
                         <button
                           type="button"
-                          style={actionStyle}
-                          onClick={() => act({ target: m, mode: "strip" })}
+                          style="color:#2655b3;border-width:0;background-color:#f0f6ff;border-radius:10px"
+                          onClick={() =>
+                            focusThread({ target: m, close: false })}
                         >
-                          Obliterate
+                          {m.replies} {m.replies === 1 ? "reply" : "replies"}
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        style="color:#2655b3;border-width:0;background-color:#f0f6ff;border-radius:10px"
-                        onClick={() => focusThread({ target: m, close: false })}
-                      >
-                        {m.replies} {m.replies === 1 ? "reply" : "replies"}
-                      </button>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </cf-vscroll>
             <footer style="box-shadow:0 3px 14px #dae1f0;background-color:#f5f7fc;border-radius:13px;padding:12px">
@@ -445,6 +500,7 @@ export const FabriChat = pattern(
                 style="display:block;color:#315cc8;white-space:pre-wrap;overflow:auto;max-height:6em"
               />
               {all.filter((m) => m === pending).map((m) => {
+                const sent = sentAt(m);
                 const body = m.status === "live"
                   ? m.body?.text ?? ""
                   : "Message deleted";
@@ -455,13 +511,13 @@ export const FabriChat = pattern(
                         <div>
                           Remove “{body}” and its author details from {title} ·
                           {" "}
-                          {m.stamp}?
+                          {sent}?
                           <button
                             type="button"
                             data-ui-pattern="FabriChat"
                             data-ui-event-integrity="FabriChat"
                             data-ui-action="Obliterate"
-                            discloses={[title, m.stamp, body]}
+                            discloses={[title, sent, body]}
                             onClick={() => remove({ confirm: true })}
                           >
                             Remove message and author details
@@ -470,14 +526,14 @@ export const FabriChat = pattern(
                       )
                       : (
                         <div>
-                          Delete “{body}” from {title} · {m.stamp}{" "}
+                          Delete “{body}” from {title} · {sent}{" "}
                           and keep the author’s name?
                           <button
                             type="button"
                             data-ui-pattern="FabriChat"
                             data-ui-event-integrity="FabriChat"
                             data-ui-action="Delete"
-                            discloses={[title, m.stamp, body]}
+                            discloses={[title, sent, body]}
                             onClick={() =>
                               post({ erase: true, inThread: false })}
                           >
@@ -532,32 +588,35 @@ export const FabriChat = pattern(
                 </div>
               ))}
               {editing &&
-                all.filter((m) => m === editedMessage).map((m) => (
-                  <div
-                    data-ui-pattern="FabriChat"
-                    data-ui-event-integrity="FabriChat"
-                  >
-                    <p>Save changes in {title} · {m.stamp}</p>
-                    <cf-textarea
-                      aria-label="Message"
-                      value={s.draft}
-                      oncf-input={input(s)}
-                      data-ui-action="Edit"
-                      discloses={[title, m.stamp]}
-                      oncf-submit={() => save({ message: m })}
-                    />
-                    <button
-                      type="button"
-                      style={actionStyle}
-                      disabled={unavailable || removing}
-                      data-ui-action="Edit"
-                      discloses={[title, m.stamp]}
-                      onClick={() => save({ message: m })}
+                all.filter((m) => m === editedMessage).map((m) => {
+                  const sent = sentAt(m);
+                  return (
+                    <div
+                      data-ui-pattern="FabriChat"
+                      data-ui-event-integrity="FabriChat"
                     >
-                      Save
-                    </button>
-                  </div>
-                ))}
+                      <p>Save changes in {title} · {sent}</p>
+                      <cf-textarea
+                        aria-label="Message"
+                        value={s.revision ?? m.body?.text ?? ""}
+                        oncf-input={revise(s)}
+                        data-ui-action="Edit"
+                        discloses={[title, sent]}
+                        oncf-submit={() => save({ message: m })}
+                      />
+                      <button
+                        type="button"
+                        style={actionStyle}
+                        disabled={unavailable || removing}
+                        data-ui-action="Edit"
+                        discloses={[title, sent]}
+                        onClick={() => save({ message: m })}
+                      >
+                        Save
+                      </button>
+                    </div>
+                  );
+                })}
               {!editing && (
                 <div>
                   <p>Post in {title}</p>
@@ -578,15 +637,18 @@ export const FabriChat = pattern(
                     {/* The shared catalog keeps its occurrence IDs across room and editor changes. */}
                     <details style="flex-grow:1">
                       <summary>＋ Attach a piece</summary>
-                      {s.cards.map(
+                      {cards.length === 0 && (
+                        <small>Share a piece in the sidebar first.</small>
+                      )}
+                      {cards.map(
                         (card) => (
                           <button
                             type="button"
                             style={actionStyle}
-                            disabled={card.room !== current}
+                            disabled={!writer}
                             onClick={() => pick({ card })}
                           >
-                            {card.title}
+                            {pieceTitle(card)}
                           </button>
                         ),
                       )}
@@ -595,9 +657,10 @@ export const FabriChat = pattern(
                       <button
                         type="button"
                         style={actionStyle}
+                        disabled={!writer}
                         onClick={detach(s)}
                       >
-                        {picked.title} ×
+                        {pieceTitle(picked)} ×
                       </button>
                     )}
                     <button
@@ -657,75 +720,80 @@ export const FabriChat = pattern(
                       all.filter((m) =>
                         m.root === root
                       ).slice(-100),
-                    ).map((m) => (
-                      <div>
-                        <MessageRow content={bubble(m, viewer)} />
-                        {m.root !== undefined && m.status === "live" && (
-                          <div
-                            data-ui-pattern="FabriChat"
-                            data-ui-event-integrity="FabriChat"
-                          >
-                            {m.stamp}
-                            <button
-                              type="button"
-                              data-ui-action="React"
-                              discloses={[m.stamp]}
-                              onClick={() =>
-                                toggle({ message: m, emoji: "👍" })}
+                    ).map((m) => {
+                      const sent = sentAt(m);
+                      return (
+                        <div>
+                          <MessageRow content={bubble(m, viewer)} />
+                          {m.root !== undefined && m.status === "live" && (
+                            <div
+                              data-ui-pattern="FabriChat"
+                              data-ui-event-integrity="FabriChat"
                             >
-                              👍 {likes.get(m) ?? 0}
-                            </button>
-                            <button
-                              type="button"
-                              data-ui-action="React"
-                              discloses={[m.stamp]}
-                              onClick={() =>
-                                toggle({ message: m, emoji: "❤️" })}
-                            >
-                              ❤️ {hearts.get(m) ?? 0}
-                            </button>
-                            {owner && (!direct || m.body?.author === viewer) &&
-                              (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    act({ target: m, mode: "strip" })}
-                                >
-                                  Obliterate reply
-                                </button>
-                              )}
-                          </div>
-                        )}
-                        {m.root !== undefined && m.status === "live" &&
-                          m.body?.author === viewer && (
-                          <div>
-                            <button
-                              type="button"
-                              onClick={() => act({ mode: "edit", target: m })}
-                            >
-                              Edit reply
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => act({ mode: "delete", target: m })}
-                            >
-                              Delete reply
-                            </button>
-                          </div>
-                        )}
-                        {m.status === "live" && m.file !== undefined && (
-                          <FilePreview name={m.file.name} file={m.file.file} />
-                        )}
-                        {m.status === "live" && m.card !== undefined && (
-                          <div style="margin-left:48px;margin-top:8px">
-                            {m.card.item !== undefined && (
-                              <span>{m.card.item}</span>
-                            )}
-                            <Preview card={m.card} />
-                          </div>
-                        )}
-                      </div>
-                    ))}
+                              {sent}
+                              <button
+                                type="button"
+                                data-ui-action="React"
+                                discloses={[sent]}
+                                onClick={() =>
+                                  toggle({ message: m, emoji: "👍" })}
+                              >
+                                👍 {likes.get(m) ?? 0}
+                              </button>
+                              <button
+                                type="button"
+                                data-ui-action="React"
+                                discloses={[sent]}
+                                onClick={() =>
+                                  toggle({ message: m, emoji: "❤️" })}
+                              >
+                                ❤️ {hearts.get(m) ?? 0}
+                              </button>
+                              {owner &&
+                                (!direct || m.body?.author === viewer) &&
+                                (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      act({ target: m, mode: "strip" })}
+                                  >
+                                    Obliterate reply
+                                  </button>
+                                )}
+                            </div>
+                          )}
+                          {m.root !== undefined && m.status === "live" &&
+                            m.body?.author === viewer && (
+                            <div>
+                              <button
+                                type="button"
+                                onClick={() => act({ mode: "edit", target: m })}
+                              >
+                                Edit reply
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  act({ mode: "delete", target: m })}
+                              >
+                                Delete reply
+                              </button>
+                            </div>
+                          )}
+                          {m.status === "live" && m.file !== undefined && (
+                            <FilePreview
+                              name={m.file.name}
+                              file={m.file.file}
+                            />
+                          )}
+                          {m.status === "live" && m.card !== undefined && (
+                            <div style="margin-left:48px;margin-top:8px">
+                              <Preview card={m.card} />
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 </cf-vscroll>
               ))}

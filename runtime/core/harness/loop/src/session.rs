@@ -162,6 +162,29 @@ pub(crate) struct Tool {
     pub(crate) offered: bool,
 }
 
+impl Tool {
+    /// The model and an offer preview see the same optional release.
+    /// Admission still checks the provider's own schema after stripping it.
+    fn offered_schema(&self) -> serde_json::Value {
+        let mut schema = self.descriptor.input_schema.clone();
+        if matches!(self.source, Source::Provider(_)) && self.descriptor.offers_release() {
+            if let Some(limit) = schema["maxProperties"].as_u64() {
+                schema["maxProperties"] = limit.saturating_add(1).into();
+            }
+            schema["properties"]["cf_release"] = serde_json::json!({
+                "type": "object", "additionalProperties": false,
+                "required": ["command", "reason"],
+                "properties": {
+                    "command": {"type": "integer", "minimum": 1},
+                    "reason": {"type": "string", "minLength": 1}
+                },
+                "description": "To share private information, give the number of the direct command asking for this, starting at 1 in this turn, and why it asks for this transfer."
+            });
+        }
+        schema
+    }
+}
+
 /// A provider of a session, opened.
 pub(crate) struct OpenProvider {
     pub(crate) name: ProviderName,
@@ -273,7 +296,7 @@ impl Live {
             .map(|tool| OfferedTool {
                 name: tool.descriptor.name.clone(),
                 description: tool.descriptor.description.clone(),
-                input_schema: tool.descriptor.input_schema.clone(),
+                input_schema: tool.offered_schema(),
             })
             .collect()
     }
@@ -514,7 +537,15 @@ impl Harness {
         let draft = self.draft(request, None).await?;
         let offer = Offer {
             profile: draft.digests.clone(),
-            tools: draft.offered().cloned().collect(),
+            tools: draft
+                .tools
+                .iter()
+                .filter(|t| t.offered)
+                .map(|tool| ToolDescriptor {
+                    input_schema: tool.offered_schema(),
+                    ..tool.descriptor.clone()
+                })
+                .collect(),
         };
         self.abandon(draft).await;
         Ok(offer)
@@ -815,12 +846,6 @@ impl Harness {
     /// Refuses a profile that its gateway cannot serve (AGENT-6, AGENT-26).
     fn checked(&self, profile: &SnapshotProfile, assembled: &Assembled) -> Result<(), Failure> {
         let support = &assembled.support;
-        if enforcing(profile.enforcement) && !labels::within(&profile.ceiling, &support.service) {
-            return Err(configuration_at(
-                "ceiling",
-                "The session's ceiling is not within the label of its model service.",
-            ));
-        }
         for (index, name) in profile.model.native_tools.iter().enumerate() {
             if !support.native_tools.iter().any(|tool| &tool.name == name) {
                 return Err(configuration_at(
@@ -1055,7 +1080,6 @@ impl Harness {
             native_tools: Vec::new(),
             controls: Vec::new(),
             compacts: false,
-            service: Label::default(),
             credential: stored.snapshot.credential.clone(),
         };
         let assembled = Assembled {
@@ -1138,6 +1162,12 @@ impl Harness {
                 .find(|provider| provider.name == opened.name)
                 .map_or(&[][..], |provider| &provider.tools);
             for descriptor in described {
+                if !snapshot.profile.providers[opened.entry]
+                    .tools
+                    .contains(&descriptor.name)
+                {
+                    continue;
+                }
                 tools.push(Tool {
                     offered: snapshot.tools.contains(&descriptor.name),
                     descriptor: descriptor.clone(),
@@ -1267,6 +1297,18 @@ impl Harness {
             })
     }
 
+    /// Only opened providers can speak for a person. An optional provider
+    /// left out at opening contributes no identity to a typed command.
+    pub fn delegation_issuers(&self, session: &SessionId) -> Result<Vec<String>, Failure> {
+        let live = self.live(session)?;
+        let issuers: BTreeSet<_> = live
+            .providers
+            .iter()
+            .filter_map(|opened| opened.provider.delegation_issuer())
+            .collect();
+        Ok(issuers.into_iter().map(str::to_owned).collect())
+    }
+
     /// The run in flight of a session this process holds, or `None`.
     pub fn view(&self, session: &SessionId) -> Option<RunView> {
         let live = self.live(session).ok()?;
@@ -1325,7 +1367,7 @@ impl Harness {
         let mut decisions = Vec::new();
         let mut refused = false;
         let mut check = |subject, label: &Label| {
-            if mode != EnforcementMode::Disabled && !labels::within(label, ceiling) {
+            if mode != EnforcementMode::Disabled && !labels::observable(label, ceiling) {
                 refused |= enforcing(mode);
                 decisions.push(Decision {
                     reason: None,
@@ -1339,6 +1381,7 @@ impl Harness {
                     },
                     class: Some(LoopClass::Ceiling.into()),
                     raw: Some(DecisionBasis {
+                        recipient: None,
                         labels: vec![
                             ComparedLabel {
                                 role: LabelRole::Value,
@@ -1368,6 +1411,9 @@ impl Harness {
                 Some(stated) => labels::join(stated, default),
                 None => default.clone(),
             };
+            if let Some(binding) = &part.evidence {
+                labels::include_caveats(&mut label, &binding.label);
+            }
             check(Subject::PromptPart(index as u32), &label);
             if let Some(prompt) = &prompt {
                 labels::include_inputs(&mut label, prompt);
@@ -1376,10 +1422,11 @@ impl Harness {
                 Some(prior) => labels::join(&prior, &label),
                 None => label.clone(),
             });
-            // A slot binding must come from a configured surface, cover the
+            // A slot binding must match a held capture, cover the
             // bytes of this part, and name a capture unused by other turns.
             let evidence = part
                 .evidence
+                .filter(|_| labels::accepts_role(&label, part.role))
                 .filter(|evidence| {
                     evidence
                         .capture()
@@ -1400,7 +1447,7 @@ impl Harness {
                         })
                 });
             accepted.push(RecordedPart {
-                role: labels::role(part.role, evidence.is_some()),
+                role: labels::role(&label, part.role, evidence.is_some()),
                 content: part.content,
                 raw: Some(RecordedPartRaw {
                     stated_role: part.role,
@@ -1989,7 +2036,6 @@ fn differing(current: &SnapshotProfile, snapshot: &SnapshotProfile) -> Option<&'
         ("enforcement", current.enforcement == snapshot.enforcement),
         (
             "prompt_confidentiality",
-            // SPEC-PENDING https://github.com/commonfabric/specs/pull/132
             labels::same_prompt(
                 &current.prompt_confidentiality,
                 &snapshot.prompt_confidentiality,
@@ -2264,14 +2310,14 @@ mod tests {
     use super::*;
     use crate::{
         Fault,
-        config::{Capture, Destinations, Notices, Options, Profiles, Surfaces},
+        config::{Capture, Notices, Options, Profiles, Surfaces},
         gateway::Gateways,
         provider::Providers,
         signal::Clock,
     };
     use harness_records::{
-        ContextReplacement, CredentialBinding, Destination, Limits, ModelChoice, Notice,
-        PromptRole, ProviderEntry, RunOutcome, Timestamp, WireFormat,
+        ContextReplacement, CredentialBinding, Limits, ModelChoice, Notice, PromptRole,
+        ProviderEntry, RunOutcome, Timestamp, WireFormat,
     };
     use harness_store::{Store, StoreOptions};
 
@@ -2347,7 +2393,6 @@ mod tests {
                 native_tools: Vec::new(),
                 controls: Vec::new(),
                 compacts: false,
-                service: Label::default(),
                 credential: CredentialBinding {
                     owner: "owner".into(),
                     source: "api-key".into(),
@@ -2365,12 +2410,6 @@ mod tests {
 
     impl Surfaces for EmptyEnv {
         fn capture(&self, _session: &SessionId, _evidence: &PromptEvidence) -> Option<Capture> {
-            None
-        }
-    }
-
-    impl Destinations for EmptyEnv {
-        fn label(&self, _destination: &Destination) -> Option<Label> {
             None
         }
     }
@@ -2396,7 +2435,6 @@ mod tests {
             gateways: env.clone(),
             profiles: env.clone(),
             surfaces: env.clone(),
-            destinations: env.clone(),
             notices: env,
             clock: Arc::new(FixedClock),
             options: Options::default(),

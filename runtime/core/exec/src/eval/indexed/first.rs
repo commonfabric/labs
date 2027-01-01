@@ -43,6 +43,9 @@ impl Evaluator<'_> {
             return Ok(None);
         };
         let relation = window.relation;
+        if self.plan.relations[&relation].scope != Scope::PerSpace {
+            return Ok(None);
+        }
         let key = access.source.relation();
         if key.lineage != self.plan.header.lineage || key.relation != relation {
             return Err(Refusal::InvalidInput);
@@ -197,7 +200,7 @@ impl Evaluator<'_> {
                 ..*self
             },
             (id, &[], None),
-            labels.public(),
+            labels.observed_public(),
             labels,
             budget,
             counters,

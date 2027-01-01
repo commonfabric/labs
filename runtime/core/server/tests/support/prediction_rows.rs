@@ -76,14 +76,14 @@ impl List {
             lock,
             _dir: dir,
         };
-        list.add(note).await;
+        list.add(note, 5).await;
         // The space's own position, from which `fork` starts, then includes the item.
         let promote = SpaceVerb::Grant(person(2), Role::Owner);
         commit(&mut list.owner, space, 19, promote).await;
         list
     }
 
-    async fn add(&mut self, note: &str) {
+    async fn add(&mut self, note: &str, n: u8) {
         let describe = Describe {
             space: self.page.0,
             instance: self.page.1,
@@ -96,16 +96,47 @@ impl List {
             panic!("{verb:?}")
         };
         let note = [(fields[0].id, Value::text(&note.into()))];
-        let mut add = unit_event(&mut self.owner, self.page, "add", 5).await;
+        let mut add = unit_event(&mut self.owner, self.page, "add", n).await;
         add.arguments = arguments(&note.into()).unwrap();
         assert_eq!(result(&invoke(&mut self.owner, add).await), &Value::Unit);
     }
 
+    /// Saves the next version of the page's source.
+    async fn save(&mut self, source: &str) {
+        let message = SourceMessage::SavePattern {
+            request_id: 4,
+            space: self.space.0.to_vec(),
+            expected_plan_hash: None,
+            lock_mode: LockMode::Update,
+            bundle: SourceBundle {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), source.into())].into(),
+                lock: Some(self.lock.to_json().unwrap().into_bytes()),
+            },
+        };
+        let options = options(30, Condition::ExpectedRevision(1));
+        let (saved, _) = save_message(&mut self.owner, message, options).await;
+        let SaveResult::Accepted { lock, .. } = saved else {
+            panic!("{saved:?}")
+        };
+        let lock = str::from_utf8(&lock).unwrap();
+        self.lock = commonfabric_core_compiler::PlanLock::parse(lock).unwrap();
+    }
+
+    /// The position of the space itself. An event of the page does not advance it.
+    async fn position(&self) -> u64 {
+        let mut socket = self.server.connect(1).await;
+        subscribe(&mut socket, self.space, 9).await.positions.space
+    }
+
     /// A branch of this person. Nobody else can open its pages.
     async fn fork(&self, person: u8) -> u64 {
+        self.fork_at(person, self.position().await).await
+    }
+
+    async fn fork_at(&self, person: u8, position: u64) -> u64 {
         let mut socket = self.server.connect(person).await;
-        let position = subscribe(&mut socket, self.space, 9).await.positions;
-        let base = one(position.space.to_le_bytes());
+        let base = one(position.to_le_bytes());
         let fork = event(self.space, 20 + person, SpaceVerbId::Branch, base, None);
         let frame = invoke(&mut socket, fork).await;
         let Value::Bytes(id) = result(&frame) else {
@@ -208,6 +239,28 @@ async fn a_branch_sends_a_row_only_to_a_person_who_may_read_each_field() {
         }
         list.server.stop().await;
     }
+}
+
+/// A branch made after a save runs the saved version on the rows of an earlier time.
+/// A row of that time can have a field that this version no longer declares.
+#[tokio::test]
+async fn a_page_on_a_branch_gets_only_the_fields_that_its_version_declares() {
+    let first = source(STATE, "note?: Private<string>", "s.note = note");
+    let mut list = List::start(&first, "earlier").await;
+    let position = list.position().await;
+    list.add("later", 6).await;
+    list.save(&source(STATE, "", "s.title = note")).await;
+    // The second owner may read the title but never had access to the note.
+    for person in [2, 1] {
+        let branch = list.fork_at(person, position).await;
+        let page = list.opens(person, Some(branch)).await.unwrap();
+        assert_eq!(page.stored, 1, "person {person}: {page:?}");
+        for note in ["earlier", "later"] {
+            let sent = contains_value(&page.rows, Value::text(&note.into()));
+            assert!(!sent, "{note}, person {person}: {page:?}");
+        }
+    }
+    list.server.stop().await;
 }
 
 /// A session that reads for the first person gets the rows which that person gets.

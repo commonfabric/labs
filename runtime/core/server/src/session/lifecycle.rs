@@ -8,6 +8,8 @@ pub mod chain;
 pub(crate) mod interaction;
 #[path = "../exec_core/live_root.rs"]
 pub mod live_root;
+#[path = "statement.rs"]
+pub(crate) mod statement;
 #[cfg(test)]
 #[path = "lifecycle_tests.rs"]
 mod tests;
@@ -19,7 +21,8 @@ use std::{
 };
 
 use commonfabric_core_abi::session::{
-    ClientKind, Closing, Control, Limits, Nonce, Open, RELEASE_SESSION, Refused,
+    COMPACT_VIEWS, ClientKind, Closing, Control, FIRST_DRAWING, Limits, Nonce, Open, PARTS,
+    RELEASE_SESSION, Refused, TAB_LIST_CHANGES,
 };
 
 use commonfabric_core_identity::{PublicKey, Revocation, SigningKey, verify_cose};
@@ -57,6 +60,11 @@ pub struct SessionConfig {
     pub builds: Vec<Build>,
     pub server_build: String,
     pub events_per_second: u32,
+
+    /// How long a press can name a replaced delivery (CLIENT-68) and how
+    /// long a person has to confirm a space act (SPACE-25).
+    pub render_validity_ms: u64,
+
     /// Allow large signed test frames to finish verification in debug builds.
     #[cfg(feature = "measure")]
     pub seal_deadline_ms: u32,
@@ -75,6 +83,7 @@ impl Default for SessionConfig {
             limits: Default::default(),
             builds: vec![],
             server_build: env!("CARGO_PKG_VERSION").into(),
+            render_validity_ms: 60_000,
             #[cfg(feature = "measure")]
             seal_deadline_ms: 1000,
             events_per_second: crate::queue::Limits::default()
@@ -108,7 +117,13 @@ impl Requirements {
                     | "restore-gap"
                     | "mount-reuse"
                     | "mount-moves"
+                    | "failed-parts"
+                    | COMPACT_VIEWS
+                    | FIRST_DRAWING
+                    | "list-reason"
+                    | PARTS
                     | RELEASE_SESSION
+                    | TAB_LIST_CHANGES
             )
         });
         if !unsupported.is_empty() {
@@ -151,10 +166,26 @@ impl Sessions {
     pub(crate) fn detached(
         principal: PrincipalId,
     ) -> HostResult<(Self, chain::Verified, [u8; 32])> {
+        Self::of_server(|redaction| {
+            chain::direct(principal, None, now(), redaction)
+                .map_err(|_| "Invalid principal of a detached session".into())
+        })
+    }
+
+    /// As [`Self::detached`], with the limits that a session had.
+    pub(crate) fn limited(
+        limits: &std::sync::Arc<chain::SessionLimits>,
+        policy: Option<&chain::Policy>,
+    ) -> HostResult<(Self, chain::Verified, [u8; 32])> {
+        Self::of_server(|redaction| chain::limited(limits, policy, redaction))
+    }
+
+    fn of_server(
+        verified: impl FnOnce([u8; 32]) -> HostResult<chain::Verified>,
+    ) -> HostResult<(Self, chain::Verified, [u8; 32])> {
         let random = || random().map_err(|_| "No randomness for a session");
         let token = random()?;
-        let verified = chain::direct(principal, None, now(), random()?)
-            .map_err(|_| "Invalid principal of a detached session")?;
+        let verified = verified(random()?)?;
         let session = Active {
             verified: Arc::new(verified.clone()),
             expires: u64::MAX,
@@ -399,9 +430,9 @@ impl Deployment {
             body["system_patterns"] = json!({
                 "publisher":self.key.did().as_str(),
                 "space":self.key.did().as_str(),
+                "default_roots":crate::directory::system::defaults::description(self.key.did().as_str()),
                 "home_root":HOME_ROOT.compiled.updated_lock.lineage,
                 "profile_root":PROFILE_ROOT.compiled.updated_lock.lineage,
-                "harness_requests_plan":hex(&crate::directory::system::REQUESTS.hash().0),
                 "proposals":PROPOSALS.compiled.updated_lock.lineage,
             });
         }
@@ -474,7 +505,7 @@ impl Deployment {
                 seal_deadline_ms: 1000,
                 #[cfg(feature = "measure")]
                 seal_deadline_ms: self.config.seal_deadline_ms,
-                render_validity_ms: 60_000,
+                render_validity_ms: self.config.render_validity_ms,
             }),
         };
         let principal = verified.principal().digest();
@@ -492,7 +523,13 @@ impl Deployment {
         let restore_gap = supports("restore-gap");
         let mount_reuse = supports("mount-reuse");
         let mount_moves = mount_reuse && supports("mount-moves");
+        let compact_views = supports(COMPACT_VIEWS);
+        let failed_parts = supports("failed-parts");
+        let first_drawing = supports(FIRST_DRAWING);
+        let list_reason = supports("list-reason");
         let release_session = supports(RELEASE_SESSION);
+        let parts = supports(PARTS);
+        let tab_list_changes = supports(TAB_LIST_CHANGES);
         let mut requirements = Requirements {
             understands: m.understands,
             requires: m.requires,
@@ -559,7 +596,7 @@ impl Deployment {
                 .features
                 .offers
                 .iter()
-                .filter(|f| *f != FEATURE && *f != RELEASE_SESSION)
+                .filter(|f| *f != FEATURE && *f != RELEASE_SESSION && *f != TAB_LIST_CHANGES)
                 .cloned()
                 .collect(),
             principal: acting,
@@ -591,7 +628,14 @@ impl Deployment {
             restore_gap,
             mount_reuse,
             mount_moves,
+            compact_views,
+            failed_parts,
+            first_drawing,
+            list_reason,
+            tab_list_changes,
             release_session,
+            held_plans: Default::default(),
+            parts,
             interaction,
             presence,
             authority: authority.to_owned(),
@@ -785,7 +829,14 @@ impl Deployment {
             restore_gap: false,
             mount_reuse: false,
             mount_moves: false,
+            compact_views: false,
+            failed_parts: false,
+            first_drawing: false,
+            list_reason: false,
+            tab_list_changes: false,
             release_session: false,
+            held_plans: Default::default(),
+            parts: false,
             interaction,
             presence: None,
             authority: authority.to_owned(),
@@ -813,7 +864,16 @@ pub(crate) struct Lease {
     pub restore_gap: bool,
     pub mount_reuse: bool,
     pub mount_moves: bool,
+    pub compact_views: bool,
+    pub failed_parts: bool,
+    pub first_drawing: bool,
+    /// The page can show why a list has no rows.
+    pub list_reason: bool,
+    pub tab_list_changes: bool,
     pub release_session: bool,
+    /// The plans whose bytes the socket leaves out of each `first`.
+    pub held_plans: crate::http::socket::HeldPlans,
+    pub parts: bool,
     pub interaction: commonfabric_core_protocol::interaction::Session,
     pub presence: Option<PresenceLimits>,
     pub authority: String,

@@ -98,7 +98,21 @@ fn targets(meta: &mut Writer, p: &BrowserPolicy) -> Result<()> {
     Ok(())
 }
 
-fn policy(write: &mut Writer, p: &BrowserPolicy, expose: &dyn Fn(&Label) -> Label) -> Result<()> {
+/// The view edits a browser session understands. Row projections always use
+/// the base format so their public columns can be selected before delivery.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum ViewEncoding {
+    #[default]
+    Base,
+    Compact,
+}
+
+fn policy(
+    write: &mut Writer,
+    p: &BrowserPolicy,
+    expose: &dyn Fn(&Label) -> Label,
+    encoding: ViewEncoding,
+) -> Result<()> {
     write.u64(p.position.policy)?;
     write.u64(p.position.grants)?;
     write.u64(p.time)?;
@@ -126,9 +140,17 @@ fn policy(write: &mut Writer, p: &BrowserPolicy, expose: &dyn Fn(&Label) -> Labe
         for entry in &p.space_members {
             write.bytes(entry.id.as_bytes())?;
             write.byte(entry.role as u8)?;
-            write.byte(u8::from(entry.subject.is_some()))?;
-            if let Some(subject) = entry.subject {
-                write.bytes(&subject)?;
+            use commonfabric_core_exec::runtime::MemberSubject;
+            match &entry.subject {
+                MemberSubject::Everyone => write.byte(0)?,
+                MemberSubject::Principal(subject) => {
+                    write.byte(1)?;
+                    write.bytes(subject)?;
+                }
+                MemberSubject::Group(name) => {
+                    write.byte(2)?;
+                    write.text(&name.to_utf16())?;
+                }
             }
         }
     }
@@ -153,7 +175,12 @@ fn policy(write: &mut Writer, p: &BrowserPolicy, expose: &dyn Fn(&Label) -> Labe
             write.bytes(m.instance.as_bytes())?;
             write.bytes(&m.plan.0)?;
             write.u32(m.view.0)?;
-            super::views::write(write, &m.changes, expose)?;
+            super::views::write_views(
+                write,
+                &m.changes,
+                expose,
+                encoding == ViewEncoding::Compact,
+            )?;
         }
     }
     count(write, p.inputs.len())?;
@@ -230,6 +257,7 @@ fn rows(
     entries: &[ConfirmedRow],
     views: &Changes,
     expose: &dyn Fn(&Label) -> Label,
+    encoding: ViewEncoding,
 ) -> Result<()> {
     let mut table = Writer::payload();
     count(&mut table, entries.len())?;
@@ -237,7 +265,7 @@ fn rows(
         row(&mut table, entry)?;
     }
     if !views.is_empty() {
-        super::views::write(&mut table, views, expose)?;
+        super::views::write_views(&mut table, views, expose, encoding == ViewEncoding::Compact)?;
     }
     blob_out(write, &table.finish())
 }
@@ -254,16 +282,38 @@ pub fn encode_first_for(
     delivery: &commonfabric_core_exec::client::release::CheckedFirst,
     expose: &dyn Fn(&Label) -> Label,
 ) -> Option<Vec<u8>> {
-    let (message, support, labels, changes) = delivery.parts();
-    first(
-        message,
-        labels,
-        support,
-        changes,
-        &diff(&Default::default(), delivery.views()),
-        expose,
-    )
-    .ok()
+    ViewEncoding::Base.first(delivery, expose)
+}
+
+impl ViewEncoding {
+    /// Encodes the checked first drawing and its projection for this session.
+    pub fn first(
+        self,
+        delivery: &commonfabric_core_exec::client::release::CheckedFirst,
+        expose: &dyn Fn(&Label) -> Label,
+    ) -> Option<Vec<u8>> {
+        let (message, support, labels, changes) = delivery.parts();
+        first(
+            message,
+            labels,
+            support,
+            changes,
+            &diff(&Default::default(), delivery.views()),
+            expose,
+            self,
+        )
+        .ok()
+    }
+
+    /// Encodes a checked frame, including the windows of mounted parts.
+    pub fn frame(
+        self,
+        delivery: &commonfabric_core_exec::client::release::CheckedFrame,
+        expose: &dyn Fn(&Label) -> Label,
+    ) -> Option<Vec<u8>> {
+        let (message, labels) = delivery.parts();
+        frame(message, labels, delivery.views(), expose, self).ok()
+    }
 }
 
 fn first(
@@ -273,6 +323,7 @@ fn first(
     changes: Option<&commonfabric_core_exec::client::BrowserBatch>,
     views: &Changes,
     expose: &dyn Fn(&Label) -> Label,
+    encoding: ViewEncoding,
 ) -> Result<Vec<u8>> {
     let request = message.request_id;
     if message.sequence == 0 || request == 0 {
@@ -298,7 +349,7 @@ fn first(
     if let Some(count) = subscription.window.count {
         meta.u32(count)?;
     }
-    policy(&mut meta, &message.policy, expose)?;
+    policy(&mut meta, &message.policy, expose, encoding)?;
     let p = &message.policy;
     if !p.children.is_empty() || !p.members.is_empty() || !p.targets.is_empty() {
         slots(&mut meta, p)?;
@@ -312,8 +363,8 @@ fn first(
     write.u32(request)?;
     positions(&mut write, message.space_position, message.user_position)?;
     tables(&mut write, &message.plans, &meta.finish(), labels, expose)?;
-    rows(&mut write, &message.rows, views, expose)?;
-    rows(&mut write, support, &Default::default(), expose)?;
+    rows(&mut write, &message.rows, views, expose, encoding)?;
+    rows(&mut write, support, &Default::default(), expose, encoding)?;
     write.byte(u8::from(changes.is_some()))?;
     if let Some(changes) = changes {
         let mut payload = Writer::payload();
@@ -321,6 +372,21 @@ fn first(
         blob_out(&mut write, &payload.finish())?;
     }
     write.finish_message()
+}
+
+/// The packed changes of one event, including evidence kept only on the server.
+pub fn session_result_bytes(
+    result: &commonfabric_core_exec::client::SessionResult,
+) -> Option<usize> {
+    let mut edits = Writer::payload();
+    super::views::write_session(&mut edits, result, &Label::clone).ok()?;
+    if let Some(lists) = &result.changes.lists {
+        super::views::withheld_labels(&mut edits, lists).ok()?;
+    }
+    for (_, label) in &result.changes.kept {
+        binary(&mut edits, label).ok()?;
+    }
+    Some(edits.finish().len())
 }
 
 /// Encodes one sequenced release frame in the row-client protocol.
@@ -335,8 +401,7 @@ pub fn encode_frame_for(
     delivery: &commonfabric_core_exec::client::release::CheckedFrame,
     expose: &dyn Fn(&Label) -> Label,
 ) -> Option<Vec<u8>> {
-    let (message, labels) = delivery.parts();
-    frame(message, labels, delivery.views(), expose).ok()
+    ViewEncoding::Base.frame(delivery, expose)
 }
 
 fn extensions(table: &mut Writer, policies: &[(u32, &BrowserPolicy)]) -> Result<()> {
@@ -373,42 +438,54 @@ pub fn join_frame_identifiers(
     tables: &[&[u8]],
     bindings: &[u8],
 ) -> Option<(Vec<u8>, Vec<std::ops::Range<usize>>)> {
-    let mut entries = Vec::new();
-    for table in tables {
-        entries.extend(super::policy_entries(table, None).ok()?);
-    }
-    let policies = entries
-        .iter()
-        .map(|(id, p)| Some((*id, p.as_ref()?)))
-        .collect::<Option<Vec<_>>>()?;
-    let mut table = Writer::payload();
-    let mut start = 4;
-    if !bindings.is_empty() {
-        if !bindings.len().is_multiple_of(super::ROW_BINDING_BYTES) {
-            return None;
+    ViewEncoding::Base.join_frame_identifiers(tables, bindings)
+}
+
+#[cfg(feature = "tooling")]
+impl ViewEncoding {
+    /// Keeps the session's encoding when a frame combines row and page updates.
+    pub fn join_frame_identifiers(
+        self,
+        tables: &[&[u8]],
+        bindings: &[u8],
+    ) -> Option<(Vec<u8>, Vec<std::ops::Range<usize>>)> {
+        let mut entries = Vec::new();
+        for table in tables {
+            entries.extend(super::policy_entries(table, None).ok()?);
         }
-        table.bytes(&super::MIXED_FRAME).ok()?;
-        count(&mut table, bindings.len() / super::ROW_BINDING_BYTES).ok()?;
-        table.bytes(bindings).ok()?;
-        start += 8 + bindings.len();
-    }
-    count(&mut table, policies.len()).ok()?;
-    let mut ranges = Vec::with_capacity(policies.len());
-    let mut seen = BTreeSet::new();
-    for &(id, p) in &policies {
-        if !seen.insert(id) {
-            return None;
+        let policies = entries
+            .iter()
+            .map(|(id, p)| Some((*id, p.as_ref()?)))
+            .collect::<Option<Vec<_>>>()?;
+        let mut table = Writer::payload();
+        let mut start = 4;
+        if !bindings.is_empty() {
+            if !bindings.len().is_multiple_of(super::ROW_BINDING_BYTES) {
+                return None;
+            }
+            table.bytes(&super::MIXED_FRAME).ok()?;
+            count(&mut table, bindings.len() / super::ROW_BINDING_BYTES).ok()?;
+            table.bytes(bindings).ok()?;
+            start += 8 + bindings.len();
         }
-        let mut entry = Writer::payload();
-        entry.u32(id).ok()?;
-        policy(&mut entry, p, &Label::clone).ok()?;
-        let bytes = entry.finish();
-        table.bytes(&bytes).ok()?;
-        ranges.push(start..start + bytes.len());
-        start += bytes.len();
+        count(&mut table, policies.len()).ok()?;
+        let mut ranges = Vec::with_capacity(policies.len());
+        let mut seen = BTreeSet::new();
+        for &(id, p) in &policies {
+            if !seen.insert(id) {
+                return None;
+            }
+            let mut entry = Writer::payload();
+            entry.u32(id).ok()?;
+            policy(&mut entry, p, &Label::clone, self).ok()?;
+            let bytes = entry.finish();
+            table.bytes(&bytes).ok()?;
+            ranges.push(start..start + bytes.len());
+            start += bytes.len();
+        }
+        extensions(&mut table, &policies).ok()?;
+        Some((table.finish(), ranges))
     }
-    extensions(&mut table, &policies).ok()?;
-    Some((table.finish(), ranges))
 }
 
 fn frame(
@@ -416,6 +493,7 @@ fn frame(
     labels: &[(u32, Label)],
     views: &Frames,
     expose: &dyn Fn(&Label) -> Label,
+    encoding: ViewEncoding,
 ) -> Result<Vec<u8>> {
     if message.sequence == 0 {
         return Err(Error::Arguments);
@@ -432,7 +510,7 @@ fn frame(
         count(&mut table, policies.len())?;
         for &(id, p) in &policies {
             table.u32(id)?;
-            policy(&mut table, p, expose)?;
+            policy(&mut table, p, expose, encoding)?;
         }
         extensions(&mut table, &policies)?;
     }
@@ -448,16 +526,22 @@ fn frame(
         positions(&mut write, delta.space_position, delta.user_position)?;
         let mut edits = Writer::payload();
         let projection = views.get(&delta.subscription);
-        let entries = delta.edits.len() + delta.session.len() + usize::from(projection.is_some());
+        let session = delta.session.iter().map(super::views::session_edits);
+        let entries =
+            delta.edits.len() + session.sum::<usize>() + usize::from(projection.is_some());
         if entries != 0 || delta.window.is_some() {
             count(&mut edits, entries)?;
         }
         if let Some(projected) = projection {
             edits.byte(3)?;
-            super::views::write(&mut edits, projected, expose)?;
+            super::views::write_views(
+                &mut edits,
+                projected,
+                expose,
+                encoding == ViewEncoding::Compact,
+            )?;
         }
         for result in &delta.session {
-            edits.byte(4)?;
             super::views::write_session(&mut edits, result, expose)?;
         }
         for edit in &delta.edits {
@@ -496,13 +580,11 @@ fn frame(
             return Err(Error::Arguments);
         }
         identifier(&mut write, &event.id)?;
-        use super::outcome::{
-            self, Disposition, Minted, Positions, Reason, ReasonClass, Response, Shown,
-        };
+        use super::outcome::{self, Disposition, Minted, Positions, Response, Shown};
         let response = if event.outcome == Outcome::Busy {
             Response::Busy { retry_after_ms: 0 }
         } else {
-            let disposition = match event.outcome {
+            let disposition = match &event.outcome {
                 Outcome::Committed => Disposition::Committed {
                     positions: Positions::default(),
                     result: Shown::Value(Value::Unit),
@@ -517,8 +599,8 @@ fn frame(
                         })
                         .collect(),
                 },
-                Outcome::Refused => Disposition::Refused {
-                    reason: Reason::new(ReasonClass::Policy),
+                Outcome::Refused(reason) => Disposition::Refused {
+                    reason: reason.clone(),
                 },
                 Outcome::Fault => Disposition::Fault,
                 Outcome::PlanChanged => Disposition::PlanChanged,
@@ -526,6 +608,7 @@ fn frame(
                 Outcome::Busy => unreachable!(),
             };
             Response::Settled(outcome::Outcome {
+                not_kept: vec![],
                 observation: None,
                 event: Some(event.id.clone()),
                 request: None,
@@ -590,8 +673,16 @@ mod tests {
                 }],
             },
         };
-        let first_bytes =
-            first(&message, &[], &[], None, &Default::default(), &Clone::clone).unwrap();
+        let first_bytes = first(
+            &message,
+            &[],
+            &[],
+            None,
+            &Default::default(),
+            &Clone::clone,
+            ViewEncoding::Base,
+        )
+        .unwrap();
         let frame_bytes = frame(
             &Frame {
                 sequence: 2,
@@ -611,6 +702,7 @@ mod tests {
             &[],
             &Default::default(),
             &Clone::clone,
+            ViewEncoding::Base,
         )
         .unwrap();
         for bytes in [first_bytes, frame_bytes] {
@@ -665,6 +757,11 @@ mod tests {
         };
         let prior = [window(1), window(2)];
         let expected = BrowserPolicy {
+            space_members: vec![commonfabric_core_exec::runtime::SpaceMember {
+                id: id_from_bytes(&[9; 32]),
+                subject: commonfabric_core_exec::runtime::MemberSubject::Group("group".into()),
+                role: commonfabric_core_store::schema::Role::Reader,
+            }],
             mounts: Some(vec![window(3), window(1), window(2)]),
             undrawn: vec![Undrawn {
                 parent: 1,
@@ -678,7 +775,7 @@ mod tests {
         let mut write = Writer::payload();
         write.u32(1).unwrap();
         write.u32(5).unwrap();
-        policy(&mut write, &expected, &Clone::clone).unwrap();
+        policy(&mut write, &expected, &Clone::clone, ViewEncoding::Base).unwrap();
         let table = write.finish();
         let ranges = mount_delivery(&table, true).unwrap().windows;
         assert_eq!(ranges.len(), 3);
@@ -694,27 +791,34 @@ mod tests {
             read.finish()?;
             Ok::<_, Error>(result)
         };
-        assert!(decode(1, Some(&prior)).unwrap() == expected);
+        let decoded = decode(1, Some(&prior)).unwrap();
+        assert!(decoded == expected);
+        let mounts = decoded.mounts.unwrap();
+        for (retained, previous) in mounts[1..].iter().zip(&prior) {
+            assert!(std::sync::Arc::ptr_eq(&retained.changes, &previous.changes));
+        }
+        assert!(!std::sync::Arc::ptr_eq(
+            &mounts[0].changes,
+            &prior[0].changes
+        ));
         assert!(decode(1, None).is_err());
         assert!(decode(0, Some(&prior)).is_err());
         assert!(decode(2, Some(&prior)).is_err());
 
-        // A window can come back with another parent.
-        let mut patch = table[8..ranges[0].start].to_vec();
-        for n in [MOVED_WINDOW, 4, 1] {
+        // The insertion moves the retained parent to the second position.
+        let mut nested = prior.clone();
+        nested[1].parent = 1;
+        let mut patch = table[8..ranges[1].start].to_vec();
+        for n in [u32::MAX, 0, MOVED_WINDOW, 2, 1] {
             patch.extend(n.to_le_bytes());
-        }
-        for n in 1..3 {
-            patch.extend(&table[ranges[n].clone()]);
         }
         patch.extend(&table[ranges[2].end..]);
         let mut read = Reader::payload(&patch);
-        let moved = read_policy(&mut read, Some(&prior), &mut |_| {}).unwrap();
+        let moved = read_policy(&mut read, Some(&nested), &mut |_| {}).unwrap();
         read.finish().unwrap();
-        let [first, ..] = moved.mounts.as_deref().unwrap() else {
-            panic!("no window")
-        };
-        assert_eq!((first.parent, first.slot), (4, 2));
+        let third = &moved.mounts.as_ref().unwrap()[2];
+        assert_eq!((third.parent, third.slot), (2, 2));
+        assert!(std::sync::Arc::ptr_eq(&third.changes, &prior[1].changes));
     }
 
     #[test]
@@ -751,7 +855,14 @@ mod tests {
             message
         };
         let encode = |message: &Frame| {
-            let bytes = frame(message, &[], &Default::default(), &Clone::clone).unwrap();
+            let bytes = frame(
+                message,
+                &[],
+                &Default::default(),
+                &Clone::clone,
+                ViewEncoding::Base,
+            )
+            .unwrap();
             let (_, mut read) = Reader::message(&bytes).unwrap();
             read.u64().unwrap();
             blob(&mut read).unwrap();
@@ -773,6 +884,15 @@ mod tests {
                 super::super::read_policy(&mut entry, None, &mut |_| {}).unwrap();
                 entry.finish().unwrap();
             }
+            let binding = [0; super::super::ROW_BINDING_BYTES];
+            let (mixed, offsets) = ViewEncoding::Compact
+                .join_frame_identifiers(&[&first, &second], &binding)
+                .unwrap();
+            let prefix = 8 + binding.len();
+            assert_eq!(&mixed[8..prefix], &binding);
+            assert_eq!(&mixed[prefix..], &joined);
+            assert_eq!(offsets[0].start, prefix + 4);
+            assert!(join_frame_identifiers(&[&first], &binding[1..]).is_none());
             assert!(join_frame_policies(&first, &first).is_none());
         }
         for delta in message.deltas {
@@ -783,13 +903,17 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_carries_the_session_values_of_an_event_among_the_edits() {
-        use commonfabric_core_exec::client::SessionResult;
-        use commonfabric_core_ir::plan::PlanHash;
+    fn a_frame_carries_what_an_event_left_in_its_tab_among_the_edits() {
+        use commonfabric_core_exec::client::{SessionResult, TabChanges};
+        use commonfabric_core_ir::plan::{PlanHash, RelationId};
         let result = SessionResult {
             event: vec![7; 24],
             plan: PlanHash([5; 32]),
-            values: vec![],
+            changes: TabChanges {
+                fields: Some(vec![]),
+                lists: Some(vec![(RelationId(4), Default::default())]),
+                ..Default::default()
+            },
         };
         let message = Frame {
             sequence: 1,
@@ -806,13 +930,38 @@ mod tests {
                 window: None,
             }],
         };
-        let bytes = frame(&message, &[], &Default::default(), &Clone::clone).unwrap();
+        let bytes = frame(
+            &message,
+            &[],
+            &Default::default(),
+            &Clone::clone,
+            ViewEncoding::Base,
+        )
+        .unwrap();
         let mut edits = Writer::payload();
-        edits.u32(1).unwrap();
-        edits.byte(4).unwrap();
+        edits.u32(2).unwrap();
         super::super::views::write_session(&mut edits, &result, &Clone::clone).unwrap();
         let edits = edits.finish();
         assert!(bytes.windows(edits.len()).any(|part| part == edits));
+
+        // The browser joins the two edits before looking up the subscription.
+        // A new core lacks that subscription. A duplicate result fails earlier.
+        let mut core = crate::Core::default();
+        assert!(matches!(core.deliver_message(&bytes), Err(Error::Handle)));
+        let mut duplicate = message;
+        duplicate.deltas[0].session.push(result);
+        let bytes = frame(
+            &duplicate,
+            &[],
+            &Default::default(),
+            &Clone::clone,
+            ViewEncoding::Base,
+        )
+        .unwrap();
+        assert!(matches!(
+            core.deliver_message(&bytes),
+            Err(Error::Arguments)
+        ));
     }
 
     #[test]
@@ -824,6 +973,61 @@ mod tests {
             assert!(literal(&mut Reader::payload(&bytes), 0).is_err());
             assert!(stored(&mut Reader::payload(&bytes), 0).is_err());
         }
+    }
+
+    #[cfg(all(feature = "tooling", not(target_arch = "wasm32")))]
+    #[test]
+    fn the_native_decoder_reads_the_first_window_and_its_delta_in_both_encodings() {
+        use super::super::{Reader, blob, id_from_bytes};
+        use commonfabric_core_exec::client::views::{Edit, Field};
+        use commonfabric_core_ir::plan::ViewId;
+        use commonfabric_core_protocol::{payload::decode_projection_as, protocol::ServerMessage};
+
+        let id = id_from_bytes(&[7; 32]);
+        let changes = Changes::from([(
+            (ViewId(1), 0),
+            vec![
+                Edit::Place { id, at: 0 },
+                Edit::Update {
+                    id,
+                    support: None,
+                    label: Some(Label::default()),
+                    fields: Default::default(),
+                },
+            ],
+        )]);
+        let message = Frame {
+            sequence: 1,
+            plans: vec![],
+            deltas: vec![ConfirmedDelta {
+                session: vec![],
+                window: None,
+                policy: None,
+                request_id: None,
+                subscription: 7,
+                space_position: 2,
+                user_position: None,
+                edits: vec![],
+            }],
+            settlements: vec![],
+        };
+        let windows = Frames::from([(7, changes.clone())]);
+        let sizes = |encoding| {
+            let mut table = Writer::payload();
+            rows(&mut table, &[], &changes, &Label::clone, encoding).unwrap();
+            let first = table.finish();
+            let body = blob(&mut Reader::payload(&first)).unwrap();
+            let bytes = frame(&message, &[], &windows, &Label::clone, encoding).unwrap();
+            let ServerMessage::Frame(decoded) = ServerMessage::decode(&bytes).unwrap() else {
+                panic!("Expected a frame")
+            };
+            let delta = &decoded.deltas[0].delta;
+            assert_eq!(decode_projection_as::<Field>(body, false).unwrap(), changes);
+            assert_eq!(decode_projection_as::<Field>(delta, true).unwrap(), changes);
+            [body.len(), delta.len()]
+        };
+        let base = sizes(ViewEncoding::Base);
+        assert_eq!(sizes(ViewEncoding::Compact), base.map(|n| n - 32));
     }
 
     #[test]
@@ -848,7 +1052,14 @@ mod tests {
                 allocations: vec![],
             }],
         };
-        let bytes = frame(&message, &[], &Default::default(), &Label::clone).expect("valid frame");
+        let bytes = frame(
+            &message,
+            &[],
+            &Default::default(),
+            &Label::clone,
+            ViewEncoding::Base,
+        )
+        .expect("valid frame");
         assert_eq!(
             bytes,
             [
@@ -860,5 +1071,75 @@ mod tests {
             ]
         );
         assert_eq!(core.deliver(&bytes)[5], 1);
+    }
+
+    #[test]
+    fn an_answer_frame_requires_one_recovery_flag_per_outcome() {
+        use super::super::outcome::Response;
+
+        let answer = |tag, flags: &[u8]| {
+            let mut write = Writer::message(tag);
+            write.u64(1).unwrap();
+            blob_out(&mut write, flags).unwrap();
+            tables(&mut write, &[], &[], &[], &Label::clone).unwrap();
+            count(&mut write, 0).unwrap();
+            count(&mut write, 2).unwrap();
+            let busy = Response::Busy { retry_after_ms: 0 }.encode().unwrap();
+            for event in [1, 2] {
+                identifier(&mut write, &[event]).unwrap();
+                blob_out(&mut write, &busy).unwrap();
+            }
+            write.finish_message().unwrap()
+        };
+        for tag in [0x65, 0x75] {
+            let mut core = crate::Core::default();
+            for flags in [&[1][..], &[1, 0, 1], &[1, 2]] {
+                assert_eq!(core.deliver(&answer(tag, flags))[5], 1);
+            }
+            // Invalid frames leave the ordinal for the mixed answer.
+            assert_eq!(
+                core.deliver(&answer(tag, &[1, 0])),
+                b"CRAB\x01\0\x01\0\0\0\0\0\0\0\0\0\0\0"
+            );
+        }
+    }
+
+    #[test]
+    fn t_conn_19_a_frame_with_an_unknown_kind_of_outcome_is_applied() {
+        let settle = |outcome| {
+            let message = Frame {
+                sequence: 1,
+                plans: vec![],
+                deltas: vec![],
+                settlements: vec![Settlement {
+                    id: vec![0xaa],
+                    outcome,
+                    allocations: vec![],
+                }],
+            };
+            frame(
+                &message,
+                &[],
+                &Default::default(),
+                &Label::clone,
+                ViewEncoding::Base,
+            )
+            .unwrap()
+        };
+        let deliver = |kind: u8| {
+            use super::super::outcome::Response;
+            let mut bytes = settle(Outcome::Busy);
+            let known = Response::Busy { retry_after_ms: 0 }.encode().unwrap();
+            let sized = [&(known.len() as u32).to_le_bytes(), &known[..]].concat();
+            let at = bytes.windows(sized.len()).position(|part| part == sized);
+            bytes[at.unwrap() + 4] = kind;
+            crate::Core::default().deliver(&bytes)
+        };
+        let applied = crate::Core::default().deliver(&settle(Outcome::Undisclosed));
+        for unknown in [7, 200, 255] {
+            assert_eq!(deliver(unknown), applied);
+        }
+        // A kind that this build knows has to be whole.
+        assert_ne!(deliver(0), applied);
     }
 }

@@ -5,7 +5,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    sync::Arc,
+    sync::{Arc, MutexGuard},
 };
 
 use rusqlite::{Params, Row as SqlRow, params, params_from_iter, types::Value as Sql};
@@ -136,6 +136,99 @@ pub struct Window<'a> {
     pub limit: u32,
 }
 
+/// A directory collection is identified by its full owner and partition.
+/// The partition alone can be shared by distinct principals.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RowScope {
+    pub owner: [u8; 32],
+    pub partition: u32,
+}
+
+impl RowScope {
+    pub fn space(owner: [u8; 32]) -> Self {
+        Self {
+            owner,
+            partition: 0,
+        }
+    }
+
+    fn values(self) -> [Sql; 2] {
+        [blob(&self.owner), integer(self.partition)]
+    }
+}
+
+/// Readers of one store can share physical results within a stable writer
+/// epoch. Keep one count, one short page and two single classes at most.
+#[derive(Default)]
+pub(super) struct CollectionReads {
+    epoch: u64,
+    length: Option<(RelationKey, RowScope, usize)>,
+    page: Option<CollectionPage>,
+    admission: Option<(ClassSource, u32)>,
+    visibility: Option<(ClassSource, Index, i64, u32)>,
+}
+
+/// Class numbers describe stored rows. Each viewer still decides which
+/// classes it admits. A commit on another connection changes the version.
+#[derive(Clone, Copy, PartialEq)]
+struct ClassSource {
+    relation: RelationKey,
+    owner: RowScope,
+    reader: (u64, i64),
+}
+
+impl Database {
+    /// A parked snapshot may have only part-zero indexes or lack an index
+    /// entirely. SQLite can choose a scan for the same predicates and order.
+    pub(super) fn projection_source(&self, table: &str, index: impl std::fmt::Display) -> String {
+        if self.partial_projections {
+            table.to_owned()
+        } else {
+            format!("{table} INDEXED BY {index}")
+        }
+    }
+}
+
+impl Snapshot<'_> {
+    fn class_source(&self, relation: RelationKey, owner: RowScope) -> Option<ClassSource> {
+        Some(ClassSource {
+            relation,
+            owner,
+            reader: self.reader_version()?,
+        })
+    }
+
+    fn collection_reads(&self) -> Option<MutexGuard<'_, CollectionReads>> {
+        let (shared, _, _) = self.combined?;
+        let mut reads = shared.collections.lock().expect("collection reads");
+        // A pinned reader can outlive a commit. Check after taking the lock
+        // so an old snapshot cannot replace a newer result.
+        let epoch = self.stable_epoch()?;
+        if reads.epoch != epoch {
+            *reads = CollectionReads {
+                epoch,
+                ..Default::default()
+            };
+        }
+        Some(reads)
+    }
+}
+
+#[derive(PartialEq)]
+struct PageKey {
+    relation: RelationKey,
+    scope: RowScope,
+    index: Index,
+    class: LabelClassId,
+    reverse: bool,
+    limit: u32,
+}
+
+struct CollectionPage {
+    key: PageKey,
+    ids: Vec<([u8; 32], u32)>,
+}
+
 /// Input for a second representation of a relation. Headers precede all
 /// decoded batches so references can resolve across batches. Each row
 /// belongs to one batch and batches may arrive out of order.
@@ -180,6 +273,16 @@ impl super::Reader {
     }
 }
 
+/// The entry numbers (SEARCH-46) of a relation's rows that a build has yet to
+/// read: those after `after`, up to `last`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextNumbers {
+    pub after: i64,
+    pub last: i64,
+    /// Whether one batch can hold all numbers of the relation.
+    pub few: bool,
+}
+
 impl Snapshot<'_> {
     /// The generation and the number of the last batch in the log.
     pub fn log_head(&self) -> Result<(u64, u64)> {
@@ -191,11 +294,16 @@ impl Snapshot<'_> {
 
     /// Stops after one decoder range when deciding whether to share a scan.
     pub fn multiple_ranges(&self, relation: RelationKey) -> Result<bool> {
+        self.longer_than(relation, RANGE)
+    }
+
+    /// Whether a collection holds more than `rows` rows. It counts no further.
+    pub fn longer_than(&self, relation: RelationKey, rows: usize) -> Result<bool> {
         let table = self.catalog.schema(relation)?.table(relation);
         Ok(!self
             .db
             .query(
-                &format!("SELECT 1 FROM {table} LIMIT 1 OFFSET {RANGE}"),
+                &format!("SELECT 1 FROM {table} LIMIT 1 OFFSET {rows}"),
                 [],
                 |_| Ok(()),
             )?
@@ -229,6 +337,15 @@ impl Snapshot<'_> {
             .transpose()
     }
 
+    /// Whether a row from the history still has the form of its table. A table
+    /// can change the type of a field while it is empty.
+    pub(crate) fn accepts_row(&self, relation: RelationKey, row: &Row) -> Result<bool> {
+        let schema = self.catalog.schema(relation)?;
+        let mut fields = std::borrow::Cow::Borrowed(&row.fields);
+        let fits = schema.normalize_values(&mut fields, &row.field_labels);
+        Ok(fits.is_ok())
+    }
+
     /// Checks whether a new text site can start with no postings.
     pub fn relation_is_empty(&self, relation: RelationKey) -> Result<bool> {
         let table = self.catalog.schema(relation)?.table(relation);
@@ -238,24 +355,84 @@ impl Snapshot<'_> {
             .is_empty())
     }
 
-    /// Reads a bounded backfill batch in stable identifier order (SEARCH-46).
-    pub fn text_backfill(&self, relation: RelationKey, after: &[u8]) -> Result<Vec<Row>> {
+    /// The entry numbers (SEARCH-46) of a relation's rows.
+    pub fn text_numbering(&self, relation: RelationKey) -> Result<Option<TextNumbers>> {
+        let range = self.db.query(
+            "SELECT min(n), max(n), count(*) FROM search_rows WHERE relation = ?",
+            [relation.relation.0],
+            |raw| {
+                let range = raw.get::<_, Option<i64>>(0)?.zip(raw.get(1)?);
+                Ok((range, raw.get::<_, i64>(2)?))
+            },
+        )?;
+        let (range, count) = range.into_iter().next().unwrap_or_default();
+        Ok(range.map(|(first, last)| TextNumbers {
+            after: first - 1,
+            last,
+            few: count <= Self::NUMBERS,
+        }))
+    }
+
+    /// How many entry numbers a batch reads.
+    const NUMBERS: i64 = 1024;
+
+    /// Reads a bounded batch of the rows with these entry numbers, in the order of
+    /// the numbers, with the last number that it looked at. Returns `None` if no
+    /// number is left. An index appends entries in this order, which can
+    /// differ from identifier order.
+    pub fn text_backfill(
+        &self,
+        relation: RelationKey,
+        numbers: TextNumbers,
+    ) -> Result<Option<(i64, Vec<Row>)>> {
         let schema = self.catalog.schema(relation)?;
         let table = schema.table(relation);
+        // The numbers of all relations are one sequence. A long list reads those
+        // between its first and its last one and passes over the others. The few
+        // numbers of a short list can lie far apart, so it looks up its own.
+        // Vector indexes share this sequence and can use shorter keys. Count
+        // every number toward the bound, but only look up possible row IDs.
+        let sql = if numbers.few {
+            "SELECT n, CASE WHEN length(id) = 32 THEN id END FROM search_rows
+             WHERE relation = ?1 AND +n > ?2 AND +n <= ?3 ORDER BY +n LIMIT ?4"
+        } else {
+            "SELECT n, CASE WHEN relation = ?1 AND length(id) = 32 THEN id END
+             FROM search_rows WHERE n > ?2 AND n <= ?3 ORDER BY n LIMIT ?4"
+        };
+        let numbers = self.db.query(
+            sql,
+            params![
+                relation.relation.0,
+                numbers.after,
+                numbers.last,
+                Self::NUMBERS
+            ],
+            |raw| Ok((raw.get::<_, i64>(0)?, raw.get::<_, Option<[u8; 32]>>(1)?)),
+        )?;
+        let Some(&(mut through, ..)) = numbers.last() else {
+            return Ok(None);
+        };
         let sql = format!(
-            "SELECT {} FROM {table} WHERE id > ? ORDER BY id LIMIT 1024",
+            "SELECT {} FROM {table} WHERE id = ?",
             schema.value_columns().join(", ")
         );
         let mut rows = Vec::new();
         let mut bytes = 0;
-        self.db.scan(&sql, [after], |raw| {
-            let row = read_row(raw, schema)?.decode(self.db, self.catalog, &table, schema)?;
-            bytes += row.fields.values().map(Value::decoded_bytes).sum::<usize>();
-            rows.push(row);
+        for (number, id) in numbers {
+            let Some(id) = id else { continue };
+            self.db.scan(&sql, [id], |raw| {
+                let row = read_row(raw, schema)?.decode(self.db, self.catalog, &table, schema)?;
+                bytes += row.fields.values().map(Value::decoded_bytes).sum::<usize>();
+                rows.push(row);
+                Ok(true)
+            })?;
             // Finish the crossing row so even one oversized document advances the cursor.
-            Ok(bytes < 8 * 1024 * 1024)
-        })?;
-        Ok(rows)
+            if bytes >= 8 * 1024 * 1024 {
+                through = number;
+                break;
+            }
+        }
+        Ok(Some((through, rows)))
     }
 
     /// Seeks a live prefix of a fixed-width index without reading row payloads.
@@ -268,16 +445,16 @@ impl Snapshot<'_> {
         self.scoped_window_ids(relation, window, now, None)
     }
 
-    /// Restrict the prefix to one instance's live per-space rows before LIMIT.
+    /// Restrict the prefix to one instance's live rows before LIMIT.
     pub fn scoped_window_ids(
         &self,
         relation: RelationKey,
         window: Window<'_>,
         now: i64,
-        owner: Option<&[u8; 32]>,
+        owner: Option<RowScope>,
     ) -> Result<Vec<([u8; 32], u32)>> {
         let schema = self.catalog.schema(relation)?;
-        let Some((query, access)) = window_seek(relation, schema, &window, owner)? else {
+        let Some((query, access)) = window_seek(self.db, relation, schema, &window, owner)? else {
             return Ok(vec![]);
         };
         if access.keys.iter().any(|&(column,_)| matches!(column, Column::Field(id) if schema.fields[&id].kind.external_column())) {
@@ -286,13 +463,46 @@ impl Snapshot<'_> {
         // Most scoped indexes omit expiry. An empty range on this same
         // snapshot lets SQLite answer from the index without fetching each
         // payload. Any expired row keeps the predicate ahead of LIMIT.
-        let query = if owner.is_some() {
+        let mut page = None;
+        let query = if let Some(owner) = owner {
             let table = schema.table(relation);
+            let source = self
+                .db
+                .projection_source(&table, format_args!("{table}_scoped_exp"));
             let probe = format!(
-                "SELECT 1 FROM {table} INDEXED BY {table}_exp
-                 WHERE expiry IS NOT NULL AND expiry < ? LIMIT 1"
+                "SELECT 1 FROM {source}
+                 WHERE expiry IS NOT NULL AND expiry < ? AND owner=? AND part=? LIMIT 1"
             );
-            if self.db.query(&probe, [now], |_| Ok(()))?.is_empty() {
+            if self
+                .db
+                .query(&probe, params![now, owner.owner, owner.partition], |_| {
+                    Ok(())
+                })?
+                .is_empty()
+            {
+                // No row has expired, so the IDs are independent of the
+                // reader's time. Keep one unfiltered per-space page.
+                if owner.partition == 0
+                    && window.prefix.is_empty()
+                    && window.limit <= 64
+                    && let Some(reads) = self.collection_reads()
+                {
+                    super::unwanted::check()?;
+                    let key = PageKey {
+                        relation,
+                        scope: owner,
+                        index: window.index,
+                        class: window.class,
+                        reverse: window.reverse,
+                        limit: window.limit,
+                    };
+                    if let Some(saved) = &reads.page
+                        && saved.key == key
+                    {
+                        return Ok(saved.ids.clone());
+                    }
+                    page = Some((reads, key));
+                }
                 query
             } else {
                 query.live(now)
@@ -301,11 +511,18 @@ impl Snapshot<'_> {
             query.live(now)
         };
         let order = schema.order(access, window.reverse, window.prefix.len());
-        self.db.query(
+        let ids = self.db.query(
             &query.select("id, part", &order),
             query.params(window.limit as usize),
             |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        )?;
+        if let Some((mut reads, key)) = page {
+            reads.page = Some(CollectionPage {
+                key,
+                ids: ids.clone(),
+            });
+        }
+        Ok(ids)
     }
 
     /// Loads every row in an installed relation inside the snapshot.
@@ -332,14 +549,17 @@ impl Snapshot<'_> {
     /// Admission normally includes every distinct derived label. Hydration
     /// includes it only when a field uses it. If the headers cannot prove
     /// that a field uses it, let the materializer inspect the payload.
-    pub fn uses_derived_labels(&self, relation: RelationKey, owner: &[u8; 32]) -> Result<bool> {
+    pub fn uses_derived_labels(&self, relation: RelationKey, owner: RowScope) -> Result<bool> {
         let schema = self.catalog.schema(relation)?;
         let table = schema.table(relation);
         // An owner seek can fetch every payload to compare the two labels.
         // The partial index contains only rows where they differ.
+        let source = self
+            .db
+            .projection_source(&table, format_args!("{table}_admit_deriv"));
         let mut sql = format!(
-            "SELECT 1 FROM {table} INDEXED BY {table}_admit_deriv
-            WHERE owner=? AND part=0 AND deriv<>exist"
+            "SELECT 1 FROM {source}
+            WHERE owner=? AND part=? AND deriv<>exist"
         );
         // A subset of the required columns is sufficient to establish use.
         for (&id, _) in schema
@@ -351,7 +571,10 @@ impl Snapshot<'_> {
             sql.push_str(&format!(" AND l_{id} IS NOT NULL AND l_{id}<>deriv"));
         }
         sql.push_str(" LIMIT 1");
-        Ok(self.db.query(&sql, params![owner], |_| Ok(()))?.is_empty())
+        Ok(self
+            .db
+            .query(&sql, params![owner.owner, owner.partition], |_| Ok(()))?
+            .is_empty())
     }
 
     /// Every reference must resolve in the selected target collection, even
@@ -360,10 +583,10 @@ impl Snapshot<'_> {
     pub fn collection_references(
         &self,
         source: RelationKey,
-        owner: &[u8; 32],
+        owner: RowScope,
         field: u32,
         target: RelationKey,
-        supplier: &[u8; 32],
+        supplier: RowScope,
     ) -> Result<bool> {
         let schema = self.catalog.schema(source)?;
         if !schema
@@ -379,57 +602,97 @@ impl Snapshot<'_> {
         if !schema.indexes.contains_key(&inverse) {
             return Ok(false);
         }
+        let source = self
+            .db
+            .projection_source(&targets, format_args!("{targets}_scoped_exp"));
         let expiry = format!(
-            "SELECT 1 FROM {targets} INDEXED BY {targets}_exp
-             WHERE expiry IS NOT NULL AND owner=? AND part=0 LIMIT 1"
+            "SELECT 1 FROM {source}
+             WHERE expiry IS NOT NULL AND owner=? AND part=? LIMIT 1"
         );
-        if !self.db.query(&expiry, [supplier], |_| Ok(()))?.is_empty() {
+        if !self
+            .db
+            .query(&expiry, params![supplier.owner, supplier.partition], |_| {
+                Ok(())
+            })?
+            .is_empty()
+        {
             return Ok(false);
         }
         // Both indexes contain the row ID. Read the supplied IDs once instead
         // of fetching a target payload for every source reference.
         let index = physical_index(&rows, &inverse, true);
+        let from_rows = self
+            .db
+            .projection_source(&rows, format_args!("{index}_scoped"));
+        let from_targets = self
+            .db
+            .projection_source(&targets, format_args!("{targets}_admit_exist"));
         let sql = format!(
-            "SELECT 1 FROM {rows} INDEXED BY {index}_scoped
-             WHERE owner=? AND part=0 AND (f_{field} IS NULL OR f_{field} NOT IN (
-                 SELECT id FROM {targets} INDEXED BY {targets}_admit_exist
-                 WHERE owner=? AND part=0))
+            "SELECT 1 FROM {from_rows}
+             WHERE owner=? AND part=? AND (f_{field} IS NULL OR f_{field} NOT IN (
+                 SELECT id FROM {from_targets}
+                 WHERE owner=? AND part=?))
              LIMIT 1"
         );
         Ok(self
             .db
-            .query(&sql, params![owner, supplier], |_| Ok(()))?
+            .query(
+                &sql,
+                params![
+                    owner.owner,
+                    owner.partition,
+                    supplier.owner,
+                    supplier.partition
+                ],
+                |_| Ok(()),
+            )?
             .is_empty())
     }
 
     /// An upper bound on the number of live rows for omitted scan work.
-    pub fn collection_len(&self, relation: RelationKey, owner: &[u8; 32]) -> Result<usize> {
+    pub fn collection_len(&self, relation: RelationKey, owner: RowScope) -> Result<usize> {
+        let mut reads = self.collection_reads();
+        if let Some((key, instance, count)) = reads.as_ref().and_then(|r| r.length)
+            && key == relation
+            && instance == owner
+        {
+            super::unwanted::check()?;
+            return Ok(count);
+        }
         let table = self.catalog.schema(relation)?.table(relation);
-        let sql = format!(
-            "SELECT count(*) FROM {table} INDEXED BY {table}_admit_exist WHERE part=0 AND owner=?"
-        );
-        Ok(self.db.query(&sql, params![owner], |r| r.get(0))?[0])
+        let source = self
+            .db
+            .projection_source(&table, format_args!("{table}_admit_exist"));
+        let sql = format!("SELECT count(*) FROM {source} WHERE owner=? AND part=?");
+        let count = self
+            .db
+            .query(&sql, params![owner.owner, owner.partition], |r| r.get(0))?[0];
+        if let Some(reads) = &mut reads {
+            reads.length = Some((relation, owner, count));
+        }
+        Ok(count)
     }
 
     /// Register visible targets before decoding any reference fields.
-    pub fn collection_ids(&self, relation: RelationKey, owner: &[u8; 32]) -> Result<Vec<[u8; 32]>> {
+    pub fn collection_ids(&self, relation: RelationKey, owner: RowScope) -> Result<Vec<[u8; 32]>> {
         let table = self.catalog.schema(relation)?.table(relation);
-        let sql = format!("SELECT id FROM {table} WHERE part=0 AND owner=?");
-        self.db.query(&sql, params![owner], |r| r.get(0))
+        let sql = format!("SELECT id FROM {table} WHERE owner=? AND part=?");
+        self.db
+            .query(&sql, params![owner.owner, owner.partition], |r| r.get(0))
     }
 
-    /// Delivers complete batches, optionally scoped to one per-space owner.
+    /// Delivers complete batches, optionally scoped to one collection.
     /// An error invalidates all prior batches.
     pub fn scan_selected(
         &self,
         relation: RelationKey,
-        owner: Option<&[u8; 32]>,
+        owner: Option<RowScope>,
         mut consume: impl FnMut(Vec<Row>) -> Result<()>,
     ) -> Result<()> {
         let schema = self.catalog.schema(relation)?;
         let table = schema.table(relation);
         let selection = if owner.is_some() {
-            " WHERE part=0 AND owner=?"
+            " WHERE owner=? AND part=?"
         } else {
             ""
         };
@@ -438,14 +701,22 @@ impl Snapshot<'_> {
             schema.value_columns().join(", ")
         );
 
+        let mut deliver = |rows| {
+            super::unwanted::check()?;
+            consume(rows)
+        };
         let mut ranges = Vec::<Vec<RawRow>>::new();
-        self.db.scan(&select, params_from_iter(owner), |raw| {
-            if ranges.last().is_none_or(|rows| rows.len() == RANGE) {
-                ranges.push(Vec::new());
-            }
-            ranges.last_mut().unwrap().push(read_row(raw, schema)?);
-            Ok(true)
-        })?;
+        self.db.scan(
+            &select,
+            params_from_iter(owner.into_iter().flat_map(RowScope::values)),
+            |raw| {
+                if ranges.last().is_none_or(|rows| rows.len() == RANGE) {
+                    ranges.push(Vec::new());
+                }
+                ranges.last_mut().unwrap().push(read_row(raw, schema)?);
+                Ok(true)
+            },
+        )?;
         let (inline, parallel) = match self.observe {
             Some(Observer::Inline(visit)) => (Some(visit), None),
             Some(Observer::Parallel(visit)) => (None, Some(visit)),
@@ -466,6 +737,7 @@ impl Snapshot<'_> {
         let mut last = HashMap::new();
         let mut addresses = Vec::with_capacity(ranges.len());
         for (i, part) in ranges.iter().enumerate() {
+            super::unwanted::check()?;
             let mut keys = Vec::new();
             for row in part {
                 row.visit_blobs(catalog, table, schema, |hash| keys.push(hash))?;
@@ -492,7 +764,7 @@ impl Snapshot<'_> {
                 .enumerate()
             {
                 if tasks.len() == width {
-                    consume(
+                    deliver(
                         tasks
                             .pop_front()
                             .unwrap()
@@ -500,6 +772,8 @@ impl Snapshot<'_> {
                             .map_err(|_| Error::Format("Row decoder failed"))??,
                     )?;
                 }
+                // Rows without external values are decoded without a statement.
+                super::unwanted::check()?;
                 let values = BlobCache::fetch(self.db, keys, &mut fetched)?;
                 for (hash, _) in &values {
                     if last[hash] == i {
@@ -511,10 +785,12 @@ impl Snapshot<'_> {
                     let decoded = part
                         .into_iter()
                         .map(|row| {
+                            super::unwanted::check()?;
                             *attempted += 1;
                             row.decode_with_blobs(None, catalog, table, schema, &mut blobs)
                         })
                         .collect::<Result<Vec<_>>>()?;
+                    super::unwanted::check()?;
                     if let Some(visit) = parallel {
                         visit(ScanBatch::Rows(&decoded));
                     }
@@ -525,21 +801,25 @@ impl Snapshot<'_> {
                     if let Some(visit) = inline {
                         visit(ScanBatch::Rows(&decoded));
                     }
-                    consume(decoded)?;
+                    deliver(decoded)?;
                     continue;
                 }
                 if i + 1 == count {
                     let last = decode();
                     for task in tasks {
-                        consume(
+                        deliver(
                             task.join()
                                 .map_err(|_| Error::Format("Row decoder failed"))??,
                         )?;
                     }
-                    consume(last?)?;
+                    deliver(last?)?;
                     break;
                 }
-                tasks.push_back(std::thread::Builder::new().spawn_scoped(scope, decode)?);
+                let asked = super::unwanted::asked();
+                tasks.push_back(
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || asked.during(decode))?,
+                );
             }
             Ok(())
         });
@@ -567,10 +847,10 @@ impl Snapshot<'_> {
         &self,
         relation: RelationKey,
         window: Window<'_>,
-        scope: Option<(&[u8; 32], i64)>,
+        scope: Option<(RowScope, i64)>,
     ) -> Result<Vec<Row>> {
         let schema = self.catalog.schema(relation)?;
-        let Some((query, access)) = window_query(relation, schema, &window, scope)? else {
+        let Some((query, access)) = window_query(self.db, relation, schema, &window, scope)? else {
             return Ok(Vec::new());
         };
         if window.limit == 0 {
@@ -642,33 +922,78 @@ impl Seek {
 /// lets class discovery jump to the next class within this owner, even
 /// when the owner has no rows and siblings have many distinct classes.
 pub(super) fn projection_indexes(relation: RelationKey, schema: &Schema) -> Vec<String> {
-    let mut indexes = Vec::new();
+    projection_upgrade(relation, schema, &BTreeMap::new())
+        .into_iter()
+        .map(|(ddl, _)| ddl)
+        .collect()
+}
+
+// Old partial indexes share names with their replacements. Drop each one
+// in the transaction that rebuilds it, preserving any covering payload.
+pub(super) fn projection_upgrade(
+    relation: RelationKey,
+    schema: &Schema,
+    old: &BTreeMap<String, bool>,
+) -> Vec<(String, Option<String>)> {
     let table = schema.table(relation);
-    for (column, condition) in schema.projection_labels() {
-        indexes.push(format!(
-            "CREATE INDEX IF NOT EXISTS {table}_admit_{column} ON {table} (owner, {column}) WHERE {condition}"
-        ));
+    let mut indexes = vec![(Schema::scoped_expiry_index(&table), None)];
+    let mut add = |name: String, columns: String, cover: Option<String>| {
+        let drop = if old.contains_key(&name) {
+            format!("DROP INDEX {name}; ")
+        } else {
+            String::new()
+        };
+        let ddl =
+            |keys: String| format!("{drop}CREATE INDEX IF NOT EXISTS {name} ON {table} {keys}");
+        indexes.push(match cover {
+            Some(cover) => (ddl(cover), Some(ddl(columns))),
+            None => (ddl(columns), None),
+        });
+    };
+    for (column, predicate) in schema.projection_labels(|_| true) {
+        let condition = predicate.map(|p| format!(" WHERE {p}")).unwrap_or_default();
+        add(
+            format!("{table}_admit_{column}"),
+            format!("(owner, part, {column}){condition}"),
+            None,
+        );
     }
     for (name, access) in &schema.indexes {
         let by_owner = access.keys == [(Column::Owner, false)];
         for reverse in [false, true] {
-            if by_owner && !reverse {
-                // The global index already starts with visibility and owner.
-                continue;
-            }
             let physical = physical_index(&table, name, reverse);
             let prefix = if reverse {
-                format!("owner, v_{name}")
+                format!("owner, part, v_{name}")
             } else {
-                format!("v_{name}, owner")
+                format!("v_{name}, owner, part")
             };
             let order = schema.order(access, reverse, usize::from(by_owner));
-            indexes.push(format!(
-                "CREATE INDEX IF NOT EXISTS {physical}_scoped ON {table} ({prefix}, {order}) WHERE part=0"
-            ));
+            let physical = format!("{physical}_scoped");
+            let cover = (old.get(&physical) == Some(&true)).then(|| {
+                format!(
+                    "({prefix}, {order}, {})",
+                    window_payload(schema, access, name, true)
+                )
+            });
+            add(physical, format!("({prefix}, {order})"), cover);
         }
     }
     indexes
+}
+
+fn window_payload(schema: &Schema, access: &Access, name: &str, scoped: bool) -> String {
+    let visibility = format!("v_{name}");
+    let mut payload = schema.value_columns();
+    payload.retain(|column| {
+        column != "id"
+            && (!scoped || (column != "owner" && column != "part"))
+            && column != &visibility
+            && !access
+                .keys
+                .iter()
+                .any(|&(key, _)| schema.column(key).1 == *column)
+    });
+    payload.join(", ")
 }
 
 /// Global windows need key order across owners. Directory windows fix
@@ -722,32 +1047,22 @@ pub(super) fn uncovered_windows(
         let base = physical_index(&table, &name, false);
         let access = &schema.indexes[&name];
         let order = schema.order(access, false, 0);
-        let visibility = format!("v_{name}");
         for scoped in [false, true] {
             let physical = if scoped {
                 format!("{base}_scoped")
             } else {
                 base.clone()
             };
-            let mut payload = schema.value_columns();
-            payload.retain(|column| {
-                column != "id"
-                    && (!scoped || column != "owner")
-                    && column != &visibility
-                    && !access
-                        .keys
-                        .iter()
-                        .any(|&(key, _)| schema.column(key).1 == *column)
-            });
+            let payload = window_payload(schema, access, &name, scoped);
             let ddl = if scoped {
                 format!(
-                    "CREATE INDEX {physical} ON {table} (v_{name}, owner, {order}, {}) WHERE part=0",
-                    payload.join(", ")
+                    "CREATE INDEX {physical} ON {table} (v_{name}, owner, part, {order}, {})",
+                    payload
                 )
             } else {
                 format!(
                     "CREATE INDEX {physical} ON {table} (v_{name}, {order}, {})",
-                    payload.join(", ")
+                    payload
                 )
             };
             let current = db.query(
@@ -764,13 +1079,14 @@ pub(super) fn uncovered_windows(
 }
 
 fn window_query<'a>(
+    db: &Database,
     relation: RelationKey,
     schema: &'a Schema,
     window: &Window<'_>,
-    scope: Option<(&[u8; 32], i64)>,
+    scope: Option<(RowScope, i64)>,
 ) -> Result<Option<(Seek, &'a Access)>> {
     let Some((seek, access)) =
-        window_seek(relation, schema, window, scope.map(|(owner, _)| owner))?
+        window_seek(db, relation, schema, window, scope.map(|(owner, _)| owner))?
     else {
         return Ok(None);
     };
@@ -782,10 +1098,11 @@ fn window_query<'a>(
 }
 
 fn window_seek<'a>(
+    db: &Database,
     relation: RelationKey,
     schema: &'a Schema,
     window: &Window<'_>,
-    owner: Option<&[u8; 32]>,
+    owner: Option<RowScope>,
 ) -> Result<Option<(Seek, &'a Access)>> {
     let table = schema.table(relation);
     let name = index_name(window.index);
@@ -823,16 +1140,16 @@ fn window_seek<'a>(
         }
     }
     let mut physical = physical_index(&table, &name, window.reverse);
-    if owner.is_some() && (window.reverse || access.keys != [(Column::Owner, false)]) {
+    if owner.is_some() {
         physical.push_str("_scoped");
     }
     let mut seek = Seek {
-        source: format!("{table} INDEXED BY {physical}"),
+        source: db.projection_source(&table, physical),
         filters: filters.join(" AND "),
         parameters,
     };
     if let Some(owner) = owner {
-        seek = seek.constrain("owner = ? AND part = 0", [blob(owner)]);
+        seek = seek.constrain("owner = ? AND part = ?", owner.values());
     }
     Ok(Some((seek, access)))
 }
@@ -1017,7 +1334,67 @@ impl WindowRead<'_> {
     }
 }
 
-impl Writer<'_> {
+enum Write<'a> {
+    Insert(&'a mut String),
+    Upsert,
+    Replace(&'a RawRow),
+}
+
+/// The stored representation of a row verified in this write transaction.
+pub(crate) struct CheckedRow<'w, 'db> {
+    writer: &'w Writer<'db>,
+    relation: RelationKey,
+    prior: RawRow,
+}
+
+impl CheckedRow<'_, '_> {
+    /// Applies the change after history has retained the prior values.
+    pub(crate) fn apply(self, after: Option<&Row>) -> Result<()> {
+        let id = self.prior.row.id;
+        match after {
+            Some(row) if row.id == id => {
+                self.writer
+                    .write_row(self.relation, row, Write::Replace(&self.prior))
+            }
+            Some(_) => Err(Error::Format("Mismatched replacement row")),
+            None => self
+                .writer
+                .delete_row(self.relation, &id, Some(self.prior))
+                .map(|_| ()),
+        }
+    }
+}
+
+impl<'db> Writer<'db> {
+    /// Checks the sequencer's prior value and retains its packed bytes and
+    /// column keys for blob accounting and index maintenance.
+    pub(crate) fn check_row(
+        &self,
+        relation: RelationKey,
+        id: &[u8; 32],
+        expected: &Row,
+    ) -> Result<CheckedRow<'_, 'db>> {
+        let schema = self.catalog.schema(relation)?;
+        let table = schema.table(relation);
+        let changed = || Error::Format("Durable row changed outside the sequencer");
+        let mut prior = previous_row(self.db, &table, id, schema)?.ok_or_else(changed)?;
+        prior.unpack(
+            Some(self.db),
+            self.catalog,
+            &table,
+            schema,
+            &mut BlobCache::default(),
+        )?;
+        if &prior.row != expected {
+            return Err(changed());
+        }
+        Ok(CheckedRow {
+            writer: self,
+            relation,
+            prior,
+        })
+    }
+
     /// Returns one row by primary identifier inside the active write transaction.
     pub fn get(&self, relation: RelationKey, id: &[u8; 32]) -> Result<Option<Row>> {
         let schema = self.catalog.schema(relation)?;
@@ -1036,7 +1413,7 @@ impl Writer<'_> {
                 Box::new(row.clone()),
             )
         });
-        self.write_row(relation, row, None)
+        self.write_row(relation, row, Write::Upsert)
     }
 
     /// Inserts a row absent in the sequencer snapshot. The primary key
@@ -1047,15 +1424,10 @@ impl Writer<'_> {
         row: &Row,
         sql: &mut String,
     ) -> Result<()> {
-        self.write_row(relation, row, Some(sql))
+        self.write_row(relation, row, Write::Insert(sql))
     }
 
-    fn write_row(
-        &self,
-        relation: RelationKey,
-        row: &Row,
-        insert: Option<&mut String>,
-    ) -> Result<()> {
+    fn write_row(&self, relation: RelationKey, row: &Row, write: Write<'_>) -> Result<()> {
         self.row_operation(|| {
             self.note_change(relation);
             let schema = self.catalog.schema(relation)?;
@@ -1063,22 +1435,26 @@ impl Writer<'_> {
             let aggregates = self.catalog.aggregates.contains_key(&relation);
             let files = schema.can_hold_files();
             if aggregates || files {
-                let prior = if insert.is_none() {
-                    self.get(relation, &row.id)?
-                } else {
-                    None
+                let fetched;
+                let prior = match &write {
+                    Write::Insert(_) => None,
+                    Write::Replace(prior) => Some(&prior.row),
+                    Write::Upsert => {
+                        fetched = self.get(relation, &row.id)?;
+                        fetched.as_ref()
+                    }
                 };
                 if files {
-                    super::files::change(self.db, prior.as_ref(), Some(row))?;
+                    super::files::change(self.db, prior, Some(row))?;
                 }
                 if aggregates {
-                    self.update_aggregates(relation, prior.as_ref(), Some(row))?;
+                    self.update_aggregates(relation, prior, Some(row))?;
                 }
             }
-            if insert.is_none() {
+            if !matches!(write, Write::Insert(_)) {
                 super::sender::refresh(self.db, relation, schema, row)?;
             }
-            write_values(self.db, self.catalog, &table, &table, schema, row, insert)?;
+            write_values(self.db, self.catalog, &table, &table, schema, row, write)?;
             clear_row_deadlines(self.db, relation, &row.id)
         })
     }
@@ -1094,18 +1470,38 @@ impl Writer<'_> {
 
     /// Deletes a row and releases its large value references and deadline bindings.
     pub fn delete(&self, relation: RelationKey, id: &[u8; 32]) -> Result<bool> {
+        self.delete_row(relation, id, None)
+    }
+
+    fn delete_row(
+        &self,
+        relation: RelationKey,
+        id: &[u8; 32],
+        checked: Option<RawRow>,
+    ) -> Result<bool> {
         self.row_operation(|| {
             let schema = self.catalog.schema(relation)?;
             let table = schema.table(relation);
-            let Some(prior) = previous_row(self.db, &table, id, schema)? else {
-                return Ok(false);
+            let decoded = checked.is_some();
+            let prior = match checked {
+                Some(prior) => prior,
+                None => {
+                    let Some(prior) = previous_row(self.db, &table, id, schema)? else {
+                        return Ok(false);
+                    };
+                    prior
+                }
             };
             self.note_change(relation);
             let hashes = prior.blob_hashes(self.catalog, &table, schema)?;
             let aggregates = self.catalog.aggregates.contains_key(&relation);
             let files = schema.can_hold_files();
             if aggregates || files {
-                let before = prior.decode(self.db, self.catalog, &table, schema)?;
+                let before = if decoded {
+                    prior.row
+                } else {
+                    prior.decode(self.db, self.catalog, &table, schema)?
+                };
                 if files {
                     super::files::change(self.db, Some(&before), None)?;
                 }
@@ -1173,14 +1569,26 @@ impl RawRow {
     }
 
     fn decode_with_blobs(
-        self,
+        mut self,
         db: Option<&Database>,
         catalog: &Catalog,
         table: &str,
         schema: &Schema,
         blobs: &mut BlobCache,
     ) -> Result<Row> {
-        let mut row = self.row;
+        self.unpack(db, catalog, table, schema, blobs)?;
+        Ok(self.row)
+    }
+
+    fn unpack(
+        &mut self,
+        db: Option<&Database>,
+        catalog: &Catalog,
+        table: &str,
+        schema: &Schema,
+        blobs: &mut BlobCache,
+    ) -> Result<()> {
+        let row = &mut self.row;
         if let Some(db) = db {
             db.record_decode();
         }
@@ -1206,7 +1614,7 @@ impl RawRow {
             };
             row.fields.insert(field, kind.load(stored)?);
         }
-        Ok(row)
+        Ok(())
     }
 
     pub(super) fn blob_hashes(
@@ -1324,7 +1732,7 @@ pub(super) fn upsert(
     schema: &Schema,
     row: &Row,
 ) -> Result<()> {
-    write_values(db, catalog, relation, table, schema, row, None)
+    write_values(db, catalog, relation, table, schema, row, Write::Upsert)
 }
 
 fn write_values(
@@ -1334,30 +1742,12 @@ fn write_values(
     table: &str,
     schema: &Schema,
     row: &Row,
-    insert: Option<&mut String>,
+    write: Write<'_>,
 ) -> Result<()> {
-    if row
-        .fields
-        .keys()
-        .chain(row.field_labels.keys())
-        .any(|id| !schema.fields.contains_key(id))
-        || row.reference_labels.keys().any(|id| {
-            !schema.fields.get(id).is_some_and(|field| field.reference)
-                || !row.fields.contains_key(id)
-        })
-    {
-        return Err(Error::Format(
-            "Row contains a value or label outside its relation schema",
-        ));
-    }
-    if row.visibility.len() != schema.indexes.len() {
-        return Err(Error::Format(
-            "A row must carry exactly one visibility class per index",
-        ));
-    }
+    schema.accepts_columns(row).map_err(Error::Format)?;
     let mut fields = Cow::Borrowed(&row.fields);
     schema
-        .normalize_values(&mut fields)
+        .normalize_values(&mut fields, &row.field_labels)
         .map_err(Error::Format)?;
     let packed = fields
         .iter()
@@ -1372,7 +1762,7 @@ fn write_values(
         Some(hash)
     };
     let payload = layout.encode(&packed, &mut externalize)?;
-    let change_blobs = insert.is_none()
+    let change_blobs = matches!(write, Write::Upsert)
         && (schema
             .fields
             .values()
@@ -1381,10 +1771,14 @@ fn write_values(
                 .layouts
                 .values()
                 .any(|(owner, layout)| owner == relation && !layout.fields().is_empty()));
-    let prior = if change_blobs {
-        previous_row(db, table, &row.id, schema)?
-    } else {
-        None
+    let fetched;
+    let prior = match &write {
+        Write::Replace(prior) => Some(*prior),
+        Write::Upsert if change_blobs => {
+            fetched = previous_row(db, table, &row.id, schema)?;
+            fetched.as_ref()
+        }
+        _ => None,
     };
     // SQLite rewrites both directions of every index whose columns
     // appear in SET. Skip unchanged keys when updating a packed field.
@@ -1491,7 +1885,7 @@ fn write_values(
         }
     }
 
-    if let Some(sql) = insert {
+    if let Write::Insert(sql) = write {
         if sql.is_empty() {
             let columns = schema.value_columns();
             *sql = format!(
@@ -1690,13 +2084,112 @@ fn verified_blob<T: for<'a> From<&'a [u8]>>(db: &Database, hash: &[u8; 32]) -> R
     Ok(value)
 }
 
+/// What `refs` is for a value that nothing refers to (STORE-76). SQLite writes a
+/// whole value again if its count takes another number of bytes, as 1 and 2 do.
+/// From this number on a count keeps its width, so a change writes one page. An
+/// older server counts from zero, and keeps a value that it finds with this number.
+const UNHELD: i64 = 1 << 60;
+
+/// Establish the count format before a writer can interpret any count as
+/// biased. An older server can still add a plain count after this point.
+/// Even one byte per reference would exceed SQLite's database size at 2^60.
+pub(super) fn prepare_blob_counts(db: &Database) -> Result<()> {
+    let marker = db.query(
+        "SELECT v = X'01' FROM meta WHERE k='wide_blob_counts'",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    match marker.as_slice() {
+        [true] => return Ok(()),
+        [] => (),
+        _ => return Err(Error::Format("Unknown blob count format")),
+    }
+    if !db
+        .query(
+            "SELECT 1 FROM blobs WHERE refs >= ? LIMIT 1",
+            [UNHELD],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        return Err(Error::Format("Ambiguous blob reference count"));
+    }
+    db.execute(
+        "INSERT INTO meta (k, v) VALUES ('wide_blob_counts', X'01')",
+        [],
+    )?;
+    Ok(())
+}
+
+impl super::Store {
+    /// Widen old counts before a large copy. This changes no ownership, so
+    /// each group can commit independently even if the event later fails.
+    pub(crate) fn widen_counts<'a>(
+        &mut self,
+        fields: impl Iterator<Item = &'a Value>,
+        verify: impl Fn(&Database) -> Result<()>,
+    ) -> Result<()> {
+        let old = self.read(|snapshot| {
+            let mut old = BTreeMap::new();
+            for value in fields {
+                let compound;
+                let bytes = match value {
+                    Value::Bytes(bytes) | Value::Text(bytes) | Value::Opaque(bytes) => bytes,
+                    Value::Record(_)
+                    | Value::Array(_)
+                    | Value::Union(..)
+                    | Value::Vector(_)
+                    | Value::Blob(_) => {
+                        compound = key::Kind::Compound.store(value)?;
+                        &compound
+                    }
+                    _ => continue,
+                };
+                if let Some(hash) = external_hash(bytes)
+                    && !snapshot
+                        .db
+                        .query(
+                            "SELECT 1 FROM blobs WHERE hash=? AND refs < ?",
+                            params![hash, UNHELD],
+                            |_| Ok(()),
+                        )?
+                        .is_empty()
+                {
+                    old.insert(hash, bytes.len());
+                }
+            }
+            Ok(old)
+        })?;
+        let mut pending = old.into_iter().peekable();
+        while pending.peek().is_some() {
+            self.write_batch(|writer| {
+                verify(writer.db())?;
+                let mut total = 0;
+                while let Some(&(hash, size)) = pending.peek() {
+                    if total > 0 && total + size > 8 << 20 {
+                        break;
+                    }
+                    writer.db().execute(
+                        "UPDATE blobs SET refs = refs + ?2 WHERE hash = ?1 AND refs < ?2",
+                        params![hash, UNHELD],
+                    )?;
+                    total += size;
+                    pending.next();
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+}
+
 /// Adds a durable reference to a blob, checking its identity and reference count.
 pub(crate) fn retain_blob(db: &Database, hash: &[u8; 32], bytes: &[u8]) -> Result<()> {
     if db.execute(
-        "INSERT INTO blobs (hash, refs, bytes) VALUES (?, 1, ?)
-         ON CONFLICT(hash) DO UPDATE SET refs = refs + 1
-         WHERE bytes = excluded.bytes AND refs < 9223372036854775807",
-        params![hash, bytes],
+        "INSERT INTO blobs (hash, refs, bytes) VALUES (?1, ?3 + 1, ?2)
+         ON CONFLICT(hash) DO UPDATE SET refs = refs + 1 + iif(refs < ?3, ?3, 0)
+         WHERE bytes = excluded.bytes AND refs < 2 * ?3 - 1 AND refs != ?3 - 1",
+        params![hash, bytes, UNHELD],
     )? != 1
     {
         return Err(Error::Format(
@@ -1706,6 +2199,33 @@ pub(crate) fn retain_blob(db: &Database, hash: &[u8; 32], bytes: &[u8]) -> Resul
     Ok(())
 }
 
+/// Adds a durable reference to a blob that the store has.
+pub(crate) fn retain_existing(db: &Database, hash: &[u8; 32]) -> Result<()> {
+    if db.execute(
+        "UPDATE blobs SET refs = refs + 1 + iif(refs < ?2, ?2, 0)
+         WHERE hash = ?1 AND refs < 2 * ?2 - 1 AND refs != ?2 - 1",
+        params![hash, UNHELD],
+    )? != 1
+    {
+        return Err(Error::Format("Missing blob or reference count overflow"));
+    }
+    Ok(())
+}
+
+/// Removes a value that an older server left without a reference. Returns
+/// whether there was one.
+pub(super) fn remove_unheld(db: &Database) -> Result<bool> {
+    // The index `blobs_unheld` has the same condition, with the number in it.
+    let removed = db.execute(
+        &format!(
+            "DELETE FROM blobs WHERE hash =
+             (SELECT hash FROM blobs WHERE refs = {UNHELD} LIMIT 1)"
+        ),
+        [],
+    )?;
+    Ok(removed != 0)
+}
+
 /// Releases one durable blob reference and removes the blob when it is unheld.
 pub(crate) fn release_blob(db: &Database, hash: &[u8; 32]) -> Result<()> {
     release_references(db, hash, 1)
@@ -1713,12 +2233,14 @@ pub(crate) fn release_blob(db: &Database, hash: &[u8; 32]) -> Result<()> {
 
 pub(super) fn release_references(db: &Database, hash: &[u8; 32], refs: u64) -> Result<()> {
     if db.execute(
-        "DELETE FROM blobs WHERE hash = ? AND refs = ?",
-        params![hash, refs],
+        "DELETE FROM blobs WHERE hash = ?1 AND ?2 < ?3 AND refs IN (?2, ?3 + ?2)",
+        params![hash, refs, UNHELD],
     )? == 0
         && db.execute(
-            "UPDATE blobs SET refs = refs - ?1 WHERE hash = ?2 AND refs > ?1",
-            params![refs, hash],
+            "UPDATE blobs SET refs = refs - ?2 + iif(refs < ?3, ?3, 0)
+             WHERE hash = ?1 AND ?2 < ?3 AND
+             (refs BETWEEN ?2 + 1 AND ?3 - 1 OR refs BETWEEN ?3 + ?2 + 1 AND 2 * ?3 - 1)",
+            params![hash, refs, UNHELD],
         )? == 0
     {
         return Err(Error::Format("A row references an unknown large value"));
@@ -1759,32 +2281,79 @@ impl Snapshot<'_> {
     }
 
     /// Checks the labels that projection admission would see on every
-    /// owned row, including non-key fields. Reads no field values.
+    /// owned row, including those of each field that the projection's plan
+    /// `reads`. An earlier plan does not have every field of the table.
     pub fn projection_admitted(
         &self,
         relation: RelationKey,
-        owner: &[u8; 32],
+        owner: RowScope,
+        reads: impl Fn(u32) -> bool,
         admits: impl Fn(u32) -> bool,
     ) -> Result<bool> {
         let schema = self.catalog.schema(relation)?;
         let table = schema.table(relation);
+        let source = self.class_source(relation, owner);
+        if let Some(source) = source
+            && let Some((at, class)) = self.collection_reads().and_then(|r| r.admission)
+            && source == at
+        {
+            super::unwanted::check()?;
+            return Ok(admits(class));
+        }
         let mut checked = BTreeSet::new();
-        for (column, condition) in schema.projection_labels() {
-            let sql = format!(
-                "SELECT {column} FROM {table} WHERE owner=? AND {condition}
-                 AND {column}>? ORDER BY {column} LIMIT 1"
-            );
-            let mut previous = -1i64;
-            while let Some(class) = self
+        let complete = std::cell::Cell::new(true);
+        for (column, predicate) in schema.projection_labels(|id| {
+            let read = reads(id);
+            if !read {
+                complete.set(false);
+            }
+            read
+        }) {
+            let condition = predicate.map(|p| format!("AND {p}")).unwrap_or_default();
+            let source = self
                 .db
-                .query(&sql, params![owner, previous], |r| r.get::<_, u32>(0))?
-                .pop()
-            {
+                .projection_source(&table, format_args!("{table}_admit_{column}"));
+            let select =
+                format!("SELECT {column} FROM {source} WHERE owner=? AND part=? {condition}");
+            let order = format!("ORDER BY {column} LIMIT 1");
+            let mut found = self
+                .db
+                .query(
+                    &format!("{select} {order}"),
+                    params![owner.owner, owner.partition],
+                    |r| r.get::<_, u32>(0),
+                )?
+                .pop();
+            // Every row in this scope has an existence class. The other
+            // indexes cover subsets of those same rows.
+            if found.is_none() {
+                if column == "exist" {
+                    return Ok(true);
+                }
+                continue;
+            }
+            let next = format!("{select} AND {column}>? {order}");
+            while let Some(class) = found {
                 if checked.insert(class) && !admits(class) {
                     return Ok(false);
                 }
-                previous = class.into();
+                found = self
+                    .db
+                    .query(&next, params![owner.owner, owner.partition, class], |r| {
+                        r.get::<_, u32>(0)
+                    })?
+                    .pop();
             }
+        }
+        // Existence is read even by plans that omit fields. If every field
+        // has that same class, any subset of them gives the same single class.
+        if complete.get()
+            && checked.len() == 1
+            && let Some(class) = checked.first()
+            && let Some(source) = source
+            && let Some(mut saved) = self.collection_reads()
+        {
+            saved.admission = Some((source, *class));
         }
         Ok(true)
     }
@@ -1796,9 +2365,39 @@ impl Snapshot<'_> {
         relation: RelationKey,
         index: Index,
         now: i64,
-        owner: &[u8; 32],
+        owner: RowScope,
     ) -> Result<Vec<u32>> {
-        self.index_classes(relation, index, now, Some(owner))
+        let source = self.class_source(relation, owner);
+        if let Some(source) = source
+            && let Some((at, key, time, class)) = self.collection_reads().and_then(|r| r.visibility)
+            && at == source
+            && key == index
+        {
+            super::unwanted::check()?;
+            // Expiry is inclusive. No row may have crossed that boundary
+            // between the two reads, even if the second viewer is earlier.
+            let table = self.catalog.schema(relation)?.table(relation);
+            if time == now
+                || self
+                    .db
+                    .query(
+                        &format!("SELECT 1 FROM {table} WHERE owner=? AND part=? AND expiry >= ? AND expiry < ? LIMIT 1"),
+                        params![owner.owner, owner.partition, time.min(now), time.max(now)],
+                        |_| Ok(()),
+                    )?
+                    .is_empty()
+            {
+                return Ok(vec![class]);
+            }
+        }
+        let classes = self.index_classes(relation, index, now, Some(owner))?;
+        if let [class] = classes.as_slice()
+            && let Some(source) = source
+            && let Some(mut saved) = self.collection_reads()
+        {
+            saved.visibility = Some((source, index, now, *class));
+        }
+        Ok(classes)
     }
 
     fn index_classes(
@@ -1806,7 +2405,7 @@ impl Snapshot<'_> {
         relation: RelationKey,
         index: Index,
         now: i64,
-        owner: Option<&[u8; 32]>,
+        owner: Option<RowScope>,
     ) -> Result<Vec<u32>> {
         let name = index_name(index);
         let schema = self.catalog.schema(relation)?;
@@ -1820,19 +2419,29 @@ impl Snapshot<'_> {
             physical_index(&table, &name, false)
         };
         let scope = if owner.is_some() {
-            "(expiry IS NULL OR expiry>=?2) AND part=0 AND owner=?3"
+            "(expiry IS NULL OR expiry>=?2) AND owner=?3 AND part=?4"
         } else {
-            "(expiry IS NULL OR expiry>=?2) AND ?3 IS NULL"
+            "(expiry IS NULL OR expiry>=?2) AND ?3 IS NULL AND ?4 IS NULL"
         };
+        let source = self.db.projection_source(&table, physical);
         let sql = format!(
-            "SELECT v_{name} FROM {table} INDEXED BY {physical}
+            "SELECT v_{name} FROM {source}
             WHERE v_{name}>?1 AND {scope} ORDER BY v_{name} LIMIT 1"
         );
         let mut classes = vec![];
         let mut previous = -1i64;
         while let Some(class) = self
             .db
-            .query(&sql, params![previous, now, owner], |r| r.get::<_, u32>(0))?
+            .query(
+                &sql,
+                params![
+                    previous,
+                    now,
+                    owner.map(|o| o.owner),
+                    owner.map(|o| o.partition)
+                ],
+                |r| r.get::<_, u32>(0),
+            )?
             .pop()
         {
             classes.push(class);
@@ -1845,26 +2454,28 @@ impl Snapshot<'_> {
     pub fn seek_append_position(
         &self,
         relation: RelationKey,
-        owner: &[u8; 32],
+        owner: RowScope,
         now: i64,
     ) -> Result<u64> {
         let table = self.catalog.schema(relation)?.table(relation);
         let missing = format!(
-            "SELECT 1 FROM {table} WHERE owner=? AND part=0 AND occurrence IS NULL AND (expiry IS NULL OR expiry>=?) LIMIT 1"
+            "SELECT 1 FROM {table} WHERE owner=? AND part=? AND occurrence IS NULL AND (expiry IS NULL OR expiry>=?) LIMIT 1"
         );
         if !self
             .db
-            .query(&missing, params![owner, now], |_| Ok(()))?
+            .query(&missing, params![owner.owner, owner.partition, now], |_| {
+                Ok(())
+            })?
             .is_empty()
         {
             return Ok(u64::MAX);
         }
         let sql = format!(
-            "SELECT occurrence FROM {table} WHERE owner=? AND part=0 AND (expiry IS NULL OR expiry>=?) ORDER BY occurrence DESC LIMIT 1"
+            "SELECT occurrence FROM {table} WHERE owner=? AND part=? AND (expiry IS NULL OR expiry>=?) ORDER BY occurrence DESC LIMIT 1"
         );
         let last = self
             .db
-            .query(&sql, params![owner, now], |row| {
+            .query(&sql, params![owner.owner, owner.partition, now], |row| {
                 row.get::<_, Option<[u8; 8]>>(0)
             })?
             .pop();
@@ -1903,6 +2514,29 @@ impl Snapshot<'_> {
         })
     }
 
+    /// The next live deadline within one directory collection.
+    pub fn scoped_expiry(
+        &self,
+        relation: RelationKey,
+        scope: RowScope,
+        after: i64,
+    ) -> Result<Option<i64>> {
+        let table = self.catalog.schema(relation)?.table(relation);
+        let source = self
+            .db
+            .projection_source(&table, format_args!("{table}_scoped_exp"));
+        let sql = format!(
+            "SELECT expiry FROM {source}
+             WHERE owner=? AND part=? AND expiry > ? ORDER BY expiry LIMIT 1"
+        );
+        Ok(self
+            .db
+            .query(&sql, params![scope.owner, scope.partition, after], |row| {
+                row.get(0)
+            })?
+            .pop())
+    }
+
     /// Returns the first live deadline through the engine's partial index.
     pub fn next_expiry(&self, relation: RelationKey, after: i64) -> Result<Option<i64>> {
         let schema = self.catalog.schema(relation)?;
@@ -1931,11 +2565,11 @@ impl Snapshot<'_> {
         relation: RelationKey,
         window: Window<'_>,
         after: Option<&crate::image::Cursor>,
-        scope: Option<(&[u8; 32], i64)>,
+        scope: Option<(RowScope, i64)>,
     ) -> Result<Vec<(Vec<u8>, crate::image::Cursor, Row)>> {
         use crate::image::Cursor;
         let schema = self.catalog.schema(relation)?;
-        let Some((query, access)) = window_query(relation, schema, &window, scope)? else {
+        let Some((query, access)) = window_query(self.db, relation, schema, &window, scope)? else {
             return Ok(vec![]);
         };
         let encode = |cursor: &Cursor| {
@@ -2002,7 +2636,7 @@ impl WindowRead<'_> {
         relation: RelationKey,
         window: &Window<'_>,
         cursor: &crate::image::Cursor,
-        scope: Option<(&[u8; 32], i64)>,
+        scope: Option<(RowScope, i64)>,
     ) -> Result<()> {
         for ((&(column, _), value), expected) in self
             .access
@@ -2023,6 +2657,7 @@ impl WindowRead<'_> {
                 break;
             }
             let Some((seek, _)) = window_query(
+                self.db,
                 relation,
                 self.schema,
                 &Window {
@@ -2134,7 +2769,18 @@ mod tests {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?;
         db.batch(&schema.create_table(&table))?;
+        db.batch("CREATE TABLE search_rows (n INTEGER PRIMARY KEY, relation INTEGER, id BLOB)")?;
         for id in 1..=12u8 {
+            // Another relation interleaves its numbers. Vector indexes
+            // contribute short keys under both relation numbers.
+            let number = 100 - 2 * i64::from(id);
+            let key = [id; 32];
+            let other = if id <= 5 { &key[..8] } else { &key[..] };
+            let relation = if id == 5 { 1 } else { 2 };
+            db.execute(
+                "INSERT INTO search_rows VALUES (?,1,?), (?,?,?)",
+                params![number, key, number + 1, relation, other],
+            )?;
             db.execute(
                 &format!(
                     "INSERT INTO {table} VALUES (?,0,zeroblob(32),NULL,0,0,0,0,0,NULL,0,NULL,?)"
@@ -2154,12 +2800,29 @@ mod tests {
             combined: None,
         };
         db.take_work();
-        let page = snapshot.text_backfill(relation, &[])?;
-        assert_eq!(page.len(), 8);
-        assert_eq!(db.take_work().rows_read, 8);
-        let rest = snapshot.text_backfill(relation, &page.last().unwrap().id)?;
-        assert_eq!(rest.len(), 4);
-        assert_eq!(rest[0].id, [9; 32]);
+        let range = snapshot.text_numbering(relation)?.expect("numbers");
+        assert_eq!((range.after, range.last, range.few), (75, 98, true));
+        // A long list looks at the numbers from 76 to 98, a short one at its own.
+        // Neither reads a row that follows the bound.
+        for (few, looked) in [(false, 23), (true, 13)] {
+            let batch = |after| {
+                let numbers = TextNumbers {
+                    after,
+                    few,
+                    ..range
+                };
+                snapshot.text_backfill(relation, numbers)
+            };
+            db.take_work();
+            let (through, page) = batch(range.after)?.expect("a batch");
+            assert_eq!((through, page.len()), (90, 8));
+            assert_eq!(page[0].id, [12; 32]);
+            assert_eq!(db.take_work().rows_read, looked + 8);
+            let (through, rest) = batch(through)?.expect("a batch");
+            assert_eq!((through, rest.len()), (98, 4));
+            assert_eq!(rest[0].id, [4; 32]);
+            assert!(batch(through)?.is_none());
+        }
         Ok(())
     }
 
@@ -2228,7 +2891,7 @@ mod tests {
                 limit: 1,
             };
             assert_eq!(
-                snapshot.scoped_window_ids(relation, window, now, Some(&owner))?,
+                snapshot.scoped_window_ids(relation, window, now, Some(RowScope::space(owner)))?,
                 vec![([expected; 32], 0)]
             );
         }
@@ -2273,6 +2936,7 @@ mod tests {
         for prefix in [None, Some(Value::Bytes(vec![1, 2, 3]))] {
             for reverse in [false, true] {
                 let (query, access) = window_query(
+                    &db,
                     relation,
                     &schema,
                     &Window {

@@ -30,7 +30,8 @@
               },
               "secret": {
                 "value": "a-secret-of-the-scenario"
-              }
+              },
+              "recipient": "deployment"
             }
           },
           "trust": "mediator",

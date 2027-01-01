@@ -375,8 +375,10 @@ fn wake_reads_a_bounded_head_and_first_batch_has_one_sync() {
         "Wake pages and total bytes, keyed read pages, wake rows and VM steps {observations:?}"
     );
     let (first_wake, first_bytes, first_read, rows, steps) = observations[0];
+    // The schema includes an expiry index for each scope lookup. SQLite
+    // reads its definition on both connections, irrespective of row count.
     assert!(
-        first_wake <= 20 && first_bytes <= 128 * 1024 && first_read <= 10,
+        first_wake <= 21 && first_bytes <= 128 * 1024 && first_read <= 11,
         "{observations:?}"
     );
     for (wake, bytes, read, wake_rows, wake_steps) in &observations {

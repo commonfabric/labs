@@ -4,9 +4,10 @@
  * searches for the commit that made it slower.
  */
 
+import { cpus } from "@node/os";
 import { fromFileUrl, join, resolve } from "@std/path";
 
-import { type Cause, findCause } from "./bench-cause.ts";
+import { type Cause, findCause, type Timer } from "./bench-cause.ts";
 
 /** What one run of a benchmark measured. */
 export interface Run {
@@ -57,7 +58,7 @@ export interface Benchmark {
   /** The name that starts each report, such as `Topics page`. */
   name: string;
 
-  /** The description of each action. A Topic is found again by it. */
+  /** The description of each action. Reports of a slowdown name it. */
   actions: Record<string, string>;
 
   measures: Record<string, Measure>;
@@ -240,25 +241,29 @@ export function confirmed(
 }
 
 /**
- * Tells whether a version between the two that `change` compares has the
- * slowdown. It has it when the value of its runs, for a measure that is over its
- * limit, is nearer to the slow version's than to the fast one's. `beside` holds
- * the runs of the slow version at the same moments, when the order has them.
+ * How much of the slowdown in `change` a version between the two compared ones
+ * has, for each measure that is over its limit: 0 is as fast as the fast version,
+ * and 1 is as slow as the slow one. `beside` holds the runs of the slow version
+ * at the same moments, when the order has them.
  */
-export function hasSlowdown(
+export function slownessOf(
   { order }: Pick<Rules, "order">,
   { action, measures }: Change,
   runs: Run[],
   beside: Run[],
-): boolean {
-  return Object.entries(measures).some(([key, { before, after, over }]) => {
-    if (!over) return false;
+): number[] {
+  return Object.entries(measures).filter(([, { over }]) => over).map((
+    [key, { before, after }],
+  ) => {
     const values = valuesOf(runs, action, key);
-    if (!("rounds" in order)) {
-      return order.combine(values) > (before + after) / 2;
+    let value: number;
+    if ("rounds" in order) {
+      const pair = combined(order, values, valuesOf(beside, action, key));
+      value = after * pair.before / pair.after;
+    } else {
+      value = order.combine(values);
     }
-    const pair = combined(order, values, valuesOf(beside, action, key));
-    return after * pair.before / pair.after > (before + after) / 2;
+    return (value - before) / (after - before);
   });
 }
 
@@ -317,7 +322,7 @@ export async function runVersions(
   };
 }
 
-/** A commit as a Topic shows it. */
+/** A commit as a report of a slowdown shows it. */
 export interface Commit {
   sha: string;
   author: string;
@@ -325,7 +330,7 @@ export interface Commit {
 }
 
 /**
- * The slowdowns in the format that `tasks/benchmark-topic.ts` reads. `causes`
+ * The slowdowns in the format that `tasks/benchmark-comment.ts` reads. `causes`
  * holds the result of each search that has finished.
  */
 export function finding(
@@ -361,6 +366,14 @@ export function finding(
       };
     }),
   };
+}
+
+/** Names the model and the number of a machine's logical processors. */
+export function describeProcessors(processors: { model: string }[]): string {
+  const models = new Set(processors.map(({ model }) => model.trim()));
+  const names = [...models].filter(Boolean).join(" and ");
+  return (names || "unknown processor") +
+    `, logical processors: ${processors.length}`;
 }
 
 async function git(root: string, ...args: string[]) {
@@ -437,7 +450,7 @@ export interface Options {
   /** The version of the last run that passed. */
   passed?: string;
 
-  /** The minutes that the search may take. */
+  /** The minutes that the search may take, without confirming its result. */
   searchMinutes: number;
 
   /** Whether a slowdown is only reported. */
@@ -452,7 +465,7 @@ export function readOptions(
   accepted: string,
 ): Options | undefined {
   const { baseline = accepted, output, finding, passed } = flags;
-  const searchMinutes = Number(flags["search-minutes"] ?? 150);
+  const searchMinutes = Number(flags["search-minutes"] ?? 190);
   const commit = /^[0-9a-f]{40}$/;
   if (
     !commit.test(baseline) || output === "" || finding === "" ||
@@ -469,8 +482,21 @@ export function readOptions(
   };
 }
 
+/**
+ * The minutes after the start of a search at which the timings that search, and
+ * those that confirm the result, must have ended. The two versions that confirm a
+ * commit have time of their own, so a search that uses all of its time can still
+ * be confirmed.
+ */
+export function timeLimits(
+  { versionMinutes }: Pick<Benchmark, "versionMinutes">,
+  searchMinutes: number,
+): { search: number; check: number } {
+  return { search: searchMinutes, check: searchMinutes + 2 * versionMinutes };
+}
+
 /** Prints the text, and adds it to the summary of a CI run. */
-async function report(text: string) {
+export async function report(text: string) {
   console.log("\n" + text);
   const summary = Deno.env.get("GITHUB_STEP_SUMMARY");
   if (summary) {
@@ -492,15 +518,23 @@ export async function guard(benchmark: Benchmark, options: Options) {
     const { before, after } = await runVersions(benchmark, old, root);
     const changes = compareRuns(benchmark, before, after);
     const limits = describeLimits(benchmark);
+    const machine = describeProcessors(cpus());
     await report(
       `${benchmark.name} against ${baseline}, limits ${
         limits.join(" and ")
-      }\n\n` + table(benchmark, changes),
+      }\n\nMachine: ${machine}\n\n` + table(benchmark, changes),
     );
     if (options.output) {
       await Deno.writeTextFile(
         options.output,
-        JSON.stringify({ baseline, limits, changes, before, after }) + "\n",
+        JSON.stringify({
+          baseline,
+          machine,
+          limits,
+          changes,
+          before,
+          after,
+        }) + "\n",
       );
     }
     if (options.reportOnly || !changes.some(isOver)) return;
@@ -545,8 +579,11 @@ export async function guard(benchmark: Benchmark, options: Options) {
     if (!commits.length) return;
 
     const started = Date.now();
+    const minutes = timeLimits(benchmark, options.searchMinutes);
     let longest = benchmark.versionMinutes * 60_000;
-    const timed = new Map<string, Promise<{ runs: Run[]; beside: Run[] }>>();
+    type Timed = Map<string, Promise<{ runs: Run[]; beside: Run[] }>>;
+    // The actions share timings. Those that confirm a cause are taken anew.
+    const searched: Timed = new Map(), checked: Timed = new Map();
     const time = async (sha: string) => {
       const begun = Date.now();
       await run(old, "git", ["checkout", "--force", "--detach", sha]);
@@ -564,6 +601,16 @@ export async function guard(benchmark: Benchmark, options: Options) {
       }
       return { runs, beside };
     };
+    const timer = (timed: Timed, change: Change, limit: number): Timer => ({
+      slowness: async (sha) => {
+        if (!timed.has(sha)) timed.set(sha, time(sha));
+        const { runs, beside } = await timed.get(sha)!;
+        return slownessOf(benchmark, change, runs, beside);
+      },
+      hasTime: (sha) =>
+        timed.has(sha) ||
+        Date.now() - started + longest <= limit * 60_000,
+    });
     const passed = options.passed &&
       await lastRelated(root, options.passed, paths);
     for (const change of slow) {
@@ -575,14 +622,8 @@ export async function guard(benchmark: Benchmark, options: Options) {
             commits: commits.map(({ sha }) => sha),
             ...(passed && { passed }),
           },
-          async (sha) => {
-            if (!timed.has(sha)) timed.set(sha, time(sha));
-            const { runs, beside } = await timed.get(sha)!;
-            return hasSlowdown(benchmark, change, runs, beside);
-          },
-          (sha) =>
-            timed.has(sha) ||
-            Date.now() - started + longest <= options.searchMinutes * 60_000,
+          timer(searched, change, minutes.search),
+          timer(checked, change, minutes.check),
         ),
       );
       await write();
