@@ -145,7 +145,7 @@ fn an_event_without_a_prediction_is_not_counted_as_a_flow_notice() {
     let entry = dir.0.join("names.tsx");
     fs::write(&entry, r#"import {handler,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
 type State={items:Default<{name:string}[],[]>};
-const add=handler<void,State>((_,s)=>{s.items.push({name:"Ada"});});
+const add=handler<void,State>((_,s,ctx)=>{if(ctx.random()<0.5)s.items.push({name:"Ada"});});
 export const App=pattern((s:PatternState<State>)=>({[UI]:<button onClick={add(s)}>Add</button>}));"#).unwrap();
     let result = compile(&entry, &out, &[]);
     let notice = String::from_utf8_lossy(&result.stderr);
@@ -424,4 +424,94 @@ export const Page=pattern((s:PatternState<{name:string}>)=>({[UI]:<Label name={s
         assert!(String::from_utf8_lossy(&failure.stderr).contains("Usage"));
     }
     assert!(!run(&[&dir.0, &after]).status.success());
+}
+
+/// The board makes a card for each new member. Its guest and its drop zone
+/// send the same handler a card, but only the guest must name a collection.
+#[test]
+fn a_guest_and_a_drop_zone_can_send_the_same_handler_a_row() {
+    use commonfabric_core_compiler::compile_test_file;
+    use commonfabric_core_ir::plan::{EventArgument, TemplateNode, decode_executable};
+
+    let dir = Temp::new("drop-board");
+    let root = dir.0.join("patterns/board");
+    fs::create_dir_all(root.join("assets/icons")).unwrap();
+    fs::write(root.join("assets/icons/card.png"), [255, 0, 1]).unwrap();
+    fs::write(root.join("index.html"), "<main></main>").unwrap();
+    fs::write(root.join("guest.js"), "// Card list").unwrap();
+    fs::write(
+        root.join("contract.ts"),
+        r#"
+export interface Card { count: number }
+export interface Contract { inputs: {cards: Card[]}; verbs: {mark: {sourceCell: Card}} }
+"#,
+    )
+    .unwrap();
+    fs::write(root.join("board.tsx"), r#"
+import { guest, handler, members, onInsert, pattern, type Default, type PatternState, type Principal, UI } from "@commonfabric/pattern-language";
+import type { Card, Contract } from "./contract.ts";
+type Entry = { role: "sender" | "reader" | "writer" | "owner"; subject?: Principal };
+interface State { cards: Default<Card[], []> }
+const List = guest<Contract>({document:"./index.html",script:"./guest.js",assets:"./assets"});
+const add = handler<Entry, State>((_, s) => { s.cards.push({count: 0}); });
+const mark = handler<{sourceCell: Card}, State>(({sourceCell}, s) => {
+  if (s.cards.includes(sourceCell)) sourceCell.count = sourceCell.count + 1;
+});
+export default pattern((s: PatternState<State>) => {
+  onInsert(members(), add(s));
+  return {count: s.cards.length, [UI]: <main>
+    <List cards={s.cards} onMark={mark(s)} />
+    <cf-drop-zone oncf-drop={mark(s)}>Mark</cf-drop-zone>
+    {s.cards.map(card => <cf-drag-source $cell={card}>{card.count}</cf-drag-source>)}
+  </main>};
+});
+"#).unwrap();
+    let test = root.join("board.test.ts");
+    fs::write(
+        &test,
+        r#"
+import { test } from "@commonfabric/pattern-language/test";
+import Board from "./board.tsx";
+export const opened = test("the first member has one card", t => {
+  const ada = t.owner("ada");
+  const board = Board({});
+  return [ada.sees(board.count, 1)];
+});
+"#,
+    )
+    .unwrap();
+
+    let compiled = compile_test_file(test).unwrap();
+    let board = &compiled.patterns["board.tsx"];
+    assert_eq!(board.modules["assets/icons/card.png"], [255, 0, 1]);
+    let plan = decode_executable(&board.plans[0].bytes).unwrap();
+    assert_eq!(plan.rules.len(), 1);
+    let (guest, drop) = plan
+        .templates
+        .values()
+        .find_map(|template| {
+            let TemplateNode::Element { children, .. } = &template.root else {
+                return None;
+            };
+            let [
+                TemplateNode::Guest { events: guest, .. },
+                TemplateNode::Component { events: zone, .. },
+                ..,
+            ] = children.as_slice()
+            else {
+                return None;
+            };
+            Some((
+                guest.values().next().unwrap(),
+                zone.values().next().unwrap(),
+            ))
+        })
+        .expect("the board shows the guest and the drop zone together");
+    assert_eq!(guest.target, drop.target);
+    assert!(
+        matches!(guest.arguments.values().next(), Some(EventArgument::GuestRow { name, .. }) if name.index_key() == b"sourceCell")
+    );
+    assert!(
+        matches!(drop.arguments.values().next(), Some(EventArgument::Handle { name }) if name.index_key() == b"sourceCell")
+    );
 }

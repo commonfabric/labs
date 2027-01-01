@@ -11,7 +11,7 @@ use commonfabric_core_store::{
     binding::{self, ParkedRead, Row, Snapshot, Window, Work, Writer},
     log::{history_floor, read_batch},
     schema::{Index, RelationKey, Value},
-    sequencer::ChangeWindow,
+    sequencer::{ChangeWindow, index_change_floor},
     watermarks::{Authority, ExportKey, Watermark},
 };
 use std::{
@@ -681,6 +681,18 @@ impl ColdCatchup {
                     delta,
                 );
                 let mut derived = BTreeMap::new();
+                // The source records the keys of an index only after a reader
+                // has named it.
+                if let Some(after) = plan.changes_after {
+                    for range in inputs.iter().flat_map(|i| &i.ranges) {
+                        let (relation, index) = (range.relation, range.index);
+                        plan.full |= index_change_floor(&snapshot, relation, index, 0)? > after;
+                    }
+                    if plan.full {
+                        plan.changes_after = None;
+                        plan.expiry_from = None;
+                    }
+                }
                 if plan.changes_after.is_some()
                     && let Some(old) = &old
                     && old.export_rev != mark.export_rev
@@ -1126,6 +1138,21 @@ mod tests {
             inputs[0].ranges.clear();
             self.bind_cold_projection(id, inputs, engine)?;
             Ok(SOURCE)
+        }
+
+        /// Binds `id` as a cold projection of the space `source` that takes no
+        /// rows from it.
+        pub(in crate::directory) fn bind_test_projection(
+            &self,
+            id: SpaceId,
+            source: SpaceId,
+        ) -> HostResult<()> {
+            let temp = tempfile::tempdir()?;
+            let ([_, hub], engine) = setup(temp.path());
+            let mut inputs = hub.inputs;
+            inputs[0].source.0 = source;
+            inputs[0].ranges.clear();
+            self.bind_cold_projection(id, inputs, engine)
         }
     }
 

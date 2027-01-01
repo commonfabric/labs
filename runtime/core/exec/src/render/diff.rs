@@ -1,9 +1,63 @@
 //! Stable mount identities and ordered-list changes.
 
+use std::cell::RefCell;
+
+use commonfabric_core_ir::identity::content_hash;
+
 use super::*;
+
+/// The hashes of the texts that the person entered in the text fields of a page.
+/// A field is often given back what it has sent, and that text is still the
+/// person's own.
+pub(crate) type Typed = Rc<RefCell<crate::Seen<[u8; 32]>>>;
+
+/// What a text field was given since it was created.
+#[derive(Clone)]
+pub(crate) struct Given {
+    pub hole: HoleId,
+    /// The labels of all these values, and whether each one labels some text.
+    pub labels: Vec<(TimedLabel, bool)>,
+    /// Every value was empty or a text that the person had entered.
+    pub entered: bool,
+}
+
+impl Given {
+    fn add(&mut self, mut value: &Datum, typed: &Typed) {
+        loop {
+            let text = match &*value.value {
+                Value::Text(text) => !text.index_key().is_empty(),
+                _ => false,
+            };
+            let entry = (value.label.clone(), text);
+            if !self.labels.contains(&entry) {
+                self.labels.push(entry);
+            }
+            match &*value.value {
+                Value::Some(inner) => value = inner,
+                Value::Text(shown) => {
+                    self.entered &= !text || typed.borrow().contains(&text_hash(shown));
+                    return;
+                }
+                Value::Undefined => return,
+                _ => {
+                    self.entered = false;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Nobody can write another text with this hash, so a text that has it is the
+/// one that the person entered.
+pub(crate) fn text_hash(text: &Text) -> [u8; 32] {
+    content_hash(text.index_key())
+}
 
 #[derive(Clone)]
 pub(crate) struct Mounted {
+    /// Two successive arms can have the same implicit address, row and template.
+    pub arm: Option<Rc<()>>,
     pub instance: InstanceRef,
     pub plan: PlanHash,
     pub template: TemplateId,
@@ -12,49 +66,51 @@ pub(crate) struct Mounted {
     pub(super) leaf_cost: usize,
     regions: Vec<(Option<u32>, Option<Mounted>)>,
     pub(super) lists: Vec<Vec<(Id, Mounted)>>,
+    reasons: Vec<Option<UnavailableReason>>,
     slots: Vec<Slot>,
-    /// The first page on which the element stands for this row and values.
-    since: u32,
-    /// What it stood for on earlier pages, the latest last.
-    before: Option<Rc<Vec<Before>>>,
-}
-
-/// What an element stood for on the pages from `since` up to its next value.
-#[derive(Clone)]
-struct Before {
-    since: u32,
-    row: Option<OutputRow>,
+    condition: Option<TimedLabel>,
+    retained: Box<[TimedLabel]>,
+    given: Vec<Given>,
 }
 
 impl Mounted {
-    /// Returns what the element stood for on `page`, with the values of that
-    /// page. Returns nothing if it stood for another row, or if the element no
-    /// longer knows.
-    pub fn on(&self, page: u32) -> Option<Option<&OutputRow>> {
-        if self.since <= page {
-            return Some(self.row.as_ref());
+    /// Compares the inputs to a gesture, including labels on shared values
+    /// and rows that supply arguments without supplying a visible hole.
+    pub(crate) fn changed(&self, old: &Self) -> bool {
+        if std::ptr::eq(self, old) {
+            return false;
         }
-        let before = self.before.iter().flat_map(|before| before.iter());
-        let shown = before.rev().find(|before| before.since <= page)?;
-        let row = shown.row.as_ref();
-        let same = row.is_none_or(|row| self.row.as_ref().is_some_and(|now| now.id == row.id));
-        same.then_some(row)
+        self.instance != old.instance
+            || self.plan != old.plan
+            || self.template != old.template
+            || self.row.as_ref().map(|r| (r.id, &r.record))
+                != old.row.as_ref().map(|r| (r.id, &r.record))
+            || self.condition != old.condition
+            || self.retained != old.retained
+            || self
+                .regions
+                .iter()
+                .map(|r| r.0)
+                .ne(old.regions.iter().map(|r| r.0))
+            || self
+                .lists
+                .iter()
+                .zip(&old.lists)
+                .any(|(new, old)| new.len() < old.len())
+            || self
+                .children()
+                .zip(old.children())
+                .any(|(a, b)| a.changed(b))
     }
 
-    /// Gives a row its confirmed identifier. The elements that stand for it stay,
-    /// and they stood for it on the earlier pages too.
     pub fn rekey(&mut self, from: Id, to: Id, changes: &mut Vec<Change>) {
         if from == to {
             return;
         }
-        let before = self.before.iter_mut();
-        let before = before.flat_map(|before| Rc::make_mut(before).iter_mut());
-        for row in before.map(|before| &mut before.row).chain([&mut self.row]) {
-            if let Some(row) = row
-                && row.id == from
-            {
-                row.id = to;
-            }
+        if let Some(row) = &mut self.row
+            && row.id == from
+        {
+            row.id = to;
         }
         for (ordinal, list) in self.lists.iter_mut().enumerate() {
             if !list.iter().any(|(key, _)| *key == to)
@@ -108,6 +164,49 @@ impl Mounted {
         }
     }
 
+    /// Adds the templates from this one down to `instance`, or none if this one
+    /// does not contain it.
+    pub fn trail<'a>(&'a self, instance: &InstanceRef, trail: &mut Vec<&'a Self>) -> bool {
+        trail.push(self);
+        if self.instance == *instance || self.children().any(|c| c.trail(instance, trail)) {
+            return true;
+        }
+        trail.pop();
+        false
+    }
+
+    /// The labels of the row and condition that make this template visible,
+    /// including those of confirmed ancestors retained during prediction.
+    pub fn presence(&self) -> impl Iterator<Item = &TimedLabel> {
+        let row = self.row.as_ref().map(|row| &row.record.label);
+        self.condition.iter().chain(row).chain(&self.retained)
+    }
+
+    pub fn shown(&self, hole: HoleId) -> Option<&Datum> {
+        self.holes.get(&hole)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Datum> {
+        self.holes.values()
+    }
+
+    pub fn region(&self, index: usize) -> Option<&Self> {
+        self.regions.get(index)?.1.as_ref()
+    }
+
+    pub fn items(&self, list: usize) -> impl Iterator<Item = &Self> {
+        self.lists
+            .get(list)
+            .into_iter()
+            .flatten()
+            .map(|(_, item)| item)
+    }
+
+    /// What a text field was given, if a hole fills it.
+    pub fn given(&self, hole: HoleId) -> Option<&Given> {
+        self.given.iter().find(|given| given.hole == hole)
+    }
+
     pub fn find(&self, instance: &InstanceRef) -> Option<&Self> {
         if &self.instance == instance {
             return Some(self);
@@ -125,16 +224,7 @@ impl Mounted {
 pub(crate) struct Renderer {
     next_id: u32,
     registered: PlanKeys<(PlanHash, TemplateId)>,
-    /// The number of the page that this renderer builds.
-    page: u32,
-    /// The oldest page on which a person can have made a gesture that is still
-    /// on its way.
-    oldest: u32,
-    /// Whether an element of the page stands for something else than before.
-    replaced: bool,
-    /// The rows that this browser made up for events without an answer. The
-    /// answer can say that such a row is one that the page already shows.
-    pub predicted: Vec<Id>,
+    pub typed: Typed,
 }
 
 impl Renderer {
@@ -143,86 +233,14 @@ impl Renderer {
         self.next_id = self.next_id.max(first.saturating_sub(1));
     }
 
-    /// Starts to build `page`. Nobody can name a page before `oldest` any more.
-    pub fn begin(&mut self, page: u32, oldest: u32) {
-        (self.page, self.oldest, self.replaced) = (page, oldest, false);
-    }
-
-    pub fn replaced(&self) -> bool {
-        self.replaced
-    }
-
-    /// Returns since when an element stands for `node`, and what it stood for
-    /// before. `old` is what the page shows at the same address, and `new` says
-    /// that no page has shown the address.
-    fn history(
-        &mut self,
-        old: Option<&Mounted>,
-        node: &Node,
-        new: bool,
-    ) -> (u32, Option<Rc<Vec<Before>>>) {
-        let Some(old) = old else {
-            // The address of a region can have stood for something else before
-            // the region closed.
-            self.replaced |= !new;
-            return (if new { 0 } else { self.page }, None);
-        };
-        let before = old.before.as_ref();
-        let same = old.template == node.template
-            && match (&old.row, &node.row) {
-                (Some(old), Some(row)) => {
-                    old.id == row.id
-                        && (Rc::ptr_eq(&old.record.value, &row.record.value)
-                            || old.record == row.record)
-                }
-                (old, row) => old.is_none() && row.is_none(),
-            };
-        if same && (before.is_none() || old.since > self.oldest) {
-            return (old.since, before.cloned());
-        }
-        if same {
-            return (old.since, None);
-        }
-        self.replaced = true;
-        if old.template != node.template {
-            return (self.page, None);
-        }
-        // CLIENT-21: the element forgets a row that it no longer shows, and what
-        // it showed of a row that the person may no longer read.
-        let refused = |row: &OutputRow| row.record.reason() == Some(UnavailableReason::Refused);
-        let now = node.row.as_ref().filter(|row| !refused(row));
-        let keeps = |row: &Option<OutputRow>| {
-            row.as_ref().is_none_or(|row| {
-                now.is_some_and(|now| now.id == row.id) || self.predicted.contains(&row.id)
-            })
-        };
-        let mut kept = Vec::new();
-        if keeps(&old.row) {
-            kept.push(Before {
-                since: old.since,
-                row: old.row.clone(),
-            });
-            // An entry ends where the next one starts.
-            let mut end = old.since;
-            for entry in before.iter().flat_map(|before| before.iter()).rev() {
-                if end <= self.oldest || !keeps(&entry.row) {
-                    break;
-                }
-                kept.push(entry.clone());
-                end = entry.since;
-            }
-            kept.reverse();
-        }
-        (self.page, (!kept.is_empty()).then(|| Rc::new(kept)))
-    }
-
     pub fn diff(
         &mut self,
+        subscription: u32,
         current: &mut Option<Mounted>,
         scene: Scene,
         batch: &mut RenderBatch,
     ) -> Result<(), Refusal> {
-        *current = self.render(current.as_ref(), scene, batch)?;
+        *current = self.render(subscription, current.as_ref(), scene, batch)?;
         Ok(())
     }
 
@@ -230,6 +248,7 @@ impl Renderer {
     /// published tree for event routing and rollback.
     pub(crate) fn render(
         &mut self,
+        subscription: u32,
         mut previous: Option<&Mounted>,
         scene: Scene,
         batch: &mut RenderBatch,
@@ -257,11 +276,9 @@ impl Renderer {
         let Some(node) = root else { return Ok(None) };
         let instance = match previous {
             Some(mount) => mount.instance.clone(),
-            None => self.mount(plan, node.template, Parent::Root, batch)?,
+            None => self.mount(plan, node.template, Parent::Root(subscription), batch)?,
         };
-        let history = self.history(previous, &node, previous.is_none());
-        self.update(plan, instance, previous, node, history, batch)
-            .map(Some)
+        self.update(plan, instance, previous, node, batch).map(Some)
     }
 
     pub fn remove(current: &mut Option<Mounted>, changes: &mut Vec<Change>) {
@@ -296,7 +313,6 @@ impl Renderer {
         instance: InstanceRef,
         previous: Option<&Mounted>,
         node: Node,
-        (since, before): (u32, Option<Rc<Vec<Before>>>),
         batch: &mut RenderBatch,
     ) -> Result<Mounted, Refusal> {
         let mut set_hole = |hole, value| {
@@ -323,7 +339,7 @@ impl Renderer {
                 }
             }
         }
-        let new = previous.is_none() && since == 0;
+        let given = self.given(previous, &node);
         let mut regions = Vec::with_capacity(node.regions.len());
         for (index, (arm, node)) in node.regions.into_iter().enumerate() {
             let region = index as u32;
@@ -337,11 +353,11 @@ impl Renderer {
                 });
             }
             let child = if let Some(node) = node {
-                let old = previous.and_then(|(_, mount)| mount.as_ref());
-                let history = self.history(old, &node, new);
-                let old = old.filter(|_| !changed);
+                let old = previous
+                    .filter(|_| !changed)
+                    .and_then(|(_, mount)| mount.as_ref());
                 let child = InstanceRef::Region(Box::new(instance.clone()), region);
-                Some(self.update(plan, child, old, node, history, batch)?)
+                Some(self.update(plan, child, old, node, batch)?)
             } else {
                 None
             };
@@ -365,8 +381,19 @@ impl Renderer {
                     batch,
                 )?,
             );
+            let reason = node.reasons[index];
+            if previous.and_then(|old| old.reasons[index]) != reason {
+                batch.changes.push(Change::ListReason { list, reason });
+            }
         }
+        let arm = match instance {
+            InstanceRef::Region(..) => {
+                Some(previous.and_then(|old| old.arm.clone()).unwrap_or_default())
+            }
+            InstanceRef::Explicit(_) => None,
+        };
         Ok(Mounted {
+            arm,
             instance,
             plan,
             template: node.template,
@@ -375,10 +402,31 @@ impl Renderer {
             leaf_cost: node.leaf_cost,
             regions,
             lists,
+            reasons: node.reasons,
             slots: node.slots,
-            since,
-            before,
+            condition: node.condition,
+            retained: node.retained,
+            given,
         })
+    }
+
+    /// Adds the present values of the text fields to what they were given before.
+    fn given(&self, previous: Option<&Mounted>, node: &Node) -> Vec<Given> {
+        let given = node.texts.iter().map(|&hole| {
+            let old = previous.and_then(|old| old.given(hole));
+            let mut given = old.cloned().unwrap_or_else(|| Given {
+                hole,
+                labels: Vec::new(),
+                entered: true,
+            });
+            if let Some(value) = node.holes.get(&hole)
+                && (old.is_none() || previous.and_then(|old| old.shown(hole)) != Some(value))
+            {
+                given.add(value, &self.typed);
+            }
+            given
+        });
+        given.collect()
     }
 
     fn list(
@@ -430,9 +478,7 @@ impl Renderer {
                 };
                 (mounted, Some(item))
             };
-            let old = old.map(|(_, mount)| mount);
-            let history = self.history(old, &node, old.is_none());
-            let mounted = self.update(plan, instance, old, node, history, batch)?;
+            let mounted = self.update(plan, instance, old.map(|(_, mount)| mount), node, batch)?;
             if let Some(item) = insert {
                 batch.changes.push(Change::ListInsert {
                     list: list.clone(),

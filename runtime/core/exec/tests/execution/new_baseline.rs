@@ -7,7 +7,7 @@ use commonfabric_core_store::schema::Value as Stored;
 
 /// Shows a button with the number of each card, or only of the first card. A
 /// press sends the number.
-fn cards(list: bool) -> ExecutablePlan {
+pub(super) fn cards(list: bool) -> ExecutablePlan {
     let mut plan = fixture();
     scan_template(&mut plan, REL, ROW);
     buttons(plan, list)
@@ -97,7 +97,7 @@ fn reviewed(plan: &mut ExecutablePlan) {
 
 /// The message that a server sends for a subscription. Each card has an ID and
 /// a number.
-fn view(plan: &ExecutablePlan, sequence: u64, cards: &[(u8, i64)]) -> First {
+pub(super) fn view(plan: &ExecutablePlan, sequence: u64, cards: &[(u8, i64)]) -> First {
     let mut first = baseline(plan);
     first.sequence = sequence;
     first.policy.bindings = plan.policies.keys().map(|&policy| (policy, 0)).collect();
@@ -118,7 +118,7 @@ fn page(plan: &ExecutablePlan, cards: &[(u8, i64)]) -> (BrowserCore, u32) {
     let mut core = BrowserCore::default();
     core.first(view(plan, 1, cards)).unwrap();
     let paint = core.tick(0.).unwrap();
-    assert!(!paint.changes.contains(&Change::Replaced));
+    assert!(!paint.changes.contains(&Change::Baseline));
     (core, hole(&paint, 7))
 }
 
@@ -131,8 +131,13 @@ fn reconnected(plan: &ExecutablePlan, cards: &[(u8, i64)]) -> First {
 }
 
 fn press(core: &mut BrowserCore, button: u32, behind: u32) -> Submission {
-    core.gesture_with(click(button), 0., GestureMode::Commit { behind }, Ok)
-        .unwrap()
+    core.gesture_with(
+        click(button),
+        0.,
+        GestureMode::Commit { behind, waited: 0 },
+        Ok,
+    )
+    .unwrap()
 }
 
 /// The number that a press sends, or nothing if the core says that the page
@@ -170,7 +175,7 @@ fn a_press_acts_on_the_card_that_the_page_showed_or_on_none() {
             core.first(view(&plan, 2, after)).unwrap();
             if painted {
                 let paint = core.tick(0.).unwrap();
-                assert!(paint.changes.contains(&Change::Replaced));
+                assert!(paint.changes.contains(&Change::Baseline));
             }
             let submission = press(&mut core, button, painted.into());
             let case = format!("{list} {before:?} {after:?} {painted}");
@@ -211,7 +216,7 @@ fn a_press_that_an_update_overtook_sends_what_the_page_showed() {
         let case = format!("{list} {edits:?}");
         core.frame(delta(2, edits)).unwrap();
         let paint = core.tick(0.).unwrap();
-        let behind = paint.changes.contains(&Change::Replaced).into();
+        let behind = paint.changes.contains(&Change::Baseline).into();
         let submission = press(&mut core, button, behind);
         assert_eq!(sent(&submission), expected, "{case}");
         let row = submission.event.map(|event| event.owning_row.unwrap());
@@ -226,7 +231,7 @@ fn a_press_sends_what_the_page_showed_when_the_person_made_it() {
     let paint = |core: &mut BrowserCore, behind| {
         core.wait_for(behind);
         let changes = core.tick(0.).unwrap().changes;
-        assert!(changes.contains(&Change::Replaced));
+        assert!(changes.contains(&Change::Baseline));
     };
     for list in [true, false] {
         for baselines in [false, true] {
@@ -277,7 +282,7 @@ fn a_computed_row_stays_the_same_row_on_a_new_connection() {
                 let paint = core.tick(0.).unwrap();
                 // The items of a list keep their elements.
                 if after == before {
-                    assert_eq!(paint.changes, [Change::Replaced], "{case}");
+                    assert_eq!(paint.changes, [Change::Baseline], "{case}");
                 }
             }
             let submission = press(&mut core, button, painted.into());
@@ -331,18 +336,17 @@ fn new_baselines_of_other_views_do_not_refuse_a_press() {
                 })
                 .unwrap();
                 let paint = core.tick(0.).unwrap();
-                assert!(paint.changes.contains(&Change::Replaced));
+                assert!(paint.changes.contains(&Change::Baseline));
             }
             assert_eq!(sent(&press(&mut core, button, 3)), expected, "{own}");
         }
     }
 }
 
-/// A card shows its button only while it is open.
-#[test]
-fn a_press_in_a_part_of_a_card_that_closed_is_refused() {
+/// A card with one truth value. It shows its button only while that is true, and
+/// a press sends the value.
+pub(super) fn open_card() -> ExecutablePlan {
     let mut plan = cards(false);
-    // The column of a card is a truth value here.
     plan.queries.remove(&QUERY);
     plan.functions.truncate(2);
     plan.types[INT.0 as usize] = TypeDef::Bool;
@@ -363,7 +367,25 @@ fn a_press_in_a_part_of_a_card_that_closed_is_refused() {
     empty.root = TemplateNode::Fragment { children: vec![] };
     plan.templates.extend([(button, open), (closed, empty)]);
     verify_plan(&plan).unwrap();
+    plan
+}
 
+/// The part of a card that a paint opened.
+pub(super) fn opened(paint: &commonfabric_core_exec::render::RenderBatch) -> InstanceRef {
+    let mut regions = paint.changes.iter().filter_map(|change| match change {
+        Change::SetRegion {
+            instance,
+            region,
+            arm: Some(_),
+        } => Some(InstanceRef::Region(Box::new(instance.clone()), *region)),
+        _ => None,
+    });
+    regions.next().unwrap()
+}
+
+#[test]
+fn a_press_in_a_part_of_a_card_that_closed_is_refused() {
+    let plan = open_card();
     let card = |sequence, id, open| {
         let mut first = view(&plan, sequence, &[(id, 0)]);
         first.rows[0].row.fields = [(KEY.0, Stored::Bool(open))].into();
@@ -397,9 +419,9 @@ fn a_press_in_a_part_of_a_card_that_closed_is_refused() {
             let mut behind = 0;
             if painted {
                 let paint = core.tick(0.).unwrap();
-                behind = paint.changes.contains(&Change::Replaced).into();
+                behind = paint.changes.contains(&Change::Baseline).into();
             }
-            let mode = GestureMode::Commit { behind };
+            let mode = GestureMode::Commit { behind, waited: 0 };
             let press = click_on(button.unwrap());
             let submission = core.gesture_with(press, 0., mode, Ok).unwrap();
             let case = format!("{id} {open} {update} {painted}");
@@ -409,6 +431,32 @@ fn a_press_in_a_part_of_a_card_that_closed_is_refused() {
             }
         }
     }
+}
+
+#[test]
+fn reopening_a_region_does_not_revive_a_press() {
+    let plan = open_card();
+    let mut core = BrowserCore::default();
+    let mut button = None;
+    for (sequence, open) in [(1, true), (2, false), (3, true)] {
+        let mut first = view(&plan, sequence, &[(1, 0)]);
+        first.rows[0].row.fields = [(KEY.0, Stored::Bool(open))].into();
+        core.first(first).unwrap();
+        core.wait_for(u32::from(sequence == 3));
+        let paint = core.tick(0.).unwrap();
+        if sequence == 1 {
+            button = Some(opened(&paint));
+        }
+    }
+    let mode = GestureMode::Commit {
+        behind: 2,
+        waited: 0,
+    };
+    let submission = core
+        .gesture_with(click_on(button.unwrap()), 0., mode, Ok)
+        .unwrap();
+    assert!(submission.event.is_none());
+    assert_eq!(submission.render.changes, [Change::Outdated]);
 }
 
 /// Puts a view of `child` into the element of the first template of `parent`.
@@ -500,7 +548,7 @@ fn a_new_card_stays_the_same_card_when_the_answer_comes_on_a_new_connection() {
         core.first(first).unwrap();
         if painted {
             let paint = core.tick(0.).unwrap();
-            assert_eq!(paint.changes, [Change::Replaced], "{case}");
+            assert_eq!(paint.changes, [Change::Baseline], "{case}");
         }
         let answer = created(&plan, submission.event.unwrap().id, stored);
         core.frame(answer).unwrap();
@@ -508,7 +556,7 @@ fn a_new_card_stays_the_same_card_when_the_answer_comes_on_a_new_connection() {
         // as the answer does, and so does one on the page before it.
         core.wait_for(behind);
         let paint = core.tick(0.).unwrap();
-        let replaced: &[_] = if painted { &[] } else { &[Change::Replaced] };
+        let replaced: &[_] = if painted { &[] } else { &[Change::Baseline] };
         assert_eq!(paint.changes, replaced, "{case}");
 
         let event = press(&mut core, instance, behind).event;
@@ -517,8 +565,8 @@ fn a_new_card_stays_the_same_card_when_the_answer_comes_on_a_new_connection() {
     }
 }
 
-/// A page with an embedded pattern shows a new card only after the answer, so
-/// the card has its confirmed identifier from the start.
+/// A page with an embedded pattern keeps the button when the server confirms
+/// the predicted card. A press on either paint must use its confirmed ID.
 #[test]
 fn a_new_card_beside_an_embedded_view_can_be_pressed_during_a_reconnect() {
     let mut child = cards(false);
@@ -540,14 +588,14 @@ fn a_new_card_beside_an_embedded_view_can_be_pressed_during_a_reconnect() {
             panic!("the page shows a button without a card")
         };
         let submission = press(&mut core, instance, 0);
-        assert!(submission.render.changes.is_empty());
+        assert_eq!(hole(&submission.render, 7), instance);
         core.reconnect();
         core.first(page(reconnected(&plan, &[]))).unwrap();
         let mut answer = created(&plan, submission.event.unwrap().id, false);
         answer.deltas[0].policy.as_mut().unwrap().mounts = Some(vec![]);
         core.frame(answer).unwrap();
         let paint = core.tick(0.).unwrap();
-        assert_eq!(hole(&paint, 7), instance);
+        assert!(paint.changes.contains(&Change::Baseline));
 
         let mut next = page(reconnected(&plan, &[(8, 7)]));
         (next.sequence, next.space_position) = (4, 4);
@@ -570,7 +618,7 @@ fn two_presses_in_a_row_each_send_one_event() {
     // was made before this reply arrived.
     for behind in [0, 1] {
         let submission = press(&mut core, button, behind);
-        let paints = submission.render.changes.contains(&Change::Replaced);
+        let paints = submission.render.changes.contains(&Change::Baseline);
         assert_eq!(paints, behind == 0);
         assert_eq!(sent(&submission), Some(7));
         let ordinal = u64::from(behind) + 1;
@@ -635,7 +683,7 @@ fn a_press_in_an_embedded_view_acts_on_the_card_that_it_showed_or_on_none() {
             instance: Id::from_bytes([4; 32]),
             plan: hash,
             view: VIEW,
-            changes: views::diff(&Default::default(), &image(card)),
+            changes: views::diff(&Default::default(), &image(card)).into(),
         });
         Some(mount.into_iter().collect())
     };
@@ -680,7 +728,7 @@ fn a_press_in_an_embedded_view_acts_on_the_card_that_it_showed_or_on_none() {
             let mut behind = 0;
             if painted {
                 let paint = core.tick_composed(0.).unwrap();
-                behind = paint.changes.contains(&Change::Replaced).into();
+                behind = paint.changes.contains(&Change::Baseline).into();
             }
             let submission = press(&mut core, button.unwrap(), behind);
             let case = format!("{after:?} {update} {painted}");
@@ -736,7 +784,7 @@ fn a_reviewed_press_that_the_page_overtook_has_the_values_that_it_showed() {
             let mut behind = 0;
             if painted {
                 let paint = core.tick(0.).unwrap();
-                behind = paint.changes.contains(&Change::Replaced).into();
+                behind = paint.changes.contains(&Change::Baseline).into();
             }
             let submission = press(&mut core, button, behind);
             let case = format!("{after:?} {update} {painted}");
@@ -783,4 +831,197 @@ fn a_paint_that_cannot_be_published_keeps_the_page() {
     assert_eq!(sent(&submission), Some(9));
     let card = Id::from_bytes([2; 32]);
     assert_eq!(submission.event.unwrap().owning_row, Some(*card.as_bytes()));
+}
+
+/// Copies the pressed card once per pass of the same creation statement.
+fn copy_cards(count: i64) -> ExecutablePlan {
+    let mut plan = cards(true);
+    let TemplateNode::Element { events, .. } =
+        &mut plan.templates.get_mut(&TemplateId(1)).unwrap().root
+    else {
+        unreachable!()
+    };
+    events.get_mut(&"click".into()).unwrap().prediction = Prediction::Predict {
+        holes: Default::default(),
+    };
+
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    plan.constants
+        .extend([0, 1, count].map(|value| Constant::Value {
+            ty: INT,
+            value: Literal::Int { value },
+        }));
+    let mut outer = PureBody::new(vec![ROW]);
+    let start = outer.constant(INT, ConstantId(1));
+    let mut body = PureBody::new(vec![ROW, INT]);
+    body.add(
+        REF,
+        Operation::RowCreate {
+            relation: REL,
+            site: SiteId([3; 32]),
+            record: ValueId(0),
+        },
+    );
+    let one = body.constant(INT, ConstantId(2));
+    let end = body.constant(INT, ConstantId(3));
+    let next = body.add(
+        INT,
+        Operation::IntArithmetic {
+            op: Arithmetic::Add,
+            left: ValueId(1),
+            right: one,
+        },
+    );
+    let condition = body.add(
+        boolean,
+        Operation::IntCompare {
+            op: Comparison::Less,
+            left: next,
+            right: end,
+        },
+    );
+    outer.instructions.push(instruction(
+        None,
+        Operation::Loop {
+            initial: vec![ValueId(0), start],
+            body: Box::new(Block {
+                parameters: body.parameters,
+                instructions: body.instructions,
+                result: None,
+                exit: Exit::BranchIf {
+                    condition,
+                    yes: Branch {
+                        depth: 0,
+                        kind: BranchKind::Continue,
+                        arguments: vec![ValueId(0), next],
+                    },
+                    no: Branch {
+                        depth: 0,
+                        kind: BranchKind::Leave,
+                        arguments: vec![],
+                    },
+                },
+            }),
+        },
+    ));
+    plan.functions[1].body.instructions = outer.instructions;
+    verify_plan(&plan).unwrap();
+    plan
+}
+
+#[test]
+fn only_matching_creations_keep_their_elements() {
+    // The page copies B. The server can also have A ahead of B at that site.
+    for (count, outcome, copies, keep) in [
+        (1, Outcome::Committed, vec![(8, 7)], true),
+        (1, Outcome::Committed, vec![(8, 6)], false),
+        (1, Outcome::Committed, vec![(8, 6), (9, 7)], false),
+        (2, Outcome::Committed, vec![(8, 7), (9, 7)], false),
+        (1, refusal_outcome(), vec![], false),
+    ] {
+        let plan = copy_cards(count);
+        let (mut core, button) = page(&plan, &[(1, 7)]);
+        let submission = press(&mut core, button, 0);
+        let key = submission
+            .render
+            .changes
+            .iter()
+            .find_map(|change| match change {
+                Change::ListInsert { key, .. } => Some(*key),
+                _ => None,
+            })
+            .expect("copy before the answer");
+        // A second press copied the provisional card. Its own answer
+        // is still outstanding when the server adds A ahead of B.
+        let dependent = if count == 1 && copies.len() == 2 {
+            let item = submission
+                .render
+                .changes
+                .iter()
+                .find_map(|change| match change {
+                    Change::ListInsert { item, .. } => Some(*item),
+                    _ => None,
+                })
+                .unwrap();
+            let again = press(&mut core, item, 0);
+            assert!(
+                again
+                    .render
+                    .changes
+                    .iter()
+                    .any(|c| matches!(c, Change::ListInsert { .. }))
+            );
+            Some(again.event.unwrap().id)
+        } else {
+            None
+        };
+        let allocations = copies
+            .iter()
+            .enumerate()
+            .map(|(n, &(id, _))| Allocation {
+                site: SiteId([3; 32]),
+                ordinal: n as u64,
+                confirmed: [id; 32],
+            })
+            .collect();
+        let rows = view(&plan, 2, &copies).rows;
+        let mut answer = delta(
+            2,
+            rows.into_iter()
+                .map(|row| RowEdit::Put(Box::new(row)))
+                .collect(),
+        );
+        answer.settlements.push(Settlement {
+            id: submission.event.unwrap().id,
+            outcome,
+            allocations,
+        });
+        core.frame(answer).unwrap();
+        let paint = core.tick(1.).unwrap();
+        assert_eq!(
+            paint
+                .changes
+                .iter()
+                .any(|c| matches!(c, Change::Rekey { from, .. } if *from == key)),
+            keep
+        );
+        assert_eq!(
+            paint
+                .changes
+                .iter()
+                .any(|c| matches!(c, Change::ListRemove { key: old, .. } if *old == key)),
+            !keep
+        );
+        assert_eq!(
+            paint
+                .changes
+                .iter()
+                .filter(|c| matches!(c, Change::ListInsert { .. }))
+                .count(),
+            if keep { 0 } else { copies.len() }
+        );
+        if let Some(id) = dependent {
+            assert!(
+                !paint
+                    .changes
+                    .iter()
+                    .any(|c| matches!(c, Change::Refused { .. }))
+            );
+            assert_eq!(
+                paint
+                    .changes
+                    .iter()
+                    .filter(|c| matches!(c, Change::ListRemove { .. }))
+                    .count(),
+                2
+            );
+            core.frame(settled(3, id.clone(), refusal_outcome()))
+                .unwrap();
+            assert!(
+                core.tick(2.).unwrap().changes.iter().any(
+                    |c| matches!(c, Change::Refused { event: Some(event), .. } if *event == id)
+                )
+            );
+        }
+    }
 }

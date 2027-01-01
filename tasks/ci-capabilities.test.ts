@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { exists } from "@std/fs/exists";
 import { fromFileUrl } from "@std/path";
 import { openCapabilities } from "@commonfabric/ci/capabilities";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -7,6 +8,13 @@ import { CAPABILITIES } from "./ci-capabilities.ts";
 
 /** The root of this checkout, wherever the tests run from. */
 const ROOT = fromFileUrl(new URL("../", import.meta.url)).replace(/\/$/, "");
+
+/** The toolchain that `directory`'s own file pins, where it holds one. */
+async function channelOf(directory: string): Promise<string | undefined> {
+  const file = `${directory}/rust-toolchain.toml`;
+  if (!await exists(file)) return undefined;
+  return /^channel = "(.+)"$/m.exec(await Deno.readTextFile(file))?.[1];
+}
 
 describe("ci capabilities", () => {
   it("declares only capabilities that are built on declared ones", () => {
@@ -114,6 +122,29 @@ describe("ci capabilities", () => {
       expect(opened.env).not.toHaveProperty("CARGO_INCREMENTAL");
     });
 
+    it("asks for coverage tools only where a workspace pins its toolchain", async () => {
+      const { context, ran, where } = machine(false);
+      await CAPABILITIES.get("cargo")!.open(context);
+      const asked = where.filter((_, i) => ran[i]!.includes("llvm-tools"));
+      expect(asked).toContain(`${ROOT}/runtime/core`);
+      for (const directory of asked) {
+        expect(await channelOf(directory!)).toBeDefined();
+      }
+    });
+
+    it("finds one toolchain pinned by every workspace", async () => {
+      const pinned = await channelOf(`${ROOT}/runtime/core`);
+      expect(pinned).toBeDefined();
+      for (
+        const workspace of [
+          "base/ci/test/cargo/fixture",
+          "runtime/client/integration/native",
+        ]
+      ) {
+        expect(await channelOf(`${ROOT}/${workspace}`)).toBe(pinned);
+      }
+    });
+
     it("fetches nothing in a dry run", async () => {
       const { context, ran } = machine(false, true);
       await CAPABILITIES.get("cargo")!.open(context);
@@ -205,12 +236,26 @@ describe("ci capabilities", () => {
     /** How WebKit itself is installed. */
     const download = [...bound, "npx", "-y", pinned, "install", "webkit"];
 
-    /** Opens the capability where the first `failures` runs of `failing` fail. */
-    const openWith = (failing: string, failures: number) => {
+    /** How the size of what `apt-get` fetched so far is asked for. */
+    const size = ["du", "--summarize", "--bytes", "/var/cache/apt/archives"];
+
+    /**
+     * Opens the capability where the first `failures` runs of `failing` fail.
+     * `sizes` are the answers about what `apt-get` fetched, before the first
+     * try and after each that fails. The last one stays.
+     */
+    const openWith = (failing: string, failures: number, sizes = [4096]) => {
       const { context, ran, where, showing } = machine(false);
+      let asked = 0;
       const opened = webkit.open({
         ...context,
         exec: async (command, args, options) => {
+          if (args[0] === "du") {
+            expect([command, ...args]).toEqual(["sudo", ...size]);
+            return `${sizes[Math.min(asked++, sizes.length - 1)]}\t${
+              size[3]
+            }\n`;
+          }
           await context.exec(command, args, options);
           if (command === failing && failures-- > 0) throw new Error("stalled");
           return "";
@@ -237,12 +282,30 @@ describe("ci capabilities", () => {
       expect(second.ran).toEqual([libraries, download, download, download]);
     });
 
+    it("goes on for as long as each try leaves more packages for the next", async () => {
+      const slow = openWith("sudo", 5, [1, 2, 3, 4, 5, 6]);
+      await slow.opened;
+      expect(slow.ran).toEqual([...Array(6).fill(libraries), download]);
+    });
+
+    it("counts only the tries in a row that fetch nothing", async () => {
+      const { opened, ran } = openWith("sudo", 99, [1, 1, 1, 2, 2, 2, 2]);
+      await expect(opened).rejects.toThrow("could not install the libraries");
+      expect(ran).toEqual(Array(6).fill(libraries));
+    });
+
+    it("throws where the size of what was fetched cannot be read", async () => {
+      const { opened, ran } = openWith("none", 0, [NaN]);
+      await expect(opened).rejects.toThrow("`du` printed no size");
+      expect(ran).toEqual([]);
+    });
+
     it("throws where a command fails three times, and says what it could not install", async () => {
       const first = openWith("sudo", 3);
       await expect(first.opened).rejects.toThrow(
         "could not install the libraries of WebKit: each of 3 tries failed " +
-          "or took more than 240s, and what they said is in the log above: " +
-          "stalled",
+          "or took more than 240s and fetched nothing that the next one could " +
+          "use, and what they said is in the log above: stalled",
       );
       expect(first.ran).toEqual([libraries, libraries, libraries]);
       const second = openWith("timeout", 3);

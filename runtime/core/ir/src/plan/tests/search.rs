@@ -1007,3 +1007,111 @@ fn t_search_39_a_search_over_filtered_rows_names_the_functions_of_its_index() {
     });
     refused(&|plan| plan.functions[1].body.instructions.clear());
 }
+
+// SEARCH-33. An ordinary typed response takes precedence over the byte
+// column, even when the request has the parameters of an embedding.
+#[test]
+fn an_embedding_request_has_a_byte_response_only_for_the_declared_shape() {
+    let mut plan = generated_plan(0).executable;
+    let rule = RuleId(0);
+    let bytes = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Bytes);
+    let parameters = &mut plan.queries.get_mut(&QUERY).unwrap().parameters;
+    for (parameter, ty) in parameters.iter_mut().zip([TypeId(3), bytes]) {
+        parameter.source = ParameterSource::Caller;
+        parameter.ty = ty;
+    }
+    assert!(plan.queries[&QUERY].takes_arguments());
+    plan.effects.get_mut(&EFFECT).unwrap().repeatable = true;
+    assert_eq!(plan.response_field(rule), None);
+    plan.rules.get_mut(&rule).unwrap().trigger = RuleTrigger::Demand { view: VIEW };
+    assert_eq!(plan.embedding_sink(rule), Some("registry-key"));
+    assert_eq!(plan.response_field(rule), Some(FieldId(10)));
+
+    let mut response = plan.relations[&RELATION].clone();
+    let field = response.fields[&FIELD].clone();
+    let ty = field.ty.ty;
+    response.fields.insert(ExecutablePlan::REPLY, field);
+    plan.relations.insert(RelationId(rule.0), response);
+    assert_eq!(plan.reply(rule), Some(ty));
+    assert_eq!(plan.response_field(rule), Some(ExecutablePlan::REPLY));
+    assert_eq!(plan.embedding_sink(rule), None);
+    plan.relations.remove(&RelationId(rule.0));
+
+    plan.effects.get_mut(&EFFECT).unwrap().repeatable = false;
+    assert_eq!(plan.response_field(rule), None);
+    plan.effects.get_mut(&EFFECT).unwrap().repeatable = true;
+    let digest = |plan: &mut ExecutablePlan, source, ty| {
+        let parameter = &mut plan.queries.get_mut(&QUERY).unwrap().parameters[1];
+        parameter.source = source;
+        parameter.ty = ty;
+        plan.response_field(rule)
+    };
+    assert_eq!(digest(&mut plan, ParameterSource::Viewer, bytes), None);
+    assert_eq!(digest(&mut plan, ParameterSource::Caller, TypeId(3)), None);
+    plan.queries.get_mut(&QUERY).unwrap().parameters.pop();
+    assert_eq!(plan.response_field(rule), None);
+}
+
+// A per-space request cannot use a person's inputs, including through
+// a view that itself reads an input.
+#[test]
+fn a_demand_query_keeps_the_scope_of_the_fields_and_views_that_it_reads() {
+    let mut plan = generated_plan(0).executable;
+    let input = InputId(1);
+    plan.relations.get_mut(&RELATION).unwrap().scope = Scope::PerSpace;
+    plan.inputs.get_mut(&input).unwrap().scope = Some(Scope::PerUser);
+    let mut query = plan.queries[&QUERY].clone();
+    query.nodes.truncate(1);
+    query.guards.clear();
+    query.parameters.clear();
+    let check = |plan: &ExecutablePlan, query: &QueryDef, shared| {
+        assert_eq!(plan.issue_scope_allows(query, Scope::PerSpace), shared);
+        assert!(plan.issue_scope_allows(query, Scope::PerUser));
+    };
+    query.inputs = [ViewInput::Relation { relation: RELATION }].into();
+    check(&plan, &query, true);
+    for source in [
+        ViewInput::Viewer,
+        ViewInput::Binding { input },
+        ViewInput::BindingRelation {
+            input,
+            relation: RELATION,
+        },
+        ViewInput::MirrorPosition { input },
+        ViewInput::Members {
+            collection: CollectionSource::Binding { input },
+            interface: InterfaceId(0),
+        },
+    ] {
+        query.inputs = [source].into();
+        check(&plan, &query, false);
+    }
+    plan.queries.insert(QUERY, query.clone());
+    query.inputs = [ViewInput::View { view: VIEW }].into();
+    check(&plan, &query, false);
+    plan.inputs.get_mut(&input).unwrap().scope = Some(Scope::PerSpace);
+    check(&plan, &query, true);
+
+    plan.interface
+        .field_scopes
+        .insert(use_field(), Scope::PerUser);
+    for source in [
+        ViewInput::Override { field: use_field() },
+        ViewInput::ThroughField {
+            field: use_field(),
+            target: RELATION,
+        },
+        ViewInput::Members {
+            collection: CollectionSource::Field { field: use_field() },
+            interface: InterfaceId(0),
+        },
+    ] {
+        query.inputs = [source].into();
+        check(&plan, &query, false);
+    }
+    query.inputs.clear();
+    query.nodes[0].operator = Operator::Present { field: use_field() };
+    assert!(query.reads_presence());
+    assert!(!plan.issue_scope_allows(&query, Scope::PerUser));
+}

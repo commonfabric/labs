@@ -174,8 +174,9 @@ export async function firstScreen(
 
 /**
  * Validates the document against the expected authenticated session before
- * activating any component. The core independently recomputes the change list
- * during delivery. The renderer binds the same element objects in clone order.
+ * activating any component. The renderer binds the same element objects in
+ * clone order. The core renders the change list again during delivery. If its
+ * render differs, its first frame replaces the adopted elements.
  */
 export async function adoptFirst(
   root: HTMLElement,
@@ -228,6 +229,7 @@ export function firstTransport(
   let pending: Bytes[] | undefined = [];
   let listener: RowTransportListener;
   return {
+    requiresStoredOwner: live.requiresStoredOwner,
     get welcome() {
       return live.welcome;
     },
@@ -247,6 +249,7 @@ export function firstTransport(
           pending.push(bytes);
         },
         fail: (error) => listener.fail(error),
+        busy: (request, retryAfterMs) => listener.busy?.(request, retryAfterMs),
       });
     },
     send(bytes) {
@@ -269,8 +272,8 @@ export { browserSupport, type BuildManifest, loadBuild } from "./manifest.ts";
 export {
   DeploymentUnavailable,
   newestBuild,
-  reloadForUpdate,
   type SignedDescription,
+  storeThenReload,
 } from "./reload.ts";
 export {
   PendingEventsStore,

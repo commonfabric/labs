@@ -34,7 +34,10 @@ impl Machine<'_, '_, '_> {
         let membership = self.relation_existence(relation)?;
         self.use_read_label(&membership)?;
         for v in &range.values {
-            self.use_read_label(&v.label)?;
+            // A value beside `null` is a union, which holds the value with a
+            // label of its own (LABEL-117).
+            let label = v.joined_label(self.labels)?;
+            self.use_read_label(&label)?;
         }
         let extra = self.overlay.seeks.advance(
             &range,
@@ -55,6 +58,13 @@ impl Machine<'_, '_, '_> {
         let (found, labels) = if let Some(result) = fetched {
             let mut found = vec![];
             for (k, row, position) in result.rows {
+                if k.relation != relation
+                    || (self.plan.relations[&relation].scope != Scope::PerSpace
+                        && result.partitions.get(&k).map(Vec::as_slice)
+                            != Some(self.environment.session.partition()))
+                {
+                    return Err(Failure::read_refused());
+                }
                 found.push((position.is_none(), position.unwrap_or(0), k.clone()));
                 if let Some(p) = position {
                     self.overlay.fetched_order.insert(k.clone(), p);

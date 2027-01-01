@@ -7,6 +7,9 @@ use super::*;
 #[derive(Clone, Debug)]
 pub enum Translation {
     Copy,
+    /// A record of the provider that holds the fields of one of its stored
+    /// rows. The reader gets a reference to the row.
+    Row(StoredRow),
     Optional(Box<Self>),
     // The provider omits the column itself when the value is absent.
     OptionalColumn(Box<Self>),
@@ -16,6 +19,17 @@ pub enum Translation {
     Record(Vec<MemberColumn>),
     /// The translation of each case. Both sides give a case the same tag.
     Union(PlanTable<u32, Self>),
+}
+
+/// The stored row that a record of the provider was made from.
+#[derive(Clone, Debug)]
+pub struct StoredRow {
+    /// The relation of the row, in both plans.
+    pub relation: RelationId,
+    /// The column of the record that holds each field of the row. A target is a
+    /// [`FieldId`]. A plan does not name the fields of a relation, so the host
+    /// checks each name in the provider's lock.
+    pub columns: Vec<MemberColumn>,
 }
 
 #[derive(Clone, Debug)]
@@ -34,16 +48,20 @@ impl Translation {
             Self::Copy => true,
             Self::Array(value) => value.direct(),
             Self::Union(cases) => cases.values().all(Self::direct),
-            Self::Optional(_) | Self::OptionalColumn(_) | Self::Map(_) | Self::Record(_) => false,
+            Self::Optional(_)
+            | Self::OptionalColumn(_)
+            | Self::Map(_)
+            | Self::Record(_)
+            | Self::Row(_) => false,
         }
     }
 
-    /// Whether the reader gets a record with fields selected by name, so that the
-    /// value is a new one.
+    /// Whether the reader gets a record with fields selected by name, or the row
+    /// of a record, so that the value is a new one.
     pub fn selects_fields(&self) -> bool {
         match self {
             Self::Copy => false,
-            Self::Record(_) => true,
+            Self::Record(_) | Self::Row(_) => true,
             Self::Array(value)
             | Self::Map(value)
             | Self::Optional(value)
@@ -75,10 +93,128 @@ impl MemberResult {
     pub fn selects(&self, field: FieldId) -> bool {
         match (&self.column, &self.value) {
             (Some(column), _) => *column == field,
-            (None, Translation::Record(fields)) => fields.iter().any(|c| c.source == field.0),
+            (
+                None,
+                Translation::Record(fields)
+                | Translation::Row(StoredRow {
+                    columns: fields, ..
+                }),
+            ) => fields.iter().any(|c| c.source == field.0),
             _ => false,
         }
     }
+}
+
+/// The relation whose rows a reference names.
+fn referenced(plan: &ExecutablePlan, ty: TypeId) -> Option<RelationId> {
+    let TypeDef::Reference {
+        kind: RefKind::RowRef { row_type },
+    } = plan.types.get(ty.0 as usize)?
+    else {
+        return None;
+    };
+    let mut relations = plan.relations.iter();
+    let (&id, _) = relations.find(|(_, relation)| relation.row_type == *row_type)?;
+    Some(id)
+}
+
+/// The relation whose rows a view lists, and the field that each column of its
+/// records holds. There is none if a record holds anything else.
+fn listed(plan: &ExecutablePlan, view: ViewId) -> Option<(RelationId, PlanTable<u32, FieldId>)> {
+    let query = plan.queries.get(&plan.views.get(&view)?.query)?;
+    let mut node = query.output.node.0 as usize;
+    let mut maps = Vec::new();
+    loop {
+        // Each of these keeps the identity of the row, except that a map can
+        // change its fields.
+        let from = match &query.nodes.get(node)?.operator {
+            Operator::Window { from, .. }
+            | Operator::Sort { from, .. }
+            | Operator::Filter { from, .. }
+            | Operator::Project {
+                from, filter: true, ..
+            } => from,
+            Operator::Map {
+                from,
+                function,
+                sub_key: None,
+            } => {
+                maps.push(*function);
+                from
+            }
+            Operator::Scan { relation } => {
+                let definition = plan.relations.get(relation)?;
+                let stored = matches!(definition.source, RelationSource::Stored);
+                let shared = definition.scope == Scope::PerSpace;
+                // The first map reads the row, and the others the record before.
+                let mut columns = copied(plan, Some(*relation), maps.pop()?)?;
+                while let Some(map) = maps.pop() {
+                    columns = copied(plan, None, map)?
+                        .into_iter()
+                        .map(|(column, from)| Some((column, *columns.get(&from)?)))
+                        .collect::<Option<_>>()?;
+                }
+                let fields = columns
+                    .into_iter()
+                    .map(|(column, id)| (column, FieldId(id)));
+                return (stored && shared).then(|| (*relation, fields.collect()));
+            }
+            _ => return None,
+        };
+        // A verified edge names an earlier node.
+        let next = from.node.0 as usize;
+        if next >= node {
+            return None;
+        }
+        node = next;
+    }
+}
+
+/// The field that each column of a function's record copies from its one argument,
+/// if the function does nothing else. The argument is a row of this relation, or
+/// else a record.
+fn copied(
+    plan: &ExecutablePlan,
+    relation: Option<RelationId>,
+    function: FunctionId,
+) -> Option<PlanTable<u32, u32>> {
+    let body = &plan.functions.get(function.0 as usize)?.body;
+    let ([_], Some((record, reads))) = (body.parameters.as_slice(), body.instructions.split_last())
+    else {
+        return None;
+    };
+    let mut sources = PlanKeys::from([ValueId(0)]);
+    let mut fields = PlanTable::new();
+    for (value, instruction) in (1..).map(ValueId).zip(reads) {
+        instruction.result?;
+        match &instruction.operation {
+            Operation::RowResolve { relation: r, row }
+                if Some(*r) == relation && sources.contains(row) =>
+            {
+                sources.insert(value);
+            }
+            Operation::RowGet { row, field } if relation.is_some() && sources.contains(row) => {
+                fields.insert(value, field.0);
+            }
+            Operation::RecordGet { record, field }
+                if relation.is_none() && sources.contains(record) =>
+            {
+                fields.insert(value, *field);
+            }
+            _ => return None,
+        }
+    }
+    let Operation::RecordNew { fields: entries } = &record.operation else {
+        return None;
+    };
+    let returned = ValueId(reads.len() as u32 + 1);
+    if !matches!(body.exit, Exit::Return { value: Some(value) } if value == returned) {
+        return None;
+    }
+    let columns = entries.iter();
+    columns
+        .map(|entry| Some((entry.field, *fields.get(&entry.value)?)))
+        .collect()
 }
 
 impl PlanSchema<'_> {
@@ -134,6 +270,7 @@ impl PlanSchema<'_> {
         if !matches!(required.source, ParameterSource::Caller) {
             return None;
         }
+        // A method returns values. Its caller has no rows of the provider.
         let result = self.member_result(&contract.name, contract.row_type, provider)?;
         let query = &provider.queries[&provider.views[&result.view].query];
         let mut parameters = query
@@ -172,6 +309,12 @@ impl PlanSchema<'_> {
             })
     }
 
+    /// A window supplies only the values. When a value can refer to a row,
+    /// the host must bring the row across too, even for a whole-value copy.
+    pub fn can_read_window(&self, field: &ContractField, provider: &PlanSchema<'_>) -> bool {
+        self.array_result(field, provider).is_some() && !self.holds_row_reference(field.ty.ty)
+    }
+
     /// Resolves a field that the reader declares as an array.
     pub fn array_result(
         &self,
@@ -199,10 +342,10 @@ impl PlanSchema<'_> {
             return None;
         }
         let mut shape = self
-            .member_result(&field.name, field.ty.ty, provider)
+            .matched_result(&field.name, field.ty.ty, Match::with_rows(self, provider))
             .or_else(|| {
                 (field.ty.ty != ty)
-                    .then(|| self.member_result(&field.name, ty, provider))
+                    .then(|| self.matched_result(&field.name, ty, Match::with_rows(self, provider)))
                     .flatten()
             })
             .or_else(|| {
@@ -258,7 +401,9 @@ impl PlanSchema<'_> {
         provider: &PlanSchema<'_>,
         supplied: &ContractField,
     ) -> bool {
-        self.reads_type(required.ty.ty, provider, supplied.ty.ty)
+        Match::with_rows(self, provider)
+            .translate(required.ty.ty, supplied.ty.ty, 0)
+            .is_some()
             || (self.array_type(required).is_none() || !self.names_records(provider))
                 && self.accepts_export(required.ty.ty, provider, supplied.ty.ty)
     }
@@ -275,12 +420,24 @@ impl PlanSchema<'_> {
         matches!(self.types[ty.0 as usize], TypeDef::Array { .. }).then_some(ty)
     }
 
+    /// Methods and wishes return values. A caller of either has no rows of
+    /// the provider in which to look up a reference.
     pub fn member_result(
         &self,
         name: &ExportName,
         ty: TypeId,
         provider: &PlanSchema<'_>,
     ) -> Option<MemberResult> {
+        self.matched_result(name, ty, Match::new(self, provider))
+    }
+
+    fn matched_result(
+        &self,
+        name: &ExportName,
+        ty: TypeId,
+        mut types: Match<'_>,
+    ) -> Option<MemberResult> {
+        let provider = types.source;
         let mut matches = provider
             .interface
             .outputs
@@ -299,7 +456,6 @@ impl PlanSchema<'_> {
         } else {
             ty
         };
-        let mut types = Match::new(self, provider);
         if output.fields.len() == 1
             && let Some(field) = output.fields.values().next()
             && field.name.accepts(name)
@@ -334,6 +490,17 @@ impl PlanSchema<'_> {
         }
         if !sequence {
             return None;
+        }
+        if types.rows
+            && let Some(row) = types.stored_row(ty, view, output)
+        {
+            return Some(MemberResult {
+                view,
+                sequence,
+                wrap: false,
+                column: None,
+                value: Translation::Row(row),
+            });
         }
         let TypeDef::Record { fields } = &self.types[ty.0 as usize] else {
             return None;
@@ -378,6 +545,8 @@ struct Match<'a> {
     // accepted is not compared again.
     budget: schema::Budget,
     whole: TypePairs,
+    /// Whether the reader can get stored rows of the provider.
+    rows: bool,
 }
 
 impl<'a> Match<'a> {
@@ -388,6 +557,15 @@ impl<'a> Match<'a> {
             entries: 65_536,
             budget: Default::default(),
             whole: TypePairs::new(),
+            rows: false,
+        }
+    }
+
+    /// Compares for a field. The host supplies the rows that its value names.
+    fn with_rows(target: &'a PlanSchema<'a>, source: &'a PlanSchema<'a>) -> Self {
+        Self {
+            rows: true,
+            ..Self::new(target, source)
         }
     }
 
@@ -401,6 +579,53 @@ impl<'a> Match<'a> {
         }
     }
 
+    /// The relation that a type of the reader refers to. The versions of one
+    /// lineage give a relation and its fields the same numbers.
+    fn relation(&self, to: TypeId) -> Option<RelationId> {
+        let same = self.target.header.lineage == self.source.header.lineage;
+        same.then(|| referenced(self.target.plan, to)).flatten()
+    }
+
+    /// Finds the row of the reader's type that each record of a view was made from.
+    fn stored_row(&mut self, to: TypeId, view: ViewId, output: &ExportOutput) -> Option<StoredRow> {
+        let relation = self.relation(to)?;
+        let (source, held) = listed(self.source.plan, view)?;
+        if source != relation {
+            return None;
+        }
+        let mut columns = Vec::new();
+        for (&target, required) in &self.target.plan.relations[&relation].fields {
+            self.charge(1 + held.len() + output.fields.len())?;
+            let Some((&source, _)) = held.iter().find(|(_, field)| **field == target) else {
+                if required.ty.optional {
+                    continue;
+                }
+                return None;
+            };
+            let supplied = output.fields.values().find(|f| f.field.0 == source)?;
+            if supplied.ty.optional && !required.ty.optional {
+                return None;
+            }
+            // A cut list gives an optional field as a column with an optional value.
+            let ours = &self.target.types[required.ty.ty.0 as usize];
+            let from = match self.source.types[supplied.ty.ty.0 as usize] {
+                TypeDef::Optional { value }
+                    if required.ty.optional && !matches!(ours, TypeDef::Optional { .. }) =>
+                {
+                    value
+                }
+                _ => supplied.ty.ty,
+            };
+            columns.push(MemberColumn {
+                source,
+                target: target.0,
+                optional: required.ty.optional,
+                value: self.translate(required.ty.ty, from, 1)?,
+            });
+        }
+        Some(StoredRow { relation, columns })
+    }
+
     fn charge(&mut self, entries: usize) -> Option<()> {
         self.entries = self.entries.checked_sub(entries)?;
         Some(())
@@ -410,6 +635,7 @@ impl<'a> Match<'a> {
         let (target, source) = (self.target.plan, self.source.plan);
         let same = imports::compatible_unless(
             &mut self.whole,
+            imports::References::Whole,
             &self.budget,
             (target, to),
             (source, from),
@@ -480,6 +706,20 @@ impl<'a> Match<'a> {
             (TypeDef::Set { element: a }, TypeDef::Set { element: b }) => {
                 self.translate(*a, *b, depth + 1)?;
                 self.copy(*a, *b)
+            }
+            (
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. },
+                },
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. },
+                },
+            ) if self.rows => {
+                let relation = self.relation(to)?;
+                if referenced(source.plan, from)? != relation {
+                    return None;
+                }
+                self.copy(to, from)
             }
             // The contract of an instance names its members in both plans.
             (

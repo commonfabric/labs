@@ -11,7 +11,7 @@ import {
 } from "@commonfabric/pattern-language";
 
 import { choose, clear, detach, earlier, input, keepReply } from "./main.tsx";
-import type { Chat } from "./rows.tsx";
+import { type Chat, pieceTitle, selection } from "./rows.tsx";
 
 import type { EditorSlot } from "./adapter.tsx";
 
@@ -26,10 +26,13 @@ type Editor =
 export const RoomEditor = pattern((s: PatternState<Editor>) => {
   const more = earlier(s);
   const pick = choose(s);
-  const selected = s.picked;
+  const selected = selection(s.picked);
+  const cards = s.cards.filter((card) =>
+    card.room === s.current && card.kind !== "removed"
+  );
   return {
     cards: s.cards,
-    picked: s.picked?.title,
+    picked: selected === undefined ? undefined : pieceTitle(selected),
     choose: pick,
     detach: detach(s),
     count: s.count,
@@ -62,16 +65,18 @@ export const RoomEditor = pattern((s: PatternState<Editor>) => {
           value={s.replyDraft}
           onInput={writeReply(s)}
         />
-        {s.cards.filter((card) => card.room === s.current).map((card) => (
+        {cards.map((card) => (
           <button
             type="button"
             onClick={() => pick({ card })}
           >
-            {card.title}
+            {pieceTitle(card)}
           </button>
         ))}
         {selected !== undefined && (
-          <button type="button" onClick={detach(s)}>{selected.title} ×</button>
+          <button type="button" onClick={detach(s)}>
+            {pieceTitle(selected)} ×
+          </button>
         )}
       </section>
     ),

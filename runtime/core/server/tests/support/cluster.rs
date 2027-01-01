@@ -1,4 +1,4 @@
-//! Servers of one deployment, joined by streams in memory, and the sessions
+//! Servers joined by streams in memory, and the sessions
 //! that a router brings to them.
 
 use std::{
@@ -41,7 +41,7 @@ use tokio::{sync::watch, time::timeout};
 
 use super::host::{Host, Installed, LIMIT, key, now};
 
-/// The authority of every server of the deployment.
+/// The authority of the default deployment.
 pub const AUTHORITY: &str = "peers.test";
 
 /// Joins the servers. The test says where each space is, and can hold up the
@@ -54,6 +54,8 @@ pub struct Cluster {
     pub held: watch::Sender<bool>,
     /// Each stream's first request.
     pub opened: Mutex<Vec<Open>>,
+    /// The watches that the servers asked each other for.
+    pub watched: Mutex<Vec<Watch>>,
 }
 
 impl Cluster {
@@ -89,8 +91,10 @@ pub async fn relay(
     mut from: impl tokio::io::AsyncRead + Unpin,
     mut to: impl tokio::io::AsyncWrite + Unpin,
     mut held: watch::Receiver<bool>,
+    seen: impl Fn(&[u8]),
 ) {
     while let Ok(Some(frame)) = read_frame(&mut from, interconnect::MAX_FRAME_BYTES).await {
+        seen(&frame);
         if held.wait_for(|held| !held).await.is_err() || write_frame(&mut to, &frame).await.is_err()
         {
             return;
@@ -131,7 +135,7 @@ impl PeerConnector for Peers {
             acceptor.accept(reader, writer).await?;
             let (mut requests, replies) = tokio::io::split(wire);
             let (answers, mut asks) = tokio::io::split(far);
-            tokio::spawn(relay(answers, replies, cluster.held.subscribe()));
+            tokio::spawn(relay(answers, replies, cluster.held.subscribe(), |_| ()));
             tokio::spawn(async move {
                 let first = read_frame(&mut requests, MAX_REQUEST_BYTES).await;
                 let Ok(Some(frame)) = first else { return };
@@ -147,7 +151,16 @@ impl PeerConnector for Peers {
                 if held.wait_for(|held| !held).await.is_ok()
                     && write_frame(&mut asks, &frame).await.is_ok()
                 {
-                    relay(requests, asks, held).await;
+                    let watches = |frame: &[u8]| {
+                        if let Ok(Framed {
+                            message: Request::Watch(watch),
+                            ..
+                        }) = Framed::decode(frame)
+                        {
+                            cluster.watched.lock().unwrap().push(watch);
+                        }
+                    };
+                    relay(requests, asks, held, watches).await;
                 }
             });
             let (reader, writer) = tokio::io::split(near);
@@ -305,6 +318,7 @@ impl Session {
                     dependencies: vec![],
                     session_scope_values: vec![],
                     authority: Authority::Ordinary,
+                    statement: vec![],
                 })),
             }),
             signature: vec![],
@@ -400,6 +414,15 @@ impl Session {
     /// Reads updates of the followed view until one shows `name`. Returns the
     /// other texts that it showed first.
     pub async fn shows(&mut self, name: &str) -> Vec<String> {
+        self.shows_with_labels(name).await.0
+    }
+
+    /// Returns the labels delivered with the matching text and the texts
+    /// that preceded it.
+    pub async fn shows_with_labels(
+        &mut self,
+        name: &str,
+    ) -> (Vec<String>, Vec<commonfabric_core_kernel::Label>) {
         let mut before = vec![];
         loop {
             let (rows, delta) = match self.next().await {
@@ -417,7 +440,7 @@ impl Session {
                     if let Some(Value::Text(bytes)) = &field.value {
                         let text = String::from_utf8(bytes.clone()).unwrap();
                         if text == name {
-                            return before;
+                            return (before, field.labels.clone());
                         }
                         before.push(text);
                     }

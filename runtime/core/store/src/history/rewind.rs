@@ -55,9 +55,8 @@ pub struct RewindReport {
 /// planes alone: grants, revocations, policies, plans and pending effects
 /// stay as they are at the head (LIFE-20, LIFE-24).
 ///
-/// Unlike a recovery (LIFE-24) no owner authorizes it, and its rows are not
-/// fresh writes (LIFE-19): a host rewinding a store it holds offline acts
-/// for no member, and its purpose is to reproduce the space as it was, so
+/// A host rewinding a store it holds offline acts for no member. To
+/// reproduce the space as it was,
 /// each row returns exactly as recorded, labels and integrity included,
 /// with no policy check (LIFE-87). Recording an owner as the actor would
 /// claim a write no owner made, so the batch records one `history/rewind`
@@ -95,7 +94,6 @@ pub fn rewind_to_timestamp_ms(
         ingress: crate::events::reserve_one(store)?,
         now_ms,
         plan_hash: [0; 32],
-        author: None,
     };
     let (mut overlay, restored) = restore(store, target, now_ms, None)?;
     report.batch = Some(restored.batch);

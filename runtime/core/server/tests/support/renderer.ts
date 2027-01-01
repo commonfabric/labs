@@ -78,13 +78,16 @@ function paint(batch: SubmitResult) {
   if (issues.length) throw new Error(JSON.stringify(issues));
   const view = {
     refused: batch.changes.some((change) => change.kind === "Refused"),
-    replaced: batch.changes.some((change) => change.kind === "Replaced"),
+    replaced: batch.changes.some((change) => change.kind === "Baseline"),
+    wait: "wait" in batch ? batch.wait : undefined,
+    unreturned: batch.changes.some((change) => change.kind === "Unreturned"),
     elements: elements(root).map((element) => ({
       tag: element.localName,
       text: element.textContent,
       attributes: Object.fromEntries(element.attributes),
       value: element.value,
       events: [...element.listeners.keys()],
+      cell: Reflect.get(element, "cell"),
     })),
   };
   write(new TextEncoder().encode(JSON.stringify(view)));

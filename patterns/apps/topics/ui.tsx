@@ -214,6 +214,10 @@ export const Topics = pattern((state: PatternState<Board>) => {
             aria-pressed={!(query === listQuery
               ? list === "words"
               : query.trim() !== "")}
+            data-pending-group="mode"
+            data-pending-pressed="true"
+            data-pending-rest="false"
+            data-pending-text="Activity"
             onClick={() => switchMode({ list: "activity", query })}
           >
             Activity
@@ -223,6 +227,10 @@ export const Topics = pattern((state: PatternState<Board>) => {
             aria-pressed={query === listQuery
               ? list === "words"
               : query.trim() !== ""}
+            data-pending-group="mode"
+            data-pending-pressed="true"
+            data-pending-rest="false"
+            data-pending-text="Words"
             onClick={() => switchMode({ list: "words", query })}
           >
             Words
@@ -287,6 +295,7 @@ export const Topics = pattern((state: PatternState<Board>) => {
                 Show Fewer (-50)
               </button>
             )}
+            <span data-pending-output="mode" />
             <ul style="padding:0">
               {(query.trim() === "" ||
                 (query === listQuery && list === "activity")) && (
@@ -298,11 +307,12 @@ export const Topics = pattern((state: PatternState<Board>) => {
                       <button
                         type="button"
                         style="width:100%;text-align:left;padding:10px;background-color:#f1f5fa;border-width:0;margin-bottom:4px"
+                        data-pending-group="topic"
+                        data-pending-text={`#${topic.number}`}
                         onClick={() => choose({ number: topic.number })}
                       >
-                        #{topic.number} {topic.title} · {topic.commentCount}
-                        {" "}
-                        comments
+                        {`#${topic.number} ${topic.title}`} ·{" "}
+                        {topic.commentCount} comments
                       </button>
                     </li>
                   ))}
@@ -320,10 +330,11 @@ export const Topics = pattern((state: PatternState<Board>) => {
                       <button
                         type="button"
                         style="width:100%;text-align:left;padding:10px;background-color:#f1f5fa;border-width:0;margin-bottom:4px"
+                        data-pending-group="topic"
+                        data-pending-text={`#${hit.row.number}`}
                         onClick={() => choose({ number: hit.row.number })}
                       >
-                        #{hit.row.number} {hit.row.title} ·{" "}
-                        {hit.row.commentCount} comments
+                        {`#${hit.row.number} ${hit.row.title} · ${hit.row.commentCount} comments`}
                       </button>
                     </li>
                   ))}
@@ -332,6 +343,7 @@ export const Topics = pattern((state: PatternState<Board>) => {
             </ul>
           </aside>
           <article style="width:60%;max-height:75vh;overflow:auto">
+            <span data-pending-output="topic" />
             {selectedNumber === 0 && (
               <p>Select a topic to read the discussion.</p>
             )}
@@ -341,7 +353,19 @@ export const Topics = pattern((state: PatternState<Board>) => {
                   .slice(0, 1).map((topic) => (
                     <div>
                       <h2>#{topic.number} {topic.title}</h2>
-                      <strong>{topic.filed.by.name}</strong>
+                      Filed by{" "}
+                      <cf-author
+                        role="note"
+                        aria-label="Filed by"
+                        $value={topic.filed}
+                      />{" "}
+                      <small
+                        role="note"
+                        aria-label="Nickname"
+                        style="display:inline-block"
+                      >
+                        Nickname: {topic.filed.by.name}
+                      </small>
                       <p style="white-space:pre-wrap;line-height:1.5">
                         {topic.continuation.length === 0
                           ? topic.body
@@ -354,12 +378,38 @@ export const Topics = pattern((state: PatternState<Board>) => {
                       </p>
                       {topic.bodyEdit !== undefined && (
                         <small>
-                          Body edited by {topic.bodyEdit.by.name} at{" "}
-                          {topic.bodyEdit.at}
+                          Body edited by{" "}
+                          <cf-author
+                            role="note"
+                            aria-label="Body edited by"
+                            $value={topic.bodyEdit.at}
+                          />{" "}
+                          <small
+                            role="note"
+                            aria-label="Nickname"
+                            style="display:inline-block"
+                          >
+                            Nickname: {topic.bodyEdit.by.name}
+                          </small>{" "}
+                          at {topic.bodyEdit.at}
                         </small>
                       )}
                       {topic.titleEdit !== undefined && (
-                        <small>Title edited by {topic.titleEdit.by.name}</small>
+                        <small>
+                          Title edited by{" "}
+                          <cf-author
+                            role="note"
+                            aria-label="Title edited by"
+                            $value={topic.titleEdit.at}
+                          />{" "}
+                          <small
+                            role="note"
+                            aria-label="Nickname"
+                            style="display:inline-block"
+                          >
+                            Nickname: {topic.titleEdit.by.name}
+                          </small>
+                        </small>
                       )}
                       <details>
                         <summary>
@@ -460,7 +510,19 @@ export const Topics = pattern((state: PatternState<Board>) => {
                   ).slice(0, 4096).map((item) => (
                     <li>
                       <strong>{item.caption || item.kind}</strong>{" "}
-                      <code>{item.url}</code>
+                      <code>{item.url}</code>{" "}
+                      <cf-author
+                        role="note"
+                        aria-label="Link posted by"
+                        $value={item.posted}
+                      />{" "}
+                      <small
+                        role="note"
+                        aria-label="Nickname"
+                        style="display:inline-block"
+                      >
+                        Nickname: {item.posted.by.name}
+                      </small>
                       <button
                         type="button"
                         onClick={() =>
@@ -514,8 +576,23 @@ export const Topics = pattern((state: PatternState<Board>) => {
                   row.retracted !== undefined
                 ).slice(0, 200).map((row) => (
                   <small>
-                    Link retracted by{" "}
-                    {row.retracted === undefined ? "" : row.retracted.by.name}
+                    {row.retracted !== undefined && (
+                      <>
+                        Link retracted by{" "}
+                        <cf-author
+                          role="note"
+                          aria-label="Link retracted by"
+                          $value={row.retracted.at}
+                        />{" "}
+                        <small
+                          role="note"
+                          aria-label="Nickname"
+                          style="display:inline-block"
+                        >
+                          Nickname: {row.retracted.by.name}
+                        </small>
+                      </>
+                    )}
                   </small>
                 ))}
                 {state.comments.filter((row) =>
@@ -523,8 +600,23 @@ export const Topics = pattern((state: PatternState<Board>) => {
                   row.retracted !== undefined
                 ).slice(0, 200).map((row) => (
                   <small>
-                    Comment retracted by{" "}
-                    {row.retracted === undefined ? "" : row.retracted.by.name}
+                    {row.retracted !== undefined && (
+                      <>
+                        Comment retracted by{" "}
+                        <cf-author
+                          role="note"
+                          aria-label="Comment retracted by"
+                          $value={row.retracted.at}
+                        />{" "}
+                        <small
+                          role="note"
+                          aria-label="Nickname"
+                          style="display:inline-block"
+                        >
+                          Nickname: {row.retracted.by.name}
+                        </small>
+                      </>
+                    )}
                   </small>
                 ))}
                 <h3>Comments</h3>
@@ -538,7 +630,18 @@ export const Topics = pattern((state: PatternState<Board>) => {
                     row.retracted === undefined
                   ).slice(0, 4096).map((row) => (
                     <li>
-                      <strong>{row.posted.by.name}</strong>
+                      <cf-author
+                        role="note"
+                        aria-label="Comment posted by"
+                        $value={row.posted}
+                      />{" "}
+                      <small
+                        role="note"
+                        aria-label="Nickname"
+                        style="display:inline-block"
+                      >
+                        Nickname: {row.posted.by.name}
+                      </small>
                       <p style="white-space:pre-wrap">
                         {row.continuation.length === 0
                           ? row.text

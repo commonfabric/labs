@@ -110,53 +110,25 @@ fn t_run_11_a_later_connect_presents_the_secret_the_connection_was_admitted_with
     assert!(client.connect(Some(serving.secret("one")), &[]).is_ok());
 }
 
-/// Each entry of a socket gives the same command, and only one may.
 #[test]
-fn run_26_a_connection_gives_the_commands_its_entry_lists_and_no_other() {
-    let order = || {
-        [
-            calls("place_order", json!({})),
-            says("I have done what I could."),
-        ]
-    };
-    let world = World::with_bakery([order(), order(), order()].concat());
-    let bea = "did:key:z6MkBea";
-    world.configure(&json!({
-        "surfaces": { "kit": ["did:key:z6MkKitOwner", bea] },
-        "connections": { "socket": {
-            "without": {},
-            "another": { "commands": { "kit": [bea] } },
-            "with": { "commands": kit_commands() },
-        } },
-    }));
+fn run_26_a_socket_gives_context_even_with_a_capture() {
+    let world = World::with_bakery(vec![calls("place_order", json!({})), says("Done.")]);
     let serving = world.listen();
-
-    for (entry, accepted) in [("without", false), ("another", false), ("with", true)] {
-        let mut client = serving.connect(entry);
-        let session = client.open(None).unwrap().session;
-        client.order(&session, "Order two loaves.").unwrap();
-        let events = client.after_runs(&session, 1);
-
-        let role = &events[1]["body"]["parts"][0]["role"];
-        let outcome = events
-            .iter()
-            .find(|event| event["kind"] == "tool-call-outcome")
-            .unwrap();
-        let state = &outcome["body"]["record"]["outcome"]["disposition"]["state"];
-        // The turn runs in each case.
-        assert_eq!(events.last().unwrap()["kind"], "run-completed", "{entry}");
-        let expected = if accepted {
-            ("direct-command", "ok")
-        } else {
-            ("context", "refused")
-        };
-        assert_eq!(
-            (role.as_str(), state.as_str()),
-            (Some(expected.0), Some(expected.1)),
-            "{entry}"
-        );
-    }
-    assert_eq!(world.endpoint.as_ref().unwrap().effects("place_order"), 1);
+    let mut client = serving.connect("default");
+    let session = client.open(None).unwrap().session;
+    client.order(&session, "Order two loaves.").unwrap();
+    let events = client.after_runs(&session, 1);
+    assert_eq!(events[1]["body"]["parts"][0]["role"], "context");
+    let outcome = events
+        .iter()
+        .find(|event| event["kind"] == "tool-call-outcome")
+        .unwrap();
+    assert_eq!(
+        outcome["body"]["record"]["outcome"]["disposition"]["state"],
+        "refused"
+    );
+    assert_eq!(events.last().unwrap()["kind"], "run-completed");
+    assert_eq!(world.endpoint.as_ref().unwrap().effects("place_order"), 0);
 }
 
 #[test]
@@ -867,11 +839,47 @@ fn run_12_a_connection_sees_the_children_of_its_sessions_and_drives_none() {
     assert!(other.get(&child).is_err());
 }
 
+/// The snapshots of both sessions cannot be decoded.
+#[test]
+fn a_listing_decodes_no_snapshot() {
+    let world = World::new(vec![], json!({}));
+    let serving = world.listen();
+    let mut client = serving.connect("default");
+    let own = client.open(Some("job-1")).unwrap().session;
+    let other = client.open(None).unwrap().session;
+    assert!(serving.terminate().success());
+    let db = rusqlite::Connection::open(world.store()).unwrap();
+    for (session, snapshot) in [(&own, r#"{"profile_name":"main"}"#), (&other, "cut")] {
+        let update = "UPDATE session SET snapshot = ?2 WHERE id = ?1";
+        let changed = db.execute(update, (session.as_str(), snapshot.as_bytes()));
+        assert_eq!(changed.unwrap(), 1);
+    }
+    drop(db);
+
+    let serving = world.listen();
+    let mut client = serving.connect("default");
+    let secret = serving.secret("default");
+    client.connect(Some(secret), &["job-1"]).unwrap();
+    let listed = client.raw("list", "session.list", json!({}));
+    let listed = listed["result"]["sessions"].as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["session"], json!(own));
+    assert_eq!(listed[0]["profile"], "main");
+}
+
 /// A caller below the conversation sees the same wire frames after
 /// replacing just the envelope's generated identifiers and timestamp.
 fn low_frames(secret: &str) -> Vec<Vec<u8>> {
     let label = json!({"confidentiality":[[{"user":"did:key:z6MkReader"}]],"integrity":[]});
-    let world = World::new(vec![says("Received.")], json!({"ceiling":label}));
+    // The input of the call holds what the model read, and its outcome is
+    // public.
+    let steps = vec![
+        calls("list_flavors", json!({"note":secret})),
+        says("Received."),
+    ];
+    let mut world = World::with_changed_bakery(steps, json!({"ceiling":label}));
+    world.profile.providers[0].destination = Some(harness_records::Destination::ToolEndpoint {});
+    world.write_profiles();
     let mut serving = world.serve();
     let client = &mut serving.client;
     let id = client.open(None).unwrap().session;
@@ -887,7 +895,17 @@ fn low_frames(secret: &str) -> Vec<Vec<u8>> {
     let events = client.events("low", |events| events.iter().any(is_end));
     let page = client.raw("page", "events.read", low);
     assert_eq!(page["result"]["events"], json!(events));
-    assert!(events.len() > 3);
+    let place = events.iter().position(|e| e["kind"] == "tool-call-outcome");
+    let place = place.unwrap();
+    // A caller who may read the conversation gets the tool and its input.
+    let high = client.raw(
+        "high",
+        "events.read",
+        json!({"session":id,"from":0,"ceiling":label}),
+    );
+    let record = &high["result"]["events"][place]["body"]["record"];
+    assert_eq!(record["tool"], "list_flavors");
+    assert_eq!(record["input"]["text"], json!({"note":secret}).to_string());
     let mut ids = Vec::new();
     let mut lines = Vec::new();
     let frames = client.connection.frames();

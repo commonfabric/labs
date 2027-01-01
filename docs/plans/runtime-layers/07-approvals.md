@@ -5,8 +5,7 @@ If Ana told her agent to order two loaves, the agent orders them (plan 8, change
 press. The agent prepares such an act where it belongs, for example an order in
 the bakery's pattern. Home says "Your agent asks", gives the reason, and leads
 to the bakery's own card "2 rye loaves" with its own button "Order". One press
-places the order. No JSON and no second question. Until plan 12 opens parts of
-other spaces in a page, Home shows a link in place of the card. This carries out
+places the order. No JSON and no second question. This carries out
 statements 6, 8, 9 and 12 of the guide.
 
 **Decided by the owner:** Ana approves an act on the act's own control. The
@@ -31,12 +30,9 @@ in `server/src/directory/gesture.rs`). `approve` stores the status, and no code
 sends the target verb. The harness reports "unknown effect"
 (`harness/fabric/src/proposals.rs`).
 
-**An approval in a dialog changes who wrote a text.** `dispatch` in
-`exec/src/outbox/dialog.rs` replaces the integrity of the arguments that a model
-wrote by that of the person who approved. Today only tests reach this branch.
-
-**A trusted control works only on the page of its own instance,** and not where
-it is embedded. Plan 12, change 1 repairs this.
+**A dialog keeps the source of a text.** In `exec/src/outbox/dialog.rs`,
+`dispatch` passes the verified approval to the tool separately from the
+model's arguments. The approval names the call and retains its limits.
 
 **Where a pattern is recognized.**
 
@@ -44,16 +40,19 @@ it is embedded. Plan 12, change 1 repairs this.
 | --- | --- | --- | --- |
 | `runtime/shell/src/row/proposals.ts` | proposals | lineage, `system` mark, field and verb names | delete (3) |
 | `server/src/directory/system.rs`: `Proposals`, `CURRENT`, `decides`, `Supplied`; its uses in `gesture.rs` (`surface`, `confirmation`), `create.rs` (`open_with`) and `system/publication.rs` | proposals, all releases | hash, verb, argument and view names | delete (3) |
-| `server/src/directory/application/event.rs`: `system_admits`, `proposes`; `event/calls.rs`: `receive_call` | proposals, agent queue | hash, the `delegate` argument | the label names the agent (1); delete (3, 4) |
-| `event.rs` (three places), `directory/engine.rs`: `supplied.contains`, `harness_target` | both | hash | delete (4). They also choose between the two ways to run an event (plan 5) |
-| `Described::system`, tag 9 (`protocol/src/describe.rs`, `runtime/client/src/protocol/describe.ts`, `routing.rs`); `supplied_instance` (`client/src/releases.rs`) | both | hash | delete (4) |
-| `server/src/connectors/harness.rs`; `stage_notice`, `progress_marker`, `finish_agent` in `event/issues.rs` | agent queue | hash, field and verb names of `HarnessRequests` | plan 6, the change of the queue |
-| `announce` in `event/issues.rs`; `announced` and `home` in `harness/cf-harness/src/worker.rs` | Home, agent queue | hash, `announceAgent`, `agentNotices` | plan 6, the change of the queue |
-| `installHome`, `ensurePersonalRoot` (`runtime/lib-shell/src/row/connection.ts`); `cf/src/install.rs` | Home, profile, proposals | lineage, `Home.owner`, `Home.profileRoot` | default roots as data (6) |
-| `roomProposal` in `runtime/shell/src/row/space-act.ts`; `rootTitle` in `membership.ts` | a system root | 64 hexadecimal digits; an output called `name` | the same; only `[TITLE]` (6) |
+| `server/src/directory/application/event.rs`: `system_admits`, `proposes`; `event/calls.rs`: `receive_call` | proposals | hash, the `delegate` argument | delete (3, 4) |
+| `event.rs` (three places), `directory/engine.rs`: `supplied.contains` | proposals | hash | delete (4). They also choose between the two ways to run an event (plan 5) |
+| `Described::system`, tag 9 (`protocol/src/describe.rs`, `runtime/client/src/protocol/describe.ts`, `routing.rs`); `supplied_instance` (`client/src/releases.rs`) | proposals | hash | delete (4) |
+| `installHome`, `ensurePersonalRoot` (`runtime/lib-shell/src/row/connection.ts`); `cf/src/install.rs` | Home and Profile | signed source, lineage and named inputs | the deployment declares the default roots |
+| `roomProposal` in `runtime/shell/src/row/space-act.ts`; `rootTitle` in `membership.ts` | a system root | 64 hexadecimal digits; an output called `name` | the same; only `[TITLE]` |
 | `runtime/shell/src/row/directory.ts`, `entry.ts`; `addProfile` in `connection.ts`; `cf/src/retire.rs` | Home | about 15 names of verbs and outputs | plan 10, change 4 |
-| `watchInlineSpaces` in `runtime/shell/src/row/panels.ts`; `reviewed_actions` and `endorsed_plans` in the server's settings | Home; configured patterns | a class name; hash | plan 12, change 4; plan 11, change 6 |
 | The space instance; the root of a new space | a reserved lineage; a lineage that somebody chose | lineage | nothing: the first is infrastructure without an author, the second is data |
+
+The harness can also recognize a signed direct queue for compatibility
+(`is_request_pattern` in `harness/cf-harness/src/worker.rs`). In server mode
+it follows the space instance's requests and writes history with Home's
+ordinary `announceAgent` verb. Before switching modes, check for outstanding
+pattern requests. No transfer to the outbox takes place.
 
 ## Target
 
@@ -80,8 +79,8 @@ press, or by a statement of the agent for a command. Before events carry labels,
 the server puts the read bound of the harness's session on every argument
 (`write_bound` in `server/src/session/chain.rs`, IDENT-26). That is not enough
 here: an agent that read only the bakery's space adds no limit (plan 2, change
-2). So the prepared fields of `Order` declare `Confidential<T, User>`. Plan 13,
-change 1 binds them to the person for whom the agent stored them, whatever the
+2). So the prepared fields of `Order` declare `Confidential<T, User>`. This
+binds them to the person for whom the agent stored them, whatever the
 agent read. Without that declaration the members of the bakery read a prepared
 value before the press. A pattern whose control discloses stored values, such as
 a mail pattern with drafts, already has what an agent needs to prepare.
@@ -101,12 +100,18 @@ type Asking = {
 Home refuses nobody, and draws `why` as the words of the asker. Beside it, a
 component `cf-author` draws who wrote the row, from the row's label: "Your
 agent" if the label has `AuthoredFor` with the viewer as `principal`, "Ben's
-agent" for another principal, and the person otherwise. From change 3 of plan 11
-on, the server attaches `AuthoredFor { principal, delegate }` to what an agent
-writes. No handler copies this into a field, and no text can imitate it.
-`cf-author` replaces `cf-cfc-authorship`, which compares a name that the pattern
-supplies with the label and has no control in `runtime/ui`. Any pattern can use
-it, for example beside a message. Every pattern that satisfies `Asking` can take
+agent" for another principal, and the person otherwise. The server
+attaches `AuthoredFor { principal, delegate }` to what an agent
+writes. Replay must preserve this label so that the byline still identifies
+the same author. No handler copies the label into a field, and no text can
+imitate it.
+Any pattern can use `cf-author`. Topics, Shared note and Lunch Poll show
+nicknames beside this byline.
+Profile says "entered by" beside external identities. The label identifies
+the publisher and carries no confirmation from the outside service
+([CLIENT-145](../../specs/compiled-row-runtime/09-client-and-rendering.md)).
+
+Every pattern that satisfies `Asking` can take
 questions, and gets no right by it. The harness uses the root of the person's
 own space, unless its caller names another address.
 
@@ -122,16 +127,15 @@ Your agent asks                                             today, 10:12
 spaces and servers as any pattern can today. If it cannot be read, its place
 says why, and the link still works. "Open to decide" is a link with
 `href={row.shows}`. It opens the prepared instance as a page of its own, on its
-own server. There the person presses "Order" on the bakery's card, which works
-without plan 12. Home reads `done` and drops the entry, so the person does not
+own server. There the person presses "Order" on the bakery's card.
+Home reads `done` and drops the entry, so the person does not
 have to come back. "Dismiss" is an ordinary verb, because it releases nothing.
-With plan 12, changes 1 and 3, the card takes the place of the title, and the
-link stays.
+When Home embeds the card, it keeps the link beside it.
 
 **How the person learns that something waits.** Today the shell adds "Pending
 proposals" to the person's own Home page only
 (`runtime/shell/src/row/panels.ts`), and the console of the harness counts the
-runs that wait. In the target, Home shows the questions above its tabs and
+runs that wait. Home shows the questions above its tabs and
 exports `[TITLE]` to its owner: "Home (2)". The browser's tab shows it while
 Home is open. The menu "My Spaces", on every page, already reads the `[TITLE]`
 of spaces without a saved name, and does the same for "Personal space". So the
@@ -157,21 +161,10 @@ it cannot be reached. The other questions work.
 
 | Change | Needs | Lines | Tests | A person notices |
 | --- | --- | --- | --- | --- |
-| 1. Home takes questions | plan 11, change 3 | +500, −80 | `asks.test.tsx`: the owner sees "Your agent" for a delegate, and not for a page of their own session or on a second device, also after a replay; another person's agent reads as that person's agent; another person sees no question and no count; dismissing works; `why` renders as text; a reference without `done` is refused, by the compiler and again by the server at the call | nothing yet |
-| 2. The harness asks | 1; plan 3, change 4 (the declared release); plan 2, change 2; plan 13, change 1 | +350, −300 | `cf-harness/tests/fabric/peer.rs` and the scenario of T-TOOL-14: approved, dismissed, withdrawn, changed before the press, recovery after a restart. A member of the target space who is not the person sees no card before the press, neither in the list nor in a count, and reads the order after it. The change of plan 6 that removes the ceiling repeats this test | The act happens when they press |
+| 2. The harness asks | plan 3, change 4 (the declared release); plan 2, change 2 | +350, −300 | `cf-harness/tests/fabric/peer.rs` and the scenario of T-TOOL-14: approved, dismissed, withdrawn, changed before the press, recovery after a restart. A member of the target space who is not the person sees no card before the press, neither in the list nor in a count, and reads the order after it. The change of plan 6 that removes the ceiling repeats this test | The act happens when they press |
 | 3. Remove the proposals pattern | 2 | +60, −2,300 | Remove those of T-EFFECT-18 and `an_earlier_release_of_the_proposals_keeps_their_rules`. Add one with a pattern under another name that takes questions | The JSON is gone |
 | 4. Remove the rest of the recognition | 3, plan 6's change of the queue | −350 | The existing ones | nothing |
-| 5. An approval in a dialog is evidence | nothing; before plan 4, change 5 | +40, −5 | `exec/tests/dialogs_agents.rs`, where `proposal_needs_evidence_for_that_call_and_carries_person_integrity` expects the opposite today: after an approval, a field that asks for the person's own words refuses the model's text, and a field that asks for a press accepts it | nothing |
-| 6. Default roots are data | last, after everything else in this plan | +250, −400 | A deployment with a different Home, whose owner input has another name | nothing |
 
-1. **Home takes questions.** Add `asks.tsx`, the entries with the link, and
-   Home's `[TITLE]`, which `panels.ts` reads. Add `cf-author` to `runtime/ui`,
-   `compiler/src/table.rs`, `verify/src/plan/sections.rs` and
-   `client/src/render/sinks.ts` in place of `cf-cfc-authorship`, and convert
-   `patterns/examples/cfc-authorship-chat`. The browser's core gives it the
-   authors in the label. Home draws the newest 20 and a count, with "Dismiss all
-   from this asker". Give `patterns/examples/` one pattern that prepares and
-   confirms.
 2. **The harness asks.** A tool `fabric_ask` takes an instance and a reason. A
    call to a verb whose fields ask for evidence returns the class `evidence` if
    it has none, and says: state the person's words if they asked for this.
@@ -185,16 +178,6 @@ it cannot be reached. The other questions work.
 4. **Remove the rest of the recognition:** the rows (4) and
    `harness_requests_plan`. The queue is then the outbox of a service of kind
    `agent` (plan 6), and not a pattern.
-5. **An approval in a dialog is evidence.** In `dispatch`, remove
-   `value.integrity = person.integrity`. The text keeps the label of the call's
-   row, so the model stays its source. The verified approval goes to `stage` as
-   evidence of its own, bound to that row. The limits that the approval adds
-   stay.
-6. **Default roots are data.** The signed description lists, for each purpose
-   ("home", "profile"), a source, a lineage and the inputs to bind, each to a
-   constant or to "the creator" (`principal_input` in the lock marks inputs that
-   hold a person). One function in the server creates the root, and
-   `installHome`, `ensurePersonalRoot` and `cf` call it.
 
 ## Stored data, running clients and cost
 
@@ -210,8 +193,8 @@ it cannot be reached. The other questions work.
 | What could go wrong | What prevents it, or shows it |
 | --- | --- |
 | An agent that follows a mail asks for a press in a pattern of an attacker | As with a link: the press releases only what the card discloses, and only limits that this person may lift |
-| The reason says "press to cancel" | It is drawn as the asker's words, outside the card. The test in 1 checks that it cannot contain a control |
-| An outer pattern covers or restyles the card | Plan 3's change that a press counts only if the person could see the control. It lands before plan 12, change 1 |
+| The reason says "press to cancel" | It is drawn as the asker's words, outside the card. The reason is plain text and cannot contain a control |
+| An outer pattern covers or restyles the card | A press counts only if the person could see the control |
 | An agent or a pattern fills Home with questions, or with references to a server of its choice | The newest 20 and a count; "Dismiss all from this asker". That server learns when Home is open, as with every reference |
 | An agent drives a browser in which the person is signed in | The press looks like the person's. A browser that an agent drives must open the fabric with a session that acts for the person. Test it in `runtime/agent-browsing/` |
 | A pattern offers no way to prepare | An act that needs no evidence needs no question: the agent does it under its delegation (most deletions and settings). Where nobody asked for the act, and the control takes typed input or the act is a verb of the space instance (invite a person, change a role, delete a space), the agent gives a link and the person fills in the values |
@@ -220,8 +203,7 @@ it cannot be reached. The other questions work.
 
 - Remove EFFECT-54, T-EFFECT-18 and the text on tag 9 in READ-4. READ-19: the
   description says which evidence a verb accepts (plan 8, change 9). TOOL-19 and
-  T-TOOL-14: the harness asks and follows the instance. CLIENT gets a
-  requirement for `cf-author`: it draws only what the label says.
+  T-TOOL-14: the harness asks and follows the instance.
 - EFFECT-45 becomes: "Where an act needs evidence and the person has not asked
   for it, an agent prepares the act in the pattern and asks its person with a
   reference to it. The person's press on that pattern's control commits it."

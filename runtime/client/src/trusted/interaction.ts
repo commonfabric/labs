@@ -6,7 +6,9 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import {
   didFromDigest,
   didFromPublicKey,
-  type SigningKey,
+  type SessionKey,
+  type Signs,
+  signWith,
   verifyCose,
 } from "../identity/mod.ts";
 import {
@@ -19,6 +21,13 @@ import {
   FrameWriter,
   readEnvelope,
 } from "../protocol/binary.ts";
+import { inviteReview, spaceVerbs } from "../protocol/space.ts";
+import { statementTag } from "../protocol/codec.ts";
+import {
+  editorOccurrence,
+  type PatternStep,
+  writePatternPath,
+} from "../protocol/collaborative.ts";
 import {
   lockModes,
   writeAdministration,
@@ -30,7 +39,12 @@ import type {
   SavePattern,
 } from "../protocol/messages.ts";
 import type { ResultValue } from "../protocol/outcome.ts";
-import { projectionEdits } from "../protocol/rows.ts";
+import {
+  type DeliveredMount,
+  type MountAddress,
+  projectionEdits,
+  type readWindows,
+} from "../protocol/rows.ts";
 import { type CoreSupport, decodeControl } from "../protocol/session.ts";
 
 function check(ok: boolean): asserts ok {
@@ -110,6 +124,9 @@ export function sessionAnchor(
 }
 
 export interface Session {
+  /** Whether the welcome offers explicit membership acts. */
+  signedActs?: boolean;
+
   sessionSlot: number;
   sessionAnchor: Bytes;
   welcome?: {
@@ -238,8 +255,8 @@ function target(t: Target, exported = false) {
     w.bytes(fixed(t.instance));
     w.u32(t.handler);
     if (exported) {
-      check(!t.owningRow);
-      w.u8(2);
+      w.u8(t.owningRow ? 3 : 2);
+      if (t.owningRow) w.bytes(fixed(t.owningRow));
     } else option(w, t.owningRow, 32);
   });
 }
@@ -371,6 +388,30 @@ export interface ReplayBurst extends Burst {
   target: Target;
   coalescedArgument: Bytes;
 }
+
+/** Canonical terms drawn by a trusted control, including the destination. */
+export interface Act {
+  space: Bytes;
+  verb: number;
+  terms: Bytes;
+}
+
+function writeAct(w: FrameWriter, act: Act) {
+  w.bytes(fixed(act.space));
+  w.u32(act.verb);
+  w.blob(act.terms);
+}
+
+function readAct(r: FrameReader): Act {
+  return { space: r.bytes(32), verb: r.u32(), terms: r.blob() };
+}
+
+function readActs(r: FrameReader): Act[] {
+  const count = r.u32();
+  check(count > 0 && count <= 65536);
+  return Array.from({ length: count }, () => readAct(r));
+}
+
 export interface Review {
   kind: "review";
   templateHash: Bytes;
@@ -383,6 +424,7 @@ export interface Review {
   snapshotDigest: Bytes;
   disclosesDigest: Bytes;
   inputsDigest: Bytes;
+  acts: Act[];
 }
 interface Common {
   requestId: number;
@@ -408,8 +450,11 @@ export interface Event extends Stamp {
     | Review
     | { kind: "ordinary" }
     | { kind: "export" }
-    | { kind: "space"; surface: number }
+    | { kind: "spaceConfirmation"; surface: number }
+    | { kind: "space"; surface: number; untilMs: bigint; act: Act }
     | { kind: "guest"; taint: Bytes };
+  /** What the core states with the event. The signature covers it. */
+  statement?: Bytes;
 }
 export interface Save extends Stamp {
   kind: "save";
@@ -505,6 +550,11 @@ function data(e: Event) {
     w.blob(e.sessionScopeValues);
   });
 }
+/** An event without a statement has the signature that every server expects. */
+function signedData(e: Event) {
+  const { statement } = e;
+  return statement ? cat(data(e), payload((w) => w.blob(statement))) : data(e);
+}
 function review(a: Review, signing: boolean) {
   return payload((w) => {
     w.bytes(fixed(a.templateHash));
@@ -517,6 +567,11 @@ function review(a: Review, signing: boolean) {
     w.bytes(fixed(a.snapshotDigest));
     w.bytes(fixed(a.disclosesDigest));
     w.bytes(fixed(a.inputsDigest));
+    if (a.acts.length) {
+      check(a.acts.length <= 65536);
+      w.u32(a.acts.length);
+      for (const act of a.acts) writeAct(w, act);
+    }
   });
 }
 function bundle(s: Save) {
@@ -570,24 +625,30 @@ function unsigned(i: Interaction) {
   const a = i.authority;
   switch (a.kind) {
     case "export":
-      check(!i.target.owningRow && !i.afterBurstId && !i.sealedBurst);
+      check(!i.afterBurstId && !i.sealedBurst);
       w.u8(4);
       break;
     case "ordinary":
       w.u8(0);
       break;
     case "review":
-      w.u8(1);
+      w.u8(a.acts.length ? 5 : 1);
       w.bytes(review(a, false));
       break;
+    case "spaceConfirmation":
     case "space":
       check(
         [1, 2, 3].includes(a.surface) && i.branch === undefined &&
           !i.afterBurstId && !i.sealedBurst && !i.target.owningRow &&
-          !i.dependencies.length && !i.sessionScopeValues.length,
+          !i.dependencies.length && !i.sessionScopeValues.length &&
+          !i.statement,
       );
-      w.u8(2);
+      w.u8(a.kind === "space" ? 6 : 2);
       w.u8(a.surface);
+      if (a.kind === "space") {
+        w.u64(a.untilMs);
+        writeAct(w, a.act);
+      }
       break;
     case "guest":
       w.u8(3);
@@ -597,15 +658,33 @@ function unsigned(i: Interaction) {
   return w;
 }
 export function encodeSigned(i: Signed) {
-  const w = unsigned(i);
-  w.bytes(fixed(i.signature, SIGNATURE_LENGTH));
-  return w.finishMessage();
+  return withSignature(unsigned(i), advisory(i), i.signature);
 }
+
+/** The fields of `i` that an older server passes over, copied. */
+function advisory(i: Interaction): [number, Bytes][] {
+  return i.kind === "event" && i.statement
+    ? [[statementTag, i.statement.slice()]]
+    : [];
+}
+
+/** Ends a message that `unsigned()` wrote with its signature. */
+function withSignature(
+  message: FrameWriter,
+  fields: [number, Bytes][],
+  signature: Bytes,
+) {
+  message.bytes(fixed(signature, SIGNATURE_LENGTH));
+  return message.finishMessage(fields);
+}
+
 function readAuthority(r: FrameReader): Event["authority"] {
-  switch (r.u8()) {
+  const tag = r.u8();
+  switch (tag) {
     case 0:
       return { kind: "ordinary" };
     case 1:
+    case 5:
       return {
         kind: "review",
         templateHash: r.bytes(32),
@@ -618,9 +697,17 @@ function readAuthority(r: FrameReader): Event["authority"] {
         snapshotDigest: r.bytes(32),
         disclosesDigest: r.bytes(32),
         inputsDigest: r.bytes(32),
+        acts: tag === 5 ? readActs(r) : [],
       };
     case 2:
-      return { kind: "space", surface: r.u8() };
+      return { kind: "spaceConfirmation", surface: r.u8() };
+    case 6:
+      return {
+        kind: "space",
+        surface: r.u8(),
+        untilMs: r.u64(),
+        act: readAct(r),
+      };
     case 3:
       return { kind: "guest", taint: r.blob() };
     case 4:
@@ -696,7 +783,16 @@ export function decodeSigned(bytes: Bytes): Signed {
   const r = new FrameReader(body, "payload");
   const i = readAction(kind, r);
   const signature = r.bytes(SIGNATURE_LENGTH);
-  check(!r.endMessage((tag) => check(tag !== 6)).session);
+  let statement: Bytes | undefined;
+  check(
+    !r.endMessage((tag, value) => {
+      check(tag !== 6);
+      if (tag !== statementTag) return;
+      check(!statement && value.length > 0);
+      statement = value;
+    }).session,
+  );
+  if (i.kind === "event" && statement) i.statement = statement;
   unsigned(i);
   return { ...i, signature };
 }
@@ -743,7 +839,7 @@ export function signingPayload(
     );
   }
   const a = i.authority;
-  if (a.kind === "space") {
+  if (a.kind === "spaceConfirmation") {
     return cat(
       start("cf-space-gesture-v2"),
       payload((w) => w.u32(i.target.handler)),
@@ -752,13 +848,23 @@ export function signingPayload(
       Uint8Array.of(a.surface),
     );
   }
+  if (a.kind === "space") {
+    return cat(
+      start("cf-space-gesture-v3"),
+      payload((w) => writeAct(w, a.act)),
+      hash(i.arguments),
+      stamp,
+      Uint8Array.of(a.surface),
+      payload((w) => w.u64(a.untilMs)),
+    );
+  }
   const body = cat(
     branch(i),
     target(i.target, a.kind === "export"),
     i.planHash,
     stamp,
     ordering(i),
-    hash(data(i)),
+    hash(signedData(i)),
   );
   switch (a.kind) {
     case "export":
@@ -774,17 +880,36 @@ export function signingPayload(
       return cat(start("cf-gesture-v2"), body, review(a, true));
   }
 }
-export function sign(
+export function sign<K extends SessionKey>(
   i: Interaction,
   anchor: Bytes,
-  key: SigningKey,
+  key: K,
   sealTarget?: Target,
-): Signed {
-  return {
-    ...i,
-    signature: key.signCose(signingPayload(i, anchor, sealTarget)),
-  };
+): Signs<K, Signed> {
+  return signWith(
+    key,
+    signingPayload(i, anchor, sealTarget),
+    (signature): Signed => ({ ...i, signature }),
+  );
 }
+
+/** Signs `i` for `binding` and returns the message that carries it. */
+function signMessage<K extends SessionKey>(
+  i: Interaction,
+  binding: Session,
+  key: K,
+): Signs<K, Bytes> {
+  // Written before the key answers, so that the message carries the bytes that
+  // were signed even where the caller reuses a buffer in the meantime.
+  const message = unsigned(i);
+  const fields = advisory(i);
+  return signWith(
+    key,
+    signingPayload(i, binding.sessionAnchor),
+    (signature) => withSignature(message, fields, signature),
+  );
+}
+
 export function verify(
   i: Signed,
   session: Session,
@@ -801,8 +926,18 @@ export function verify(
   if (i.kind === "event") {
     const reserved = same(space.instance, i.target.instance);
     if (
+      i.authority.kind === "spaceConfirmation" &&
+      (!reserved || !same(space.planHash, i.planHash) ||
+        i.target.handler !== spaceVerbs.recover)
+    ) return false;
+    if (
       i.authority.kind === "space" &&
-      (!reserved || !same(space.planHash, i.planHash))
+      (!reserved || !same(space.planHash, i.planHash) ||
+        i.spaceId.length !== PUBLIC_KEY_LENGTH ||
+        i.authority.act.space.length !== 32 ||
+        didFromPublicKey(i.spaceId) !== didFromDigest(i.authority.act.space) ||
+        i.authority.act.verb !== i.target.handler ||
+        i.authority.untilMs !== i.createdAtMs + 86_400_000n)
     ) return false;
     if (reserved && i.sealedBurst) return false;
   }
@@ -819,6 +954,8 @@ export type Failure =
   & (
     | { reason: "expired-burst"; burstId: Bytes }
     | { reason: "stale-render" }
+    /** A reason that this client does not know, without data of its own. */
+    | { reason: "unknown" }
     | {
       reason: "budget";
       bound: "batch-pair";
@@ -839,7 +976,7 @@ export function encodeFailure(f: Failure) {
   } else if (f.reason === "expired-burst") {
     w.u8(1);
     w.bytes(fixed(f.burstId, 16));
-  } else w.u8(2);
+  } else w.u8(f.reason === "unknown" ? 255 : 2);
   return w.finishMessage([], f.session);
 }
 export function decodeFailure(bytes: Bytes): Failure {
@@ -849,12 +986,12 @@ export function decodeFailure(bytes: Bytes): Failure {
   const f = { seq: r.u64(), requestId: r.u32(), clientEventId: r.blob() };
   check(f.seq > 0n);
   const tag = r.u8();
-  check(tag >= 1 && tag <= 3 && f.clientEventId.length >= 16);
+  check(tag >= 1 && f.clientEventId.length >= 16);
   const result: Failure = tag === 3
     ? { ...f, reason: "budget", bound: "batch-pair", value: r.u64() }
     : tag === 1
     ? { ...f, reason: "expired-burst", burstId: r.bytes(16) }
-    : { ...f, reason: "stale-render" };
+    : { ...f, reason: tag === 2 ? "stale-render" : "unknown" };
   return { ...result, ...r.endMessage((tag) => check(tag !== 6)) };
 }
 
@@ -863,7 +1000,10 @@ export function checkDelivery(
   delivery: {
     expected: Review;
     renderedAtMs: bigint;
-    validityMs: bigint;
+
+    /** Until when the action can commit (CLIENT-68). */
+    validUntilMs: bigint;
+
     actsFor: boolean;
   },
   evidence: Review,
@@ -874,9 +1014,7 @@ export function checkDelivery(
     delivery.actsFor || nowMs < delivery.renderedAtMs ||
     !same(review(delivery.expected, true), review(evidence, true))
   ) return "invalid";
-  if (nowMs - delivery.renderedAtMs > delivery.validityMs) {
-    return "stale-render";
-  }
+  if (nowMs > delivery.validUntilMs) return "stale-render";
   return same(snapshotDigest(current), evidence.snapshotDigest) &&
       same(disclosesDigest(current), evidence.disclosesDigest)
     ? "valid"
@@ -884,6 +1022,7 @@ export function checkDelivery(
 }
 
 const compactEvidence = "d52-compact";
+const signedActs = "signed-acts";
 
 /** Every feature a session of this client can list as understood (CONN-7). */
 export const understoodFeatures = [
@@ -891,16 +1030,37 @@ export const understoodFeatures = [
   "presence",
   "release-session",
   "mount-reuse",
+  "compact-views",
+  "parts",
+  "failed-parts",
+  "list-reason",
+  "tab-list-changes",
   "first-view",
+  editorOccurrence,
+  "first-drawing",
+  "held-plans",
   "d52",
   compactEvidence,
+  signedActs,
 ] as const;
 
 /** A feature a session of this client can list as understood. */
 export type Feature = typeof understoodFeatures[number];
 
+/**
+ * A live page can subscribe to the instances it shows. A renderer of a
+ * single delivery needs their drawings in that delivery, even with a core.
+ */
+export const pageFeatures = ["base", "presence", "parts"] as const;
+
 /** Features that change what the server sends and that a browser core reads. */
-const coreFeatures: readonly Feature[] = ["mount-reuse"];
+const coreFeatures: readonly Feature[] = [
+  "mount-reuse",
+  "compact-views",
+  "failed-parts",
+  "list-reason",
+  "tab-list-changes",
+];
 
 /**
  * Requires compact reviewed evidence on every signed session (CONN-7). A
@@ -914,7 +1074,15 @@ export function interactionFeatures(
 ) {
   const features = core ? [...understands, ...coreFeatures] : understands;
   return {
-    understands: [...new Set([...features, "d52", compactEvidence])],
+    understands: [
+      ...new Set([
+        ...features,
+        editorOccurrence,
+        "d52",
+        compactEvidence,
+        signedActs,
+      ]),
+    ],
     requires: [...new Set([...requires, compactEvidence])],
   };
 }
@@ -934,6 +1102,7 @@ export function checkedWelcome(
     binding.welcome !== undefined && binding.sessionSlot === slot &&
       same(anchor, binding.sessionAnchor),
   );
+  binding.signedActs = offers.includes(signedActs);
   return binding;
 }
 
@@ -974,17 +1143,58 @@ interface ReviewWindow {
   rows: Map<string, ReviewRow>;
 }
 
+interface ReviewMount extends MountAddress {
+  key: string;
+  labels: ReviewLabels;
+}
+
+function stepKey({ template, row, slot }: PatternStep) {
+  return "/" + template + "/" + row + "/" + slot;
+}
+
 /** Keeps confirmed labels across incremental edits until focus pins a review. */
 export class ReviewLabels {
   readonly #windows = new Map<string, ReviewWindow>();
+  #mounts: ReviewMount[] = [];
+  #parts = new Map<string, ReviewMount>();
+
+  /** Replaces the mounted windows, including any retained by ordinal. */
+  mount(mounts: readonly DeliveredMount[]) {
+    const next: ReviewMount[] = [];
+    const parts = new Map<string, ReviewMount>();
+    for (const mount of mounts) {
+      const entry = typeof mount === "number" ? this.#mounts[mount] : mount;
+      check(!!entry);
+      // The server compares the entire window, including its parent number.
+      // A change in that number requires a fresh entry even for the same row.
+      const parent = entry.parent === 0 ? "" : next[entry.parent - 1]?.key;
+      check(parent !== undefined);
+      const key = parent + stepKey(entry.step);
+      const labels = "labels" in entry ? entry.labels : new ReviewLabels();
+      if ("windows" in entry) labels.#apply(entry.windows);
+      const part = {
+        parent: entry.parent,
+        step: entry.step,
+        plan: entry.plan,
+        key,
+        labels,
+      };
+      parts.set(key, part);
+      next.push(part);
+    }
+    this.#mounts = next;
+    this.#parts = parts;
+  }
 
   /** Applies label-only edits as well as replacements and removals. */
   apply(bytes: Bytes, delta: boolean) {
     if (!delta) this.#windows.clear();
     if (!bytes.length) return;
-    for (
-      const { view, template, edits } of projectionEdits(bytes, delta, "review")
-    ) {
+    this.#apply(projectionEdits(bytes, delta, "review"));
+  }
+
+  #apply(windows: ReturnType<typeof readWindows>) {
+    for (const { view, template, edits } of windows) {
       const key = view + "/" + template;
       const window: ReviewWindow = this.#windows.get(key) ??
         { rows: new Map() };
@@ -1017,6 +1227,7 @@ export class ReviewLabels {
       view: number;
       template: number;
       owningRow?: string;
+      path?: readonly PatternStep[];
       columns: ReadonlyMap<string, number>;
       cases?: ReadonlyMap<string, ReadonlyMap<number, string>>;
       disclosed: Record<string, string>;
@@ -1024,6 +1235,15 @@ export class ReviewLabels {
     },
     source: "shown" | "confirmed" = "shown",
   ): Binding[] | undefined {
+    if (target.path?.length) {
+      const part = this.#parts.get(target.path.map(stepKey).join(""));
+      if (!part || part.plan !== target.planHash) return;
+      return part.labels.bindings({
+        ...target,
+        path: [],
+        owningRow: target.template === 0 ? undefined : target.owningRow,
+      }, source);
+    }
     if (!target.columns.size) return [];
     const window = this.#windows.get(target.view + "/" + target.template);
     if (!window?.label) return;
@@ -1073,6 +1293,8 @@ export function templateEvidence(
   sub: { subId: number; view: number },
   positions: { space: bigint; user?: bigint },
   json: string,
+  path: readonly PatternStep[] = [],
+  acts: Act[] = [],
 ) {
   const e = JSON.parse(json);
   const inputs = Object.entries<string>(e.user_inputs).map(([k, v]) => ({
@@ -1089,6 +1311,7 @@ export function templateEvidence(
     path: payload((w) => {
       w.u32(sub.subId);
       w.u32(sub.view);
+      if (path.length) writePatternPath(w, path);
       w.bytes(text.encode(json));
     }),
     instanceHandle: Uint8Array.fromHex(e.instance),
@@ -1101,33 +1324,46 @@ export function templateEvidence(
     snapshotDigest: snapshotDigest(render.bindings),
     disclosesDigest: disclosesDigest(render.bindings),
     inputsDigest: disclosesDigest(inputs),
+    acts,
   };
   return payload((w) => {
     w.u8(2);
     w.u64(BigInt(e.gesture_time));
-    w.u8(1);
+    w.u8(evidence.acts.length ? 5 : 1);
     w.bytes(review(evidence, false));
   });
 }
 
 /** Signs the logical invocation at send time, including after session replacement. */
-export function signInvocation(
+export function signInvocation<K extends SessionKey>(
   request: EventMessage,
   spaceId: Bytes,
   binding: Session,
-  key: SigningKey,
+  key: K,
   eventSeq: bigint,
   requestId: number,
   reviewedSpace: boolean | "terminal" = false,
   exported = false,
-) {
+): Signs<K, Bytes> {
   if (
     !request.planHash || (reviewedSpace && !!request.evidence) ||
     didFromPublicKey(spaceId) !==
       didFromDigest(Uint8Array.fromHex(request.space))
   ) throw new Error("Invalid signed event target");
+  const surface = reviewedSpace === "terminal" ? 2 : 1;
   let authority: Event["authority"] = reviewedSpace
-    ? { kind: "space", surface: reviewedSpace === "terminal" ? 2 : 1 }
+    ? binding.signedActs === false ? { kind: "spaceConfirmation", surface } : {
+      kind: "space",
+      surface,
+      untilMs: BigInt(request.createdAtMs) + 86_400_000n,
+      act: {
+        space: Uint8Array.fromHex(request.space),
+        verb: request.handler,
+        terms: request.handler === spaceVerbs.invite
+          ? inviteReview(request.arguments)
+          : request.arguments.slice(),
+      },
+    }
     : exported
     ? { kind: "export" }
     : { kind: "ordinary" };
@@ -1137,10 +1373,13 @@ export function signInvocation(
     check(r.u8() === 2);
     createdAtMs = r.u64();
     authority = readAuthority(r);
-    check(authority.kind === "review");
+    check(
+      authority.kind === "review" &&
+        (!authority.acts.length || binding.signedActs !== false),
+    );
     r.end();
   }
-  return encodeSigned(sign(
+  return signMessage(
     {
       kind: "event",
       spaceId,
@@ -1160,10 +1399,12 @@ export function signInvocation(
       sessionScopeValues: request.sessionValues,
       dependencies: dependencyBytes(request.dependencies),
       authority,
+      // The log of a space event has no place for it.
+      statement: reviewedSpace ? undefined : request.statement,
     },
-    binding.sessionAnchor,
+    binding,
     key,
-  ));
+  );
 }
 
 /** Addresses the installation receipt independently of the source request ID. */
@@ -1182,14 +1423,14 @@ export function saveOutcomeQuery(
 }
 
 /** Signs the same source ABI fields consumed by the installation writer. */
-export function signSave(
+export function signSave<K extends SessionKey>(
   request: SavePattern,
   spaceId: Bytes,
   binding: Session,
-  key: SigningKey,
+  key: K,
   eventSeq: bigint,
   createdAtMs = BigInt(Date.now()),
-) {
+): Signs<K, Bytes> {
   if (
     request.check || !request.clientEventId ||
     didFromPublicKey(spaceId) !==
@@ -1199,7 +1440,7 @@ export function signSave(
   writeAdministration(request, fields);
   const field = (tag: number) =>
     fields.find(([id]) => id === tag)?.[1] ?? new Uint8Array();
-  return encodeSigned(sign(
+  return signMessage(
     {
       kind: "save",
       requestId: request.requestId,
@@ -1219,7 +1460,7 @@ export function signSave(
         : undefined,
       condition: field(7),
     },
-    binding.sessionAnchor,
+    binding,
     key,
-  ));
+  );
 }
