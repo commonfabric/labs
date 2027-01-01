@@ -440,16 +440,32 @@ async fn exercise_writer(source: &str, directory: bool) {
         next(&mut bob).await,
         Update::Presence { admitted: true, .. }
     ));
+    // A snapshot for an unavailable base leaves the same edit outstanding.
+    let (mut restarted, _) = connect(3).await;
+    send(
+        &mut restarted,
+        request(Action::Resume {
+            base: 3,
+            event: Some(vec![68; 32]),
+        }),
+    )
+    .await;
+    assert!(matches!(
+        next(&mut restarted).await,
+        Update::Snapshot { version: 2, .. }
+    ));
     let (mut earlier, _) = connect(3).await;
     send(&mut earlier, edit(68, 2)).await;
-    assert!(
-        matches!(next(&mut bob).await, Update::Edit { version: 3, event: Some(id), .. } if id == vec![68; 32])
-    );
+    for session in [&mut bob, &mut restarted] {
+        assert!(
+            matches!(next(session).await, Update::Edit { version: 3, event: Some(id), .. } if id == vec![68; 32])
+        );
+    }
     assert!(matches!(
         outcome(&mut earlier).await,
         Outcome::Committed { .. }
     ));
-    drop((alice, bob, earlier));
+    drop((alice, bob, restarted, earlier));
     stop.send(()).unwrap();
     let ended = tokio::time::timeout(socket::LIMIT, task).await;
     ended

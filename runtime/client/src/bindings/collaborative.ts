@@ -99,6 +99,9 @@ export interface EditorHost {
    */
   settled?(saved: boolean): void;
 
+  /** Stops retrying an edit whose text is now in a report. */
+  reported?(id: string): void;
+
   /**
    * Whether the page goes now and the next one sends what was typed. The
    * editor then does not ask the person to stay.
@@ -678,7 +681,9 @@ export class CollaborativeEditor {
     );
     if (this.#released) this.#host.unsaved?.(notice);
     else this.#surface.alert.replaceChildren(this.#notice = notice);
+    if (this.#sent) this.#host.reported?.(this.#sent.id);
     this.#sent = undefined;
+    this.#next = undefined;
     this.#waiting = [];
     this.#guardBuffer(false);
     this.#surface.input.readOnly = true;

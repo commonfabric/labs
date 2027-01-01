@@ -2266,6 +2266,8 @@ describe("Compiled-row shell", () => {
       records.map((record) => detachDelegation(record).statement),
     );
     expect(open.keys).toEqual([root.publicKey]);
+    // Only a session with a browser core can read what a called verb wrote.
+    expect(open.understands).toContain("called-values");
     expect(
       verifySignature(
         open.signingKey,
@@ -2754,21 +2756,66 @@ describe("Compiled-row shell", () => {
     });
   });
 
+  it("keeps a replacement sender's edit while removing its saved copy", async () => {
+    const storage = disk();
+    const test = run(storage);
+    test.submit();
+    await test.original.reload();
+    const next = test.open();
+    await next.boot();
+    const removing = next.drop("e3");
+    next.submit(test.events[2], "Replacement");
+    await removing;
+    expect(next.pending.map((action) => action.clientEventId))
+      .toEqual(["e1", "e2", "e3"]);
+    const records = [...storage.queues.values()].flat();
+    expect(records.map((action) => action.clientEventId)).toEqual(["e1", "e2"]);
+  });
+
+  it("finishes a journal write before removing an edit handed over during the write", async () => {
+    const storage = disk();
+    const test = run(storage);
+    await test.original.boot();
+    test.submit();
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const write = storage.write;
+    storage.write = async (key, records) => {
+      started.resolve();
+      await resume.promise;
+      write(key, records);
+    };
+    const reload = test.original.reload();
+    await started.promise;
+    const removed = test.original.drop("e3");
+    resume.resolve();
+    await Promise.all([reload, removed]);
+    expect(test.snapshots[0][0].map((event) => event.clientEventId))
+      .toEqual(["e1", "e2"]);
+    const records = [...storage.queues.values()].flat();
+    expect(records.map((event) => event.clientEventId)).toEqual(["e1", "e2"]);
+  });
+
   it("leaves an event that another sender takes over out of the journal", async () => {
     const test = run(disk());
     await test.original.boot();
     test.submit();
     let settled = false;
     test.original.hasPendingReplay(() => settled = true);
-    test.original.drop("e3");
+    test.original.beforeReload(() => {
+      void test.original.drop("e3");
+    });
     await test.original.end(updates[0]);
     expect(test.snapshots[0][0].map((r) => r.clientEventId))
       .toEqual(["e1", "e2"]);
     for (const id of ["e1", "e2"]) {
       expect(settled).toBe(false);
-      test.original.drop(id);
+      await test.original.drop(id);
     }
     expect(settled).toBe(true);
+    const next = test.open();
+    await next.boot();
+    expect(next.pending).toEqual([]);
   });
 
   it("leaves the session intact when the verified manifest names a tampered file (CONN-20)", async () => {

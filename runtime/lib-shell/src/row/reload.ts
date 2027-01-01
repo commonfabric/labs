@@ -304,6 +304,7 @@ export class RowSession {
   /** The socket of the last new session that a view moved to. */
   #opened?: WebSocket;
   #wake?: () => void;
+  readonly #beforeReload = new Set<() => void>();
   #paused = false;
   #closed = false;
   #leaving = false;
@@ -590,9 +591,16 @@ export class RowSession {
 
   /** Forgets an event that another sender takes over. */
   drop(clientEventId: string) {
-    this.#store.drop(clientEventId);
+    const dropped = this.#store.drop(clientEventId);
     this.#wakeIfSettled();
     this.#changed();
+    return dropped.catch((error) => this.#report(error));
+  }
+
+  /** Lets mounted views hand over their edits before storing a new build's journal. */
+  beforeReload(prepare: () => void) {
+    this.#beforeReload.add(prepare);
+    return () => this.#beforeReload.delete(prepare);
   }
 
   /** Waits for the final receipt even if it arrives through recovery. */
@@ -809,6 +817,7 @@ export class RowSession {
         this.#peer.buildScope,
       );
       accept?.(build);
+      for (const prepare of this.#beforeReload) prepare();
       await storeThenReload(
         this.#store,
         () => {

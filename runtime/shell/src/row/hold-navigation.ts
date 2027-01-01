@@ -56,12 +56,13 @@ export function holdNavigation(text: TypedText, page: Page = globalThis) {
 
   function navigate(event: NavigateEvent) {
     const { destination, navigationType } = event;
-    if (destination.sameDocument || event.downloadRequest !== null) return;
-    const wait = !held && event.cancelable && !event.formData &&
-      navigationType !== "traverse" && text.saved();
+    const repeated = !!held;
     held?.abort();
     held = undefined;
     kept = false;
+    if (destination.sameDocument || event.downloadRequest !== null) return;
+    const wait = !repeated && event.cancelable && !event.formData &&
+      navigationType !== "traverse" && text.saved();
     if (!wait) {
       kept = new URL(destination.url).origin === location.origin &&
         text.keep(true);

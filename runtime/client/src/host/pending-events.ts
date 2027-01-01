@@ -791,6 +791,7 @@ export class PendingEventsStore {
   #loaded = false;
   #loading?: Promise<void>;
   #saved = false;
+  #writing: Promise<unknown> = Promise.resolve();
 
   readonly #dropped?: (clientEventId: string) => void;
 
@@ -872,9 +873,13 @@ export class PendingEventsStore {
     this.#queue.add(0, event, label, generation, independentOf);
   }
 
-  /** Forgets an event that another sender takes over, before `persist`. */
-  drop(id: string): void {
+  /** Removes an edit handed to another sender, even during a journal write. */
+  async drop(id: string): Promise<void> {
     this.#queue.drop(id);
+    // A replacement can submit the same ID while storage is still busy.
+    if (this.#restored.delete(id) || this.#saved) {
+      await this.#serialize(() => this.#removeStored(new Set([id])));
+    }
   }
 
   /** Validates the entire saved queue before making any event replayable. */
@@ -922,7 +927,13 @@ export class PendingEventsStore {
     try {
       await this.load();
       this.#saved = true;
-      await this.#saveQueue();
+      // A host can hand an edit over while the snapshot is being written.
+      let writing = this.#saveQueue();
+      for (;;) {
+        await writing;
+        if (writing === this.#writing) break;
+        writing = this.#writing;
+      }
       return { saved: true } as const;
     } catch (error) {
       return { saved: false, actions: this.actions, error } as const;
@@ -939,22 +950,28 @@ export class PendingEventsStore {
     for (const id of ids) this.#forgetting.add(id);
     try {
       if (this.#saved || this.#restored.size) {
-        await (this.#storage ?? binaryRecords()).update(
-          this.#key,
-          (records) => {
-            if (!Array.isArray(records)) return records;
-            const kept = records.filter((action) =>
-              !ids.has(action.clientEventId)
-            );
-            return kept.length ? kept : undefined;
-          },
-        );
+        // A reload can proceed while the person gives up actions. Its
+        // snapshot already excludes them.
+        const remove = () => this.#removeStored(ids);
+        await this.#writing.then(remove, remove);
       }
     } finally {
       for (const id of ids) this.#forgetting.delete(id);
     }
     this.#queue.forget(ids);
     for (const id of ids) this.#restored.delete(id);
+  }
+
+  /** Removes only the named wire images from the latest stored queue. */
+  #removeStored(ids: ReadonlySet<string>) {
+    return (this.#storage ?? binaryRecords()).update(
+      this.#key,
+      (records) => {
+        if (!Array.isArray(records)) return records;
+        const kept = records.filter((action) => !ids.has(action.clientEventId));
+        return kept.length ? kept : undefined;
+      },
+    );
   }
 
   /** Recovers an uncertain action from its exact journaled invocation. */
@@ -1194,9 +1211,17 @@ export class PendingEventsStore {
   }
 
   #write(records: ReturnType<PendingEvents["snapshot"]>) {
-    return (this.#storage ?? binaryRecords()).write(
-      this.#key,
-      records.length ? records : undefined,
+    return this.#serialize(() =>
+      (this.#storage ?? binaryRecords()).write(
+        this.#key,
+        records.length ? records : undefined,
+      )
     );
+  }
+
+  /** A save that started before a handoff must finish before its removal. */
+  #serialize(write: () => unknown) {
+    this.#writing = this.#writing.then(write, write);
+    return this.#writing;
   }
 }

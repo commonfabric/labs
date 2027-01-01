@@ -118,6 +118,7 @@ export function addReport(
   owner: string,
   page?: Pick<HTMLElement, "append">,
 ) {
+  element.setAttribute("role", "alert");
   reports.push({ element, owner, hidden: true });
   showReportsOf(viewer ?? owner, page);
 }

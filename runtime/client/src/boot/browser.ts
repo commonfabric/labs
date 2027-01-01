@@ -68,7 +68,7 @@ function startWithWorker<T>(setup: () => T): T {
 const codec = startWithWorker(() => {
   root.replaceChildren();
   registerComponents();
-  selectViewer(root, config.viewers, config.viewer);
+  selectViewer(root, config.viewers, config.viewer, first.sub);
   return editorCodec(browserCoreCodec, first.sub.instance, config.localEditors);
 });
 let submission: PromiseWithResolvers<void> | undefined;

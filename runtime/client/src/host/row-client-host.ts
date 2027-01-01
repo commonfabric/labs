@@ -470,8 +470,14 @@ export interface UnsavedTexts {
   /** Lets another host of this document take the text. */
   release(key: string): void;
 
+  /** Wakes another sender after a host leaves the document. */
+  onRelease?(resume: () => void): () => void;
+
   /** Gives this host the texts of a space that no other host is sending. */
-  take(space: string): (readonly [key: string, text: KeptText])[];
+  take(
+    space: string,
+    instance?: string,
+  ): (readonly [key: string, text: KeptText])[];
 }
 
 /** The first screen that the page drew from the server's changes. */
@@ -609,8 +615,12 @@ export class RowClientHost {
   #drainingDeferredFrame = false;
   #running = false;
   #inFlight: Promise<void> | undefined;
+  /** The core's reply about called values, for which the queue does not wait. */
+  #calledValuesReply: Promise<void> | undefined;
   #closing: Promise<void> | undefined;
   #connected = false;
+  /** Whether the core sends the values of called instances (CLIENT-53). */
+  #calledValues = false;
   #restoringConnection = false;
   #lastSeq = 0n;
   #sessionId?: string;
@@ -679,6 +689,8 @@ export class RowClientHost {
 
   /** Whether the page goes now and the next one sends the typed text. */
   #handsOver = false;
+  #stopRecovery?: () => void;
+  #left = false;
   #settlement?: PromiseWithResolvers<void>;
   #cancelSettlement?: () => void;
   #cancelTurn: (() => void) | undefined;
@@ -1602,6 +1614,8 @@ export class RowClientHost {
             wait = result.wait;
             this.#held.push({ wait, run, end });
             observer?.waiting(true);
+            // A signed press is signed again when it comes back.
+            if (entered && this.#pressed === entered) this.#pressed = earlier;
             return this.#apply(result);
           }
           // A guest needs the outcome even when the page omits its notice.
@@ -1846,6 +1860,7 @@ export class RowClientHost {
   /** Releases the session, rendered DOM, listeners, and scheduled work. */
   close(): Promise<void> {
     if (this.#closing) return this.#closing;
+    this.#stopRecovery?.();
     this.#handOverTexts();
     for (const { key } of this.#editors) {
       this.#options.unsavedTexts?.release(key);
@@ -1913,12 +1928,13 @@ export class RowClientHost {
       for (const { editor } of this.#editors) editor.drop();
       this.#editors.clear();
 
-      if (this.#inFlight) {
+      const inFlight = this.#inFlight ?? this.#calledValuesReply;
+      if (inFlight) {
         // An owned worker can terminate now. A caller-owned core needs its
         // current entry to settle before it can release the session.
         if (!releaseCore) {
           const unsubscribe = () => this.#unsubscribeSession();
-          this.#inFlight.then(unsubscribe, unsubscribe).catch((error) => {
+          inFlight.then(unsubscribe, unsubscribe).catch((error) => {
             onError?.(error);
           });
         }
@@ -1983,6 +1999,7 @@ export class RowClientHost {
       },
       submit: (edit, id) => this.#submitEdit(edit, bound, id),
       settled: (saved) => this.#textSettled(bound, saved),
+      reported: (id) => this.#dropEdit(id),
       handsOver: () => this.#handsOver,
       unsaved: (notice) => {
         if (bound.place) {
@@ -2055,9 +2072,11 @@ export class RowClientHost {
    * this host any more, and not the journal, whose events name editors of this
    * page. Reports a text that the tab has no room for.
    */
-  #handOverTexts(): void {
+  #handOverTexts(reloading = false): void {
     for (const bound of this.#editors) {
       if (!this.#keep(bound)) {
+        // An edit that the tab cannot keep still needs the build journal.
+        if (reloading) continue;
         // The report has all of the text. The next page must not send the
         // part that the tab kept earlier.
         if (bound.kept) this.#options.unsavedTexts?.keep(bound.key);
@@ -2067,9 +2086,18 @@ export class RowClientHost {
       }
       const id = bound.editor.unsaved()?.sent?.id;
       if (!id) continue;
-      this.#pending.drop(id);
-      this.#options.dropEvent?.(id);
+      this.#dropEdit(id);
     }
+  }
+
+  #dropEdit(id: string): void {
+    this.#pending.drop(id);
+    this.#options.dropEvent?.(id);
+  }
+
+  /** Leaves only one sender for kept edits before a build stores its journal. */
+  prepareReload(): void {
+    this.#handOverTexts(true);
   }
 
   /**
@@ -2112,7 +2140,9 @@ export class RowClientHost {
    * host stays open for what was typed until `close`.
    */
   leave(): Promise<void> | undefined {
-    this.keepTexts();
+    this.#left = true;
+    this.#stopRecovery?.();
+    this.keepTexts(true);
     for (const bound of this.#editors) this.#retireEditor(bound);
     return this.#textWaits() ? this.#textEnds() : undefined;
   }
@@ -2138,8 +2168,15 @@ export class RowClientHost {
       typeof HTMLElement === "undefined" ||
       !transport.welcome?.offers?.includes(editorOccurrence)
     ) return;
+    if (this.#left || this.#closing) return;
+    this.#stopRecovery ??= unsavedTexts.onRelease?.(() => {
+      if (!this.#connected || this.#left || this.#closing) return;
+      for (const sub of this.#subscriptions.values()) {
+        if (!sub.loading) this.#resumeTexts(sub);
+      }
+    });
     const { generation } = positions;
-    for (const [key, kept] of unsavedTexts.take(view.space)) {
+    for (const [key, kept] of unsavedTexts.take(view.space, view.instance)) {
       // A path starts in the instance of the subscription that opened it.
       if (kept.place.path.length && kept.place.instance !== view.instance) {
         unsavedTexts.release(key);
@@ -2358,6 +2395,29 @@ export class RowClientHost {
       return;
     }
     if (reason !== "positionReset") this.#pending.nextSession();
+    const calledValues = welcome?.offers?.includes("called-values") === true;
+    if (calledValues !== this.#calledValues) {
+      this.#calledValues = calledValues;
+      this.#enqueue(() => {
+        const control = new FrameWriter();
+        control.messageKind(0x48);
+        control.u8(calledValues ? 1 : 0);
+        // The core takes messages in order and this reply holds nothing, so the
+        // queue goes on. A first drawing then shows before the core has loaded.
+        const reply = this.#enter(
+          "deliver",
+          () => core.deliver(control.finishMessage()),
+          () => {},
+        );
+        if (!reply) return;
+        const settled = reply.catch((error) => this.#fail(error)).then(() => {
+          if (this.#calledValuesReply === settled) {
+            this.#calledValuesReply = undefined;
+          }
+        });
+        this.#calledValuesReply = settled;
+      });
+    }
     // The initial subscription belongs to the journal's boot sequence.
     if (this.#recoveryEpoch > 1) {
       // A sequence gap or a position reset keeps the socket session. Only

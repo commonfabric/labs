@@ -17,6 +17,9 @@ const keptMs = 7 * 86_400_000;
 /** The texts that hosts of this document are sending. */
 const sending = new Set<string>();
 
+/** Hosts in this document that can take over a released edit. */
+const waiting = new Set<() => void>();
+
 type TabStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 
 /** The texts of the tab, each with the person who typed it. */
@@ -118,15 +121,24 @@ export function unsavedTexts(
       return true;
     },
     release(key) {
-      sending.delete(key);
+      if (!sending.delete(key)) return;
+      queueMicrotask(() => {
+        for (const resume of waiting) resume();
+      });
+    },
+    onRelease(resume) {
+      waiting.add(resume);
+      return () => waiting.delete(resume);
     },
     /** Whether a text waits for a page of its space. */
     get waiting() {
       return Object.values(read()).some((entry) => entry.owner === owner);
     },
-    take(space) {
+    take(space, instance) {
       return Object.entries(read()).filter(([key, entry]) =>
         entry.owner === owner && entry.text.place.space === space &&
+        (!entry.text.place.path.length ||
+          entry.text.place.instance === instance) &&
         !sending.has(key)
       ).map(([key, { text }]) => {
         sending.add(key);

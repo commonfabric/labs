@@ -20,7 +20,10 @@ class TestElement {
     return this.#parent;
   }
 
-  setAttribute() {}
+  role = "";
+  setAttribute(name: string, value: string) {
+    if (name === "role") this.role = value;
+  }
 
   get isConnected() {
     return !!this.#parent;
@@ -187,6 +190,7 @@ describe("addReport", () => {
     report.textContent = "Bread";
     addReport(report as unknown as HTMLElement, "casey", body);
     showReportsOf("casey", body);
+    expect(report.role).toBe("alert");
     expect(page.texts).toEqual(["Bread"]);
     report.remove();
     showReportsOf("robin", body);

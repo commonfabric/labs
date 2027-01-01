@@ -509,10 +509,12 @@ export const Work = pattern((s: PatternState<{{ tasks: Default<Task[], []> }}>) 
 /// list shows. The type of a `Writable` field contains `undefined` itself.
 #[test]
 fn a_list_shows_the_other_fields_of_a_row_whose_pattern_is_not_resolved() {
-    for (ty, kind) in [
-        ("Kind", "t.kind"),
-        ("Kind | undefined", "t.kind"),
-        ("Writable<Kind | undefined>", "t.kind.get()"),
+    // An earlier compiler gave the last field a type that is optional itself.
+    for (ty, kind, older) in [
+        ("Kind", "t.kind", false),
+        ("Kind | undefined", "t.kind", false),
+        ("Writable<Kind | undefined>", "t.kind.get()", false),
+        ("Writable<Kind | undefined>", "t.kind.get()", true),
     ] {
         let mut tasks = Tasks::of(&format!(
             r#"
@@ -524,6 +526,12 @@ export const Work = pattern((s: PatternState<{{ tasks: Default<Task[], []> }}>) 
 }}));
 "#
         ));
+        if older {
+            assert_eq!(
+                wrapped_fields::wrap_fields(&mut tasks.plan, false, |_| true),
+                1
+            );
+        }
         tasks.insert_unresolved(1, "kind");
         let query = tasks.plan.views.values().next().unwrap().query;
         let verified = verify_plan(&tasks.plan).unwrap();

@@ -66,6 +66,37 @@ describe("unsavedTexts", () => {
     expect(storage.items.size).toBe(0);
   });
 
+  it("leaves a nested edit for the page that contains its slot", () => {
+    const storage = tab();
+    const earlier = textsOf("ada", storage);
+    const edit = text("garden");
+    const path = [{ template: 1, row: "a4", slot: 2 }];
+    const nested = { ...edit, place: { ...edit.place, path } };
+    earlier.keep("nested", nested);
+    earlier.release("nested");
+    const later = textsOf("ada", storage);
+    expect(later.take("garden", "b2")).toEqual([]);
+    expect(later.take("garden", "a2")).toEqual([["nested", nested]]);
+    later.keep("nested");
+  });
+
+  it("wakes a replacement that opened while the old page was sending", async () => {
+    const storage = tab();
+    const earlier = textsOf("ada", storage);
+    earlier.keep("leaving", text("garden"));
+    const later = textsOf("ada", storage);
+    expect(later.take("garden")).toEqual([]);
+    const received: string[] = [];
+    const stop = later.onRelease!(() => {
+      for (const [key] of later.take("garden")) received.push(key);
+    });
+    earlier.release("leaving");
+    await Promise.resolve();
+    stop();
+    expect(received).toEqual(["leaving"]);
+    later.keep("leaving");
+  });
+
   it("gives no page a text that another page is sending", () => {
     const storage = tab();
     const texts = textsOf("ada", storage);

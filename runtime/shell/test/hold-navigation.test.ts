@@ -208,6 +208,26 @@ describe("holdNavigation", () => {
     page.stop();
   });
 
+  it("cancels a held destination for a download or a change inside the page", async () => {
+    using time = new FakeTime();
+    for (
+      const fields of [
+        { downloadRequest: "" },
+        { destination: { url: origin + "/note#a", sameDocument: true } },
+      ]
+    ) {
+      const page = new FakePage();
+      page.go(origin + "/members");
+      await time.tickAsync(500);
+      page.go(origin + "/note", fields);
+      page.saved.resolve();
+      await time.tickAsync(6000);
+      expect(page.left.map((item) => item.url)).toEqual([origin + "/note"]);
+      expect(page.notices).toBe(0);
+      page.stop();
+    }
+  });
+
   it("holds no download and no change inside the page", () => {
     const page = new FakePage();
     for (

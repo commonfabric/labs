@@ -465,7 +465,11 @@ impl<S: Recipient> Relay<S> {
                     *event = Some(ack);
                 }
                 // A client waits for one edit at a time.
-                if !matches!(update, Update::Edit { event: None, .. }) {
+                if let Update::Edit {
+                    event: Some(id), ..
+                } = &update
+                    && s.awaited.as_ref() == Some(id)
+                {
                     s.awaited = None;
                 }
                 letter.add(update);

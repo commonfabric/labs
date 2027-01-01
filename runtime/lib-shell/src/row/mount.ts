@@ -46,6 +46,7 @@ import { guestSession } from "../../../client/src/guest/compiled.ts";
 import type { UnconfirmedAction } from "../../../client/src/host/pending-events.ts";
 import { closeInOrder } from "../../../client/src/host/signing-queue.ts";
 import type { HostTheme } from "../../../ui/src/v2/components/cf-theme/row.ts";
+import { provideSoundPreference } from "../../../ui/src/v2/components/cf-tones/preference.ts";
 import { Backoff, ServerUnavailable } from "./backoff.ts";
 import {
   connectDevice,
@@ -369,6 +370,12 @@ export async function mountPattern(
     };
     setTheme(callbacks.theme);
     providePeople(provider, callbacks.people);
+    provideSoundPreference(
+      provider,
+      device.principal,
+      sub.space,
+      sub.instance ?? "root",
+    );
     let recovery: Promise<void> | undefined;
     let settleRecovered: Recovered | undefined;
     const forwardRecovered: Recovered = (outcome, problem) =>
@@ -551,6 +558,7 @@ export async function mountPattern(
       drawing.unmount(sub.subId);
       callbacks.onWithdrawn?.(code);
     };
+    const stopReload = session.beforeReload(() => drawing.prepareReload());
     const detach = session.attach((outcome) => {
       issued.delete(outcome.clientEventId);
       drawing.settle(outcome);
@@ -629,6 +637,7 @@ export async function mountPattern(
         view.close();
         session.releaseBaseline(sub.space, sub.subId);
         session.releaseRecovered(forwardRecovered);
+        stopReload();
         detach();
         notice.hide();
         limit.remove();
