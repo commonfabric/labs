@@ -3,9 +3,10 @@
 use commonfabric_core_compiler::*;
 use commonfabric_core_ir::plan::{
     Attribute, Block, Cardinality, Constant, ConstantId, EventArgument, ExecutablePlan, Exit,
-    ExportName, ExportQuery, ExportQueryId, FunctionKind, Instruction, JsonShape, Literal,
-    Operation, Operator, Prediction, QueryArgument, QueryId, RefKind, Scope, SubPlanUseId,
-    TemplateNode, Text, TypeDef, TypeId, ValueId, ValueShape, WorkCounts, decode_hashed_executable,
+    ExportName, ExportQuery, ExportQueryId, FieldId, FieldType, FunctionKind, Instruction,
+    JsonShape, Literal, Operation, Operator, Prediction, QueryArgument, QueryId, RefKind,
+    RelationId, Scope, SubPlanUseId, TemplateNode, Text, TypeDef, TypeId, ValueId, ValueShape,
+    WorkCounts, decode_hashed_executable,
 };
 use commonfabric_core_verify::{PlanRejection, verify_plan};
 use std::time::Duration;
@@ -2597,6 +2598,143 @@ fn a_function_computes_with_null() {
         let mut stored = plan.relations.values().flat_map(|row| row.fields.values());
         assert!(stored.all(|field| plan.types[field.ty.ty.0 as usize] == TypeDef::String));
     }
+}
+
+/// LANG-96. `undefined` in the type of a `Writable` field makes the stored field
+/// optional, as `?` does. The type of a handle in a contract keeps it.
+#[test]
+fn undefined_in_a_writable_field_makes_the_stored_field_optional() {
+    let page = |fields: &str, body: &str| {
+        request(&format!(
+            r#"import {{handler,pattern,UI,type Default,type InstanceRef,type PatternState,type PerUser,type Writable}} from "@commonfabric/pattern-language";
+    type State = {{{fields}}};
+    const go = handler<void,State>((_,s)=>{{ {body} }});
+    export default pattern((s:PatternState<State>)=>({{go:go(s),[UI]:<p>text</p>}}));"#
+        ))
+    };
+    for (field, body) in [
+        ("x:Writable<number|undefined>", "s.x.set(undefined);"),
+        (
+            "x:PerUser<Writable<number|undefined>>",
+            "s.x.set(undefined);",
+        ),
+        (
+            "x?:Writable<number>",
+            "const x=s.x; if(x!==undefined) x.set(5);",
+        ),
+        (
+            "x?:Writable<number|undefined>",
+            "const x=s.x; if(x!==undefined) x.set(5);",
+        ),
+    ] {
+        let (_, plan) = accepted(&page(field, body));
+        let stored = plan.relations.values().flat_map(|row| row.fields.values());
+        let stored: Vec<_> = stored.map(|field| &field.ty).collect();
+        let [ty] = stored[..] else {
+            panic!("{field}: {stored:?}")
+        };
+        assert!(ty.optional, "{field}");
+        assert_eq!(plan.types[ty.ty.0 as usize], TypeDef::Number, "{field}");
+    }
+    // The same for a field of a list item and of a record that is stored as a row.
+    for list in [
+        "type State = {rows:Default<{FIELD}[],[]>}",
+        "interface Line {FIELD} type State = {rows:Default<Line[],[]>}",
+        "interface Line {FIELD} type State = {rows?:Line}",
+    ] {
+        for (field, number) in [
+            ("mark:Writable<number|undefined>", true),
+            ("mark:PerUser<Writable<number|undefined>>", true),
+            // The field has the type of a handle here, and that type keeps `undefined`.
+            ("mark?:Writable<number>", false),
+            ("mark?:Writable<number|undefined>", false),
+            ("mark?:PerUser<Writable<number|undefined>>", false),
+        ] {
+            // Such a record takes its scope from the field that holds it.
+            if list.contains("rows?:") && field.contains("PerUser") {
+                continue;
+            }
+            let source = format!(
+                r#"import {{pattern,UI,type Default,type PatternState,type PerUser,type Writable}} from "@commonfabric/pattern-language";
+    {};
+    export default pattern((s:PatternState<State>)=>({{[UI]:<p>text</p>}}));"#,
+                list.replace("FIELD", field)
+            );
+            let (compiled, plan) = accepted(&request(&source));
+            let lock = &compiled.updated_lock;
+            let marks = lock.fields.iter().filter_map(|(row, fields)| {
+                let mark = FieldId(*fields.active.get("mark")?);
+                Some(&plan.relations.get(&RelationId(*row))?.fields[&mark].ty)
+            });
+            let marks: Vec<_> = marks.collect();
+            let [ty] = marks[..] else {
+                panic!("{field} in {list}: {marks:?}")
+            };
+            assert!(ty.optional, "{field} in {list}");
+            let stored = &plan.types[ty.ty.0 as usize];
+            if number {
+                assert_eq!(*stored, TypeDef::Number, "{field} in {list}");
+            }
+            assert!(
+                !matches!(stored, TypeDef::Optional { .. }),
+                "{field} in {list}"
+            );
+        }
+    }
+    let other = "other:InstanceRef<{draft:Writable<number|undefined>}>";
+    accepted(&page(other, "s.other.draft.set(undefined);"));
+    let required = page("x:Writable<number>", "s.x.set(undefined);");
+    refused(&required, "Type error");
+    let defaulted = page("x:Writable<Default<number|undefined,5>>", "s.x.set(5);");
+    let refused = refused(&defaulted, "PLAN-50");
+    assert!(
+        refused.message.contains("cannot also have defaults"),
+        "{refused:?}"
+    );
+}
+
+/// A chosen pattern gets such a field as a handle if its contract admits `undefined`.
+#[test]
+fn a_chosen_pattern_gets_a_writable_field_of_the_type_that_it_asks_for() {
+    let source = |asked: &str, held: &str| {
+        request(&format!(
+            r#"import {{pattern,UI,type CurrentPrincipal,type PatternRef,type PatternState,type RequiresIntegrity,type Writable}} from "@commonfabric/pattern-language";
+    type Editor = PatternRef<{{text:Writable<{asked}>}},{{title:string}}>;
+    type Author = readonly [{{kind:"authored-by";subject:CurrentPrincipal}}];
+    type State = {{editor:Editor;draft:{held};count:RequiresIntegrity<number,Author>}};
+    export default pattern((s:PatternState<State>)=>({{[UI]:<div><s.editor text={{s.draft}}/></div>}}));"#
+        ))
+    };
+    accepted(&source("string", "Writable<string>"));
+    let (_, plan) = accepted(&source("string|undefined", "Writable<string|undefined>"));
+    let stored = plan.relations.values().flat_map(|row| row.fields.values());
+    let policy = stored
+        .filter_map(|field| field.ty.requires_integrity)
+        .next();
+    assert!(policy.is_some());
+    let changed = |change: &dyn Fn(&mut FieldType)| {
+        let mut plan = plan.clone();
+        let ExecutablePlan {
+            relations, types, ..
+        } = &mut plan;
+        for relation in relations.values_mut() {
+            for (id, field) in relation.fields.iter_mut() {
+                if field.ty.optional && types[field.ty.ty.0 as usize] == TypeDef::String {
+                    change(&mut field.ty);
+                    let TypeDef::Row { fields } = &mut types[relation.row_type.0 as usize] else {
+                        panic!("{relation:?}")
+                    };
+                    fields.insert(*id, field.ty.clone());
+                }
+            }
+        }
+        verify_plan(&plan).map(|_| ())
+    };
+    assert_eq!(changed(&|_| {}), Ok(()));
+    let required = changed(&|field| field.optional = false);
+    assert_eq!(required, Err(PlanRejection::InvalidBinding));
+    let demanding = changed(&|field| field.requires_integrity = policy);
+    assert_eq!(demanding, Err(PlanRejection::InvalidBinding));
 }
 
 #[test]
@@ -7132,6 +7270,7 @@ export default pattern((s:PatternState<State>)=>{const up=add(s);const choose=pi
 <cf-separator orientation="vertical" decorative/>
 <cf-progress value={s.count} max={10}/>
 <cf-progress indeterminate/>
+<cf-tones notes={s.picked}/>
 <cf-hover-reveal revealed={s.open}><span>Message</span><cf-text slot="actions">React</cf-text></cf-hover-reveal>
 <cf-chip label={s.picked} color="primary" size="sm" removable interactive oncf-remove={up} oncf-click={() => up({})}/>
 <cf-chip label="Clear" removable oncf-remove={clear(s)}/>
@@ -7197,6 +7336,7 @@ export default pattern((s:PatternState<State>)=>{const up=add(s);const choose=pi
             "",
         ),
         ("cf-text", "slot", ""),
+        ("cf-tones", "notes", ""),
     ]
     .into_iter()
     .map(|(tag, properties, events)| (tag.into(), names(properties), names(events)))
@@ -7222,6 +7362,10 @@ export default pattern((s:PatternState<State>)=>{const up=add(s);const choose=pi
         ("max={10}", r#"max="10""#),
         ("max={10}", "min={1}"),
         ("max={10}", "max={10} oncf-click={up}"),
+        (
+            "<cf-tones notes={s.picked}/>",
+            "<cf-tones notes={s.picked} muted/>",
+        ),
         (
             "<cf-progress indeterminate",
             "<cf-progress indeterminate={s.count}",

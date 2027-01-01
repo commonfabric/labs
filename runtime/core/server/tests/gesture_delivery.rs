@@ -21,6 +21,8 @@ mod bundle;
 mod called_lists;
 #[path = "support/collection_reads.rs"]
 mod collection_reads;
+#[path = "gesture_delivery/emptied_fields.rs"]
+mod emptied_fields;
 #[path = "support/gesture.rs"]
 mod gesture;
 #[path = "gesture_delivery/hidden_fields.rs"]
@@ -47,6 +49,8 @@ mod tab_lists;
 mod updated_pattern;
 #[path = "gesture_delivery/waiting_press.rs"]
 mod waiting_press;
+#[path = "../../exec/tests/support/wrapped_fields.rs"]
+mod wrapped_fields;
 
 use commonfabric_core_abi::event_arguments;
 use commonfabric_core_compiler::CompiledPlan;

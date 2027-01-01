@@ -528,6 +528,8 @@ export class RowClientHost {
   #drainingDeferredFrame = false;
   #running = false;
   #inFlight: Promise<void> | undefined;
+  /** The core's reply about called values, for which the queue does not wait. */
+  #calledValuesReply: Promise<void> | undefined;
   #closing: Promise<void> | undefined;
   #connected = false;
   /** Whether the core sends the values of called instances (CLIENT-53). */
@@ -1819,12 +1821,13 @@ export class RowClientHost {
       this.#options.transport.close();
       this.#renderer.dispose();
 
-      if (this.#inFlight) {
+      const inFlight = this.#inFlight ?? this.#calledValuesReply;
+      if (inFlight) {
         // An owned worker can terminate now. A caller-owned core needs its
         // current entry to settle before it can release the session.
         if (!releaseCore) {
           const unsubscribe = () => this.#unsubscribeSession();
-          this.#inFlight.then(unsubscribe, unsubscribe).catch((error) => {
+          inFlight.then(unsubscribe, unsubscribe).catch((error) => {
             onError?.(error);
           });
         }
@@ -2100,20 +2103,24 @@ export class RowClientHost {
     const calledValues = welcome?.offers?.includes("called-values") === true;
     if (calledValues !== this.#calledValues) {
       this.#calledValues = calledValues;
-      const initial = this.#recoveryEpoch === 1;
       this.#enqueue(() => {
         const control = new FrameWriter();
         control.messageKind(0x48);
         control.u8(calledValues ? 1 : 0);
+        // The core takes messages in order and this reply holds nothing, so the
+        // queue goes on. A first drawing then shows before the core has loaded.
         const reply = this.#enter(
           "deliver",
           () => core.deliver(control.finishMessage()),
           () => {},
         );
-        // The worker processes calls in order. Let the initial subscription
-        // and the server's drawing proceed while it loads WebAssembly.
-        if (!initial) return reply;
-        reply?.catch((error) => this.#fail(error));
+        if (!reply) return;
+        const settled = reply.catch((error) => this.#fail(error)).then(() => {
+          if (this.#calledValuesReply === settled) {
+            this.#calledValuesReply = undefined;
+          }
+        });
+        this.#calledValuesReply = settled;
       });
     }
     // The initial subscription belongs to the journal's boot sequence.

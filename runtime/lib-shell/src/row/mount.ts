@@ -46,6 +46,7 @@ import { guestSession } from "../../../client/src/guest/compiled.ts";
 import type { UnconfirmedAction } from "../../../client/src/host/pending-events.ts";
 import { closeInOrder } from "../../../client/src/host/signing-queue.ts";
 import type { HostTheme } from "../../../ui/src/v2/components/cf-theme/row.ts";
+import { provideSoundPreference } from "../../../ui/src/v2/components/cf-tones/preference.ts";
 import { Backoff, ServerUnavailable } from "./backoff.ts";
 import {
   connectDevice,
@@ -346,6 +347,12 @@ export async function mountPattern(
     };
     setTheme(callbacks.theme);
     providePeople(provider, callbacks.people);
+    provideSoundPreference(
+      provider,
+      device.principal,
+      sub.space,
+      sub.instance ?? "root",
+    );
     let recovery: Promise<void> | undefined;
     let settleRecovered: Recovered | undefined;
     const forwardRecovered: Recovered = (outcome, problem) =>
