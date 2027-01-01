@@ -237,14 +237,20 @@ impl Lower<'_, '_> {
     /// whether this invocation carries the press, so this is a notice.
     pub(super) fn notice_removal(&mut self, f: &Frame, at: Span, list: &str) -> Result<()> {
         let relation = self.state[list].relation;
-        let fields = &self.plan.relations[&relation].fields;
+        let row = &self.plan.relations[&relation];
         let names = &self.lock.fields[&relation.0].active;
-        self.graph.budget.charge(&f.file, 64 * names.len())?;
-        for (name, &id) in names {
-            let Some(writers) = fields
+        self.graph.budget.charge(&f.file, 64 * (1 + names.len()))?;
+        let membership = std::iter::once((None, row.policies.authorized_writers));
+        let fields = names.iter().map(|(name, &id)| {
+            let ceiling = row
+                .fields
                 .get(&FieldId(id))
-                .and_then(|field| field.write_ceiling)
-                .and_then(|id| self.plan.policies[&id].authorized_writers.as_ref())
+                .and_then(|field| field.write_ceiling);
+            (Some(name.as_str()), ceiling)
+        });
+        for (name, policy) in membership.chain(fields) {
+            let Some(writers) =
+                policy.and_then(|id| self.plan.policies[&id].authorized_writers.as_ref())
             else {
                 continue;
             };

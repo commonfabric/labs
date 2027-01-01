@@ -166,14 +166,22 @@ impl Walk<'_> {
                     }
                 };
                 let [value, destination, branch] = roles;
-                if (value || branch)
+                if (value || destination || branch)
                     && source.is_none()
                     && ceiling
                         .fixed
                         .as_ref()
                         .is_some_and(|target| !kernel::can_write(fixed, target))
                 {
-                    source = Some((name.as_str(), !value && branch));
+                    use crate::advice::ReadRole;
+                    let role = if value {
+                        ReadRole::Value
+                    } else if destination {
+                        ReadRole::Destination
+                    } else {
+                        ReadRole::Branch
+                    };
+                    source = Some((name.as_str(), role));
                 }
                 for (known, role) in
                     sources[known]

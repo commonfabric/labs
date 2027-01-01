@@ -667,7 +667,12 @@ fn verdict(
             .flatten()
             .fold(kernel::Label::default(), |a, b| kernel::join_labels(&a, b));
         let mut source = None;
-        for (trace, conditional) in [(&sink.value, false), (&sink.branch, true)] {
+        use crate::advice::ReadRole;
+        for (trace, role) in [
+            (&sink.value, ReadRole::Value),
+            (&sink.destination, ReadRole::Destination),
+            (&sink.branch, ReadRole::Branch),
+        ] {
             if let Some(i) = trace.iter().find(|i| {
                 i.policy
                     .and_then(|id| {
@@ -678,7 +683,7 @@ fn verdict(
                     })
                     .is_some_and(|label| !kernel::can_write(&label, &target))
             }) {
-                source = Some((i.read.as_str(), conditional));
+                source = Some((i.read.as_str(), role));
                 break;
             }
         }

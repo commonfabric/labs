@@ -1435,8 +1435,20 @@ impl<'a> Lower<'a, '_> {
     }
 
     pub(super) fn notice_total(&mut self, f: &Frame, rows: &Expression, at: Span) {
-        if f.pure
-            && let Some(Binding::Field(name)) = self.binding(f, rows)
+        if !f.pure {
+            return;
+        }
+        let mut source = rows;
+        while let Expression::CallExpression(call) = source.get_inner_expression()
+            && let Some(member) = call.callee.as_member_expression()
+            && matches!(
+                member.static_property_name(),
+                Some("filter" | "toSorted" | "toReversed" | "slice")
+            )
+        {
+            source = member.object();
+        }
+        if let Some(Binding::Field(name)) = self.binding(f, source)
             && let Some(slot) = self.state.get(&name)
             && slot.field.is_none()
             && let Some(id) = self.plan.relations[&slot.relation].policies.existence

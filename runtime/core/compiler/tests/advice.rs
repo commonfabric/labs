@@ -123,6 +123,7 @@ export const App = pattern((s: PatternState<State>) => ({ count: s.reviews.lengt
         "s.reviews.length",
         "s.reviews.filter(r => r.score > 0).length",
         "s.reviews.reduce((n, r) => n + r.score, 0)",
+        "s.reviews.filter(r => r.score > 0).reduce((n, r) => n + r.score, 0)",
     ] {
         let pattern = source.replace("s.reviews.length", expression);
         let fixed = pattern.replace(
@@ -196,6 +197,20 @@ export default pattern((s: PatternState<State>) => ({
     [UI]: <button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" onClick={save(s)}>Save</button>
 }));
 "#;
+    let plain = source.replace(
+        r#"TrustedActionWrite<string, typeof save, "Save", "Room">"#,
+        "string",
+    );
+    let list = plain.replace(
+        "Default<Note[], []>",
+        r#"TrustedActionWrite<Default<Note[], []>, typeof save, "Save", "Room">"#,
+    );
+    check_repair(
+        &list,
+        &plain,
+        Severity::Notice,
+        "Removing a row of `notes` writes the list `notes`. Use the handler for the declared press of `Save` on `Room`.",
+    );
     let fixed = source.replace("s.notes.remove(note)", "note.text = 'saved'");
     check_repair(
         source,
