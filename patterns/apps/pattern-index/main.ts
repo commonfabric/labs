@@ -30,6 +30,12 @@ const HISTORY = 64;
 /** The most characters of one signed statement in hexadecimal. */
 const STATEMENT = 65536;
 
+/**
+ * The most signal rows the index holds. A sender adds at most one for each
+ * listing, and a sender is any key, so this is the only bound on them.
+ */
+const SIGNALS = 10000;
+
 const NAME = 120;
 const DESCRIPTION = 2000;
 const TAGS = 16;
@@ -78,11 +84,33 @@ interface Entry {
   featured: boolean;
 }
 
+/**
+ * What one sender says about one listing. It holds plain values only, so a
+ * handler looks one up without reading the others.
+ */
+interface Signal {
+  space: string;
+  lineage: string;
+
+  /** Who sent it. A client sends with a key that it uses for this listing only. */
+  sender: Principal;
+
+  /** Whether the sender kept using what it built from the listing. */
+  kept: boolean;
+
+  /** The day the row last changed, in days since 1970. */
+  day: number;
+}
+
 interface State {
   entries: PerSpace<Default<Entry[], []>>;
 
   /** How many rows have ever arrived. */
   arrived: PerSpace<Default<number, 0>>;
+  signals: PerSpace<Default<Signal[], []>>;
+
+  /** How many signal rows there are. Counting the rows would read them all. */
+  signalled: PerSpace<Default<number, 0>>;
 }
 
 interface Share {
@@ -263,8 +291,54 @@ const curate = handler<
   if (featured !== undefined) known.featured = featured;
 });
 
+/**
+ * Records that the sender started a build from a listing (`seeded`), kept
+ * using what it built (`kept`), or stopped (`dropped`). A sender has one row
+ * for a listing, so it counts once there however often it sends.
+ */
+const signal = handler<
+  AdmitsSender<{
+    space: string;
+    lineage: string;
+    kind: "seeded" | "kept" | "dropped";
+  }>,
+  State
+>(({ space, lineage, kind }, state, { issuer, utcDay }) => {
+  const listed = state.entries.find((row) =>
+    row.space === space && row.lineage === lineage
+  );
+  if (listed === undefined || listed.hidden) {
+    throw new Error("No such listing.");
+  }
+  const known = state.signals.find((row) =>
+    row.space === space && row.lineage === lineage && row.sender === issuer
+  );
+  if (known === undefined) {
+    if (kind === "dropped") return;
+    if (state.signalled >= SIGNALS) {
+      throw new Error("The index holds no more signals.");
+    }
+    state.signalled += 1;
+    state.signals.push({
+      space,
+      lineage,
+      sender: issuer,
+      kept: kind === "kept",
+      day: utcDay,
+    });
+    return;
+  }
+  // Starting another build from a listing leaves what the sender kept.
+  if (kind === "seeded" || known.kept === (kind === "kept")) return;
+  known.kept = kind === "kept";
+  known.day = utcDay;
+});
+
 /** What a card shows about a listing beyond its signed statements. */
-function card(row: Entry) {
+function card(row: Entry, signals: Signal[]) {
+  const sent = signals.filter((signal) =>
+    signal.space === row.space && signal.lineage === row.lineage
+  );
   return {
     space: row.space,
     lineage: row.lineage,
@@ -280,6 +354,11 @@ function card(row: Entry) {
     parents: row.parents,
     featured: row.featured,
     sharedDay: row.sharedDay,
+
+    // How many senders started a build from the listing, and how many of
+    // them kept using what they built.
+    seeded: sent.length,
+    kept: sent.filter((signal) => signal.kept).length,
   };
 }
 
@@ -302,14 +381,18 @@ export const PatternIndex = pattern((state: PatternState<State>) => {
     })),
     cards: state.entries.filter((row) => !row.hidden).toSorted((a, b) =>
       Number(b.featured) - Number(a.featured) || a.rank - b.rank
-    ).map(card),
+    ).map((row) => card(row, state.signals)),
+    // The cards again, with the listings that the most senders kept first.
+    favorites: state.entries.filter((row) => !row.hidden).map((row) =>
+      card(row, state.signals)
+    ).toSorted((a, b) => b.kept - a.kept || b.seeded - a.seeded),
     matches: (text: string) =>
       searchText(state.entries, text, {
         fields: (row) => [row.name, row.tagText, row.description],
         weights: [3, 2, 1],
         prefix: true,
       }).filter((hit) => !hit.row.hidden).slice(0, 50).map((hit) =>
-        card(hit.row)
+        card(hit.row, state.signals)
       ),
     // Where a listing stands, for whoever knows its coordinates. A hidden
     // listing is in no other view, so its sharer reads the reason here.
@@ -325,5 +408,6 @@ export const PatternIndex = pattern((state: PatternState<State>) => {
     share: share(state),
     unshare: unshare(state),
     curate: curate(state),
+    signal: signal(state),
   };
 });
