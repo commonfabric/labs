@@ -26,8 +26,8 @@ job declares.
 
 The Rapids job declares GitHub's `toolshed` environment, which holds
 `BASTION_HOST` and `BASTION_SSH_PRIVATE_KEY`. It connects as `bastion`. The
-production job downloads the selected commit's artifacts itself and fails with
-a message naming that commit if they are absent.
+production job first checks that the selected commit's artifacts are published,
+and fails with a message naming the one that is absent.
 
 ## Fetch a compiled row CLI by commit
 
@@ -263,8 +263,15 @@ commit. The second guard is in the publish step: a commit that already has both
 objects in the bucket keeps them, so a later build of that commit leaves alone
 what an earlier build published and a host may already be holding. That covers
 the ways a second build starts without a second run, a re-run of the job among
-them. Removing either object from the bucket by hand lets the next build of
-that commit publish both of them again.
+them.
+
+The login that publishes can add objects to `workspace-artifacts/` and cannot
+replace or delete one. The infra repository's `tofu/labs-github-actions` defines
+it, and only a push to `main` in `deno.yml` can use it. The tarball is copied
+first. When a build stopped before it copied the checksum, the next build of
+that commit computes the checksum from the published tarball. To have a commit
+published again, remove both objects from the bucket by hand. The publish step
+fails when it finds a checksum without its tarball.
 
 ## Production artifact caching
 

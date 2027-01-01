@@ -732,7 +732,8 @@ jobs:
       - name: 🔑 Authenticate to Google Cloud
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
+          workload_identity_provider: ${{ vars.LABS_BUILD_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.LABS_BUILD_SERVICE_ACCOUNT }}
 
       - name: ⚙️ Setup Google Cloud SDK
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
@@ -744,9 +745,9 @@ jobs:
       # same bytes: the binaries are compiled again, and `tar` records
       # modification times.
       #
-      # The tarball and its checksum are published as a pair. A commit that has
-      # one of them and not the other was published by a build that stopped
-      # between the two copies, and this publishes both of them again. See "One
+      # The login can add objects and cannot replace one. The tarball goes first,
+      # so a build that stopped between the two copies left a tarball without a
+      # checksum, and this publishes the checksum of that tarball. See "One
       # commit, one set of artifacts" in docs/development/deploying.md.
       - name: 📤 Upload artifacts to Google Cloud Storage
         run: |
@@ -754,8 +755,19 @@ jobs:
           TARBALL=labs-${{ github.sha }}.tar.gz
           CHECKSUM=labs-${{ github.sha }}.hash.txt
 
-          if gsutil -q stat "$BUCKET/$TARBALL" && gsutil -q stat "$BUCKET/$CHECKSUM"; then
-            echo "An earlier build of ${{ github.sha }} published its artifacts; leaving them as they are."
+          published() { gsutil -q stat "$BUCKET/$1"; }
+
+          if published "$TARBALL"; then
+            if published "$CHECKSUM"; then
+              echo "An earlier build of ${{ github.sha }} published its artifacts; leaving them as they are."
+            else
+              gsutil cp "$BUCKET/$TARBALL" "release/$TARBALL"
+              sha256sum "release/$TARBALL" > "release/$CHECKSUM"
+              gsutil cp "release/$CHECKSUM" "$BUCKET/"
+            fi
+          elif published "$CHECKSUM"; then
+            echo "::error::$BUCKET has $CHECKSUM without its tarball. Remove the checksum by hand, then run this job again."
+            exit 1
           else
             gsutil cp "release/$TARBALL" "$BUCKET/"
             gsutil cp "release/$CHECKSUM" "$BUCKET/"
@@ -769,8 +781,9 @@ jobs:
           # The combined coverage report is best-effort; upload it only if the
           # combine step produced it. To download it for a given commit:
           #   gsutil cp gs://commontools-build-artifacts/workspace-artifacts/labs-<commit-sha>.lcov .
-          if [ -f release/labs-${{ github.sha }}.lcov ]; then
-            gsutil cp "release/labs-${{ github.sha }}.lcov" "$BUCKET/"
+          LCOV=labs-${{ github.sha }}.lcov
+          if [ -f "release/$LCOV" ]; then
+            published "$LCOV" || gsutil cp "release/$LCOV" "$BUCKET/"
             echo "Coverage LCOV URL: https://storage.cloud.google.com/commontools-build-artifacts/workspace-artifacts/labs-${{ github.sha }}.lcov"
           fi
           echo "::endgroup::"

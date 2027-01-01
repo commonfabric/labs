@@ -72,29 +72,20 @@ jobs:
           echo "Selected commit: $SHA"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
 
-      # Download the artifacts for this specific SHA from the artifact storage
-      - name: 🔑 Authenticate to Google Cloud
+      # The host downloads the pair itself. The bucket is public, so this needs
+      # no login.
+      - name: 🔎 Check that the commit's artifacts are published
         if: ${{ !inputs.verify_only }}
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
-        with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
-
-      - name: ⚙️ Setup Google Cloud SDK
-        if: ${{ !inputs.verify_only }}
-        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
-
-      - name: 📥 Download tarball from GCS
-        if: ${{ !inputs.verify_only }}
+        env:
+          DEPLOY_SHA: ${{ steps.resolve.outputs.sha }}
         run: |
-          mkdir -p downloaded-artifacts
-          gsutil cp gs://commontools-build-artifacts/workspace-artifacts/labs-${{ steps.resolve.outputs.sha }}.tar.gz downloaded-artifacts/
-
-          # Verify the tarball exists
-          if [ ! -f downloaded-artifacts/labs-${{ steps.resolve.outputs.sha }}.tar.gz ]; then
-            echo "::error::Artifact tarball for commit ${{ steps.resolve.outputs.sha }} not found!"
-            echo "Make sure this commit was successfully built and artifacts were uploaded."
-            exit 1
-          fi
+          for object in "labs-$DEPLOY_SHA.tar.gz" "labs-$DEPLOY_SHA.hash.txt"; do
+            curl --fail --silent --show-error --head --output /dev/null \
+              "https://storage.googleapis.com/commontools-build-artifacts/workspace-artifacts/$object" || {
+              echo "::error::$object could not be read. Make sure that the CI run of this commit on main published it."
+              exit 1
+            }
+          done
 
       - name: 🦕 Setup Deno
         if: ${{ !inputs.verify_only }}
