@@ -448,10 +448,9 @@ pub(super) struct Projection {
     existence: BTreeSet<u32>,
     /// Whether a decoded row refers to another one.
     refers: bool,
+    /// This leaves out the states of calls. A session checks the classes in
+    /// `states` for these, and the removal of a state loads the rows again.
     class_uses: ClassUses,
-    /// The same for the states of calls. The checks of a session take their
-    /// classes apart from those of the other rows.
-    state_uses: ClassUses,
     dirty: BTreeSet<StoredKey>,
     expiry: Option<i64>,
     pub expired: BTreeSet<RelationId>,
@@ -1421,8 +1420,7 @@ impl Worlds {
             + projection.classes.len() * 128
             + projection.states.len() * size_of::<(RowKey, calls::Classes)>()
             + projection.others.len() * 16
-            + projection.class_uses.bytes()
-            + projection.state_uses.bytes();
+            + projection.class_uses.bytes();
         projection.retained_bytes = projection.world.projection_bytes() + beside;
         let fits =
             |bytes| rows <= MAX_CACHED_PROJECTION_ROWS && bytes <= MAX_CACHED_PROJECTION_BYTES;
@@ -1683,11 +1681,10 @@ impl Worlds {
     #[cfg(test)]
     pub(super) fn copies(&self) -> Vec<Vec<String>> {
         let rows = |entry: &Projection| {
-            let classes: BTreeSet<_> = entry.classes.keys().filter(|&&id| id != 0).collect();
             let mut checked = entry.row_classes();
             checked.retain(|&id| id != 0);
             let mut rows = vec![format!(
-                "{:?} {:?} {classes:?} {checked:?} {:?}",
+                "{:?} {:?} {checked:?} {:?}",
                 entry.references, entry.expired, entry.states
             )];
             for relation in &entry.activated {
@@ -1830,13 +1827,7 @@ impl Worlds {
                 id: Id::from_bytes(id),
             };
             let was_visible = entry.references.remove(&id).is_some();
-            let state = calls::caller(plan, k.relation).is_some();
-            let uses = match state {
-                true => &mut entry.state_uses,
-                false => &mut entry.class_uses,
-            };
-            let released = uses.release(&id);
-            unused.extend(released.into_iter().map(|class| (state, class)));
+            unused.extend(entry.class_uses.release(&id));
             let prior = entry.world.rows.remove(&row_key);
             entry.world.partitions.remove(&row_key);
             let current = if self.touched.contains(&(k, id)) {
@@ -1940,14 +1931,15 @@ impl Worlds {
             // Both steps can replace the label of a field, so only their result
             // tells whether a class has lost its last use.
             for row in &changed {
-                let state = calls::caller(plan, row.relation).is_some();
-                for class in row_classes(&row.row) {
-                    unused.remove(&(state, class));
+                if calls::caller(plan, row.relation).is_none() {
+                    for class in row_classes(&row.row) {
+                        unused.remove(&class);
+                    }
                 }
             }
             rebuild = unused
                 .iter()
-                .any(|(_, class)| !policy.bindings.values().any(|bound| bound == class));
+                .any(|class| !policy.bindings.values().any(|bound| bound == class));
         }
         if rebuild {
             // The new copy has only the shared relations that the caller needs.
@@ -2268,13 +2260,8 @@ impl Projection {
     ) -> HostResult<()> {
         for row in &changed {
             self.existence.insert(row.row.labels.existence);
-            if incremental {
-                let state = calls::caller(plan, row.relation).is_some();
-                let uses = match state {
-                    true => &mut self.state_uses,
-                    false => &mut self.class_uses,
-                };
-                uses.record(&row.row);
+            if incremental && calls::caller(plan, row.relation).is_none() {
+                self.class_uses.record(&row.row);
             }
             if let Some(t) = row.row.expiry {
                 if t >= policy.time as i64 {
@@ -3339,8 +3326,8 @@ export const Page=pattern((s:PatternState<State>)=>{
         for (batch, (room, call, checked, loads)) in (1..).zip([
             (ana, ana, vec![ana], 1),
             (bo, ana, vec![bo], 1),
-            (bo, bo, vec![bo], 1),
             (bo, bo, vec![bo], 0),
+            (bo, ana, vec![bo], 0),
         ]) {
             let head = image::Positions {
                 batch,
