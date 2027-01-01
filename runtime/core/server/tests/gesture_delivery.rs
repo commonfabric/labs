@@ -49,6 +49,8 @@ mod revealed_parts;
 mod review;
 #[path = "gesture_delivery/reviewed_arguments.rs"]
 mod reviewed_arguments;
+#[path = "gesture_delivery/row_references.rs"]
+mod row_references;
 #[path = "gesture_delivery/shown_tab_lists.rs"]
 mod shown_tab_lists;
 #[path = "gesture_delivery/tab_lists.rs"]
