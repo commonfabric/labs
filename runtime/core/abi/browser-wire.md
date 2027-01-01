@@ -202,11 +202,12 @@ canonical envelopes.
   follows, and the list before it can then be empty. An item has the 32-byte
   identity of the instance and a list of its lists: the u32 relation, a byte
   that is 1 if the rows follow, and the rows. The byte is 0 if the browser may
-  not send the rows or they do not fit. Last comes a list of the fields of the
-  event's own instance that a called verb wrote in this tab, each a u32 relation
-  and a u32 field, if there are any. The lists before it can then be empty. An
-  expected refusal succeeds with a Refused, a Threw, or an Outdated command and
-  no outbound event.
+  not send the rows or they do not fit. Last comes a list of the instances in
+  which a called verb wrote fields in this tab, if there are any. An item has
+  the 32-byte identity of the instance and a list of these fields, each a u32
+  relation and a u32 field. The lists before it can then be empty. An expected
+  refusal succeeds with a Refused, a Threw, or an Outdated command and no
+  outbound event.
 - `submit` with a u64 of `0xfffffffffffffffd` in place of the time, followed by
   a list of instance references, asks where the painted templates belong. The
   reply is a list with one optional entry for each: the u32 subscription, the

@@ -1103,7 +1103,9 @@ fn an_event_names_only_the_fields_that_a_called_verb_wrote() {
     core.frame(frame).unwrap();
     core.tick(3.).unwrap();
     let next = core.submit(click(instance), 4.).unwrap().event.unwrap();
-    assert_eq!(next.spare_values.given, [slots[1].clone()].into());
+    let own = <[u8; 32]>::try_from(next.instance.as_slice()).unwrap();
+    let given = [(own, [slots[1].clone()].into())].into();
+    assert_eq!(next.spare_values.given, given);
 }
 
 /// CLIENT-54: the page lacks the stored text that the button reads, so the value

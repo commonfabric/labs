@@ -2022,7 +2022,10 @@ impl BrowserBindings {
             self.columns
                 .stage_values(actor.id, request.ingress(), values);
         }
-        if !self.columns.fits(actor.id, overlay, &self.directory_links) {
+        if !self
+            .columns
+            .fits(&self.sessions, actor.id, overlay, &self.directory_links)
+        {
             worlds.invalidate_instance(request.target.instance);
             return decline(ReasonClass::Budget);
         }

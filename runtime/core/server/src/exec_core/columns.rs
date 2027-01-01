@@ -32,7 +32,7 @@ pub(crate) struct SessionValues {
 pub(crate) type Mount = ([u8; 32], [u8; 32], PlanHash);
 
 impl SessionValues {
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.columns.is_empty()
             && self.fields.is_empty()
             && self.lists.is_empty()
@@ -64,26 +64,59 @@ impl SessionValues {
             .collect()
     }
 
-    fn bytes(&self) -> usize {
-        let columns = self
-            .columns
-            .values()
-            .map(|v| size_of::<Key>() + size_of::<u32>() + v.value.decoded_bytes());
-        let fields = self.fields.values().map(|fields| {
-            fields.values().fold(size_of::<Mount>(), |bytes, field| {
-                bytes
-                    .saturating_add(size_of::<FieldUse>() + size_of::<views::Field>())
+    /// Drops the values that `later` replaces.
+    fn supersede(&mut self, later: &Self) {
+        self.columns
+            .retain(|key, _| !later.columns.contains_key(key));
+        self.fields.retain(|mount, fields| {
+            if let Some(later) = later.fields.get(mount) {
+                fields.retain(|field, _| !later.contains_key(field));
+            }
+            !fields.is_empty()
+        });
+    }
+
+    /// The bytes that each value is charged.
+    fn sizes(&self) -> impl Iterator<Item = (Place, usize)> + '_ {
+        let columns = self.columns.iter().map(|(key, v)| {
+            let bytes = size_of::<Key>() + size_of::<u32>() + v.value.decoded_bytes();
+            (Place::Column(key.clone()), bytes)
+        });
+        let mounts = self.fields.keys();
+        let mounts = mounts.map(|&mount| (Place::Mount(mount), size_of::<Mount>()));
+        let fields = self.fields.iter().flat_map(|(&mount, fields)| {
+            fields.iter().map(move |(used, field)| {
+                let bytes = (size_of::<FieldUse>() + size_of::<views::Field>())
                     .saturating_add(field.value.as_ref().map_or(0, Stored::decoded_bytes))
                     .saturating_add(field.labels.iter().map(label_bytes).sum())
-                    .saturating_add(field.references.len() * size_of::<[u8; 36]>())
+                    .saturating_add(field.references.len() * size_of::<[u8; 36]>());
+                (Place::Field(mount, used.clone()), bytes)
             })
         });
-        let lists = self.lists.len() * size_of::<(Mount, RelationId)>();
-        let given = self.given.len() * size_of::<(Mount, FieldUse)>();
+        let lists = self.lists.iter().map(|&(mount, id)| {
+            let bytes = size_of::<(Mount, RelationId)>();
+            (Place::List(mount, id), bytes)
+        });
+        let given = self.given.iter().map(|(mount, field)| {
+            let bytes = size_of::<(Mount, FieldUse)>();
+            (Place::Given(*mount, field.clone()), bytes)
+        });
         columns
+            .chain(mounts)
             .chain(fields)
-            .fold(lists + given, usize::saturating_add)
+            .chain(lists)
+            .chain(given)
     }
+}
+
+/// What a value is held for. A session has one value for each.
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum Place {
+    Column(Key),
+    Mount(Mount),
+    Field(Mount, FieldUse),
+    List(Mount, RelationId),
+    Given(Mount, FieldUse),
 }
 
 /// A charge for the clauses and atoms of a label, whatever they hold.
@@ -95,22 +128,20 @@ fn label_bytes(label: &commonfabric_core_kernel::Label) -> usize {
 /// Charge keys, class IDs and decoded values across all spaces on a socket.
 const SESSION_BYTES: usize = 1024 * 1024;
 
-pub(crate) fn fits<'a>(
-    connection: &Connection,
-    writes: impl IntoIterator<Item = &'a SessionValues>,
-) -> bool {
-    let mut writes = writes.into_iter().filter(|w| !w.is_empty()).peekable();
-    if writes.peek().is_none() {
-        return true;
-    }
-    let mut values = connection.lock().expect("session values").clone();
-    for write in writes {
-        values.extend(write.clone());
-    }
-    values.bytes() <= SESSION_BYTES
+type Held = std::sync::Weak<Mutex<SessionValues>>;
+
+#[derive(Default)]
+struct Connections {
+    live: Vec<Held>,
+    /// Pending values belong to the connection until the last answer.
+    waiting: Vec<(Held, u64, Held)>,
 }
 
-type Connections = Vec<std::sync::Weak<Mutex<SessionValues>>>;
+impl Connections {
+    fn is_empty(&self) -> bool {
+        self.live.is_empty() && self.waiting.is_empty()
+    }
+}
 
 /// An exported call can retain values without a subscription. Keep a weak
 /// index per space so owner deletion reaches those sessions after parking.
@@ -118,13 +149,78 @@ type Connections = Vec<std::sync::Weak<Mutex<SessionValues>>>;
 pub(crate) struct Sessions(Mutex<BTreeMap<[u8; 32], Connections>>);
 
 impl Sessions {
+    /// A call may fail, or answer before another call on the same connection.
+    /// Reserve the largest possible value of each field across all spaces.
+    /// An immediate write supersedes every earlier value of its fields.
+    pub(crate) fn fits<'a>(
+        &self,
+        connection: &Connection,
+        writes: impl IntoIterator<Item = &'a SessionValues>,
+        delayed: bool,
+    ) -> bool {
+        // The last write to a place counts.
+        let writes: BTreeMap<_, _> = (writes.into_iter().flat_map(SessionValues::sizes)).collect();
+        if writes.is_empty() {
+            return true;
+        }
+        let sessions = self.0.lock().expect("column sessions");
+        let handle = Arc::downgrade(connection);
+        let mut sizes = BTreeMap::new();
+        let mut include = |values: &Connection| {
+            for (place, bytes) in values.lock().expect("session values").sizes() {
+                let size = sizes.entry(place).or_insert(0usize);
+                *size = (*size).max(bytes);
+            }
+        };
+        include(connection);
+        for (owner, _, pending) in sessions.values().flat_map(|entries| &entries.waiting) {
+            if owner.ptr_eq(&handle)
+                && let Some(values) = pending.upgrade()
+            {
+                include(&values);
+            }
+        }
+        for (place, bytes) in writes {
+            let size = sizes.entry(place).or_default();
+            *size = if delayed { (*size).max(bytes) } else { bytes };
+        }
+        sizes.into_values().fold(0, usize::saturating_add) <= SESSION_BYTES
+    }
+
+    pub(crate) fn wait(&self, connection: &Connection, first: u64, values: &Connection) {
+        let spaces = values.lock().expect("waiting values").spaces();
+        let mut sessions = self.0.lock().expect("column sessions");
+        for space in spaces {
+            let entries = sessions.entry(space).or_default();
+            entries
+                .waiting
+                .retain(|(_, _, values)| values.strong_count() > 0);
+            entries
+                .waiting
+                .push((Arc::downgrade(connection), first, Arc::downgrade(values)));
+        }
+    }
+
     pub(crate) fn install(&self, connection: &Connection, values: SessionValues) {
+        self.apply(connection, values, None);
+    }
+
+    /// A later edit takes precedence, even if the earlier call answers last.
+    pub(crate) fn apply(&self, connection: &Connection, values: SessionValues, call: Option<u64>) {
         let mut sessions = self.0.lock().expect("column sessions");
         let handle = Arc::downgrade(connection);
         for space in values.spaces() {
             let entries = sessions.entry(space).or_default();
-            if !entries.iter().any(|entry| entry.ptr_eq(&handle)) {
-                entries.push(handle.clone());
+            for (owner, sequence, pending) in &entries.waiting {
+                if owner.ptr_eq(&handle)
+                    && call.is_none_or(|at| *sequence < at)
+                    && let Some(pending) = pending.upgrade()
+                {
+                    pending.lock().expect("waiting values").supersede(&values);
+                }
+            }
+            if !entries.live.iter().any(|entry| entry.ptr_eq(&handle)) {
+                entries.live.push(handle.clone());
             }
         }
         connection.lock().expect("session values").extend(values);
@@ -139,7 +235,10 @@ impl Sessions {
             .lock()
             .expect("column sessions")
             .retain(|_, entries| {
-                entries.retain(|entry| entry.strong_count() > 0);
+                entries.live.retain(|entry| entry.strong_count() > 0);
+                entries
+                    .waiting
+                    .retain(|(_, _, values)| values.strong_count() > 0);
                 !entries.is_empty()
             });
     }
@@ -151,7 +250,7 @@ impl Sessions {
         let Some(entries) = sessions.get_mut(&space) else {
             return;
         };
-        entries.retain(|entry| {
+        let keep = |entry: &Held| {
             let Some(connection) = entry.upgrade() else {
                 return false;
             };
@@ -169,7 +268,9 @@ impl Sessions {
                 .given
                 .retain(|(mount, _)| mount.0 != space || !remove(&mount.1, None));
             values.spaces().contains(&space)
-        });
+        };
+        entries.live.retain(keep);
+        entries.waiting.retain(|(_, _, values)| keep(values));
         if entries.is_empty() {
             sessions.remove(&space);
         }
@@ -675,6 +776,15 @@ impl Tab {
         fields.collect()
     }
 
+    /// The fields that called handlers set, and those of each list that one changed.
+    pub fn given_now(&self, plan: &ExecutablePlan, owner: Owner) -> BTreeSet<FieldUse> {
+        let mut given = self.given(owner);
+        for relation in self.changed_lists(owner) {
+            given.extend(client::tab_lists::given_list(plan, relation));
+        }
+        given
+    }
+
     /// The lists that called handlers changed.
     pub fn changed_lists(&self, (instance, partition): Owner) -> BTreeSet<RelationId> {
         let changes = self.changes[self.own..].iter();
@@ -992,6 +1102,7 @@ impl Pending {
 
     pub fn fits(
         &self,
+        sessions: &Sessions,
         actor: SessionId,
         view: &OverlayView<'_>,
         peers: &BTreeMap<SessionId, Arc<dyn DirectoryLinks>>,
@@ -1003,12 +1114,13 @@ impl Pending {
         let Some(columns) = peers.get(&actor).and_then(|peer| peer.columns()) else {
             return false;
         };
-        fits(
+        sessions.fits(
             &columns,
             staged.iter().filter_map(|(&(id, ingress), writes)| {
                 (id == actor && (ingress == view.ingress() || view.applied(ingress)))
                     .then_some(writes)
             }),
+            false,
         )
     }
 

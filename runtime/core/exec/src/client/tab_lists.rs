@@ -32,9 +32,9 @@ pub struct TabValues {
     pub lists: TabLists,
     /// The lists of other instances, which a handler of the event can call.
     pub called: PlanTable<[u8; 32], CalledLists>,
-    /// The fields of the event's own instance that a called verb wrote. They can
-    /// hold data that the space stores.
-    pub given: PlanSet<FieldUse>,
+    /// The fields that called verbs wrote in each instance. They can hold data that
+    /// the space stores.
+    pub given: PlanTable<[u8; 32], PlanSet<FieldUse>>,
 }
 
 /// The fields of a list, each of which a verb that changes the list can write.

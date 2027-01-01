@@ -40,7 +40,7 @@ pub mod release;
 mod session;
 pub use image::{
     ConfirmedRow, RowEdit, decode_field, encode_field, encode_result, materialize, session_key,
-    storage_columns, update_rows, valid_input,
+    storage_columns, unresolved, update_rows, valid_input,
 };
 use session::calls_member;
 pub use session::{
@@ -2808,7 +2808,7 @@ impl BrowserCore {
             );
             let mut spare_values = TabValues::default();
             if let Some(calls) = &calls {
-                let given = self.given(&request);
+                let given = self.given(&request.space);
                 spare_values =
                     self.called_values(&request.space, &policy, calls, press.as_ref())?;
                 spare_values.given = given;

@@ -1038,9 +1038,10 @@ impl Execution<'_> {
         peer: &Peer,
         instance: [u8; 32],
         plan: &ExecutablePlan,
-        stated: &commonfabric_core_ir::plan::PlanSet<FieldUse>,
+        stated: &client::TabValues,
     ) -> std::collections::BTreeSet<FieldUse> {
-        let mut given: std::collections::BTreeSet<_> = stated.iter().cloned().collect();
+        let stated = stated.given.get(&instance).into_iter().flatten();
+        let mut given: std::collections::BTreeSet<_> = stated.cloned().collect();
         let values = peer.columns.lock().expect("session values");
         let space = self.core.map(|core| core.space_id());
         let here = |mount: &crate::exec_core::columns::Mount| {

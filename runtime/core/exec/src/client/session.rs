@@ -728,15 +728,14 @@ impl BrowserCore {
             .extend(left.changes.given.iter().cloned());
     }
 
-    /// The fields of a page's own instance that called verbs wrote. What the tab
+    /// The fields that called verbs wrote in each instance of a space. What the tab
     /// makes of them later can still hold the same data, so each stays in the set.
-    pub(super) fn given(&self, page: &BrowserSubscription) -> PlanSet<FieldUse> {
-        let instance = <[u8; 32]>::try_from(page.instance.as_slice());
-        let given = instance.ok().and_then(|instance| {
-            let at = (page.space.clone(), instance);
-            self.given.get(&at)
-        });
-        given.cloned().unwrap_or_default()
+    pub(super) fn given(&self, space: &[u8]) -> PlanTable<[u8; 32], PlanSet<FieldUse>> {
+        let given = self.given.iter();
+        given
+            .filter(|((of, _), fields)| of == space && !fields.is_empty())
+            .map(|((_, instance), fields)| (*instance, fields.clone()))
+            .collect()
     }
 
     /// Makes the values of instances final whose plan is here.

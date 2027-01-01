@@ -1241,11 +1241,11 @@ server's durable store (DATA-24).
   unavailable. It does not read another value instead, since the tab holds one
   that it does not know.
 
-  The message also names the fields of the event's own instance that a called
-  verb has written in this tab, and the fields of each list that one has
+  The message also names the fields that called verbs have written in this tab
+  in each instance of the space, and the fields of each list that one has
   changed. The caller can have taken what it sent from data that the space
-  stores. If the event calls another space, the server labels what the handler
-  sends accordingly (XSPACE-68).
+  stores. If the event's handler or a verb that it calls sends to another space,
+  the server labels what it sends accordingly (XSPACE-68).
 
   Until an event has its answer, the browser does not know what the verbs that
   it called left in the tab. A new gesture waits in the core for that
@@ -1352,7 +1352,9 @@ server's durable store (DATA-24).
   browser core of a tab holds the session-scope values of every instance, by
   space, instance and plan, also of an instance that no page of the tab shows.
   Every view of the instance in the tab shows the value, including a view that
-  opens later, no other tab does, and a refused event changes nothing. The
+  opens later, no other tab does, and a refused event changes nothing. If the
+  event also calls other spaces, the values wait for their answers with the other
+  changes to the tab (XSPACE-67). The
   server keeps the session-scope fields of an instance that it draws inside a
   page, or that a page calls, in memory for as long as the session lasts. It
   keeps no list, only the names of the lists and fields that called verbs have
