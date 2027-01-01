@@ -1,7 +1,6 @@
 //! Executes an installed verb and commits its row changes and invocation
-//! receipt in a single sequencer turn. An event that calls a verb in another
-//! space commits without an outcome. A later turn records it, once the other
-//! space has answered.
+//! receipt in a single sequencer turn. A press that calls a verb in another
+//! space leaves its outcome to the turn that records the last answer.
 
 use super::{Execution, Live, Peer, Projection, Ui, owner};
 use crate::session::DeliveryOrigin;
@@ -1347,7 +1346,7 @@ impl Live {
         let mut others = Vec::new();
         let previous_members = self.core.membership_position();
         let mut journal_guard = None;
-        let mut waiting = false;
+        let mut waiting = None;
         let mut removed = Default::default();
         let mut outcome = match decision {
             Admission::Redelivery { outcome, .. } => {
@@ -1444,7 +1443,7 @@ impl Live {
                     label: argument_class,
                 }];
                 // A browser invocation retains its session captures for replay.
-                // The last argument in either form holds overlay candidate keys.
+                // The last argument in each form holds overlay candidate keys.
                 if ui.is_some() {
                     let Some(label) = supplied else {
                         release(&mut self.application)?;
@@ -1607,20 +1606,27 @@ impl Live {
                         return Ok((self, Some(outcome), None));
                     }
                 }
-                if let Ok(prepared) = &mut prepared {
-                    self.dispatch(
-                        peer,
+                // A branch records the input. Only its merge sends calls.
+                if branch.is_none()
+                    && let Ok(prepared) = &mut prepared
+                    && !prepared.2.calls.is_empty()
+                {
+                    calls::Dispatch::prepare(
+                        self.generation,
+                        calls::Sender {
+                            writer: RuleWriter::new(actor, Some(peer)),
+                            key: Some(did(&peer.session.session_signing_key)),
+                            delegate: peer.creator_delegate(),
+                            depth: 0,
+                        },
                         target,
                         &queued,
                         (message.created_at_ms as i64, admitted_at_ms),
                         signed.as_ref(),
-                        None,
+                        true,
                         prepared,
                     )?;
                 }
-                let sends = prepared
-                    .as_ref()
-                    .is_ok_and(|(_, _, effects)| effects.dispatch.is_some());
                 // Each admission consumes one ingress. Both writers replenish
                 // the same reservation only after the durable decision.
                 let mut session = super::SessionValues::default();
@@ -1644,7 +1650,7 @@ impl Live {
                     (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => {
                         (self.core.into_store()?, rejected(ReasonClass::ENDED), false)
                     }
-                    (Ok((overlay, _, _)), Some((view, _))) => {
+                    (Ok((overlay, _, _)), Some((view, image))) => {
                         let id = view.branch_id;
                         // Contextual rows move into the branch log below. Session
                         // edits have already been removed from the overlay.
@@ -1652,36 +1658,43 @@ impl Live {
                             !overlay.upserts.is_empty() || !overlay.deletes.is_empty();
                         let mut decision = overlay.commit_decision.clone();
                         let provenance = peer.provenance();
-                        let mut record = |mut queued: QueuedEvent,
-                                          mut overlay: EventOverlay|
-                         -> HostResult<_> {
-                            // A refusal keeps the input for replay and has no
-                            // contextual edits or candidate rows of its own.
-                            if ui.is_some() {
-                                let edits = super::context::extract(&installed.plan, &mut overlay);
+                        let mut record =
+                            |mut queued: QueuedEvent, mut overlay: EventOverlay| -> HostResult<_> {
+                                // A refusal keeps the input for replay and has no
+                                // contextual edits or candidate rows of its own.
+                                let edits = match super::context::extract(
+                                    self.core.store(),
+                                    &installed.plan,
+                                    &image.edits,
+                                    &mut overlay,
+                                ) {
+                                    Ok(edits) => edits,
+                                    Err(error) => return Ok(Err(AdminError::History(error))),
+                                };
+                                if ui.is_some() || !edits.is_empty() {
+                                    queued.arguments.push(LoggedArgument {
+                                        value: crate::persistence::encode(&edits)?,
+                                        label: 0,
+                                    });
+                                }
+                                let candidates = overlay
+                                    .upserts
+                                    .iter()
+                                    .map(|(key, row)| (row.owner, key.relation.0, row.id))
+                                    .collect::<Vec<_>>();
                                 queued.arguments.push(LoggedArgument {
-                                    value: crate::persistence::encode(&edits)?,
+                                    value: crate::persistence::encode(&candidates)?,
                                     label: 0,
                                 });
-                            }
-                            let candidates = overlay
-                                .upserts
-                                .iter()
-                                .map(|(key, row)| (row.owner, key.relation.0, row.id))
-                                .collect::<Vec<_>>();
-                            queued.arguments.push(LoggedArgument {
-                                value: crate::persistence::encode(&candidates)?,
-                                label: 0,
-                            });
-                            Ok(self.core.branch_event_with_signer(
-                                peer.session,
-                                id,
-                                queued,
-                                overlay,
-                                signed.clone(),
-                                provenance.clone(),
-                            ))
-                        };
+                                Ok(self.core.branch_event_with_signer(
+                                    peer.session,
+                                    id,
+                                    queued,
+                                    overlay,
+                                    signed.clone(),
+                                    provenance.clone(),
+                                ))
+                            };
                         let mut recorded = record(queued.clone(), overlay)?;
                         if let Err(error) = &recorded
                             && let Some(class) = unrecorded(error)
@@ -1804,7 +1817,7 @@ impl Live {
                             None
                         };
                         let ingress = queued.ingress;
-                        let mut report = match commit_batch(
+                        let (mut report, sent) = match commit_batch(
                             engine.as_deref_mut(),
                             paired.clone(),
                             &mut store,
@@ -1845,8 +1858,8 @@ impl Live {
                             let press = press_id(self.application.space_id, ingress);
                             self.application.pressed(&report.durable, &[press]);
                         }
-                        waiting = sends && report.outcomes.last().is_some_and(|(_, o)| o.applied());
-                        if waiting {
+                        waiting = sent;
+                        if waiting.is_some() {
                             removed = report.removed.clone();
                         }
                         let mut outcomes = std::mem::take(&mut report.outcomes);
@@ -1864,7 +1877,7 @@ impl Live {
                             && others.iter().all(|&id| id == instance)
                             && !consumes_claim
                             && changes_one_person(&report, &installed.plan);
-                        if applied && !waiting {
+                        if applied && waiting.is_none() {
                             session_changed = !session.is_empty();
                             // The answer to a paired edit is read from the log,
                             // which does not keep this notice (CALL-31).
@@ -1938,8 +1951,8 @@ impl Live {
                     self.core = SpaceInstance::open(store, settings.sender_role)?;
                     settings.configure(&mut self.core);
                 }
-                if waiting {
-                    let sequence = self.sent(actor, target, &message.client_event_id)?;
+                if let Some(sent) = &waiting {
+                    let sequence = self.sent(sent);
                     session.columns.retain(|key, _| !removed.contains(&key.3));
                     let page = (instance, installed.hash);
                     let results = results(message, ui, page, called);
@@ -1988,6 +2001,7 @@ impl Live {
             let _ = self.give_back(peer, &kept, Some(&controls))
                 || branch.is_none() && self.give_back(peer, &kept, None);
         }
+        let waiting = waiting.is_some();
         if !waiting {
             self.application
                 .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
@@ -3678,7 +3692,11 @@ impl Execution<'_> {
             }
         }
         if let Input::Call(call) = input {
-            caller.bind_session_key(call.session_key.into());
+            if let Some(key) = call.session_key {
+                caller.bind_session_key(key.into());
+            } else {
+                caller.clear_session_key();
+            }
         }
         let mut shown = Vec::new();
         let mut claim = None;
@@ -5134,7 +5152,7 @@ impl Execution<'_> {
                         }
                         let page = call_page.as_ref().filter(|(of, _)| *of == runs);
                         let (outgoing, stored) = self.outgoing(
-                            input,
+                            peer,
                             installed,
                             page.map(|(_, page)| page),
                             &run,
@@ -5435,9 +5453,14 @@ impl Execution<'_> {
         let mut not_kept = vec![];
         let mut written = vec![];
         for part in &mut participants {
-            written.push(std::mem::take(&mut part.changed));
+            written.push((
+                std::mem::take(&mut part.changed),
+                std::mem::take(&mut part.contextual),
+            ));
         }
-        for (at, (part, mut changed)) in participants.iter().zip(written).enumerate() {
+        for (at, (part, (mut changed, mut contextual))) in
+            participants.iter().zip(written).enumerate()
+        {
             let Participant {
                 instance,
                 installed,
@@ -5488,18 +5511,17 @@ impl Execution<'_> {
                 );
                 let keys = changed
                     .keys()
-                    .filter(|k| {
-                        installed.ui.is_none() || !super::context::contextual(plan, k.relation)
-                    })
-                    .map(|k| (relation_key(k.relation), *k.id.as_bytes()));
+                    .map(|k| (relation_key(k.relation), *k.id.as_bytes()))
+                    .filter(|&(relation, id)| contextual.get(relation, id).is_none());
                 let rows = self
                     .core
                     .ok_or(ReasonClass::Invalid)?
                     .branch_rows(actor, view.branch_id, &clearance, keys)
                     .map_err(|_| ReasonClass::NotFound)?;
-                let mut stored = part.contextual.clone();
-                stored.extend(rows.into_iter().map(|(key, row)| ((key, row.id), row)));
-                Some(stored)
+                for (key, row) in rows {
+                    contextual.insert(key, row);
+                }
+                Some(contextual)
             } else {
                 None
             };
@@ -5763,7 +5785,7 @@ impl Execution<'_> {
                 } else if fresh && lender.is_none() {
                     None
                 } else if let Some(rows) = &mut branch_rows {
-                    rows.remove(&(relation, id))
+                    rows.remove(relation, id)
                 } else if let Some(found) =
                     sought.take_if(|found| found.0 == relation && found.1.id == id)
                 {
@@ -6822,13 +6844,15 @@ impl Live {
                         &mut prepared.0,
                     )?;
                 let mut store = self.core.into_store()?;
-                let report = commit(
+                let report = self.application.commit_background(
                     &mut store,
-                    &mut self.application.sequencing,
-                    &self.application.effects,
+                    self.generation,
                     Some(plan.as_ref()),
+                    target,
                     queued,
                     prepared,
+                    None,
+                    calls::Sender::acting(RuleWriter::new(actor, None), 1),
                     None,
                 )?;
                 let (store, frames) = Self::install_batch_for(
@@ -7156,7 +7180,10 @@ impl Live {
                     .response_writer
                     .as_ref()
                     .ok_or("Missing agent writer")?;
-                prepared.2.agent_scan = Some(reply.continuation(writer, &prepared.0)?);
+                prepared
+                    .2
+                    .continuations
+                    .push(reply.continuation(writer, &prepared.0)?);
             }
             let others = prepared.2.others().map(|(id, _)| *id).collect::<Vec<_>>();
             for (target, plan) in prepared.2.others() {
@@ -7171,14 +7198,21 @@ impl Live {
             {
                 writer.awaits(&store, &reply.queued)?;
             }
-            let report = commit(
+            let writer = self
+                .application
+                .response_writer
+                .clone()
+                .ok_or("Missing response writer")?;
+            let report = self.application.commit_background(
                 &mut store,
-                &mut self.application.sequencing,
-                registry,
+                self.generation,
                 installed.as_ref().map(|p| &**p.plan),
+                reply.target,
                 reply.queued,
                 prepared,
                 None,
+                calls::Sender::acting(writer, 0),
+                person.1,
             )?;
             attempt.finish();
             self.application.pending |= !report.outbox.is_empty();
@@ -7623,6 +7657,7 @@ fn commit(
         (overlay, requests, effects),
         caller,
     )
+    .map(|(report, _)| report)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7636,7 +7671,7 @@ fn commit_batch(
     queued: QueuedEvent,
     (overlay, requests, effects): Prepared,
     caller: Option<Caller<'_>>,
-) -> binding::Result<BatchReport> {
+) -> binding::Result<(BatchReport, Option<calls::Sent>)> {
     if let Some(caller) = &caller
         && !requests.is_empty()
     {
@@ -7785,6 +7820,7 @@ fn commit_batch(
         }
     }
     let mut pair_expired = false;
+    let mut sent = None;
     let report = check.submit_using(
         &mut sequencer,
         events,
@@ -7801,7 +7837,8 @@ fn commit_batch(
             } else {
                 effects
                     .dispatch
-                    .is_some()
+                    .as_ref()
+                    .is_some_and(|dispatch| dispatch.waits)
                     .then_some(CallCommit::Sending { ingress })
             },
             remote_basis: effects.basis.clone(),
@@ -7835,7 +7872,7 @@ fn commit_batch(
                 for (scan, limits) in &scans {
                     writer.record_scan_limits(*scan, &limits.name, &limits.bytes)?;
                 }
-                effects.commit(writer, ingress, actor, creator_delegate)?;
+                sent = effects.commit(writer, ingress, actor, creator_delegate)?;
                 if let Some(settled) = &effects.settles {
                     commonfabric_core_store::calls::answer(
                         writer,
@@ -7992,7 +8029,16 @@ fn commit_batch(
     if matches!(report, Err(binding::Error::WalBudgetExceeded)) {
         store.write(|w| w.retire_text_sites(0))?;
     }
-    report
+    // The WAL guard can roll back the writer hook and commit a refusal.
+    // Only the final outcome can publish the hook's sequence and routes.
+    let report = report?;
+    let sent = sent.filter(|_| {
+        report
+            .outcomes
+            .last()
+            .is_some_and(|(id, outcome)| *id == ingress && outcome.applied())
+    });
+    Ok((report, sent))
 }
 
 /// Why a branch did not take an event. Nothing of the event remains, and the
@@ -8008,8 +8054,6 @@ fn unrecorded(error: &AdminError) -> Option<ReasonClass> {
         AdminError::History(error) => error,
     };
     match history {
-        // A branch holds no row of a relation that declares authorship or
-        // writers. The check precedes any write.
         HistoryError::PolicyUnavailable(_) | HistoryError::UnsupportedOverlay => {
             Some(ReasonClass::Unsupported(Unsupported::Branch))
         }
@@ -8304,14 +8348,18 @@ impl Live {
                 }
             }
         }
-        let report = commit(
+        let mut sender = calls::Sender::acting(caller.writer(), 0);
+        sender.key = signing_key.map(|key| did(&key));
+        let report = worker.commit_background(
             store,
-            &mut worker.sequencing,
-            &worker.effects,
+            generation,
             Some(&installed.plan),
+            target,
             queued,
             prepared,
             Some(caller),
+            sender,
+            Some(peer),
         )?;
         worker.pending |= !report.outbox.is_empty();
         worker
@@ -8562,7 +8610,7 @@ fn expired_pair_refuses_both_then_another_writer_indexes_a_setter_despite_send_r
             assert!(!peer.registered());
             assert!(!peer.active());
         }
-        let report = commit_batch(
+        let (report, _) = commit_batch(
             None,
             Some((queued(n * 2 - 1), edit)),
             &mut store,
