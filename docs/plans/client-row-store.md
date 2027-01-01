@@ -129,8 +129,9 @@ missing input is not predicted. In both cases without a prediction the event is
 sent (CLIENT-50).
 
 Only the server does these: a lookup in another space, a search, a model call, a
-random number, a new space, and the check of a reviewed control. For a view, the
-result of such work is one more input (ruling 4).
+random number, a new space, the check of a reviewed control, and the check of who
+wrote or approved a value. For a view, the result of such work is one more input
+(ruling 4).
 
 ### Tables
 
@@ -348,6 +349,7 @@ These changes work on the present code, need no SQLite, and stay in use after R3
 | R2.6 | Presses of an instance that got its inputs when it was made. Built | `server/src/exec_core/{install,holds}.rs` | A counter that was made with a value shows a press at once |
 | R2.7 | Send the inputs of a handler that no view needs. Built | `server/src/exec_core/holds.rs`, `exec/src/client/{views,mod}.rs` | A button that saves a draft shows the result at once, also if no view reads the saved row |
 | R2.8 | Rows for pages that the directory evaluates. Built | `server/src/directory/application/`, `server/src/exec_core/holds.rs` | A list on a page with embedded instances changes before the answer |
+| R2.9 | Writes to fields that limit their readers. Built | `verify/src/prediction.rs` | A note that only its owner may read shows at once when the owner writes it |
 
 **R2.1.** A page starts from finished views if `finished` in `demand.rs` finds a
 reason for it. `Holds::new` then decides for each view whether its rows go
@@ -455,6 +457,15 @@ number and size of rows. The directory has read the rows for the finished views
 already. It hands a list on only if it read the whole list, from this instance
 only, and under the labels of this plan. The rows of an edit in progress
 (`installed.branch`) stay with the server.
+
+**R2.9.** The browser checks who may read a value with the same kernel as the
+server. So it can predict a write to a field whose policy names only readers. If
+the label of the value does not fit, the page shows nothing and the event goes to
+the server, which decides (CLIENT-48). A policy that asks who wrote or approved a
+value needs evidence that only the server has, and such a write waits. In the
+paired run this shows 15 more presses at once. 72 other presses no longer wait for
+the work of the server but for a row that refers to another row or to an instance,
+which R2.3 and R3.2 change.
 
 ### R3. One store in memory
 
@@ -775,7 +786,7 @@ not keep a space awake (REPLICA-28).
 ## Order
 
 ```text
-R1.4 ─ R2.1 ─ R2.6 ─ R2.7 ─ R2.8 ─ R2.2 ─ R2.3 ─ R2.4 ─┐
+R1.4 ─ R2.1 ─ R2.6 ─ R2.7 ─ R2.8 ─ R2.9 ─ R2.2 ─ R2.3 ─ R2.4 ─┐
 R1.3 ─ R3.1 ───────────────────────────────────────────┴─ R3.2 ─ R3.3 ─ R3.4 ─ R3.5 ─┬─ R4 ─ R9
 R1.1, R1.2 ─ before R4                                                               ├─ R6 (after R6.0)
 R2.5 ─ at any time                                                                   ├─ R7

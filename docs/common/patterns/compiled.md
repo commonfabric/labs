@@ -3053,6 +3053,12 @@ uses the same filter and order as it does for confirmed rows. A refusal
 undoes the prediction. Trusted displays and evidence of who authored a
 new value wait for confirmation.
 
+A write to a field with `Confidential` or `MaxConfidentiality` shows at once if
+the readers of the new value fit the field. If they do not, the page shows
+nothing and the server refuses the write. A field that asks who wrote or
+approved its value, such as one with `AuthoredByCurrentUser`,
+`WriteAuthorizedBy` or `RequiresIntegrity`, waits for the server.
+
 A handler can use `ctx.time` (whole seconds) or `Date.now()` (those seconds
 times 1,000). The page uses the time of the press on its clock. The server
 uses its own clock, so the confirmed time may move a row in a sorted list.

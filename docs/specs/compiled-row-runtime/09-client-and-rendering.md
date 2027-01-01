@@ -942,6 +942,10 @@ the only source of confirmed state.
   including on replay. The server uses its own clock (SERVER-16).
   Its confirmed row can have a different time and change places in a
   sorted list. A handler that draws a random number waits for the server.
+  A write to a field whose policy limits only its readers is predicted, and the
+  client checks the label of the value against the policy as the server does
+  (CLIENT-48). The client has no evidence of who wrote or approved a value, so a
+  write to a field that asks for it waits for the server.
   The client draws the affected lists, summaries and embedded patterns
   from the same copy of the rows with pending writes applied in order.
 - **CLIENT-51.** A view inside a trusted surface is drawn from confirmed rows
