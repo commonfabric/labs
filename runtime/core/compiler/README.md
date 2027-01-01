@@ -111,11 +111,12 @@ rule only to the matching policy alternative. Two forms compile.
   label that fits that field.
 - A transformation rule matches a verified local export, optionally with nested
   `inputWitness` requirements including the custody seal. It can add the seal as
-  a reader or remove the matching alternative. Removing the last alternative
-  removes that clause. The [verifier](../verify/src/plan.rs) recognizes the
-  operation only with an independent host measurement for that exact executable
-  and operation. The directory server and `cf test` do not supply those
-  measurements. Endorsing a UI control does not endorse a transformation.
+  a reader or release the matching alternative. A clause is removed only when
+  every alternative in it is released. The [verifier](../verify/src/plan.rs)
+  recognizes the operation only with an independent host measurement for that
+  exact executable and operation. The directory server and `cf test` do not
+  supply those measurements. Endorsing a UI control does not endorse a
+  transformation.
 
 Other rule forms give a compile error. A signed action cannot serve as a module
 exchange guard. A separate `UserRole` clause still applies after exchange. See

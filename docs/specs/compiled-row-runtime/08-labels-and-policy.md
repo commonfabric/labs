@@ -470,8 +470,7 @@ Checks run in four places:
   a pattern was installed or changed in the same commit, the rule gets none. A run that a read of a page starts has
   no press.
   A harness decides what it accepts, and tells the model which control gave the
-  command (RUN-15). The rule is proposed in
-  [specs#169](https://github.com/commonfabric/specs/pull/169).
+  command (RUN-15, CFC §18.3.1.1).
 - **LABEL-110.** When evaluating exchange rules and policy clauses that
   name a space, the kernel generates the `HasRole` point fact (`reader` or
   higher under
@@ -1614,7 +1613,6 @@ proposed.
 | A device linked by the holder of a root key | [IDENT-27 to IDENT-29](22-identity-and-delegation.md#linking-a-device-through-the-root-keys-holder) let a service that holds a person's root key sign a device's `represents` delegation as the person, on a one-time code, and renew it on the device key's signed request with nobody present, bounded only by a link that lapses when the device is not used, until the person removes the device. §4.9.5 attributes a delegation to the principal whose signature establishes it and does not consider a key that another party holds. §8.12.7 (route 2c) and §8.12.10 accept, for an owner release or a restore, a command a trusted host runs as the principal on the principal's own instruction; a renewal that nobody asked for is not such an instruction. |
 | When a revoked delegation stops | IDENT-20 and IDENT-21 stop it at the next use on the server that holds the revocation and within the lease on another. This joins the parked row on a mirror held under a lease. |
 | An invitation addressed to a principal | [SHARE-3](23-sharing-and-invitations.md#an-invitation) and [SHARE-9](23-sharing-and-invitations.md#redemption) make it a grant of membership to a named principal, consumed once in the redeeming transaction, with the redemption taken as the invitee's consent. §4.3.5 defines single-use grants and no grant of membership. |
-| A direct command that is stored before a run takes it | LABEL-129 keeps `PromptSlotBound` with a text that a person gave by a press, in a field that declares it, also where another person wrote the text that the control disclosed. §18.3.1 does not say whether stored text may keep this evidence. [specs#169](https://github.com/commonfabric/specs/pull/169) proposes it. |
 | What a preview of an invitation shows | SHARE-11 shows the issuer's note and optional name claims, the role, the expiry, the issuer, and the root lineage to a principal with no role. Not stated. |
 | An owner reads the times of a space's positions | The `history` view of LIFE-68 shows when a space changed, which says when others acted. §14.3.7 leaves counters and cursors open. |
 | What a follow conveys | FOLLOW-28 has it convey the admission of one upgrade event and no integrity: the event writes only through migration functions and defaults (LIFE-6, LIFE-7). §8.15.4 gives initialization a narrow authority of the runtime's own record, and says nothing of a standing permission to install code. |
@@ -1675,7 +1673,7 @@ proposed.
 
 ## CFC sections by requirement
 
-Use the [CFC text](https://github.com/commonfabric/specs/tree/4ecdc674f757bdbca04ccc36b4083cab58273cf9/cfc)
+Use the [CFC text](https://github.com/commonfabric/specs/tree/4479954b7cab3b3f35dbee62a3c05136e1b172d1/cfc)
 at the [correspondence snapshot](../../../tasks/spec-snapshot.json). Each row
 names the part of a requirement that the section covers. For example, §8.17.1
 says which contributors count toward a result's label. LABEL-42 chooses how the
@@ -1724,6 +1722,7 @@ that go beyond those sections.
 | LABEL-109 | Display of an address and release to a sink | §8.10.6, §8.10.7 |
 | LABEL-110 | Deriving membership facts | §4.9.3, §18.4.5 |
 | LABEL-116, LABEL-117, LABEL-120 | Passing a value on, building a collection and trimming text | §8.4.3, §8.5.6.2, §8.7.2 |
+| LABEL-129 | Evidence of a press on stored text and its use in one turn | §18.3.1.1 |
 | LABEL-130, LABEL-131 | Meaning of the current principal and the components of a stored value | §4.9.2, §8.12.8 |
 
 The remaining requirements describe how the engine implements or tests the
@@ -1764,5 +1763,4 @@ identified here. See [Rulings needed](#rulings-needed) for the runtime proposals
 | LABEL-105 | What evidence and audience does a picture fetched by address have? | [#170](https://github.com/commonfabric/specs/pull/170) |
 | LABEL-107 | Which observations from a guest inherit the label of the frame? | None |
 | LABEL-109 | What does following a link release? | [#172](https://github.com/commonfabric/specs/pull/172) |
-| LABEL-129 | Can a stored command keep the evidence of a press? | [#169](https://github.com/commonfabric/specs/pull/169) |
 | LABEL-130, LABEL-131 | When are readers bound at a write and when does a replaced value count? | [#173](https://github.com/commonfabric/specs/pull/173) |

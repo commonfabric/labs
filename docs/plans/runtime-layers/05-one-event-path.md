@@ -46,7 +46,7 @@ rules and the commit.
 | An agent, a sender, a restricted session | no | exported verbs | senders only |
 | Evidence, effects, new instances | no | yes | yes |
 | Paired edits, branches, a system verb | no | yes | no |
-| Calls to instances of the space, also with writes and from a called handler | yes | yes, including an instance the event creates, except on a branch or from a response | "unsupported" |
+| Calls to instances of the space, also with writes and from a called handler | yes | yes, except from a response. On a branch the instance must already exist. On the main line the event can also create it | "unsupported" |
 | A called handler that uses a `PerSession` value | "Unbound provider session" | `unsupported` | "unsupported" |
 | An instance on another server, a call into another space | no | yes | no |
 | An event of a rule (`once`, `agent`), as creator or as the person | no | yes, needs a writer | yes, needs a writer |
@@ -108,7 +108,7 @@ enum RowOwner { Instance, Author }
 ## Changes
 
 Tests are in `runtime/core/server/tests/`. Sizes are estimates. Pages keep the
-present choice until 7, so each change leaves `main` working. 1 and 4c need
+present choice until 7, so each change leaves `main` working. 1 needs
 nothing. 4d needs a ruling in `commonfabric/specs`, 4b needs 2 and 7 needs 2,
 4b and the [cost target](#cost). 11 comes directly after 7 if its trial succeeds.
 8 and 9 follow in order. 10 comes at the end, because no person notices it.
@@ -195,16 +195,6 @@ branch `claude/child-session-state-66b773` comes first: it keeps the
 a button of the sub-pattern calls a handler of the page around it, in one
 instance. What is left for this change are the values of the called instance,
 the name of the instance in `SessionResult`, and the rows of `PerSession` lists.
-
-**4c. Calls on a branch.** (+250/-100) A merge sends the events of the branch
-again. `merge_branch_event` lends only the store to each of them, and a call needs
-the live space to find and to run its receiver. So the merge becomes a loop over
-steps, and `Live` runs each step as it runs an event of a page. Then `deliver`
-accepts a call on a branch, with the versions that the branch has. The queue never
-took an event of a branch, so 7 does not wait for this. *Tests:* an event on a
-branch calls two instances and writes a row, the space shows none of it before the
-merge and all of it after; if a receiver refuses in the merge, the merge names the
-event and keeps nothing of it.
 
 **4d. What a failed call shows.** (+250/-30) If a called verb fails, nothing of
 the event is stored. So everybody who may read a row that the caller writes in the
