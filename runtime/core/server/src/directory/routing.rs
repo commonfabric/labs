@@ -3533,24 +3533,21 @@ impl Shared {
         }
         let mut retry = BTreeSet::new();
         let mut waits = vec![];
-        live.notes
-            .foreign
-            .get_mut()
-            .retain(|&(peer, source, instance, ..), entry| {
-                let handle = commonfabric_core_store::instances::ExternalInstance {
-                    space: source,
-                    instance,
-                }
-                .handle();
-                let retained = live.subscribers.get(&peer).is_some_and(|sub| {
+        let reads = live.creator_reads();
+        let foreign = live.notes.foreign.get_mut();
+        foreign.retain(|&(peer, handle, ..), entry| {
+            let retained = reads.contains(&(peer, handle)) && entry.answers()
+                || live.subscribers.get(&peer).is_some_and(|sub| {
                     sub.demands.values().any(|d| {
                         d.application
                             .as_ref()
                             .is_some_and(|r| r.dependencies.contains(handle.as_bytes()))
                     })
                 });
-                retained && entry.current(self.heads.get(source).as_ref())
-            });
+            retained
+                && entry.current(self.heads.get(entry.space).as_ref())
+                && self.admit_local(entry.space).is_ok()
+        });
         let mut watchers = self.watchers.lock().unwrap();
         for source in std::mem::take(&mut live.application.watching) {
             if let Some(entries) = watchers.get_mut(&source) {
@@ -7972,6 +7969,7 @@ fn install_pre_select_refused_hook(
 
 #[cfg(test)]
 pub(super) mod tests {
+    mod creator;
     mod readers;
 
     use super::*;

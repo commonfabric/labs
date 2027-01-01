@@ -5,6 +5,7 @@ use super::super::demand::Reader;
 use super::*;
 use crate::{
     directory::{
+        application::Creator,
         catalog::{PendingRule, RuleCut},
         restore::{self, DeferredScan, HeldCall, Holder},
         routing::{HeldBy, RuleWriter, press_id},
@@ -289,6 +290,10 @@ const ISSUE_SCAN: u32 = u32::MAX - 4;
 const RESTRICTED_SCAN: u32 = u32::MAX - 3;
 /// The handlers that a target names for the scan of a batch.
 pub(in crate::directory) const ISSUE_SCANS: [u32; 2] = [ISSUE_SCAN, RESTRICTED_SCAN];
+
+/// The instances of other spaces whose rows a space keeps for its calls. What a
+/// further one exports is loaded at each evaluation.
+const KEPT: usize = 1024;
 
 impl Live {
     pub(super) fn stage_issues(
@@ -1917,13 +1922,80 @@ impl Live {
             return Ok(None);
         }
         if !self.reads_instance(id, creator)? {
+            if let Some(creator) = self.application.creators.get_mut(&creator) {
+                creator.reads.remove(&instance);
+            }
             return Ok(None);
         }
-        let peer = match self.application.creators.entry(creator) {
-            Entry::Occupied(peer) => peer.into_mut(),
-            Entry::Vacant(slot) => slot.insert(Peer::detached(creator)?),
+        let entry = match self.application.creators.entry(creator) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(slot) => slot.insert(Creator {
+                peer: Peer::detached(creator)?,
+                reads: Default::default(),
+            }),
         };
-        Ok(Some((creator, peer.clone())))
+        Ok(Some((creator, entry.peer.clone())))
+    }
+
+    /// Records which instances of other spaces a rule read in the server's own
+    /// session, so that what was loaded of them is kept until they change.
+    fn record_reads(
+        &mut self,
+        peer: Option<&Peer>,
+        (instance, rule): ([u8; 32], RuleId),
+        projected: &Projection,
+    ) {
+        let Some(peer) = peer else { return };
+        let creator = self.application.creators.get_mut(&peer.session.principal);
+        let Some(creator) = creator.filter(|creator| creator.peer.id == peer.id) else {
+            return;
+        };
+        let foreign = self.notes.foreign.get_mut();
+        let first = |handle| (peer.id, handle, PlanHash([0; 32]), InterfaceId(0));
+        let loaded = |&handle: &Id| {
+            let next = foreign.range(first(handle)..).next();
+            next.is_some_and(|(key, _)| (key.0, key.1) == (peer.id, handle))
+        };
+        let read = projected.dependencies.iter().copied().map(Id::from_bytes);
+        let read: BTreeSet<_> = read.filter(loaded).collect();
+        let rules = creator.reads.entry(instance).or_default();
+        if read.is_empty() {
+            rules.remove(&rule);
+        } else {
+            rules.insert(rule, read);
+        }
+        if rules.is_empty() {
+            creator.reads.remove(&instance);
+        }
+    }
+
+    /// The instances of other spaces that calls last read in the server's own
+    /// sessions, each with its session, and at most [`KEPT`] of them. A creator
+    /// who may no longer write and an instance that was removed have none.
+    pub(in crate::directory) fn creator_reads(&mut self) -> BTreeSet<([u8; 32], Id)> {
+        let core = &self.core;
+        let creators = &mut self.application.creators;
+        creators.retain(|&person, _| core.role(person).is_some_and(Role::can_write));
+        if self.notes.foreign.get_mut().is_empty() {
+            return Default::default();
+        }
+        let reads = creators.iter_mut().flat_map(|(&person, creator)| {
+            let created = |&instance: &_| core.instance_creator(Id::from_bytes(instance));
+            creator
+                .reads
+                .retain(|instance, _| created(instance) == Some(person));
+            let peer = creator.peer.id;
+            let read = creator.reads.values().flat_map(BTreeMap::values).flatten();
+            read.map(move |&handle| (peer, handle))
+        });
+        let mut kept = BTreeSet::new();
+        for read in reads {
+            kept.insert(read);
+            if kept.len() == KEPT {
+                break;
+            }
+        }
+        kept
     }
 
     /// Evaluates the trigger queries and sends the events that have no marker, as
@@ -2291,6 +2363,7 @@ impl Live {
                     }
                     continue;
                 }
+                self.record_reads(peer, (instance, id), &projected);
                 let requests = projected.requests.take();
                 if view.is_none() {
                     self.record_call_reads((instance, installed), id, &projected.dependencies);
