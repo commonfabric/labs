@@ -3055,9 +3055,10 @@ new value wait for confirmation.
 
 A write to a field with `Confidential` or `MaxConfidentiality` shows at once if
 the readers of the new value fit the field. If they do not, the page shows
-nothing and the server refuses the write. A field that asks who wrote or
-approved its value, such as one with `AuthoredByCurrentUser`,
-`WriteAuthorizedBy` or `RequiresIntegrity`, waits for the server.
+nothing and the server decides about the write. A write waits for the server if
+the field records who wrote it (`AuthoredByCurrentUser`), limits which handlers
+may write it (`WriteAuthorizedBy`) or asks for other evidence about its value
+(`RequiresIntegrity`).
 
 A handler can use `ctx.time` (whole seconds) or `Date.now()` (those seconds
 times 1,000). The page uses the time of the press on its clock. The server

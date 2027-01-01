@@ -624,7 +624,8 @@ pub(super) struct Roots {
 }
 
 impl Roots {
-    /// What the browser of `actor` can do. A session that has ended can do nothing.
+    /// Which messages the browser of `actor` understands. This says nothing about
+    /// what the person may read. No browser answers for a session that has ended.
     pub fn abilities(&self, actor: ActingSession) -> demand::Abilities {
         let session = self.sessions.get(&actor.id);
         session.map_or_else(Default::default, |session| demand::Abilities {

@@ -152,8 +152,9 @@ server has to do these things:
   compute from another value or from none. A lent list stays on the server. So
   does the row of the fields if one of its inputs is a link or a reference. If
   all supplied inputs are plain values, the row goes to the browser with these
-  values and the plan defaults in it. The server checks every field before and
-  after it fills them in.
+  values and the plan defaults in it. An input with neither stays absent in the
+  row, so the browser finds no value where the server finds none. The server
+  checks every field before and after it fills them in.
   If the person loses access to an instance input, the server empties
   the whole page and keeps the subscription (`reader_policy` in
   `exec_core.rs`). It withdraws even the rows of independent lists in the

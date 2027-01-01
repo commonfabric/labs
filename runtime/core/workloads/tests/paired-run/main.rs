@@ -23,7 +23,10 @@ fn test_files(dir: &Path, found: &mut Vec<PathBuf>) {
         let path = entry.expect("an entry").path();
         if path.is_dir() {
             test_files(&path, found);
-        } else if path.to_string_lossy().ends_with(".test.tsx") {
+        } else if [".test.ts", ".test.tsx"]
+            .iter()
+            .any(|end| path.to_string_lossy().ends_with(end))
+        {
             found.push(path);
         }
     }

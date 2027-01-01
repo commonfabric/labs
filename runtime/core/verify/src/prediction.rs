@@ -52,9 +52,11 @@ pub fn predictable(
     let ordinary = |relation: &RelationDef, field| {
         relation.policies.authorized_writers.is_none()
             && relation.fields.get(&field).is_some_and(|column| {
-                column
-                    .write_requirement(&relation.policies)
-                    .is_none_or(readers_only)
+                // The write also records who wrote the value if the floor asks
+                // for it, even where another policy decides about the write.
+                let floor = column.floor.or(relation.policies.declared_floor);
+                let requirement = column.write_requirement(&relation.policies);
+                requirement.into_iter().chain(floor).all(readers_only)
             })
     };
     for write in &effects.writes {

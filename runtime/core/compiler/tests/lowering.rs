@@ -856,6 +856,14 @@ export default pattern((s: PatternState<State>) => ({
         ("Confidential<Default<number, 1>, Alice>", true),
         ("MaxConfidentiality<Default<number, 1>, Alice>", true),
         ("AuthoredByCurrentUser<Default<number, 1>>", false),
+        (
+            "MaxConfidentiality<AuthoredByCurrentUser<Default<number, 1>>, Alice>",
+            false,
+        ),
+        (
+            "Confidential<AuthoredByCurrentUser<Default<number, 1>>, Alice>",
+            false,
+        ),
     ] {
         let (_, plan) = accepted(&request(&source.replace("TYPE", ty)));
         let [prediction] = &predictions(&plan)[..] else {

@@ -70,9 +70,10 @@ For the 438 presses with a missing part it names what the browser lacked:
 | A view that comes finished | 131 |
 | Rows or labels | 38 |
 
-In all 137 cases the page lacks an input because its row refers to another row or
-to an instance, which the browser would not have (`whole` in `holds.rs`). R2.3 and
-R3.2 change that.
+Most pages without an input of the handler lack it because its row refers to
+another row or to an instance, which the browser would not have (`whole` in
+`holds.rs`). R2.3 and R3.2 change that. In the other cases the person or the
+display may not read the whole row, or several people edit a text in it.
 
 What exists and what this plan replaces:
 
@@ -130,7 +131,8 @@ sent (CLIENT-50).
 
 Only the server does these: a lookup in another space, a search, a model call, a
 random number, a new space, the check of a reviewed control, and the check of who
-wrote or approved a value. For a view, the result of such work is one more input
+wrote or approved a value. The browser never gets the evidence for these two
+checks. For a view, the result of a lookup, a search or a call is one more input
 (ruling 4).
 
 ### Tables
