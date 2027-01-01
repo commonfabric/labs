@@ -31,44 +31,44 @@ change of the [runtime layers plans](runtime-layers/README.md).
 
 A press waits for the server mostly because a view that it changes comes finished.
 146 entries of `patterns/` draw a page, and the pages have 1,051 controls. 1,000
-of the controls change something that a view of their page reads. For 142 of these
-the browser can compute every view that changes, and for 260 it can compute some.
+of the controls change something that a view of their page reads. For 143 of these
+the browser can compute every view that changes, and for 284 it can compute some.
 `server/examples/count_pages.rs` counts this.
 
 The table says for how many of the 1,000 controls the browser could show
 everything that changes. Each line includes the ones above it. It assumes that the
 person may read the rows and that the lists are short. The count treats each entry
-as the first page of its space. For 150 of the controls the author wrote what the
+as the first page of its space. For 151 of the controls the author wrote what the
 page shows until the answer (`data-pending-*`). These have a column of their own,
 because the page shows the author's text and not the result.
 
-| The browser can also compute | Controls, of 850 | With a preview, of 150 |
+| The browser can also compute | Controls, of 849 | With a preview, of 151 |
 | --- | ---: | ---: |
-| What it computes now | 137 | 5 |
+| What it computes now | 137 | 6 |
 | Every view that needs nothing but rows | 165 | 13 |
 | Views with links, titles and images | 238 | 15 |
 | Views that read looked-up values or other instances | 513 | 94 |
-| Pages with embedded patterns | 687 | 136 |
+| Pages with embedded patterns | 686 | 137 |
 
 The [paired run](#the-paired-run) repeats the tests of the patterns in browser
-pages on a server. It reaches 907 presses:
+pages on a server. It reaches 932 presses:
 
 | What the page shows before the answer | Presses |
 | --- | ---: |
-| Everything that the answer changes | 403 |
-| A part of it | 68 |
-| Nothing | 370 |
-| The answer changes nothing on the page either | 66 |
+| Everything that the answer changes | 411 |
+| A part of it | 76 |
+| Nothing | 377 |
+| The answer changes nothing on the page either | 68 |
 | Something that the answer then changes | 0 |
 
-For the 438 presses with a missing part it names what the browser lacked:
+For the 453 presses with a missing part it names what the browser lacked:
 
 | Missing | Presses |
 | --- | ---: |
+| A view that comes finished | 145 |
 | Inputs of the handler | 137 |
 | Work that only the server does | 132 |
-| A view that comes finished | 131 |
-| Rows or labels | 38 |
+| Rows or labels | 39 |
 
 Most pages without an input of the handler lack it because its row refers to
 another row or to an instance, which the browser would not have (`whole` in
@@ -324,7 +324,7 @@ step can name a row by an expression over the state. The server gives a new row 
 identifier of its own. Its answer lists the new rows, and the paired run matches
 them to those of the evaluator.
 
-It leaves out 242 steps and says why for each. Some steps cannot be reached
+It leaves out 258 steps and says why for each. Some steps cannot be reached
 because of an earlier one. It cannot repeat these steps itself:
 
 - A reviewed action that the test describes by its contract and not by a control.
