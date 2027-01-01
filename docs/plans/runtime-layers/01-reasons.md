@@ -68,7 +68,9 @@ label of the reference, and of the values that the person may read and that
 decided the answer (`members.rs` in `server/src/exec_core/composition/`). Where
 the person has no role in the space of the value, it gives it only the label of
 the reference (`server/src/directory/remote.rs`), so a stored answer reaches
-everybody who may read the reference.
+everybody who may read the reference. A refused field of a row that an instance
+gets from another one gives only the label of the row itself
+(`server/src/exec_core/provider.rs`).
 
 ### Undo and branch events
 
