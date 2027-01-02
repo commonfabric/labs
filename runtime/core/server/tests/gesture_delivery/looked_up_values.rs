@@ -413,10 +413,14 @@ async fn a_name_that_the_person_may_not_read_does_not_look_missing() {
 /// does not get such a name, and the press waits.
 #[tokio::test]
 async fn a_press_waits_for_a_name_that_the_person_may_not_read() {
-    for (mut app, mut owner) in beside_private_home(SIGNING).await {
+    let source = SIGNING.replace("handler,", "handler, isUnavailable,");
+    let shown_name = r#"<i>{isUnavailable(s.name) ? "hidden" : s.name}</i></main>"#;
+    let source = source.replace("</main>", shown_name);
+    for (mut app, mut owner) in beside_private_home(&source).await {
         press(&mut owner, "Name").await;
         let mut lines = vec![];
-        for name in ["nobody", "Bea", "nobody"] {
+        for (name, offered) in [("nobody", "hidden"), ("Bea", "Bea"), ("nobody", "hidden")] {
+            app.wait(0, |view| view.one("i").text == offered).await;
             let signed = app.submit(0, click("Sign"));
             let early = shown(&app, 0, "p");
             if name == "nobody" {

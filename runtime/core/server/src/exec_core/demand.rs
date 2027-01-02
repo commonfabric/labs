@@ -1116,7 +1116,9 @@ impl Demand {
         };
         demand.holds = holds::Holds::new(&verified, policy, &demand, abilities);
         let lookups = demand.holds.lookups();
-        demand.wishes.extend(lookups.into_iter().flat_map(|(wishes, _)| wishes));
+        demand
+            .wishes
+            .extend(lookups.into_iter().flat_map(|(wishes, _)| wishes));
         Ok(demand)
     }
 }
