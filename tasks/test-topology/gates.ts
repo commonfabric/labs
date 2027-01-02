@@ -65,6 +65,7 @@ function denoTask(name: string): string[] {
 export const IFRAME_BUNDLE_PATTERNS: readonly string[] = [
   "patterns/examples/guest-counter/",
   "patterns/examples/guest-list/",
+  "patterns/examples/learn/38-practice-room/",
   "patterns/showcase/bar-42/iframe-sound/",
   "patterns/showcase/iframe-firebreak-commons/",
   "patterns/showcase/iframe-impossible-machine/",
