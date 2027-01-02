@@ -1816,6 +1816,19 @@ describe("host", () => {
       expect(await f.host.catchUp()).toBe(false);
     });
 
+    it("ends the wait for the time's changes when the session closes", async () => {
+      const f = fixture();
+      f.show();
+      const reply = Promise.withResolvers<void>();
+      f.onTick(() => reply.promise);
+      const first = f.host.catchUp();
+      const queued = f.host.catchUp();
+      const closed = f.host.close();
+      expect(await Promise.all([first, queued])).toEqual([false, false]);
+      reply.resolve();
+      await closed;
+    });
+
     it("keeps the text that the server did not keep", () => {
       const f = answers();
       const field = f.root.elements("cf-input")[0]!;

@@ -712,6 +712,7 @@ export class RowClientHost {
   #drawing?: ServerDrawing;
   #editorPaints = 0;
   #textSaved?: PromiseWithResolvers<void>;
+  #caughtUp?: PromiseWithResolvers<boolean>;
 
   /** Whether the page goes now and the next one sends the typed text. */
   #handsOver = false;
@@ -855,15 +856,16 @@ export class RowClientHost {
    */
   catchUp(): Promise<boolean> {
     if (this.#closing) return Promise.resolve(false);
-    const drawn = Promise.withResolvers<boolean>();
+    const drawn = this.#caughtUp ??= Promise.withResolvers<boolean>();
     this.#enqueue(async () => {
+      let current = false;
       try {
         this.#dirty = true;
         await this.#tick();
-        drawn.resolve(!this.#recoveringSubs.size);
-      } catch (error) {
-        drawn.resolve(false);
-        throw error;
+        current = !this.#recoveringSubs.size;
+      } finally {
+        this.#caughtUp = undefined;
+        drawn.resolve(current);
       }
     });
     return drawn.promise;
@@ -1972,6 +1974,8 @@ export class RowClientHost {
     }
     this.#textSaved?.resolve();
     this.#textSaved = undefined;
+    this.#caughtUp?.resolve(false);
+    this.#caughtUp = undefined;
     this.#entered?.resolve();
     this.journalUnsent();
     // Cleanup can dispose the renderer once a synchronous callback returns.

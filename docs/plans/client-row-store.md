@@ -366,10 +366,10 @@ Today a page gets at most 50 rows and 512 KiB. The time in the core
 grows with the rows: a press takes 0.35 ms with 50 and between 3.59 and 5.44 ms
 with 1,000. That is below the 16 ms of one frame of the screen.
 
-**R2.5.** A browser keeps the last pages that a person leaves, each for about
-ten minutes, and shows one again within a frame when they go back. The shell lets
-it do so: the page only closes its connections when the person leaves, and
-connects again when they come back
+**R2.5.** A browser can keep the last pages that a person leaves and show one
+again within a frame when they go back. It decides itself how many it keeps and
+for how long. The shell lets it do so: the page only closes its connections when
+the person leaves, and connects again when they come back
 ([CLIENT-146](../specs/compiled-row-runtime/09-client-and-rendering.md#the-browser-host)).
 The page keeps its rows, and its views continue from the positions they have, as
 after a lost connection. The server keeps nothing for such a page, so this needs

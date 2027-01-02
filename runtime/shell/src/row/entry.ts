@@ -697,12 +697,13 @@ async function browserRuntime(
    */
   function rest() {
     if (
-      !movable() || current?.embed || stopped || ending || !isConnected() ||
+      !movable() || current?.embed || self !== top || stopped || ending ||
+      !isConnected() ||
       pattern!.unentered.length || session.pending.length ||
       holdsWrites(primary.socket) || primary.driver.holdsWrites ||
       unsavedShown()
     ) return false;
-    pattern!.keepTexts();
+    if (!pattern!.keepTexts()) return false;
     if (unsavedTexts(server.identity, device.principal)?.waiting) return false;
     hide(true);
     rested = primary.socket;
