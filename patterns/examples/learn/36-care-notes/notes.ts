@@ -15,7 +15,7 @@ import {
   type UserRole,
 } from "@commonfabric/pattern-language";
 
-import { nameOf, type People, type Person } from "../people.ts";
+import type { People, Person } from "../people.ts";
 
 /**
  * Who may read a private note: the person who stores it, or anybody in the
@@ -46,6 +46,12 @@ export interface Fact {
 /** A note for everybody. */
 export interface Note {
   text: string;
+
+  /**
+   * The name that the writer joined with. `nameOf()` can give the name from a
+   * profile that has become private since then, and the server does not store a
+   * private name where others can read it.
+   */
   name: string;
   by: Principal;
   day: number;
@@ -106,7 +112,7 @@ export const tellEverybody = handler<{ message: string }, State>(
     const me = s.people.find((person) => person.principal === issuer);
     if (me === undefined) throw new Error("Join the page first.");
     if (text === "") throw new Error("Write something first.");
-    s.notes.push({ text, name: nameOf(me), by: issuer, day: today(time) });
+    s.notes.push({ text, name: me.name, by: issuer, day: today(time) });
   },
 );
 
@@ -138,7 +144,7 @@ export const tellChildren = handler<
     if (text === "") throw new Error("Write something first.");
     s.privateNotes.push({
       text,
-      name: nameOf(me),
+      name: me.name,
       by: issuer,
       day: today(time),
     });

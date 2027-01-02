@@ -22,8 +22,12 @@
  *   may not read. It learns neither the text nor the writer.
  * - The history of the space, which owners can open, shows when something was
  *   written, also if it was a private note.
- * - An owner decides who is in the group, and can add themselves. They then
- *   read the notes that follow.
+ * - An owner decides who is in the group, and can add themselves. Whoever
+ *   created the page can do the same with `cf bind` on `children`, also if they
+ *   are only a writer now. They then read the notes that follow.
+ * - Anybody can join under a name that they type, and could type another
+ *   person's. Then the page shows two people with this name, and an owner could
+ *   let the wrong one into the group.
  * - An owner can install a version that also sends the next note somewhere else.
  *   Whoever writes here has to trust the owners with what they type.
  * - Somebody who leaves the group gets no new notes and keeps the earlier ones.
@@ -65,6 +69,16 @@ function listed(names: string[]): string {
   return `${names.slice(0, -1).join(", ")} and ${names.slice(-1).join("")}`;
 }
 
+/** Somebody can be in the group before they join. The page has no name then. */
+function notJoined(count: number): string[] {
+  if (count === 0) return [];
+  return [
+    count === 1
+      ? "one person who has not joined"
+      : `${count} people who have not joined`,
+  ];
+}
+
 const SECTION =
   "display:flex;flex-direction:column;gap:0.875rem;min-width:0;padding:1.25rem;border:1px solid var(--cf-theme-color-border);border-radius:1rem;background-color:var(--cf-theme-color-surface)";
 const PRIVATE =
@@ -88,23 +102,35 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   const role = myRole();
   const isOwner = role === "owner";
   const canWrite = role === "owner" || role === "writer";
-  const children = s.people
-    .filter((person) => s.children.includes(person.principal))
-    .map((person) => nameOf(person));
+  const joined = s.people.filter((person) =>
+    s.children.includes(person.principal)
+  );
+  const group = [
+    ...joined.map((person) => nameOf(person)),
+    ...notJoined(s.children.length - joined.length),
+  ];
   const current = s.facts.filter((fact) => fact.ended === undefined);
   const earlier = s.facts.filter((fact) => fact.ended !== undefined);
   return {
     people: s.people,
     facts: s.facts,
-    notes: s.notes.map((note) => ({ text: note.text, name: note.name })),
-    privateNotes: s.privateNotes.map((note) => ({
+    notes: s.notes.map((note) => ({
+      note,
       text: note.text,
       name: note.name,
     })),
-    group: listed(children),
+    privateNotes: s.privateNotes.map((note) => ({
+      note,
+      text: note.text,
+      name: note.name,
+    })),
+    group: listed(group),
     join: join(s),
     tellEverybody: tellEverybody(s),
     tellChildren: tellChildren(s),
+    removeNote: removeNote(s),
+    removeAnyNote: removeAnyNote(s),
+    removePrivateNote: removePrivateNote(s),
     addChild: addChild(s),
     removeChild: removeChild(s),
     [TITLE]: `Care notes for ${s.parent}`,
@@ -273,7 +299,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                 For the children only
               </h2>
               <p style={QUIET}>
-                Only {listed([...children, "the writer"])} can read a new note.
+                Only {listed(["the writer", ...group])} can read a new note.
               </p>
               {me !== undefined && (
                 <cf-message-input

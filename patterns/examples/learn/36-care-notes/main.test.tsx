@@ -10,6 +10,7 @@ import {
   test,
 } from "@commonfabric/pattern-language/test";
 
+import Profile from "../testing/profile.tsx";
 import CareNotes from "./main.tsx";
 
 export const readers = test("a private note has few readers", (t) => {
@@ -94,7 +95,7 @@ export const limits = test("only an owner changes the group", (t) => {
     ben.sends(page.join, { name: "Ben" }),
     ben.sends(page.addChild, ({ read }) => ({ person: read(page.people)[0] }))
       .refused("role"),
-    ben.sees(page.group, ""),
+    ben.sees(page.group, "one person who has not joined"),
     ben.sends(page.tellChildren, { message: "  " }).refused("handler"),
   ];
 });
@@ -119,6 +120,78 @@ export const removes = test("its writer or an owner removes a note", (t) => {
     ben.sends(page.tellEverybody, { message: "Second" }),
     ada.presses(button("Remove")),
     ada.sees(page.notes, []),
+  ];
+});
+
+export const writers = test("nobody removes a note of another writer", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const cleo = t.writer("Cleo");
+  const page = CareNotes({ children: [ada, ben] });
+  return [
+    cleo.sends(page.join, { name: "Cleo" }),
+    cleo.sends(page.tellEverybody, { message: "Soup" }),
+    cleo.sends(page.tellChildren, { message: "Steps" }),
+    ben.sends(
+      page.removeNote,
+      ({ read }) => ({ note: read(page.notes)[0].note }),
+    ).refused("handler"),
+    ben.sends(
+      page.removeAnyNote,
+      ({ read }) => ({ note: read(page.notes)[0].note }),
+    ).refused("role"),
+    // Ben and Ada can read the private note. That gives them no right to it.
+    ben.sends(
+      page.removePrivateNote,
+      ({ read }) => ({ note: read(page.privateNotes)[0].note }),
+    ).refused("handler"),
+    ada.sends(
+      page.removePrivateNote,
+      ({ read }) => ({ note: read(page.privateNotes)[0].note }),
+    ).refused("handler"),
+    cleo.sees(page.notes, [{ text: "Soup" }]),
+    cleo.sends(
+      page.removePrivateNote,
+      ({ read }) => ({ note: read(page.privateNotes)[0].note }),
+    ),
+    ada.sees(page.privateNotes, []),
+  ];
+});
+
+export const outside = test("an owner outside the group reads nothing", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const cleo = t.writer("Cleo");
+  const page = CareNotes({ children: [ben, cleo] });
+  return [
+    // The page counts a reader who has not joined.
+    ben.sends(page.join, { name: "Ben" }),
+    ada.sees(page.group, "Ben and one person who has not joined"),
+    ben.sends(page.tellChildren, { message: "Shall we ask about a home?" }),
+    cleo.sees(page.privateNotes, [{ text: "Shall we ask about a home?" }]),
+    ada.sees(control("note", "Private note").count, 0),
+    // Ada adds herself, and reads only what follows.
+    ada.sends(page.join, { name: "Ada" }),
+    ada.presses(button("Let Ada read private notes")),
+    ben.sends(page.tellChildren, { message: "She said yes." }),
+    ada.sees(control("note", "Private note").all.textContent, [
+      "She said yes.Ben, today",
+    ]),
+  ];
+});
+
+export const hidden = test("a profile can become private later", (t) => {
+  const ada = t.owner("Ada");
+  const rosa = t.writer("Rosa");
+  const profile = Profile({});
+  const page = CareNotes({ children: [ada], profile });
+  return [
+    ada.sends(profile.rename, { displayName: "Ada" }),
+    ada.sends(page.join, {}),
+    ada.sends(profile.hide, undefined),
+    ada.sends(page.tellEverybody, { message: "Soup" }),
+    ada.sends(page.tellChildren, { message: "Steps" }),
+    rosa.sees(page.notes, [{ text: "Soup", name: "Ada" }]),
   ];
 });
 

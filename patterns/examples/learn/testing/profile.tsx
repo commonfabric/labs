@@ -4,11 +4,14 @@
 /**
  * Stands in for the profile that a person's home offers, for the tests of the
  * examples that use `../people.ts`. Pass it as the input `profile`, and give it
- * a name with `rename`.
+ * a name with `rename`. After `hide`, only its person can read the name, as in a
+ * profile that somebody makes private.
  */
 
 import {
   type BlobRef,
+  type Confidential,
+  type CurrentPrincipal,
   type Default,
   handler,
   pattern,
@@ -23,6 +26,14 @@ interface Card {
   principal: RepresentsCurrentUser<Principal>;
 
   displayName: string;
+  isHidden: boolean;
+  hiddenName?: Confidential<
+    string,
+    readonly [{
+      type: "https://commonfabric.org/cfc/atom/User";
+      subject: CurrentPrincipal;
+    }]
+  >;
 
   /** Never set, but a wish takes only a profile that has this field. */
   picture?: BlobRef;
@@ -35,18 +46,26 @@ interface State {
 const rename = handler<RequiresOwner<{ displayName: string }>, State>(
   ({ displayName }, s, { issuer }) => {
     for (const card of [...s.cards]) s.cards.remove(card);
-    s.cards.push({ principal: issuer, displayName });
+    s.cards.push({ principal: issuer, displayName, isHidden: false });
   },
 );
+
+const hide = handler<RequiresOwner<void>, State>((_, s) => {
+  for (const card of s.cards) {
+    card.hiddenName = card.displayName;
+    card.isHidden = true;
+  }
+});
 
 export default pattern((s: PatternState<State>) => {
   const card = s.cards.at(0);
   return {
     profile: card === undefined ? undefined : {
       principal: card.principal,
-      displayName: card.displayName,
+      displayName: card.isHidden ? card.hiddenName ?? "" : card.displayName,
       picture: card.picture,
     },
     rename: rename(s),
+    hide: hide(s),
   };
 });
