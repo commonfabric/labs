@@ -8,7 +8,7 @@
  * else comes of its settings file. Cloud Logging copies
  * the lines to a BigQuery table for each deployment. No line names a client,
  * an address or a space. The infra repository's `memory-router/README.md`
- * defines the fields.
+ * defines the fields. `router-minutes.ts` reads the lines on ten minutes.
  *
  * A router writes an hour's report when the next use arrives, so an idle one
  * reports its last hour late. One that restarts reports an hour in parts. The
@@ -25,6 +25,14 @@ import {
   USAGE_NEAR,
 } from "./config.ts";
 import { isTableName, tableRows } from "./gcp.ts";
+import {
+  type Minutes,
+  noMinutes,
+  numberIn,
+  readMinutes,
+  type RefusalLine,
+  textIn,
+} from "./router-minutes.ts";
 import type { Status } from "./types.ts";
 
 export const HOUR_MS = 3_600_000;
@@ -79,6 +87,9 @@ export interface RouterHour {
 
   /** By scope and resource, as `usageKey` joins them. */
   usage: Map<string, Usage>;
+
+  /** The refusals of this hour by reason, if the router reported any. */
+  refusals?: RefusalLine[];
 }
 
 /** One router's reports, oldest hour first. */
@@ -97,6 +108,9 @@ export interface Router {
 
   /** When the router started, if its first line shows a start. */
   started?: number;
+
+  /** Its lines on tens of minutes. */
+  minutes: Minutes;
 }
 
 /** What a router's line on its settings file says. */
@@ -211,15 +225,18 @@ const QUIET = `REGEXP_CONTAINS(textPayload, 'memory-router-usage-hour') ` +
 const since = (interval: string) =>
   `timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL ${interval})`;
 
+/** The SQL for whether a line has response times, which no event needs. */
+const TIMES = `REGEXP_CONTAINS(textPayload, 'memory-router-usage-time')`;
+
 // The labels come as JSON, because BigQuery replaces characters in the names of
 // columns. The first line of each router shows whether it was already running.
 export const routerSql = (table: string): string =>
   `SELECT UNIX_MILLIS(timestamp), TO_JSON_STRING(labels), textPayload ` +
   `FROM \`${table}\` WHERE ${since(`${USAGE_HISTORY_DAYS} DAY`)} ` +
   `AND REGEXP_CONTAINS(textPayload, ` +
-  `'memory-router-(usage-hour|usage-ceiling|client-settings)') ` +
+  `'memory-router-(usage-(hour|ceiling|refusals|times|time-ranges)|client-settings)') ` +
   `QUALIFY ${since(`${ROUTER_USAGE_HOURS} HOUR`)} ` +
-  `OR NOT COALESCE(${QUIET}, FALSE) ` +
+  `OR NOT (COALESCE(${QUIET}, FALSE) OR ${TIMES}) ` +
   `OR ROW_NUMBER() OVER (PARTITION BY TO_JSON_STRING(labels) ` +
   `ORDER BY timestamp) = 1 ` +
   `ORDER BY timestamp`;
@@ -241,20 +258,6 @@ function hostOf(labels: string): string {
 function eventOf(text: string): Record<string, unknown> {
   const line = text.startsWith('{\\"') ? JSON.parse(`"${text}"`) : text;
   return JSON.parse(line);
-}
-
-function numberIn(event: Record<string, unknown>, field: string): number {
-  const value = event[field];
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
-    throw new Error(`a report without ${field}`);
-  }
-  return value;
-}
-
-function textIn(event: Record<string, unknown>, field: string): string {
-  const value = event[field];
-  if (typeof value !== "string") throw new Error(`a report without ${field}`);
-  return value;
 }
 
 /** The blocks in a line on settings, or undefined from a router that says none. */
@@ -313,7 +316,10 @@ function joined(key: string, one: Usage, other: Usage): Usage {
 /** What one router's lines read so far say. */
 interface Lines
   extends
-    Pick<Router, "ceilingsPassed" | "settings" | "settingsRead" | "started"> {
+    Pick<
+      Router,
+      "ceilingsPassed" | "settings" | "settingsRead" | "started" | "minutes"
+    > {
   hours: Map<number, RouterHour>;
 }
 
@@ -341,7 +347,12 @@ export function readUsage(rows: readonly string[][]): RouterUsage {
       const host = hostOf(labels);
       const event = eventOf(text);
       const router: Lines = routers.get(host) ??
-        { hours: new Map(), ceilingsPassed: [], settingsRead: [] };
+        {
+          hours: new Map(),
+          ceilingsPassed: [],
+          settingsRead: [],
+          minutes: noMinutes(),
+        };
       // A line that is stored twice counts once. Parts of an hour may come in
       // one moment, and two hourly lines that say the same are one.
       const hourly = event.event === "memory-router-usage-hour";
@@ -368,6 +379,11 @@ export function readUsage(rows: readonly string[][]): RouterUsage {
           connections: { ...event.connections ?? {} },
           blocks,
         });
+        seen.add(line);
+        routers.set(host, router);
+        continue;
+      }
+      if (readMinutes(router.minutes, event, written)) {
         seen.add(line);
         routers.set(host, router);
         continue;
@@ -426,6 +442,10 @@ export function readUsage(rows: readonly string[][]): RouterUsage {
   ) {
     const deployment = name.slice(0, name.lastIndexOf("-"));
     const members = deployments.get(deployment) ?? [];
+    for (const refusal of lines.minutes.refusals) {
+      const report = hours.get(Math.floor(refusal.from / HOUR_MS) * HOUR_MS);
+      if (report) (report.refusals ??= []).push(refusal);
+    }
     members.push({
       ...lines,
       name,

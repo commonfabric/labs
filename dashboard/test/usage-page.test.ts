@@ -564,7 +564,7 @@ describe("usageDetailsPage()", () => {
 
   it("tells routers without a limit from routers without a report", () => {
     const { body } = page([report(A, HOUR, "everything", "requests")]);
-    expect(body).toContain("in the last two hours have no hourly limit");
+    expect(body).toContain("The reports of the last two hours name no hourly limit");
     const old = readUsage([
       report(A, HOUR - 2 * HOUR_MS, "everything", "requests", { ceiling: 9 }),
     ]);

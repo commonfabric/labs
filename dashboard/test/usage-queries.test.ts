@@ -21,8 +21,14 @@ const HOST = "memory-router-x-aaaa";
  */
 function kept(text: string): boolean {
   const sql = routerSql("p.d.t");
-  const start = sql.indexOf("OR NOT COALESCE(") + "OR NOT COALESCE(".length;
-  const quiet = sql.slice(start, sql.indexOf(", FALSE)", start));
+  const before = "OR NOT (COALESCE(";
+  const start = sql.indexOf(before) + before.length;
+  const end = sql.indexOf(", FALSE) OR ", start);
+  const quiet = sql.slice(start, end);
+  const [, times] = sql.slice(end).match(
+    /^, FALSE\) OR REGEXP_CONTAINS\(textPayload, '(.*?)'\)\) OR /,
+  )!;
+  if (new RegExp(times).test(text)) return false;
   const terms = quiet.split(/ AND (?![^(]*IS NULL)/);
   const value = (term: string): number | undefined => {
     const [, pattern] = term.match(/REGEXP_EXTRACT\(textPayload, r'(.*?)'\)/)!;
@@ -76,6 +82,10 @@ describe("routerSql()", () => {
       expect(kept(hourly({ ...quiet, ...numbers }))).toBe(true);
     }
     expect(kept(hourly(quiet, "connections-past-limit"))).toBe(true);
+    const minutes = (kind: string) =>
+      kept(line(HOST, HOUR, { event: `memory-router-usage-${kind}` })[2]);
+    expect(["refusals", "times", "time-ranges"].map(minutes))
+      .toEqual([true, false, false]);
     expect(kept(settingsLine(HOST, "applied", HOUR)[2])).toBe(true);
     expect(kept(
       line(HOST, HOUR + HOUR_MS, { event: "memory-router-usage-ceiling" })[2],
@@ -101,8 +111,12 @@ describe("routerSql()", () => {
     expect(asked(hourly({}))).toBe(true);
     expect(asked(ceilingLine(HOST, HOUR, HOUR)[2])).toBe(true);
     expect(asked(settingsLine(HOST, "applied", HOUR)[2])).toBe(true);
-    for (const kind of ["times", "refusals"]) {
-      const other = { event: `memory-router-usage-${kind}`, from: 1 };
+    for (const kind of ["times", "time-ranges", "refusals"]) {
+      const minutes = { event: `memory-router-usage-${kind}`, from: 1 };
+      expect(asked(line(HOST, HOUR, minutes)[2])).toBe(true);
+    }
+    for (const kind of ["usage-client", "usage-refusal", "crab-session"]) {
+      const other = { event: `memory-router-${kind}` };
       expect(asked(line(HOST, HOUR, other)[2])).toBe(false);
     }
   });

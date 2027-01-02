@@ -3,8 +3,8 @@
  * limit did its work, that something of ours failed, or neither. In normal use
  * limits refuse many requests, so a number of refusals is no fault by itself.
  *
- * The routers report no reason, only the kinds here. Their journals have the
- * reasons, which the infra repository's `memory-router/README.md` lists.
+ * An hourly report has no reasons, only some of the kinds here. A router that
+ * also says the reasons (`usage-reasons.ts`) has better kinds, made from those.
  */
 
 import { maxOf } from "@commonfabric/collections/math";
@@ -13,7 +13,6 @@ import {
   USAGE_EARLY_USERS,
   USAGE_MANY_ADDRESSES,
   USAGE_MANY_CLIENTS,
-  USAGE_MANY_PART,
   USAGE_TREND_HOURS,
   USAGE_UNKNOWN_PART,
 } from "./config.ts";
@@ -26,8 +25,10 @@ import {
   type RouterHour,
   usageKey,
 } from "./router-usage.ts";
+import { type RefusalLine, saysReasons } from "./router-minutes.ts";
 import { STATUS_RANK } from "./tile-render-values.ts";
 import type { Status } from "./types.ts";
+import { allMoves, reachesMany, turnedAway } from "./usage-reasons.ts";
 
 /** What a refusal says of the system. */
 export type Group = "ours" | "moved" | "unknown" | "limit";
@@ -69,15 +70,136 @@ export interface RefusalKind {
   units: readonly string[];
   grep: string;
   link: { href: string; text: string };
+
+  /** What to say in place of `did` when a space that moves can be all of it. */
+  didMoving?: string;
+
+  /** Of a kind made from reasons: which lines it counts. */
+  of?: (line: RefusalLine) => boolean;
+
+  /** Whether the kinds made from reasons take its place where there are any. */
+  coarse?: true;
+
+  /** Whether it is as ordinary as a limit, although its cause is not known. */
+  ordinary?: true;
 }
 
 const DIRECTORY = "memory-router-directory";
 const LINK = "memory-router-link";
 
+/** The limits on connections, which have a kind of their own. */
+const CONNECTION_LIMITS = new Set([
+  "key-connection-rate",
+  "key-connections-open",
+  "person-connections-open",
+]);
+
+/** Lines on refusals of `group` that `scope` met. */
+const linesOf = (group: string, scope: string) => (line: RefusalLine) =>
+  turnedAway(line) && line.group === group && line.scope === scope;
+
+const REASONS_LINK = {
+  href: `${README}#refusals`,
+  text: "what the reports count",
+};
+
 /** Every kind, those that are a fault of ours first. */
 export const REFUSAL_KINDS: readonly RefusalKind[] = [
   {
+    id: "refused-by-us",
+    resource: "refused-by-us",
+    scope: "principal",
+    group: "ours",
+    of: linesOf("ours", "principal"),
+    name: "A fault of ours, or a space that moved",
+    did: "had requests refused by a fault of ours",
+    didMoving: "had requests refused as a space moved",
+    meaning: "The service failed the client, or was moving its space.",
+    right: "A space moves, and it ends within the hour.",
+    wrong: "It goes on, or the reasons are not those of a move.",
+    todo:
+      "Look at the reasons, and read their lines in the journal of a router's host.",
+    atFirst: "Nothing yet. It needs a look if it goes on in the next hour.",
+    units: [DIRECTORY, LINK],
+    grep: "request-refused|placement-denied",
+    link: REASONS_LINK,
+  },
+  {
+    id: "turned-away-by-us",
+    resource: "turned-away-by-us",
+    scope: "address",
+    group: "ours",
+    of: linesOf("ours", "address"),
+    name: "A router took no more connections",
+    did: "were turned away before sign-in by a fault of ours",
+    meaning:
+      "The router had as many connections as it may, or could not serve a new one.",
+    right: "Everybody connects again after a router started.",
+    wrong: "It goes on. Then the router is full, or does not work.",
+    todo:
+      "See the reasons. If the router is full, add another or raise its limit.",
+    units: ["memory-router-listener"],
+    grep: "connection-dropped",
+    link: REASONS_LINK,
+  },
+  {
+    id: "reason-unknown",
+    resource: "reason-unknown",
+    scope: "principal",
+    group: "unknown",
+    of: (line) =>
+      linesOf("unknown", "principal")(line) && line.reason !== "host-refused",
+    name: "A reason that does not say whose fault it is",
+    did: "had requests refused for a reason that does not say whose fault it is",
+    meaning: "A host was busy, or a request did not fit the client's session.",
+    right: "One client sends what the service cannot take.",
+    wrong: "Many clients meet it at once. Then something of ours failed.",
+    todo:
+      "Look at the reasons, and at the faults of ours of the same time. One can follow from the other.",
+    units: [DIRECTORY, LINK],
+    grep: "request-refused|placement-denied",
+    link: REASONS_LINK,
+  },
+  {
+    id: "host-refused",
+    resource: "host-refused",
+    scope: "principal",
+    group: "unknown",
+    ordinary: true,
+    of: (line) => turnedAway(line) && line.reason === "host-refused",
+    name: "The host, or the space's own program, said no",
+    did: "had requests that the host of a space, or the space's own program, refused",
+    meaning:
+      "The router passes the answer on and does not know why. A program in a space may refuse a save.",
+    right: "A program checks what people enter.",
+    wrong: "Many clients meet it at once, in programs that refused nothing before.",
+    todo: "Read the journal of the space's host at that time.",
+    units: [LINK],
+    grep: "host-refused",
+    link: REASONS_LINK,
+  },
+  {
+    id: "reason-limit",
+    resource: "reason-limit",
+    scope: "principal",
+    group: "limit",
+    of: (line) =>
+      linesOf("limit", "principal")(line) &&
+      !CONNECTION_LIMITS.has(line.reason),
+    name: "Another limit, or a block",
+    did: "met a limit or a block",
+    meaning: "One client asked for more than it may, or an operator blocked it.",
+    right: "One program opens or asks for very much at once.",
+    wrong: "An ordinary client meets it, or the block is of the wrong client.",
+    todo:
+      "See which limit it was. Then talk to the person, raise the limit, or end the block.",
+    units: [LINK, DIRECTORY],
+    grep: "stopped|space-limit|placement-limit|session-limit|session-route-limit",
+    link: REASONS_LINK,
+  },
+  {
     id: "streams-refused-by-host",
+    coarse: true,
     resource: "streams-refused-by-host",
     scope: "principal",
     group: "ours",
@@ -99,6 +221,7 @@ export const REFUSAL_KINDS: readonly RefusalKind[] = [
   },
   {
     id: "refusals",
+    coarse: true,
     resource: "refusals",
     scope: "principal",
     group: "unknown",
@@ -119,6 +242,7 @@ export const REFUSAL_KINDS: readonly RefusalKind[] = [
   },
   {
     id: "route-limit-refusals",
+    coarse: true,
     resource: "route-limit-refusals",
     scope: "principal",
     group: "unknown",
@@ -200,6 +324,10 @@ export function refusedText(
   return `${count} ${count === 1 ? one : several}`;
 }
 
+/** What the clients of `met` met, in words. */
+export const didText = ({ kind, moves }: Pick<Met, "kind" | "moves">): string =>
+  moves && kind.didMoving || kind.did;
+
 /** What several routers' reports on one hour say of refusals. */
 export interface Refusals {
   hour: number;
@@ -212,7 +340,7 @@ export interface Refusals {
 }
 
 /** How many scopes of one kind used anything in the hour of `report`. */
-const scopesOf = ({ usage }: RouterHour, scope: string): number =>
+export const scopesOf = ({ usage }: RouterHour, scope: string): number =>
   maxOf([
     0,
     ...[...usage].map(([key, one]) =>
@@ -220,15 +348,27 @@ const scopesOf = ({ usage }: RouterHour, scope: string): number =>
     ),
   ]);
 
-type Counted = Pick<RefusalKind, "scope" | "resource">;
+type Counted = Pick<RefusalKind, "scope" | "resource" | "of" | "coarse">;
 
-const countIn = (
-  { scope, resource }: Counted,
-  report: RouterHour,
-): Count => ({
-  least: report.usage.get(usageKey(scope, resource))?.scopes ?? 0,
-  of: scopesOf(report, scope),
-});
+const linesIn = (
+  { of }: Counted,
+  { refusals = [] }: RouterHour,
+): RefusalLine[] => of ? refusals.filter(of) : [];
+
+/**
+ * How many met `kind`. One client can be in several lines on reasons, so of
+ * those the highest counts.
+ */
+const countIn = (kind: Counted, report: RouterHour): Count => {
+  const { scope, resource, coarse } = kind;
+  const hourly = coarse && report.refusals
+    ? 0
+    : report.usage.get(usageKey(scope, resource))?.scopes ?? 0;
+  return {
+    least: maxOf([hourly, ...linesIn(kind, report).map((one) => one.clients)]),
+    of: scopesOf(report, scope),
+  };
+};
 
 /** An hour in which a router had some of one kind, and those before it. */
 interface Run {
@@ -272,8 +412,14 @@ export interface Met extends Omit<Run, "previous"> {
   kind: RefusalKind;
   router: string;
 
-  /** The most by one client, or from one address. */
-  most: number;
+  /** The most by one client, or from one address, where the reports say it. */
+  most?: number;
+
+  /** The lines on its reasons, if it is made from those. */
+  reasons: RefusalLine[];
+
+  /** Whether a space that moves can be all of it. */
+  moves: boolean;
 
   /** Whether these were turned away. A limit may only say that it would have. */
   acts: boolean;
@@ -290,9 +436,6 @@ export const connectionsRefuse = (
 ): boolean =>
   settingsRead.findLast(({ written }) => written <= at)?.connections
     .enforce === true;
-
-const reachesMany = ({ least, of }: Count) =>
-  least >= USAGE_MANY_CLIENTS && least >= USAGE_MANY_PART * of;
 
 /**
  * How bad it is that `count` clients met a refusal of `group`. A fault of ours
@@ -341,18 +484,20 @@ function seenBy(router: Router): Seen {
     for (const { previous, ...run } of runsOf(kind, router.hours)) {
       const { report, count, since } = run;
       const lasts = previous !== undefined && reachesMany(previous);
-      const group = kind.group === "ours" && since === report.hour
-        ? "moved"
-        : kind.group;
+      const reasons = linesIn(kind, report);
+      const moves = kind.group === "ours" && (!kind.of || allMoves(reasons));
+      const group = moves && since === report.hour ? "moved" : kind.group;
       const met = {
         ...run,
         kind,
         router: router.name,
-        most: report.usage.get(usageKey(kind.scope, kind.resource))?.max ?? 0,
+        most: report.usage.get(usageKey(kind.scope, kind.resource))?.max,
+        reasons,
+        moves,
         acts: kind.resource !== "connections-past-limit" ||
           connectionsRefuse(router, report.written),
         group,
-        status: refusalStatus(group, count, lasts),
+        status: refusalStatus(kind.ordinary ? "limit" : group, count, lasts),
       };
       seen.set(report, [...seen.get(report) ?? [], met]);
     }
@@ -373,7 +518,7 @@ function refusalsIn(
       ...one,
       status: !one.acts
         ? "good"
-        : one.kind.scope === "address"
+        : one.kind.scope === "address" && one.kind.group !== "ours"
         ? signInStatus(one.count.least, served)
         : one.status,
     }))
@@ -437,6 +582,18 @@ export const worstOf = (met: readonly Met[]): Met | undefined =>
 export const ofClients = ({ met }: Refusals): Met[] =>
   met.filter(({ kind, acts }) => acts && kind.scope === "principal");
 
+/** The kinds that `routers` can report, by whether they say the reasons. */
+export function kindsOf(routers: readonly Router[]): RefusalKind[] {
+  const saying = routers.filter(({ minutes }) => saysReasons(minutes)).length;
+  const met = new Set(
+    refusalHours(routers).flatMap((hour) => hour.met.map(({ kind }) => kind)),
+  );
+  return REFUSAL_KINDS.filter((kind) =>
+    met.has(kind) ||
+    (kind.of ? saying > 0 : !kind.coarse || saying < routers.length)
+  );
+}
+
 /** What the last hour says of `kind`, for its line in a table. */
 export function kindLast(
   kind: RefusalKind,
@@ -459,7 +616,7 @@ export function kindLast(
   return {
     acts,
     count: highest(met)?.least ?? 0,
-    most: maxOf([0, ...met.map(({ most }) => most)]),
+    most: maxOf([0, ...met.map(({ most }) => most ?? 0)]),
     group: worst?.group,
     status: worst?.status ?? "good",
   };
@@ -485,13 +642,13 @@ export const refusalFindings = (router: Router): HourFinding[] =>
   refusalHours([router]).flatMap(({ hour, met }) =>
     met.filter(({ kind: { resource } }) =>
       resource !== "connections-past-limit" && resource !== "sign-ins-failed"
-    ).map(({ kind, count, status, report }): HourFinding => {
+    ).map(({ kind, count, status, report, moves }): HourFinding => {
       const number = refusedText(kind, count.least);
       const several = kind.scope === "address" ? "addresses" : "clients";
       return {
         kind: USAGE_EARLY_USERS || status === "bad" ? "past" : "near",
         topic: "limit",
-        what: `${number} ${kind.did}`,
+        what: `${number} ${didText({ kind, moves })}`,
         hour,
         written: report.written,
         about: kind.id,
