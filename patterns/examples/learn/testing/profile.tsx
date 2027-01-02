@@ -4,11 +4,12 @@
 /**
  * Stands in for the profile that a person's home offers, for the tests of the
  * examples that use `../people.ts`. Pass it as the input `profile`, and give it
- * a name with `rename`. After `hide`, only its person can read the name, as in a
- * profile that somebody makes private.
+ * a name with `rename`. After `hide`, only its person and the `friends` can read
+ * the name, as in a profile that somebody shares with a few people.
  */
 
 import {
+  type AnyOf,
   type BlobRef,
   type Confidential,
   type CurrentPrincipal,
@@ -19,6 +20,7 @@ import {
   type Principal,
   type RepresentsCurrentUser,
   type RequiresOwner,
+  type UserRole,
 } from "@commonfabric/pattern-language";
 
 interface Card {
@@ -29,10 +31,14 @@ interface Card {
   isHidden: boolean;
   hiddenName?: Confidential<
     string,
-    readonly [{
-      type: "https://commonfabric.org/cfc/atom/User";
-      subject: CurrentPrincipal;
-    }]
+    readonly [
+      AnyOf<
+        readonly [{
+          type: "https://commonfabric.org/cfc/atom/User";
+          subject: CurrentPrincipal;
+        }, UserRole<"friends">]
+      >,
+    ]
   >;
 
   /** Never set, but a wish takes only a profile that has this field. */
@@ -40,6 +46,9 @@ interface Card {
 }
 
 interface State {
+  /** Who can read the name after `hide` too. */
+  friends: Default<Principal[], []>;
+
   cards: Default<Card[], []>;
 }
 

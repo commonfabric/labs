@@ -302,45 +302,51 @@ export default pattern((s: PatternState<State>, { viewer }) => {
               <p style={quiet}>No key hangs here yet.</p>
             )}
             <div style={board}>
-              {s.people.map((person) => (
-                <div style={hook}>
-                  <svg viewBox="0 0 40 84" width="40" height="84">
-                    <path
-                      d="M20 0 V12"
-                      stroke="currentColor"
-                      stroke-width="3"
-                    />
-                    <circle
-                      cx="20"
-                      cy="24"
-                      r="10"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="5"
-                    />
-                    <path
-                      d="M20 35 V76 M20 62 H30 M20 72 H33"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="5"
-                    />
-                  </svg>
-                  <span>{nameOf(person)}</span>
-                  {isOwner && person.principal !== viewer && (
-                    <details>
-                      <summary style={quiet}>Gone?</summary>
-                      <cf-button
-                        size="sm"
-                        variant="outline"
-                        aria-label={`${nameOf(person)} has moved out`}
-                        onClick={() => hasMovedOut(s)({ person })}
-                      >
-                        Has moved out
-                      </cf-button>
-                    </details>
-                  )}
-                </div>
-              ))}
+              {s.people.map((person) => {
+                // Computed before `nameOf()` reads the profile. A component takes
+                // no value that depends on a private one.
+                const gone = `${person.name} has moved out`;
+                const canSayGone = isOwner && person.principal !== viewer;
+                return (
+                  <div style={hook}>
+                    <svg viewBox="0 0 40 84" width="40" height="84">
+                      <path
+                        d="M20 0 V12"
+                        stroke="currentColor"
+                        stroke-width="3"
+                      />
+                      <circle
+                        cx="20"
+                        cy="24"
+                        r="10"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="5"
+                      />
+                      <path
+                        d="M20 35 V76 M20 62 H30 M20 72 H33"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="5"
+                      />
+                    </svg>
+                    <span>{nameOf(person)}</span>
+                    {canSayGone && (
+                      <details>
+                        <summary style={quiet}>Gone?</summary>
+                        <cf-button
+                          size="sm"
+                          variant="outline"
+                          aria-label={gone}
+                          onClick={() => hasMovedOut(s)({ person })}
+                        >
+                          Has moved out
+                        </cf-button>
+                      </details>
+                    )}
+                  </div>
+                );
+              })}
             </div>
             {me !== undefined && (
               <details>

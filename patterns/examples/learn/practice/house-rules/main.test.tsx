@@ -2,6 +2,7 @@
 
 import { button, control, test } from "@commonfabric/pattern-language/test";
 
+import Profile from "../../testing/profile.tsx";
 import HouseRules from "./main.tsx";
 
 export const everybody = test("a rule counts with everybody's yes", (t) => {
@@ -226,5 +227,24 @@ export const limits = test("the page stays small enough to open", (t) => {
       message:
         "and it goes on with more words and it goes on with more words and it goes on with more words and it goes on with more words and it goes on with more words and it goes on with more words and it goes on with more words and it goes on with more words and it goes on with more words and it goes on with mo",
     }).refused("handler"),
+  ];
+});
+
+export const shared = test("a name that only some may read", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.owner("Ben");
+  const cleo = t.writer("Cleo");
+  const profile = Profile({ friends: [ada] });
+  const page = HouseRules({
+    rules: [{ text: "Shoes off." }],
+    people: [{ principal: ben, name: "Ben", profile }],
+  });
+  return [
+    ben.sends(profile.rename, { displayName: "Benno" }),
+    ben.sends(profile.hide, undefined),
+    ada.sees(page.rules, [{ missing: "Benno" }]),
+    cleo.sees(page.rules, [{ missing: "Ben" }]),
+    // The server would refuse Ada the page if a button took the private name.
+    ada.sees(button("Ben has moved out", page).count, 1),
   ];
 });
