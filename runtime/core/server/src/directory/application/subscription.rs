@@ -23,7 +23,9 @@ use commonfabric_core_ir::{
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::{
-    binding::Snapshot, image::Positions as ImagePositions, labels::LabelStore,
+    binding::{Snapshot, Store},
+    image::Positions as ImagePositions,
+    labels::LabelStore,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -1314,6 +1316,7 @@ pub(super) struct PublicationRead {
 impl PublicationRead {
     pub(super) fn load(
         snapshot: &Snapshot<'_>,
+        store: &Store,
         publication: Option<&Publication>,
     ) -> Option<(LabelStore, ImagePositions, Option<Self>)> {
         let stable = publication.zip(snapshot.stable_epoch());
@@ -1326,7 +1329,7 @@ impl PublicationRead {
             (inputs.classes, inputs.head, inputs.imports)
         } else {
             (
-                LabelStore::load(snapshot).ok()?,
+                LabelStore::load_with_writer(snapshot, store).ok()?,
                 snapshot.image_positions().ok()?,
                 None,
             )
@@ -1493,7 +1496,6 @@ impl Group {
 #[test]
 fn a_publication_reads_the_dictionary_once_until_the_next_write() {
     use commonfabric_core_kernel::{Atom, Label};
-    use commonfabric_core_store::binding::Store;
 
     let mut store = Store::open_in_memory().unwrap();
     let mut writer = LabelStore::open(&store).unwrap();
@@ -1510,29 +1512,30 @@ fn a_publication_reads_the_dictionary_once_until_the_next_write() {
     reader.take_work();
     reader.read(|_| Ok(())).unwrap();
     let empty = reader.take_work().rows_read;
-    let mut read = |id| {
+    let mut read = |store: &Store, id| {
         let (labels, _, next) = reader
-            .read(|snapshot| Ok(PublicationRead::load(snapshot, Some(&publication)).unwrap()))
+            .read(
+                |snapshot| Ok(PublicationRead::load(snapshot, store, Some(&publication)).unwrap()),
+            )
             .unwrap();
         assert!(labels.class_shape(id).is_some());
         next.unwrap().finish(labels);
         reader.take_work().rows_read
     };
-    assert!(read(first) > empty);
-    assert_eq!(read(first), empty);
+    assert!(read(&store, first) > empty);
+    assert_eq!(read(&store, first), empty);
 
     // This write has no sequencer entry. The log position alone would leave
     // the next recipient with a dictionary that lacks the new class.
     let second = writer
         .write(&mut store, |tx| tx.intern_class(private("second")))
         .unwrap();
-    assert!(read(second) > empty);
-    assert_eq!(read(second), empty);
+    assert!(read(&store, second) > empty);
+    assert_eq!(read(&store, second), empty);
 }
 
 #[test]
 fn a_publication_reloads_imports_after_a_write_on_another_connection() {
-    use commonfabric_core_store::binding::Store;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store");
     let store = Store::open(&path).unwrap();
@@ -1540,7 +1543,9 @@ fn a_publication_reloads_imports_after_a_write_on_another_connection() {
     let publication = Publication::default();
     let mut read = || {
         let (classes, _, read) = reader
-            .read(|snapshot| Ok(PublicationRead::load(snapshot, Some(&publication)).unwrap()))
+            .read(|snapshot| {
+                Ok(PublicationRead::load(snapshot, &store, Some(&publication)).unwrap())
+            })
             .unwrap();
         let mut read = read.unwrap();
         let reuse = read.imports.is_some();
