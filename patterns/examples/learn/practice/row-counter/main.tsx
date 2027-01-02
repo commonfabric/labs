@@ -5,7 +5,7 @@
  * Counts rows while knitting, and says which row of which repeat comes next.
  * The chart shows one repeat, read from the bottom up like a printed chart.
  *
- * Level 1. Uses what 01, 02 and 05 show.
+ * Practice for level 1. Uses what 01, 02 and 05 show.
  */
 
 import {
@@ -61,14 +61,13 @@ const shorten = handler<void, State>((_, s) => {
   if (s.rowsPerRepeat > 1) s.rowsPerRepeat = s.rowsPerRepeat - 1;
 });
 
-/** Finished rows have the full color, and the next one has a frame. */
+/** Rows still to come are pale, and the next one has a frame. */
 function rowStyle(row: number, next: number): string {
-  const look = row === next
-    ? "border-color:var(--cf-theme-color-primary);font-weight:700;color:var(--cf-theme-color-primary)"
-    : row < next
-    ? "border-color:transparent;color:var(--cf-theme-color-primary)"
-    : "border-color:transparent;color:var(--cf-theme-color-text-muted);opacity:0.45";
-  return `display:flex;align-items:center;justify-content:center;gap:0.5rem;border:2px solid;border-radius:0.375rem;line-height:1;${look}`;
+  const frame = row === next ? "currentColor" : "transparent";
+  const look = row > next
+    ? "color:var(--cf-theme-color-text-muted);opacity:0.45"
+    : "color:var(--cf-theme-color-primary)";
+  return `display:flex;align-items:center;justify-content:center;gap:0.5rem;border:2px solid ${frame};border-radius:0.375rem;line-height:1;${look}`;
 }
 
 export default pattern((s: PatternState<State>) => {
