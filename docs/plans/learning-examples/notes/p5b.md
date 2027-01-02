@@ -4,6 +4,12 @@
 
 Kind: surprise, documentation. Severity: blocks. Checked: run.
 
+A second run did not see the loss. The final pattern with one handler, which
+stores the picture and clears the line, kept all of 112 strokes, by one person and
+by two at once, with 0, 60 and 120 ms between them. What it saw is that the clearing
+comes late or not at all: see "A field that the handler clears keeps its old
+text" in `vp5.md`. The builder's first version was not kept.
+
 ```text
 const paint = handler<…, State>((_, s) => {
   sheet.pixels = painted(sheet.pixels, s.line, …);   // shared
@@ -27,11 +33,12 @@ out and did not look for the cause.
 
 Kind: missing feature. Severity: costs time. Checked: run.
 
+Confirmed by a second run, except for what a stroke outside the frame does now.
 The styles refuse `touch-action`, and there is no `onPointerCancel`,
 `onPointerLeave` or pointer capture. So a finger that moves over the picture scrolls
 the page. The pattern tells people to drag with a mouse and to tap with a finger.
 A stroke that ends outside the element is caught with `onPointerUp` on a frame
-around it, and is lost if the pointer is let go outside the frame too.
+around it. Since `vp5.md`, the frame ends the line as soon as the pointer reaches it.
 
 ### What a stroke costs, as one text and as one row for each stroke
 
@@ -65,6 +72,9 @@ Kind: bug. Severity: blocks. Checked: run.
 <div style={`left:calc(${s.at}% + 0.4375rem)`} /> is refused for that value
 ```
 
+Confirmed by a second run. `cf test` does name the style, if the value is set by a
+test: ``a style holds a refused declaration: `left:calc(1e-8% + 1rem)` ``.
+
 JavaScript writes the number as `1.6e-8`, which CSS allows in both places. `cf read
 …/%5BUI%5D` gives `{"class":"not-found","status":"refused"}`, and the browser says
 "This page does not exist, or you cannot open it." One player who answered
@@ -77,9 +87,16 @@ Kind: surprise. Severity: blocks. Checked: run with `cf test`.
 
 `answers` in quiz-night is a list that only the people in a role can read. With
 3,600 rows the page opened, and with 4,200 each view was refused with `query refused:
-Limit`, also while nobody could read the list and the view did not use it. Reading
-only `s.answers.slice(-2000)`, in the view and in the output, did not help. I did not
-try a list without a label, and did not look up the limit in the code.
+Limit`. Reading only `s.answers.slice(-2000)`, in the view and in the output, did
+not help.
+
+Corrected by a second run: the page is refused only for somebody who can read the
+list. With an empty role, pages with 4,200 and 8,000 rows opened. A list without a
+label opened with 8,000 rows and `slice(-10)`. With the label, `slice(-10)` opened
+with 4,000 rows and was refused with 4,200. So a slice seems to be taken after the
+whole labeled list has been read into an array, which holds at most 4,096 elements
+("An array holds at most 4,096 elements" in `compiled.md`). The guide does not say
+that a label has this effect on a slice.
 
 The handler that closes a round could not remove old rows either
 (`for (const old of s.answers.slice(0, -1000)) s.answers.remove(old)`): `refused
