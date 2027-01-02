@@ -137,7 +137,7 @@ export const onlyPresses = test("takes no wish without a press", (t) => {
   const ada = t.owner("Ada");
   const trip = TripScout({});
   return [
-    ada.sends(trip.ask, { wish: "Find a boat" }).refused("policy"),
+    ada.sends(trip.ask, { wish: "Find a boat" }).refused("evidence"),
     ada.sees(trip.looking, false),
   ];
 });

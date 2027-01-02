@@ -177,7 +177,7 @@ export const press = test("only a press of that person makes a yes", (t) => {
     ben.sends(page.sayYes, ({ read }) => ({ rule: read(page.rules)[0].rule }))
       .refused("handler"),
     ada.sends(page.sayYes, ({ read }) => ({ rule: read(page.rules)[0].rule }))
-      .refused("policy"),
+      .refused("evidence"),
     ada.sees(page.rules, [{ counts: false, missing: "Ada" }]),
   ];
 });

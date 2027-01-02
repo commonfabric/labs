@@ -180,7 +180,7 @@ export const label =
         how: "alone",
       })),
       // Ben may read the promises, and still cannot copy them for everybody.
-      ben.sends(peek.tell, undefined).refused("policy"),
+      ben.sends(peek.tell, undefined).refused("label"),
       mia.sees(peek.wishes, (wishes) => wishes[0].note === ""),
     ];
   });

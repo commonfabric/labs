@@ -92,6 +92,27 @@ here: a personal field without a default in a row of a list, and an instance
 without a view that a page passes to a part. No finding below changed with them.
 Pull requests are those of `commonfabric/labs` on January 2, 2027.
 
+#11664 was merged after the findings were written, and the report keeps the old
+names. The refusal `policy` is now `label` if the limits of a value decided, and
+`evidence` if a reviewed press or a declared source is missing. In `cf test`,
+`projection refused: Refused` and `query refused: Refused` are now
+`… refused: label`, and `display refused: Refused` is
+`display refused: unavailable`. In place of "This action is not allowed by the
+space's policy." a person reads "The label on this data does not allow this
+action." or, for `evidence`, "The page changed before this action arrived. Check
+the page and try again."
+
+#11664 does not repair finding 8. With a build of `main` that contains it, a page
+with one private value still says "This page does not exist, or you cannot open
+it." The other two sentences also came again, for a live value (17), for a part
+that calls an instance (18), and for the draft of `choir`. What is clearer is a
+failed computation in a handler, such as `BigInt("12a")`: it says "The pattern
+could not finish this action." in place of "The action failed on the server." By
+its description, the text that an instance in another space throws can now reach
+the person, which was not tried. The smallest sources of
+[REFUSALS.md](../../../../patterns/examples/learn/REFUSALS.md) gave the same
+results as before, apart from the new names.
+
 ## The findings that matter most
 
 | | Finding | Examples | Seen in | Confirmed | Open pull request |

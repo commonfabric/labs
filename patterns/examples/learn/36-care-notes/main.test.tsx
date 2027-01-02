@@ -132,7 +132,7 @@ export const grown = test("a new reader blocks older removals", (t) => {
     ben.sends(page.join, { name: "Ben" }),
     ben.sends(page.tellChildren, { message: "Private" }),
     ada.presses(button("Let Ada read private notes")),
-    ben.presses(button("Remove")).refused("policy"),
+    ben.presses(button("Remove")).refused("label"),
     ben.sees(control("note", "Private note").count, 1),
     ada.sees(control("note", "Private note").count, 0),
     ada.presses(button("Send Ada no new ones")),

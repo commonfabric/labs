@@ -592,13 +592,13 @@ interface State {
 
 ### Other messages about stored data
 
-| Message                                                         | Cause, and what to write                                                                                                                                                                   |
-| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `` write a literal default or `[]` ``                           | A record cannot have a `Default`. Write `size?: Size`, and read `s.size ?? { wide: 2 }`.                                                                                                   |
-| `An array of Enum is not assignable to a mutable array of Enum` | A handler cannot assign a list of a union, not even an empty one, and the repairs in the message do not help. Store `string[]`, or rows with one field.                                    |
-| `write one value`                                               | The compiler takes `push`, `remove` and `moveAfter`, and not `moveBefore`, `insertBefore` or `insertAfter`.                                                                                |
-| `use named fields`                                              | `push` takes no spread. Write out the fields: `s.donuts.push({ name: old.name, cents: 0 })`.                                                                                               |
-| `Incompatible upgrade`, from `cf save`                          | A field got another type. One more text in a union counts too, also for a field of the tab with a default. Use `string` for a field whose values may grow, or add a field with a new name. |
+| Message                                                         | Cause, and what to write                                                                                                                                                                                                                                                       |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `` write a literal default or `[]` ``                           | A record cannot have a `Default`. Write `size?: Size`, and read `s.size ?? { wide: 2 }`.                                                                                                                                                                                       |
+| `An array of Enum is not assignable to a mutable array of Enum` | A handler cannot assign a list of a union, not even an empty one, and the repairs in the message do not help. Store `string[]`, or rows with one field.                                                                                                                        |
+| `write one value`                                               | The compiler takes `push`, `remove` and `moveAfter`, and not `moveBefore`, `insertBefore` or `insertAfter`.                                                                                                                                                                    |
+| `use named fields`                                              | `push` takes no spread. Write out the fields: `s.donuts.push({ name: old.name, cents: 0 })`.                                                                                                                                                                                   |
+| `Incompatible upgrade`, from `cf save`                          | A field got another type. One more text in a union counts too, also for a field of the tab with a default. Use `string` for a field whose values may grow, or add a field with a new name. A required field can become optional, except a `Text`, and not the other way round. |
 
 ## Starting rows
 
@@ -659,11 +659,12 @@ which is the whole pattern.
 | `UndeclaredQueryInput` | A request uses the answer of another request. Store the first answer with `once`, and build the second request from the stored value.                                |
 | `InvalidEventBinding`  | A button for a reviewed press stands inside a condition. See [People and privacy](#people-and-privacy).                                                              |
 
-### `declares starting rows, which only the entry pattern can do`
+### `declares starting rows, which only an entry pattern or the root of a new space can do`
 
 Nothing can be imported from a file whose pattern has starting rows, not even a
-type. Move the state, its rows and the handlers to a file without a pattern.
-Both patterns can then use them. Examples 06 and 40.
+type. The one exception is a pattern that is used only in `createSpace(Room)`.
+Move the state, its rows and the handlers to a file without a pattern. Both
+patterns can then use them. Examples 06 and 40.
 
 ## Handlers and events
 
@@ -776,6 +777,7 @@ const sell = handler<{ donut: Donut }, State>(({ donut }) => {
 | Message                                         | What to write                                                                                                                                    |
 | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `throw an Error with a literal message`         | One fixed text in quotation marks. A text in backticks with a value and a constant are refused. Show the number on the page instead. Example 05. |
+| `refused handler (fault: NAME)`                 | A computation failed, such as `BigInt("12a")`. Check the text first. A person reads "The pattern could not finish this action."                  |
 | `use a record literal for the event`            | Write the fields in the call, `save(s)({ text: "Plain" })`, and not a constant that holds them.                                                  |
 | `A function outside a handler cannot add a row` | Declare the function inside the handler, as an arrow function in a `const`.                                                                      |
 
@@ -1084,6 +1086,7 @@ name, which is the `aria-label` if there is one. Other causes:
 | `unexpected or ambiguous control`, from `lacks`            | A disabled button is still there. Write `ada.sees(button("More").disabled, true)`.                                                                                      |
 | `` missing field `NAME` ``                                 | A row in a test needs every field, also one with a `Default`.                                                                                                           |
 | `unsupported non-row handler effect`                       | The handler calls another instance, and `cf test` does not run that. Test the other instance with `sends`, and the call in a browser.                                   |
+| `refused unavailable`, for a handler with `createSpace`    | `cf test` cannot create a space. Try it on a server.                                                                                                                    |
 
 `deno check` reports `.refused` after `presses` as an error of the types.
 `cf test` accepts it.
@@ -1194,7 +1197,7 @@ interface State {
 }
 ```
 
-### `projection refused: Refused` and `query refused: Refused`
+### `projection refused: label` and `query refused: label`
 
 The view shows a field or a list that this person may not read. For a list, put
 a condition around it, as in `{s.team.includes(viewer) && …}`. For a single
@@ -1207,7 +1210,7 @@ the private list before it added a row, as in
 readers of that moment. Add the row without reading the list, and let the page
 sort out entries that are there twice.
 
-### `display refused: Refused`
+### `display refused: unavailable`
 
 A row or a view reads a private value, and a `cf-` component in it has a
 computed property, such as `aria-label`. What is computed beside a private value
@@ -1238,13 +1241,12 @@ const MyNote = pattern((p: PatternState<NoteInput>) => ({
 ))}
 ```
 
-### `refused policy`
+### `refused label`
 
 The handler stores something that depends on a private value in a field with
 more readers, here the public field `open` after it has read a note. One press
 can send two events: `onClick` of the submit button, and `onSubmit` of its form.
-The message also comes for a `TrustedActionWrite` field that is written without
-a press.
+A person reads "The label on this data does not allow this action."
 
 ```text
 // Refused
@@ -1266,6 +1268,12 @@ const show = handler<void, State>((_, s) => {
   </form>
 ))}
 ```
+
+### `refused evidence`
+
+A `TrustedActionWrite` field is written without the press that it names, as by
+`sends` in a test or by `cf call`. A test presses with `ada.reviews(…)`. Example
+37.
 
 ### `refused invalid`
 

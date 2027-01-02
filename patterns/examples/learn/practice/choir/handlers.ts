@@ -72,7 +72,7 @@ export const answer = handler<
  * Takes what the person has written before into the draft. This does not open the
  * field, which is for `openNote`. An event that has read a private value may
  * change only what nobody else can read, and `editing` has no such limit. If one
- * handler did both, the server would refuse the event with "policy".
+ * handler did both, the server would refuse the event with "label".
  */
 export const loadNote = handler<{ song: Song }, State>(({ song }, s) => {
   const number = song.number;

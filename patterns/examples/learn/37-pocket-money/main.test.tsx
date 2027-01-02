@@ -57,7 +57,7 @@ export const evidence = test("nobody spends without the press", (t) => {
     milo.sends(page.approve, ({ read }) => ({ ask: read(page.asks)[0] }))
       .refused("role"),
     ada.sends(page.approve, ({ read }) => ({ ask: read(page.asks)[0] }))
-      .refused("policy"),
+      .refused("evidence"),
     // A press that was made for something else does not count.
     ada.reviews(
       page.approve,
