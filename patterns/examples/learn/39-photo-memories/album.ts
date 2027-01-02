@@ -66,7 +66,11 @@ function member(people: readonly Person[], issuer: Principal): Person {
   return me;
 }
 
-/** The picture formats that every browser can show. */
+/**
+ * Whether a file has a picture format that every browser can show. The device
+ * of the sender chose the type, usually from the ending of the file's name. A
+ * text file named `list.png` therefore passes, and shows as a broken picture.
+ */
 function isPicture(file: BlobRef): boolean {
   switch (file.type) {
     case "image/jpeg":
@@ -110,12 +114,15 @@ export const removePhoto = handler<{ photo: Photo }, State>(
 );
 
 /** Adds a moment and opens it. */
-export const addMoment = handler<{ title: string }, State>(({ title }, s) => {
-  if (title.trim() === "") throw new Error("Say what happened.");
-  s.moments.push({ title: title.trim(), scene: "lake" });
-  s.open = s.moments.at(-1);
-  s.draft = undefined;
-});
+export const addMoment = handler<{ title: string }, State>(
+  ({ title }, s, { issuer }) => {
+    member(s.people, issuer);
+    if (title.trim() === "") throw new Error("Say what happened.");
+    s.moments.push({ title: title.trim(), scene: "lake" });
+    s.open = s.moments.at(-1);
+    s.draft = undefined;
+  },
+);
 
 /** Removes an empty moment. Nobody can remove what others have added to it. */
 export const removeMoment = handler<{ moment: Moment }, State>(

@@ -104,6 +104,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
     addMoment: addMoment(s),
     addPhotos: addPhotos(s),
     removePhoto: dropPhoto,
+    removeMoment: dropMoment,
     [TITLE]: s.name,
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#2f6673", dark: "#8ecbd8" } }}>
@@ -204,7 +205,9 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     />
                     <div style={ROW}>
                       <cf-avatar size="sm" name={nameOf(photo.by)} />
-                      <span style="flex:1">{nameOf(photo.by)}</span>
+                      <span>{nameOf(photo.by)}</span>
+                    </div>
+                    <div style={ROW}>
                       {/* With `src`, the same control offers a download. */}
                       <cf-file src={photo.file} name={photo.name} />
                       {photo.by.principal === viewer && (

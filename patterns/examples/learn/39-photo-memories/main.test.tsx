@@ -39,6 +39,7 @@ export const photos = test("adds the pictures among the files", (t) => {
   const ben = t.writer("Ben");
   const album = PhotoMemories({});
   return [
+    ben.sends(album.addMoment, { title: "Rain" }).refused("handler"),
     ada.sends(album.join, { name: "Ada" }),
     ada.presses(button("Open Fog on the first morning")),
     ada.sends(album.addPhotos, {
@@ -80,6 +81,52 @@ export const ownPhotos = test("lets nobody remove another's photo", (t) => {
   ];
 });
 
+export const keeps = test("keeps a moment that somebody added to", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const album = PhotoMemories({});
+  return [
+    ada.sends(album.join, { name: "Ada" }),
+    ben.sends(album.join, { name: "Ben" }),
+    ada.presses(button("Open Fog on the first morning")),
+    ada.fills(field("Your story"), "We saw nothing at all."),
+    ada.presses(button("Save your story")),
+    ben.sends(album.removeMoment, ({ read }) => ({
+      moment: read(album.moments)[0],
+    })).refused("handler"),
+    // Saving an empty text takes the story back.
+    ada.presses(button("Change")),
+    ada.fills(field("Your story"), ""),
+    ada.presses(button("Save your story")),
+    ben.sees(album.stories, []),
+    ada.sends(album.addPhotos, {
+      files: [{ name: "fog.png", file: mockFile("image/png", "fog") }],
+    }),
+    ben.sends(album.removeMoment, ({ read }) => ({
+      moment: read(album.moments)[0],
+    })).refused("handler"),
+  ];
+});
+
+export const gone = test("adds nothing to a removed moment", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const album = PhotoMemories({});
+  return [
+    ada.sends(album.join, { name: "Ada" }),
+    ben.sends(album.join, { name: "Ben" }),
+    ben.presses(button("Open Fog on the first morning")),
+    ada.presses(button("Open Fog on the first morning")),
+    ada.presses(button("Remove this moment")),
+    // A photo of Ben's that was still on its way comes too late.
+    ben.sends(album.addPhotos, {
+      files: [{ name: "fog.png", file: mockFile("image/png", "fog") }],
+    }).refused("handler"),
+    ada.sees(album.photos, []),
+    ben.presses(button("Open Soup after the rain")),
+  ];
+});
+
 export const readers = test("lets a reader look and not write", (t) => {
   const ada = t.owner("Ada");
   const cleo = t.reader("Cleo");
@@ -90,6 +137,6 @@ export const readers = test("lets a reader look and not write", (t) => {
     cleo.lacks(button("Save your story")),
     cleo.presses(button("Next")),
     cleo.presses(button("All moments")),
-    cleo.sends(album.addMoment, { title: "Rain" }).refused("role"),
+    cleo.sends(album.join, { name: "Cleo" }).refused("role"),
   ];
 });

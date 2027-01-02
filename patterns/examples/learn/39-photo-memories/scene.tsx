@@ -7,7 +7,7 @@ import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
 
 import type { Scene } from "./album.ts";
 
-/** A lake in the morning, a mountain trail, or a camp fire at night. */
+/** A lake in the morning, a mountain trail, or a campfire at night. */
 export const Drawing = pattern((s: PatternState<{ scene: Scene }>) => ({
   [UI]: (
     <svg viewBox="0 0 400 300" width="100%" height="100%" aria-hidden="true">
