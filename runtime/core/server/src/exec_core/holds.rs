@@ -513,7 +513,8 @@ pub(crate) struct WholeRows {
 /// The browser gets them finished. Another view can still get the rows that
 /// such a view reads, because each of these rows needs the clearance of the
 /// person and of the display. The last argument says whether the browser can
-/// decide where a link leads.
+/// decide where a link leads. One that cannot takes the title of the page only
+/// from a finished view too.
 fn checked_views(plan: &ExecutablePlan, demand: &Demand, links: bool) -> BTreeSet<ViewId> {
     let templates = plan.templates.iter().filter(|&(&id, template)| {
         template.has_reviewed_event()
@@ -523,7 +524,7 @@ fn checked_views(plan: &ExecutablePlan, demand: &Demand, links: bool) -> BTreeSe
                 SinkClass::ComponentProperty { property } => {
                     commonfabric_core_verify::emptied_property(property.index_key())
                 }
-                SinkClass::InsideLink | SinkClass::OutsideLink => !links,
+                SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title => !links,
                 sink => *sink == SinkClass::BlobSource,
             })
             // The server draws the parts of this page, or the browser opens
