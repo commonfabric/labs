@@ -5,7 +5,7 @@
  * Several people paint one small picture on the same sheet of paper. A finished
  * picture goes to the wall, and can come back to the easel.
  *
- * Level 5. Uses what 01, 06, 08, 21 and 22 show.
+ * Practice for level 5. Uses what 01, 06, 08, 21 and 22 show.
  */
 
 import {
