@@ -5,9 +5,8 @@
  * Friends agree on a film. Each person has one vote and can move it until the
  * vote is closed, and everybody sees the result change.
  *
- * New here: one row per person in a shared list, a value that each person has
- * for themselves (`PerUser`), and a result that the page derives from the votes
- * of all.
+ * New here: one row per person in a shared list, and a result that the page
+ * derives from the votes of all.
  */
 
 import {
