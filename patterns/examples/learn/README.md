@@ -42,7 +42,10 @@ a pattern of your own.
 
 A list of rows inside another list cannot use the row around it. Most first
 patterns meet this. Choose among lists made above the view, as `day-plan` in
-`practice/` does, or make a part, as `moving-boxes` does.
+`practice/` does, or make a part, as `moving-boxes` does. If each of a few fixed
+groups also holds fixed lists of its own, such as the seats of a car on each
+day, store the groups as starting rows. The compiler repeats the work for each
+entry of a list that is written in the source.
 
 ## The examples in order
 
