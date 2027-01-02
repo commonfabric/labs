@@ -113,7 +113,7 @@ A name without a number is a practice pattern.
 | Work with days and clocks                            | 09, 11, 13, 20                                           |
 | Use the day where the person lives, not the UTC day  | `medicines`, 40                                          |
 | Draw a picture or a chart from data                  | 01, 10, 12, 20                                           |
-| Undo a removal                                       | 13                                                       |
+| Undo a removal                                       | 11, 13                                                   |
 | Drag and drop                                        | 14                                                       |
 | Show Markdown, or edit one text together             | 16, 17                                                   |
 | Import a file that another program wrote             | 19                                                       |

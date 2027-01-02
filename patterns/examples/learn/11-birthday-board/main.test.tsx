@@ -45,6 +45,23 @@ export const sorts = test("puts the next birthday first", (t) => {
   ];
 });
 
+export const sameDay = test("shows both people of the next day", (t) => {
+  const ada = t.owner("Ada");
+  const page = Birthdays({
+    people: [
+      { name: "Noor", month: 1, day: 23 },
+      { name: "Ines", month: 11, day: 15 },
+      { name: "Priya", month: 11, day: 15 },
+    ],
+  });
+  return [
+    // The page has this button only if it shows Priya beside Ines.
+    ada.presses(button("Remove Priya")),
+    ada.presses(button("Remove Ines")),
+    ada.sees(page.board, [{ name: "Noor" }]),
+  ];
+});
+
 export const leapDay = test("celebrates February 29 every year", (t) => {
   const ada = t.owner("Ada");
   const page = Birthdays({

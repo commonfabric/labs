@@ -4,9 +4,10 @@
 /**
  * Shows whose birthday is next, and everybody else in the order of the days.
  *
- * New here: calendar dates with `Temporal.PlainDate`, a list that is sorted by
- * a value the page computes, and a form with several fields. `dates.ts` finds the
- * next birthday, also for somebody born on February 29, and writes dates in words.
+ * New here: a list that is sorted by a value the page computes, a form with
+ * several fields, and a button that brings back the last row that was removed.
+ * `dates.ts` finds the next birthday, also for somebody born on February 29, and
+ * writes dates in words.
  */
 
 import {
@@ -153,6 +154,7 @@ const forget = handler<{ person: Person }, State>(({ person }, s) => {
   s.people.remove(person);
 });
 
+/** A removed row is gone, so this adds a new one with the same content. */
 const putBack = handler<void, State>((_, s) => {
   if (s.removed === undefined) return;
   const { name, month, day, year } = s.removed;
