@@ -112,4 +112,5 @@ def without_locations(section):
 
 if __name__ == "__main__":
     source = Path(sys.argv[1]).read_bytes()
-    Path(sys.argv[2]).write_bytes(stop_at_panics(source))
+    module = stop_at_panics(layout.without_library_exports(source))
+    Path(sys.argv[2]).write_bytes(module)

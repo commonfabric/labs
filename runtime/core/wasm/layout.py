@@ -8,6 +8,12 @@ from pathlib import Path
 CLUSTER_BYTES = 31 * 1024
 HEADER = b"\0asm\1\0\0\0"
 
+# What a page uses. The compiler also exports what a library offers to other C code.
+EXPORTS = {
+    b"memory", b"alloc", b"dealloc", b"deliver", b"guest_can_write", b"install",
+    b"reset", b"submit", b"tick", b"unsubscribe",
+}
+
 
 def leb(value):
     """Encodes a nonnegative index or length."""
@@ -197,6 +203,26 @@ def without_names(module):
         for section, data in framed_sections(module)
         if section != 0
     )
+
+
+def without_library_exports(module):
+    """Removes the exports of libraries, so that the optimizer can remove their code."""
+    result = bytearray(HEADER)
+    for section, data in framed_sections(module):
+        if section == 7:
+            reader = Reader(data)
+            kept = []
+            for _ in range(reader.integer()):
+                start = reader.pos
+                name = reader.frame()
+                reader.byte()  # kind
+                reader.integer()  # index
+                if name in EXPORTS:
+                    kept.append(data[start : reader.pos])
+            reader.finish()
+            data = leb(len(kept)) + b"".join(kept)
+        result += bytes([section]) + frame(data)
+    return bytes(result)
 
 
 def unpack(module):
@@ -438,7 +464,7 @@ def layout(refs, bodies):
 if __name__ == "__main__":
     source = Path(sys.argv[1]).read_bytes()
     known = function_names(source)
-    source = without_names(source)
+    source = without_library_exports(without_names(source))
     names = [known.get(i, "merged code") for i in range(len(unpack(source)[1]))]
     # The module without names is a candidate too, so it can stay as it is.
     if sys.argv[3:] != ["--strip"]:
