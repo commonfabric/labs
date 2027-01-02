@@ -35,9 +35,13 @@ export const writesLater = test("keeps a page for another day", (t) => {
   return [
     ada.sends(journal.write, { text: "Too tired yesterday." }),
     ada.sends(journal.setDay, { day: "2026-02-30" }).refused("handler"),
-    ada.sends(journal.setDay, { day: "2026-02-28" }),
-    ada.sends(journal.setDay, { day: "0202-02-28" }),
+    // While somebody types a day, the field sends early years and "".
+    ada.fills(field("Day of the page"), "0202-02-28"),
+    ada.sees(field("Day of the page").value, "0202-02-28"),
+    ada.presses(button("Close the page")).refused("handler"),
     ada.sends(journal.setDay, { day: "" }),
+    ada.sees(field("Day of the page").value, "0202-02-28"),
+    ada.fills(field("Day of the page"), "2026-02-28"),
     ada.presses(button("Close the page")),
     ada.sees(journal.entries, [
       { day: "2026-02-28", text: "Too tired yesterday." },
