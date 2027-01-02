@@ -129,7 +129,7 @@ export default pattern((s: PatternState<State>) => {
     [TITLE]: "Book shelf",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#8c3b2e", dark: "#e39a86" } }}>
-        <main style="display:grid;gap:1.25rem;box-sizing:border-box;width:100%;max-width:44rem;margin:0 auto;padding:1.5rem 1rem">
+        <div style="display:grid;gap:1.25rem;box-sizing:border-box;width:100%;max-width:44rem;margin:0 auto;padding:1.5rem 1rem">
           <header>
             <h1 style="margin:0;font-family:Georgia, serif;font-size:1.75rem;font-weight:400">
               Book shelf
@@ -261,7 +261,7 @@ export default pattern((s: PatternState<State>) => {
             buttonText="Add"
             oncf-send={(e) => add(s)({ title: e.message })}
           />
-        </main>
+        </div>
       </cf-theme>
     ),
   };
