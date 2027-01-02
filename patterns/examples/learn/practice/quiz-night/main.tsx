@@ -122,7 +122,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     placeholder="A number"
                     value={s.draft}
                     oncf-input={write(s)}
-                    oncf-submit={() => lockIn({ question, text: s.draft })}
+                    oncf-submit={() => lockIn({ question })}
                   />
                   <p role="status" style="margin:0">
                     {draft === undefined
@@ -140,7 +140,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                           color="primary"
                           variant="solid"
                           disabled={draft === undefined}
-                          onClick={() => lockIn({ question, text: s.draft })}
+                          onClick={() => lockIn({ question })}
                         >
                           Lock it in
                         </cf-button>
@@ -322,14 +322,14 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                 value={s.newNumber}
                 oncf-input={writeNumber(s)}
                 oncf-submit={() =>
-                  askHere({ question: s.newQuestion, text: s.newNumber })}
+                  askHere({})}
               />
               <div>
                 <cf-button
                   color="primary"
                   variant="outline"
                   onClick={() =>
-                    askHere({ question: s.newQuestion, text: s.newNumber })}
+                    askHere({})}
                 >
                   Ask it
                 </cf-button>

@@ -73,8 +73,11 @@ export const FULL = 3500;
 /**
  * Stores an answer where nobody can read it yet. A player answers once, because
  * this handler cannot read `answers` either and could not replace the old one.
+ *
+ * The page sends no text, and the handler takes the stored draft. The number that
+ * the page shows can lack its last digit if somebody presses right after typing.
  */
-export const answer = handler<{ question: Question; text: string }, State>(
+export const answer = handler<{ question: Question; text?: string }, State>(
   ({ question, text }, s, { issuer }) => {
     if (s.readers.length > 0 || question !== (s.current ?? s.questions.at(0))) {
       throw new Error("The answers to this question are open.");
@@ -86,7 +89,7 @@ export const answer = handler<{ question: Question; text: string }, State>(
     if (s.given.includes(issuer)) {
       throw new Error("You have answered this one.");
     }
-    const number = numberIn(text);
+    const number = numberIn(text ?? s.draft);
     if (number === undefined) throw new Error("Answer with a number.");
     s.answers.push({ question, by: issuer, number });
     s.stored += 1;
@@ -115,7 +118,7 @@ export const next = handler<{ after: Question }, State>(({ after }, s) => {
 });
 
 /** A player asks. Their number is the right one, and as closed as the others. */
-export const ask = handler<{ question: string; text: string }, State>(
+export const ask = handler<{ question?: string; text?: string }, State>(
   (e, s, { issuer }) => {
     if (!s.people.some((p) => p.principal === issuer)) {
       throw new Error("Join the quiz first.");
@@ -123,9 +126,9 @@ export const ask = handler<{ question: string; text: string }, State>(
     const now = s.current ?? s.questions.at(0);
     if (now?.opened !== true) throw new Error("Somebody is still thinking.");
     if (s.stored >= FULL) throw new Error("This quiz is full.");
-    const asked = e.question.trim();
+    const asked = (e.question ?? s.newQuestion).trim();
     if (asked === "") throw new Error("What is the question?");
-    const number = numberIn(e.text);
+    const number = numberIn(e.text ?? s.newNumber);
     if (number === undefined) throw new Error("The answer has to be a number.");
     s.readers = [];
     s.questions.push({ text: asked, unit: "" });
