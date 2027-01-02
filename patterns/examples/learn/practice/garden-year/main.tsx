@@ -409,7 +409,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
             <button
               type="submit"
               style={submitStyle}
-              onClick={() => add(s)({ name: s.name })}
+              onClick={add(s)}
             >
               Add it to the beds
             </button>

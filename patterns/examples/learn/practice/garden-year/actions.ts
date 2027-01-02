@@ -124,8 +124,12 @@ function weeksOf(
   return { plant, sow, pick };
 }
 
-export const add = handler<{ name: string }, State>((e, s) => {
-  const name = e.name.trim();
+/**
+ * The button sends no values. What the page shows can lack the last letter if
+ * somebody presses right after typing it, and the fields in `s` have it.
+ */
+export const add = handler<void, State>((_, s) => {
+  const name = s.name.trim();
   if (name === "") throw new Error("Write what you want to grow.");
   // The page computes with each crop, and its work has a limit.
   if (s.crops.length >= 40) throw new Error("The beds hold 40 crops.");
