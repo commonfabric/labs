@@ -6260,22 +6260,24 @@ pub(crate) fn hide_version(receipt: &mut call::Outcome) {
     }
 }
 
-/// Resolves the verified executable plan that declares `key.relation` for `row`.
-/// Prefer the row's owning instance when it belongs to `key.lineage`, then scan
-/// the distinct installed plans of that lineage so bundled patterns sharing a
-/// lineage (for example Planner and Poll) never shadow each other's relations.
+/// Resolves the verified executable plan that declares `key.relation` for a row of
+/// `instance`. Prefer the plan that the instance runs when it belongs to
+/// `key.lineage`, then scan the distinct installed plans of that lineage so bundled
+/// patterns sharing a lineage (for example Planner and Poll) never shadow each
+/// other's relations.
 pub(crate) fn plan_for_row(
     snapshot: &binding::Snapshot<'_>,
     key: RelationKey,
-    row: &Row,
+    instance: Id,
 ) -> binding::Result<Option<(PlanHash, ExecutablePlan)>> {
-    Ok(row_plan(snapshot, key, row, None)?.map(|(hash, plan)| (hash, plan.into_owned())))
+    let found = row_plan(snapshot, key, instance, None)?;
+    Ok(found.map(|(hash, plan)| (hash, plan.into_owned())))
 }
 
 fn row_plan(
     snapshot: &binding::Snapshot<'_>,
     key: RelationKey,
-    row: &Row,
+    instance: Id,
     plans: Option<&SpacePlans>,
 ) -> binding::Result<Option<(PlanHash, Declared)>> {
     use std::ops::ControlFlow::{self, Break, Continue};
@@ -6302,7 +6304,7 @@ fn row_plan(
             Some(_) => Continue(()),
         })
     };
-    if let Some(installed) = snapshot.instance(Id::from_bytes(row.owner))?
+    if let Some(installed) = snapshot.instance(instance)?
         && installed.lineage == key.lineage
         && let Break(found) = load(installed.plan)?
     {
@@ -6403,37 +6405,44 @@ impl RowAccess<'_> {
         let rules = relation.reader_rules(column).chain(content);
         let rules = rules.map(|id| plan.policies.get(&id));
         let rules = rules.collect::<Option<Vec<_>>>()?;
-        let (roles, end) = Self::roles(snapshot, labels, instance, (hash, plan), &rules)?;
-        // Who has a role can hold only for a time.
-        if let Some(end) = end {
-            let end = u64::try_from(end).ok()?;
-            label.confidentiality.push(vec![Atom::Expires(end)]);
-        }
+        let (roles, ends) = Self::roles(snapshot, labels, instance, (hash, plan), &rules)?;
         let roles = inputs::people(roles);
-        for rule in rules {
-            let readers = audience(rule, &name, &roles).ok()?;
-            label.confidentiality.extend(readers.confidentiality);
-        }
+        let end = ends.values().min().map(|&end| u64::try_from(end));
+        let end = end.transpose().ok()?;
+        let mut lasting = roles.clone();
+        lasting.extend(ends.into_keys().map(|role| (role, vec![])));
         let limit = self.authority.and_then(|a| a.limit_as(self.actor));
         let clearance = Clearance::new(&principal, &floor, labels.position(), limit.as_ref());
-        let shape = FactoredLabel::try_from(label.clone()).ok()?;
-        let viewer = RowViewer {
-            user: &name,
-            clearance: &clearance,
-        };
         let role = self.authority.map_or(self.role, |a| self.role.min(a.cap()));
-        sender_may_read_row(role, viewer, &shape).then_some(label)
+        let allowed = |roles, end: Option<u64>| {
+            let mut label = label.clone();
+            for rule in &rules {
+                let readers = audience(rule, &name, roles).ok()?;
+                label.confidentiality.extend(readers.confidentiality);
+            }
+            let end = end.map(|end| vec![Atom::Expires(end)]);
+            label.confidentiality.extend(end);
+            let shape = FactoredLabel::try_from(label.clone()).ok()?;
+            let viewer = RowViewer {
+                user: &name,
+                clearance: &clearance,
+            };
+            sender_may_read_row(role, viewer, &shape).then_some(label)
+        };
+        // Who needs a role that ends can read the row until then, and the label says so.
+        // Everybody else can read it without that role.
+        allowed(&lasting, None).or_else(|| allowed(&roles, Some(end?)))
     }
 
     /// The people of the roles that these rules name in the instance, and the last
-    /// second for which they have them.
+    /// second of each role that expires.
     fn roles(
         snapshot: &binding::Snapshot<'_>,
         labels: &mut LabelStore,
         instance: Option<Id>,
         (hash, plan): (PlanHash, &ExecutablePlan),
         rules: &[&PolicyDef],
-    ) -> Option<(inputs::Roles, Option<i64>)> {
+    ) -> Option<(inputs::Roles, BTreeMap<InputId, i64>)> {
         use commonfabric_core_exec::space_instance::following::executable_bytes;
 
         if !rules.iter().any(|rule| inputs::names_role(rule)) {
@@ -6595,7 +6604,12 @@ fn check_delivery(
             {
                 return Ok(false);
             }
-            let Some((hash, plan)) = row_plan(snapshot, key, &row, plans)? else {
+            // A shared row names its instance as the owner. A person's own row and a
+            // row of a configured installation belong to the event's instance.
+            let owner = Id::from_bytes(row.owner);
+            let owned = row.partition == 0 && snapshot.instance(owner)?.is_some();
+            let place = if owned { owner } else { instance };
+            let Some((hash, plan)) = row_plan(snapshot, key, place, plans)? else {
                 return Ok(false);
             };
             let Some(viewer_role) = role(actor, roles) else {
@@ -6606,11 +6620,6 @@ fn check_delivery(
                 role: viewer_role,
                 authority,
             };
-            // A shared row names its instance as the owner. A person's own row and a
-            // row of a configured installation belong to the event's instance.
-            let owner = Id::from_bytes(row.owner);
-            let owned = row.partition == 0 && snapshot.instance(owner)?.is_some();
-            let place = if owned { owner } else { instance };
             return Ok(access
                 .effective(
                     snapshot,

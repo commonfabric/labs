@@ -1303,8 +1303,8 @@ pub(crate) fn policy_roles(
     Ok(roles.0)
 }
 
-/// [`policy_roles`] and the last second for which they hold, if a role is linked to a
-/// row that expires.
+/// [`policy_roles`] and the last second of each role that is linked to a row that
+/// expires.
 fn roles_until(
     snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
     labels: &mut LabelStore,
@@ -1313,7 +1313,7 @@ fn roles_until(
     present: &Present,
     plan: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
     mut depends: impl FnMut([u8; 32]),
-) -> commonfabric_core_store::binding::Result<(Roles, Option<i64>)> {
+) -> commonfabric_core_store::binding::Result<(Roles, BTreeMap<InputId, i64>)> {
     let used = || policy_parameters(policies.iter().copied());
     let mut references = References::new();
     for parameter in used() {
@@ -1324,6 +1324,11 @@ fn roles_until(
             && let Source::Reference(edge) = &binding.source
         {
             depends(edge.instance);
+            // Nobody has a role from an instance that was removed, although the store
+            // keeps its rows.
+            if snapshot.removed_instance(Id::from_bytes(edge.instance))? {
+                continue;
+            }
             if let Some(role) = reference(snapshot, labels, binding, &plan, |_| true)? {
                 for lender in &role.role_lenders {
                     depends(*lender.as_bytes());
@@ -1334,16 +1339,18 @@ fn roles_until(
     }
     let now = (crate::lifecycle::now() / 1000) as i64;
     references.retain(|_, role| role.expiry.is_none_or(|end| end >= now));
-    let end = references.values().filter_map(|role| role.expiry).min();
+    let ends = references.iter();
+    let ends = ends.filter_map(|(&input, role)| Some((input, role.expiry?)));
+    let ends = ends.collect();
     let labels = Some(&*labels);
     let roles = current_roles(used(), bindings, present, &references, labels);
-    Ok((roles, end))
+    Ok((roles, ends))
 }
 
 /// The people who have the roles that `rules` name in an instance, as its stored lists
-/// and bindings say at this snapshot, and the last second for which that holds. `plan`
-/// is the instance's own plan or an earlier one, and its hash finds the lock that names
-/// the lists.
+/// and bindings say at this snapshot, and the last second of each role that expires.
+/// `plan` is the instance's own plan or an earlier one, and its hash finds the lock that
+/// names the lists.
 pub(crate) fn instance_roles(
     snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
     labels: &mut LabelStore,
@@ -1352,7 +1359,7 @@ pub(crate) fn instance_roles(
     rules: &[&PolicyDef],
     plan_of: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
     mut depends: impl FnMut([u8; 32]),
-) -> commonfabric_core_store::binding::Result<(Roles, Option<i64>)> {
+) -> commonfabric_core_store::binding::Result<(Roles, BTreeMap<InputId, i64>)> {
     let lenders = lenders(plan, bindings);
     for lender in &lenders {
         depends(*lender.as_bytes());

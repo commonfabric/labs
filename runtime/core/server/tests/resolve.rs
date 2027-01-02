@@ -919,6 +919,116 @@ async fn t_addr_10_and_7_only_a_found_reply_admits_the_same_event_on_the_same_so
     task.await.unwrap().unwrap();
 }
 
+/// Instances of a pattern can run different versions. A person's own row has the rules
+/// of the version that its instance runs.
+#[test]
+fn a_personal_row_has_the_rules_of_its_own_instance() {
+    use commonfabric_core_ir::{bundle::content_hash, identity::Id};
+    use commonfabric_core_store::space::AdminChange;
+
+    let authority = Authority::new("host", None).unwrap();
+    let roles = SpaceRoles::default();
+    let other = Id::from_bytes([30; 32]);
+    for strict_root in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space")).unwrap();
+        store.prepare_instances().unwrap();
+        for (person, role) in [(OWNER, Role::Owner), (WRITER, Role::Reader)] {
+            store
+                .set_member(Subject::Principal(person), Some(role))
+                .unwrap();
+        }
+        let mut version = |strict: bool| {
+            install_with(&mut store, Some("title"), "add", Scope::PerUser, |plan| {
+                if strict {
+                    let (atom, mut def) = owner_only();
+                    def.confidentiality.clauses.insert(PolicyClause {
+                        alternatives: [atom].into(),
+                    });
+                    plan.policies.insert(PolicyId(42), def);
+                    let relation = plan.relations.get_mut(&fixture::REL).unwrap();
+                    relation.policies.write_ceiling = Some(PolicyId(42));
+                }
+            })
+        };
+        let earlier = version(!strict_root);
+        let root = version(strict_root);
+        let child = Instance {
+            id: other,
+            ..earlier
+        };
+        store
+            .write(|w| {
+                w.create_instance(child, &Default::default())?;
+                let change = AdminChange::Instantiate {
+                    id: *other.as_bytes(),
+                    lineage: root.lineage.0,
+                    root: false,
+                    delegate: None,
+                };
+                w.record_admin(1, OWNER, change)
+            })
+            .unwrap();
+        for (instance, strict) in [(root.id, strict_root), (other, !strict_root)] {
+            let id = content_hash(&[*instance.as_bytes(), ROW].concat());
+            let indexes = store.indexes(RELATION).unwrap();
+            LabelStore::open(&store)
+                .unwrap()
+                .write(&mut store, |tx| {
+                    let class = tx.intern_class(Label::default())?;
+                    let row = Row {
+                        id,
+                        partition: u32::from_le_bytes(WRITER.0[..4].try_into().unwrap()),
+                        owner: content_hash(&[*instance.as_bytes(), WRITER.0].concat()),
+                        issuer: None,
+                        labels: commonfabric_core_store::binding::RowLabels {
+                            existence: class,
+                            ..Default::default()
+                        },
+                        expiry: None,
+                        version: 1,
+                        occurrence: None,
+                        fields: [(0, Value::Int(7)), (1, Value::Int(8))].into(),
+                        field_labels: Default::default(),
+                        reference_labels: Default::default(),
+                        visibility: indexes.iter().map(|&i| (i, class)).collect(),
+                    };
+                    tx.upsert_row(RELATION, &row)?;
+                    Ok(())
+                })
+                .unwrap();
+            let actor = resolver(&authority, &roles, WRITER);
+            for tokens in [&[][..], &["title"]] {
+                let found = actor.resolve(&store, &address(Some(Entity::Row(id)), tokens));
+                let found = matches!(found, Resolved::Found { .. });
+                assert_eq!(found, !strict, "{strict_root}, {tokens:?}");
+            }
+        }
+    }
+}
+
+/// A policy to which the caller adds the space's owner.
+fn owner_only() -> (PolicyAtom, PolicyDef) {
+    let atom = PolicyAtom {
+        kind: atom_kind::USER,
+        parameters: vec![AtomParameter::Principal {
+            value: did(&OWNER.0).as_str().into(),
+        }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let def = PolicyDef {
+        confidentiality: Confidentiality {
+            clauses: Default::default(),
+        },
+        integrity: IntegrityExpr::None,
+        authorship: None,
+        represented_principal: None,
+        authorized_writers: None,
+    };
+    (atom, def)
+}
+
 #[test]
 fn direct_describe_and_resolve_check_every_row_and_field_component() {
     use commonfabric_core_server::resolve::SessionIds;
@@ -942,23 +1052,7 @@ fn direct_describe_and_resolve_check_every_row_and_field_component() {
     ] {
         let (mut store, _) = setup_with(&dir.path().join(component), |plan| {
             let policy = PolicyId(42);
-            let mut atom = PolicyAtom {
-                kind: atom_kind::USER,
-                parameters: vec![AtomParameter::Principal {
-                    value: did(&OWNER.0).as_str().into(),
-                }],
-                guards: Default::default(),
-                evidence: Default::default(),
-            };
-            let mut def = PolicyDef {
-                confidentiality: Confidentiality {
-                    clauses: Default::default(),
-                },
-                integrity: IntegrityExpr::None,
-                authorship: None,
-                represented_principal: None,
-                authorized_writers: None,
-            };
+            let (mut atom, mut def) = owner_only();
             let relation = plan.relations.get_mut(&fixture::REL).unwrap();
             let field = relation.fields.get_mut(&FieldId(1)).unwrap();
             match component {

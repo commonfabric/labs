@@ -10,11 +10,12 @@ pub mod writer_audit;
 pub use genesis::Genesis;
 
 use commonfabric_core_identity::{DelegationId, MAX_DELEGATION_CHAIN_LEN};
+use commonfabric_core_ir::identity::Id;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    binding::{Error, Result, Store, Writer},
+    binding::{Error, Result, Snapshot, Store, Writer},
     events::{AdmittedEvent, EventTarget, PrincipalId, find_retry},
     invitations::{self, InvitationId, Issue, PresentedDigest, Redeemed, Settings},
     log::{EventOutcome, LoggedArgument, LoggedEvent},
@@ -699,8 +700,7 @@ impl Writer<'_> {
     pub fn record_admin(&self, batch: u64, actor: PrincipalId, change: AdminChange) -> Result<()> {
         self.record_space_change(|| replay::Mutation::Admin(actor, change.clone()));
         self.write_op(|db| {
-            let bytes = rmp_serde::to_vec(&change)
-                .map_err(|_| Error::Format("Invalid administration record"))?;
+            let bytes = change.encode()?;
             // Stores with batch as the primary key need a row per change.
             if db.execute("INSERT OR IGNORE INTO space_admin VALUES(?,?,?)", params![batch, actor.0, &bytes])? == 0 {
                 db.batch("ALTER TABLE space_admin RENAME TO single_admin;
@@ -712,6 +712,26 @@ impl Writer<'_> {
             }
             Ok(())
         })
+    }
+}
+
+impl AdminChange {
+    fn encode(&self) -> Result<Vec<u8>> {
+        rmp_serde::to_vec(self).map_err(|_| Error::Format("Invalid administration record"))
+    }
+}
+
+impl Snapshot<'_> {
+    /// Whether an event removed this instance from the space, whose store keeps its
+    /// record and its rows.
+    pub fn removed_instance(&self, id: Id) -> Result<bool> {
+        let removal = AdminChange::Remove(*id.as_bytes()).encode()?;
+        let found = self.db().query(
+            "SELECT 1 FROM space_admin WHERE change=? LIMIT 1",
+            [removal],
+            |_| Ok(()),
+        )?;
+        Ok(!found.is_empty())
     }
 }
 

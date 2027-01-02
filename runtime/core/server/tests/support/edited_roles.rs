@@ -61,6 +61,7 @@ export const Page = pattern((s: PatternState<State>) => ({
 const ANA: u8 = 1;
 const BEN: u8 = 2;
 const CARL: u8 = 3;
+const DAN: u8 = 4;
 
 const FIRST: &str = "the first note";
 const LATER: &str = "the later note";
@@ -892,11 +893,24 @@ async fn a_borrowed_list_is_for_the_people_of_both_instances() {
 
 /// Whether a person who has the address of each row gets a note from one of them.
 async fn by_address(server: &Server, who: u8, app: Space, space: Space, rows: &[[u8; 32]]) -> bool {
+    note_by_address(server, who, app, space, rows)
+        .await
+        .is_some()
+}
+
+/// The last answer with a note that a person gets for these addresses.
+async fn note_by_address(
+    server: &Server,
+    who: u8,
+    app: Space,
+    space: Space,
+    rows: &[[u8; 32]],
+) -> Option<Vec<u8>> {
     let mut reader = server.connect(who).await;
     // A session can read only a row whose identifier it got.
     let found = lookup_address(&mut reader, written(server, space)).await;
     assert!(matches!(found, Resolved::Found { .. }), "{found:?}");
-    let mut gets = false;
+    let mut note = None;
     for &row in rows {
         let found = lookup_address(&mut reader, written(server, (app.0, row))).await;
         let mut parameters = 1u32.to_le_bytes().to_vec();
@@ -907,9 +921,34 @@ async fn by_address(server: &Server, who: u8, app: Space, space: Space, rows: &[
         let reply = read_bytes(&mut reader, space, view, parameters, None).await;
         let held = holds(&reply, FIRST);
         assert!(!held || matches!(found, Resolved::Found { .. }));
-        gets |= held;
+        if held {
+            note = Some(reply);
+        }
     }
-    gets
+    note
+}
+
+/// Whether the labels of an answer limit the time for which its reader has the row.
+fn ends(reply: &[u8]) -> bool {
+    use commonfabric_core_kernel::{Atom, Label};
+    use commonfabric_core_protocol::payload::{Edit, decode_projection};
+
+    let ServerMessage::First(first) = ServerMessage::decode(reply).unwrap() else {
+        panic!("No row")
+    };
+    let limited = |label: &Label| {
+        let mut atoms = label.confidentiality.iter().flatten();
+        atoms.any(|atom| matches!(atom, Atom::Expires(_)))
+    };
+    let changes = decode_projection(&first.rows, false).unwrap();
+    changes.into_values().flatten().any(|edit| match edit {
+        Edit::Existence(label) => limited(&label),
+        Edit::Update { label, fields, .. } => {
+            let fields = fields.values().flatten();
+            label.iter().any(limited) || fields.flat_map(|field| &field.labels).any(limited)
+        }
+        _ => false,
+    })
 }
 
 fn written(server: &Server, of: Space) -> String {
@@ -1016,7 +1055,8 @@ const join ="#)
 }
 
 /// An instance can take the people of a role from a field of another instance. They
-/// have the role until the row with that field expires.
+/// have the role until the row with that field expires, or that instance is removed.
+/// Somebody whom the rule names for themselves reads the row in any case.
 #[tokio::test]
 async fn the_address_of_a_row_ends_with_the_role_that_reads_it() {
     use commonfabric_core_ir::{identity::Id, plan::InputId};
@@ -1026,7 +1066,17 @@ async fn the_address_of_a_row_ends_with_the_role_that_reads_it() {
     let mut server = Server::start(dir.path(), 99).await;
     let (mut ana, space) = setup(&server).await;
     admit(&mut ana, space).await;
-    let page = pattern(&mut ana, space, CARDS, 20).await;
+    let grant = SpaceVerb::Grant(person(DAN), Role::Writer);
+    commit(&mut ana, space, 110, grant).await;
+    let dan = did(&id(DAN));
+    let readers = format!(
+        r#"readonly [AnyOf<readonly [UserRole<"bakers">, {{ type: "https://commonfabric.org/cfc/atom/User"; subject: "{dan}" }}]>]"#
+    );
+    let source = CARDS
+        .replace(r#"readonly [UserRole<"bakers">]"#, &readers)
+        .replace("type Confidential", "type AnyOf, type Confidential");
+    assert!(source.contains(&*dan));
+    let page = pattern(&mut ana, space, &source, 20).await;
     let given = |bakers, notes| [("bakers", people(bakers)), ("notes", Value::Array(notes))];
     let lender = instance(&mut ana, space, &page, 21, &given(&[BEN], vec![])).await;
     // A field has a row once a handler assigns it.
@@ -1084,11 +1134,34 @@ async fn the_address_of_a_row_ends_with_the_role_that_reads_it() {
             let reads = lasts && who != CARL;
             let first = open(&server, who, app, &page).await.encode().unwrap();
             assert_eq!(holds(&first, FIRST), reads, "{end:?}: the page for {who}");
-            let found = by_address(&server, who, app, space, &rows).await;
-            assert_eq!(found, reads, "{end:?}: the address for {who}");
+            let found = note_by_address(&server, who, app, space, &rows).await;
+            assert_eq!(found.is_some(), reads, "{end:?}: the address for {who}");
+            let ends = found.is_some_and(|reply| ends(&reply));
+            assert_eq!(ends, reads && end.is_some(), "{end:?}: the end for {who}");
         }
+        let found = note_by_address(&server, DAN, app, space, &rows).await;
+        assert!(!ends(&found.unwrap()), "{end:?}: the end for {DAN}");
         server.stop().await;
     }
+
+    expires(None);
+    server = Server::start(dir.path(), 99).await;
+    ana = server.connect(ANA).await;
+    for removed in [false, true] {
+        if removed {
+            let remove = event(space, 30, SpaceVerbId::Remove, one(lender.1), None);
+            assert_eq!(result(&invoke(&mut ana, remove).await), &Value::Unit);
+        }
+        for who in [ANA, BEN, CARL] {
+            let reads = !removed && who != CARL;
+            let first = open(&server, who, app, &page).await.encode().unwrap();
+            assert_eq!(holds(&first, FIRST), reads, "{removed}: the page for {who}");
+            let found = by_address(&server, who, app, space, &rows).await;
+            assert_eq!(found, reads, "{removed}: the address for {who}");
+        }
+        assert!(by_address(&server, DAN, app, space, &rows).await);
+    }
+    server.stop().await;
 }
 
 /// The tables that hold rows of patterns.
