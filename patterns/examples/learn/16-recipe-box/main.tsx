@@ -5,8 +5,9 @@
  * Keeps recipes as Markdown and shows the amounts for the people at the table.
  *
  * New here: a text that is shown as Markdown, functions that take a text apart,
- * and a pattern in several modules. `recipe-text.ts` reads a recipe, `drawing.ts`
- * draws, and `starters.ts` holds the first recipes.
+ * and a handler that does not save over the change of another person.
+ * `recipe-text.ts` reads a recipe, `drawing.ts` draws, and `starters.ts` holds
+ * the first recipes.
  */
 
 import {
@@ -53,6 +54,9 @@ interface State {
 
   /** The text in the editor. Without one, nobody is writing. */
   draft: PerSession<string | undefined>;
+
+  /** The text with which the editor was opened. */
+  before: PerSession<string | undefined>;
 }
 
 const BLANK = "# \nServes 4 · 30 minutes\n\n## Ingredients\n- \n\n## Method\n";
@@ -76,6 +80,7 @@ const addPeople = handler<{ by: number }, State>(({ by }, s) => {
 });
 
 const write = handler<{ text: string }, State>(({ text }, s) => {
+  if (s.draft === undefined) s.before = text;
   s.draft = text;
 });
 
@@ -83,16 +88,28 @@ const stopWriting = handler<void, State>((_, s) => {
   s.draft = undefined;
 });
 
-/** Changes the open recipe, or adds one when none is open. */
-const save = handler<{ text: string }, State>(({ text }, s) => {
+/**
+ * Changes the open recipe, or adds one when none is open. The button sends no
+ * text, and the handler takes the stored draft, as in 04.
+ */
+const save = handler<{ text?: string }, State>((e, s) => {
+  // The second of two quick presses finds no draft.
+  const text = e.text ?? s.draft;
+  if (text === undefined) return;
   if (problemWith(text) !== "") throw new Error("The recipe is not complete.");
   const open = s.open;
   if (open === undefined) {
     s.recipes.push({ text });
     s.open = s.recipes.at(-1);
-  } else {
+  } else if (open.text === s.before) {
     open.text = text;
+  } else {
+    // Saving would remove what the other person wrote. 17 shows a text that two
+    // people can change at the same time.
+    throw new Error("Somebody has changed this recipe. Copy your text first.");
   }
+  // The next change starts from this text.
+  s.before = text;
   s.people = 0;
   s.draft = undefined;
 });
@@ -156,7 +173,7 @@ export default pattern((s: PatternState<State>) => {
                     color="primary"
                     variant="solid"
                     disabled={problem !== ""}
-                    onClick={() => save(s)({ text: draft })}
+                    onClick={() => save(s)({})}
                   >
                     Keep this recipe
                   </cf-button>

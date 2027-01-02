@@ -67,6 +67,26 @@ export const reads = test("reads the ways to write an amount", (t) => {
   ];
 });
 
+export const tiny = test("never rounds an amount to nothing", (t) => {
+  const ada = t.owner("Ada");
+  const box = RecipeBox({
+    recipes: [{
+      text:
+        "# Broth\nServes 24\n\n## Ingredients\n- 0.1 kg salt\n- 3/4 tsp saffron\n" +
+        "- 2 tsp pepper\n- 24 l water\n\n## Method\n1. Simmer.",
+    }],
+  });
+  return [
+    ada.presses(button("Broth")),
+    ada.sends(box.addPeople, { by: -23 }),
+    ada.sees(
+      box.ingredients,
+      "- **under 0.01 kg** salt\n- **under ⅛ tsp** saffron\n" +
+        "- **⅛ tsp** pepper\n- **1 l** water",
+    ),
+  ];
+});
+
 export const counts = test("counts each press for one more person", (t) => {
   const ada = t.owner("Ada");
   const box = RecipeBox({});
@@ -86,15 +106,51 @@ export const keepsOnce = test("two quick presses keep one recipe", (t) => {
   const ada = t.owner("Ada");
   const box = RecipeBox({ recipes: [] });
   return [
-    ada.sends(box.save, {
-      text:
-        "# Oats\nServes 1\n\n## Ingredients\n- 50 g oats\n\n## Method\n1. Soak.",
-    }),
-    ada.sends(box.save, {
-      text:
-        "# Oats\nServes 1\n\n## Ingredients\n- 50 g oats\n\n## Method\n1. Soak.",
-    }),
+    ada.presses(button("Write a recipe")),
+    ada.fills(
+      field("Recipe"),
+      "# Oats\nServes 1\n\n## Ingredients\n- 50 g oats\n\n## Method\n1. Soak.",
+    ),
+    ada.sends(box.save, {}),
+    ada.sends(box.save, {}),
     ada.sees(box.titles, ["Oats"]),
+  ];
+});
+
+export const together = test("keeps the change of another person", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const box = RecipeBox({
+    recipes: [{
+      text:
+        "# Oats\nServes 1\n\n## Ingredients\n- 50 g oats\n\n## Method\n1. Soak.",
+    }],
+  });
+  return [
+    ada.presses(button("Oats")),
+    ada.presses(button("Change the recipe")),
+    ben.presses(button("Oats")),
+    ben.presses(button("Change the recipe")),
+    ben.fills(
+      field("Recipe"),
+      "# Oats with milk\nServes 1\n\n## Ingredients\n- 50 g oats\n\n## Method\n1. Soak.",
+    ),
+    ben.presses(button("Keep this recipe")),
+    ada.fills(
+      field("Recipe"),
+      "# Oats with honey\nServes 1\n\n## Ingredients\n- 50 g oats\n\n## Method\n1. Soak.",
+    ),
+    ada.presses(button("Keep this recipe")).refused("handler"),
+    ada.sees(box.titles, ["Oats with milk"]),
+    // Ada starts again from the recipe as it is now.
+    ada.presses(button("Cancel")),
+    ada.presses(button("Change the recipe")),
+    ada.fills(
+      field("Recipe"),
+      "# Oats with milk and honey\nServes 1\n\n## Ingredients\n- 50 g oats\n\n## Method\n1. Soak.",
+    ),
+    ada.presses(button("Keep this recipe")),
+    ada.sees(box.titles, ["Oats with milk and honey"]),
   ];
 });
 

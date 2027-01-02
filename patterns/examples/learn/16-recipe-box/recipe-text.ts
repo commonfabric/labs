@@ -17,7 +17,6 @@ function headOf(text: string): string {
 
 /** The text after the first `#`, or an empty text. */
 export function titleOf(text: string): string {
-  // The parentheses make a group. `found[1]` is the text that it matched.
   const found = headOf(text).match(/^# +(.+)/m);
   return found ? found[1].trim() : "";
 }
@@ -66,17 +65,22 @@ function numberFrom(text: string): number {
     Number(found[2] ?? "0") / Number(found[3] ?? "1");
 }
 
-/** Writes an amount as a cook reads it: 1½ cups, but 1.75 kg. */
+/**
+ * Writes an amount as a cook reads it: 1½ cups, but 1.75 kg. An amount that
+ * would be rounded to nothing is "under" the smallest one.
+ */
 function amountText(amount: number, unit: string): string {
   if (unit === "kg" || unit === "l") {
+    if (amount < 0.005) return "under 0.01";
     return String(Math.round(amount * 100) / 100);
   }
+  if (amount < 0.0625) return "under ⅛";
   if (amount >= 20) return String(Math.round(amount));
   const whole = Math.floor(amount);
   const rest = amount - whole;
   // Each limit lies halfway between two fractions.
   if (rest > 0.875) return String(whole + 1);
-  if (rest < 0.0625 && whole > 0) return String(whole);
+  if (rest < 0.0625) return String(whole);
   const part = rest < 0.1875
     ? "⅛"
     : rest < 0.29
