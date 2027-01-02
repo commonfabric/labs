@@ -80,7 +80,7 @@ export default pattern((s: PatternState<State>) => {
     [TITLE]: "Dinners this week",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#b4461f", dark: "#f0a07c" } }}>
-        <main style="display:grid;gap:1rem;max-width:76rem;margin:0 auto;padding:1rem">
+        <div style="display:grid;gap:1rem;max-width:76rem;margin:0 auto;padding:1rem">
           <header style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.5rem 1rem;min-height:3.75rem">
             <div style="display:grid;gap:0.25rem">
               <h1 style="margin:0;font-size:1.5rem">Dinners this week</h1>
@@ -226,7 +226,7 @@ export default pattern((s: PatternState<State>) => {
               />
             </section>
           </cf-drop-zone>
-        </main>
+        </div>
       </cf-theme>
     ),
   };
