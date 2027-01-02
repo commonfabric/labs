@@ -7,6 +7,8 @@
  * and a client of two routers counts at each. No report names one.
  */
 
+import { maxOf } from "@commonfabric/collections/math";
+
 import {
   type AiTotal,
   aiToday,
@@ -35,6 +37,7 @@ import {
   lastWritten,
   limitsNow,
   resourceName,
+  type Router,
   type Topic,
   type Totals,
   totals,
@@ -49,11 +52,12 @@ import type { Status } from "./types.ts";
 import { clock, dayOf, utc, WHICH_SERVICE } from "./usage-events.ts";
 import { routersOf, usageFindings, type UsageRead } from "./usage-findings.ts";
 import {
-  allUrgent,
   reasonText,
+  turnedAway,
   unitsOf,
   type Urgent,
   urgentFaults,
+  withoutUrgent,
 } from "./usage-reasons.ts";
 import {
   didText,
@@ -186,8 +190,8 @@ const journal = (
 };
 
 /** Whether one of several clients had most of the traffic in an hour. */
-export const isHeavy = ({ busiestShare, clients }: Totals): boolean =>
-  clients >= USAGE_MANY_CLIENTS && (busiestShare ?? 0) >= USAGE_HEAVY_PART;
+export const isHeavy = ({ busiestShare, clientsLeast }: Totals): boolean =>
+  clientsLeast >= USAGE_MANY_CLIENTS && (busiestShare ?? 0) >= USAGE_HEAVY_PART;
 
 /** What the busiest client received, of which the reports know the least. */
 export const busiestPart = (share: number): string =>
@@ -274,9 +278,29 @@ function lookedInto(kind: RefusalKind, lines: readonly RefusalLine[]) {
   };
 }
 
+/** How many requests met `reason` in the last hour reported, as a sentence. */
+function inLastHour(
+  reason: string,
+  routers: readonly Router[],
+  now: number,
+): string {
+  const last = lastReports(routers, now).map(({ report }) => report);
+  const hour = maxOf([0, ...last.map((report) => report.hour)]);
+  const requests = last.filter((report) => report.hour === hour)
+    .flatMap(({ refusals = [] }) => refusals)
+    .filter((line) => line.reason === reason && turnedAway(line))
+    .reduce((sum, line) => sum + line.requests, 0);
+  return requests === 0
+    ? ""
+    : ` In the whole of the last hour reported, ${hourText(hour)}: ${
+      plural(requests, "request")
+    }.`;
+}
+
 /** The card for a fault that needs somebody at once. */
 function urgentProblem(
   { router, status, line }: Urgent,
+  lastHourText: string,
   project?: string,
 ): Problem {
   const { reason, from, scope, clients, requests, ends } = line;
@@ -298,7 +322,7 @@ function urgentProblem(
       came > 0
         ? `${groupDigits(came)} came through later in them.`
         : "None is known to have come through in them."
-    }`,
+    }${lastHourText}`,
     cause:
       "This is a fault of ours, not of the clients. A space that moves does not cause it.",
     todo:
@@ -321,15 +345,16 @@ const signInText = ({ kind, count }: Met, served: number): string =>
  */
 function clientProblems(read: UsageRead, now: number): Problem[] {
   const last = lastReported(read, now);
-  const routers = routersOf(read);
+  // Faults that need somebody at once have cards of their own.
+  const routers = routersOf(read).map((router) => ({
+    ...router,
+    hours: router.hours.map(withoutUrgent),
+  }));
   const refusals = lastRefusals(routers, now);
   if (!last || !refusals || isOld(read, now)) return [];
   const project = read.routers?.project;
   const refused = REFUSAL_KINDS.flatMap((kind): Problem[] => {
-    // Faults that need somebody at once have cards of their own.
-    const met = refusals.met.filter((one) =>
-      one.kind === kind && !allUrgent(one.reasons)
-    );
+    const met = refusals.met.filter((one) => one.kind === kind);
     const worst = worstOf(met);
     if (!worst || worst.status === "good") return [];
     const clients = kind.scope === "principal";
@@ -598,7 +623,15 @@ export function problems(all: UsageRead, now: number): Problem[] {
       routersOf(read),
       (report) => scopesOf(report, "principal"),
       now,
-    ).map((one) => urgentProblem(one, project)),
+    ).map((one) =>
+      urgentProblem(
+        one,
+        isOld(read, now)
+          ? ""
+          : inLastHour(one.line.reason, routersOf(read), now),
+        project,
+      )
+    ),
     ...clientProblems(read, now),
     ...others.map((one) => findingProblem(one, project)),
     ...track.map(trackProblem),

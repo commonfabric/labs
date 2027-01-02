@@ -22,6 +22,7 @@ import {
   COUNTS_MS,
   type Router,
   type RouterHour,
+  usageKey,
 } from "./router-usage.ts";
 import type { Status } from "./types.ts";
 
@@ -190,6 +191,30 @@ type WithReason = Pick<RefusalLine, "reason">;
 
 export const allUrgent = (lines: readonly WithReason[]): boolean =>
   lines.length > 0 && lines.every(({ reason }) => URGENT.has(reason));
+
+/**
+ * `report` without the faults that need somebody at once, for what else it says.
+ * The hourly count of clients that met a fault of ours has both, and a client can
+ * have met both. Without those that met an urgent one, at least the rest remain.
+ */
+export function withoutUrgent(report: RouterHour): RouterHour {
+  const all = report.refusals ?? [];
+  const urgent = all.filter((line) => turnedAway(line) && allUrgent([line]));
+  if (urgent.length === 0) return report;
+  const refusals = all.filter((line) => !urgent.includes(line));
+  const ofClients = (lines: readonly RefusalLine[]) =>
+    lines.filter(({ group, scope }) => group === "ours" && scope === "principal");
+  const others = ofClients(refusals.filter(turnedAway));
+  const met = ofClients(urgent).reduce((sum, { clients }) => sum + clients, 0);
+  const usage = new Map(report.usage);
+  const key = usageKey("principal", "refused-by-us");
+  const counted = usage.get(key);
+  if (counted) {
+    const scopes = others.length > 0 ? Math.max(0, counted.scopes - met) : 0;
+    usage.set(key, { ...counted, scopes });
+  }
+  return { ...report, refusals, usage };
+}
 
 export const allMoves = (lines: readonly WithReason[]): boolean =>
   lines.length > 0 && lines.every(({ reason }) => MOVES.has(reason));

@@ -646,7 +646,9 @@ export const refusalFindings = (router: Router): HourFinding[] =>
       const number = refusedText(kind, count.least);
       const several = kind.scope === "address" ? "addresses" : "clients";
       return {
-        kind: USAGE_EARLY_USERS || status === "bad" ? "past" : "near",
+        kind: USAGE_EARLY_USERS && !kind.ordinary || status === "bad"
+          ? "past"
+          : "near",
         topic: "limit",
         what: `${number} ${didText({ kind, moves })}`,
         hour,

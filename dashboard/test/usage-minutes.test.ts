@@ -5,6 +5,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { DAY_MS, readAiUsage } from "../ai-usage.ts";
 import { type AllUsage, readUsage } from "../router-usage.ts";
 import { usageView } from "../tiles/usage.ts";
+import { usageEvents } from "../usage-events.ts";
 import type { UsageRead } from "../usage-findings.ts";
 import { usagePage } from "../usage-overview.ts";
 import { usageDetailsPage } from "../usage-page.ts";
@@ -322,6 +323,50 @@ describe("the status from reasons", () => {
     expect(found.map(({ clients }) => clients)).toEqual([5]);
   });
 
+  it("tells a fault once, with what it did in the whole hour", () => {
+    const rows = [
+      ...hourOf(A, HOUR, 20, 4),
+      refusalLine(A, HOUR, "host-fault", "ours", { clients: 2, requests: 30 }),
+      fault("host-fault", 4),
+    ];
+    const found = problems(readOf(rows), NOW);
+    expect(found.map(({ title }) => title)).toEqual([
+      "At least 4 clients had requests refused: the host failed",
+    ]);
+    expect(found[0].who).toContain(
+      "In the whole of the last hour reported, 09:00 to 10:00 UTC: 34 requests.",
+    );
+    expect(headline(pageOf(rows).body)).not.toContain("more thing");
+
+    const next = [...hourOf(A, HOUR, 20), fault("host-fault", 4, HOUR + HOUR_MS)];
+    expect(problems(readOf(next), NOW)[0].who).not.toContain("In the whole");
+  });
+
+  it("keeps another fault of the hour apart from the urgent one", () => {
+    const cards = (counted: number, ...others: Rows) => {
+      const rows = [
+        ...hourOf(A, HOUR, 20, counted),
+        fault("host-fault", 4),
+        ...others,
+      ];
+      return problems(readOf(rows), NOW).filter(({ urgent }) => !urgent);
+    };
+    const moved = refusalLine(A, HOUR, "space-moved", "ours", {
+      clients: 1,
+      requests: 9,
+    });
+    const [card, ...more] = cards(4, moved);
+    expect(more).toEqual([]);
+    expect(card.title).toContain("At least 1 client");
+    expect(card.title).toContain("requests refused as a space moved");
+    expect(card.cause).toContain("In that hour: the space moved (9 requests).");
+    expect(card.cause).not.toContain("the host failed");
+    expect(card.commands![1]).not.toContain("host-fault");
+    // Of 7 clients, 4 at most met only the urgent fault.
+    expect(cards(7, moved)[0].title).toContain("At least 3 clients");
+    expect(cards(7)).toEqual([]);
+  });
+
   it("is red for another fault of ours only in the second hour", () => {
     const of = (reason: string, hours: number) => {
       const rows = Array.from({ length: hours }, (_, back) => {
@@ -407,6 +452,29 @@ describe("the status from reasons", () => {
     expect(of("host-refused", 2)).toBe("good");
     expect(of("host-busy", 9)).toBe("bad");
     expect(of("host-busy", 2)).toBe("warn");
+  });
+
+  it("calls use heavy only when one router had three clients", () => {
+    const busy = (...clients: number[]) =>
+      pageOf(clients.flatMap((count, index) => [
+        report([A, B][index], HOUR, "everything", "bytes-to-client", { max: 100 }),
+        report([A, B][index], HOUR, "principal", "bytes-to-client", {
+          scopes: count,
+          max: 200,
+        }),
+      ])).body.match(/<span class="dot (\w+)"><\/span>(?:<[^>]*>)*The busiest client/)?.[1];
+    expect(busy(2, 2)).toBe("green");
+    expect(busy(3)).toBe("amber");
+  });
+
+  it("marks a space's own refusals as notable in the history", () => {
+    const marks = (reason: string) => {
+      const row = refusalLine(A, HOUR, reason, "unknown");
+      const all = usageEvents(readUsage([...hourOf(A, HOUR, 9), row]), undefined);
+      return all.filter(({ kind }) => kind === "limit").map(({ level }) => level);
+    };
+    expect(marks("host-refused")).toEqual(["notable"]);
+    expect(marks("host-busy")).toEqual(["look"]);
   });
 
   it("is calm about a limit, and counts a block among them", () => {
