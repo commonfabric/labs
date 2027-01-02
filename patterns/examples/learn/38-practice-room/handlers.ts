@@ -3,6 +3,7 @@
 import {
   type Default,
   handler,
+  type PatternState,
   type PerSession,
 } from "@commonfabric/pattern-language";
 
@@ -21,7 +22,8 @@ export interface State extends People {
   chosen: PerSession<Piece | undefined>;
   tempo: PerSession<number | undefined>;
 
-  /** The entry that this tab is about to add to the log. */
+  /** The entry that this tab is about to add to the log, and its piece. */
+  entryFor: PerSession<Piece | undefined>;
   seconds: PerSession<Default<number, 0>>;
   minutes: PerSession<Default<string, "">>;
   note: PerSession<Default<string, "">>;
@@ -37,6 +39,19 @@ export const choose = handler<{ piece: Piece }, State>(({ piece }, s) => {
   s.chosen = piece;
   s.tempo = undefined;
 });
+
+/**
+ * Begins a new entry if the one in the form is for another piece. Otherwise a
+ * note on one piece would be saved with the next one that somebody chooses.
+ */
+function beginEntry(s: PatternState<State>): void {
+  const piece = s.chosen ?? s.pieces.at(0);
+  if (s.entryFor === piece) return;
+  s.entryFor = piece;
+  s.seconds = 0;
+  s.minutes = "";
+  s.note = "";
+}
 
 /** The nearest tempo that the metronome can play. */
 function inRange(tempo: number): number {
@@ -71,15 +86,18 @@ export const stopped = handler<{ seconds: number }, State>(({ seconds }, s) => {
   if (!(seconds >= 0 && seconds <= 6 * 3600)) {
     throw new Error("That is not the length of a practice.");
   }
+  beginEntry(s);
   s.seconds = s.seconds + seconds;
   s.minutes = `${Math.max(1, Math.round(s.seconds / 60))}`;
 });
 
 export const typeMinutes = handler<{ value: string }, State>(({ value }, s) => {
+  beginEntry(s);
   s.minutes = value;
 });
 
 export const typeNote = handler<{ value: string }, State>(({ value }, s) => {
+  beginEntry(s);
   s.note = value;
 });
 
@@ -95,6 +113,8 @@ function minutesIn(text: string): number {
  * handler changes only what belongs to the tab, so it runs in the browser at once.
  */
 export const clearEntry = handler<void, State>((_, s) => {
+  // A press with an empty form leaves the entry of another piece as it is.
+  if (s.entryFor !== (s.chosen ?? s.pieces.at(0))) return;
   // `save` refuses such an entry, and then the form stays.
   if (minutesIn(s.minutes) === 0) return;
   s.seconds = 0;
@@ -113,8 +133,9 @@ export const save = handler<
 >(
   (e, s, { issuer, utcDay }) => {
     // The second of two quick presses finds the form empty.
-    const typed = e.minutes ?? s.minutes;
-    const note = (e.note ?? s.note).trim();
+    const own = s.entryFor === e.piece;
+    const typed = e.minutes ?? (own ? s.minutes : "");
+    const note = (e.note ?? (own ? s.note : "")).trim();
     if (typed === "" && note === "") return;
     const me = s.people.find((p) => p.principal === issuer);
     if (me === undefined) throw new Error("Join the room first.");
