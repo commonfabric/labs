@@ -5,7 +5,7 @@
  * Keeps score for two sides at a table game, and marks the games that each
  * side has won.
  *
- * Level 1. Uses what 01, 02, 03 and 05 show.
+ * Practice for level 1. Uses what 01, 02, 03 and 05 show.
  */
 
 import {
@@ -19,6 +19,13 @@ import {
 } from "@commonfabric/pattern-language";
 
 type Side = "us" | "them";
+
+/** What one half of the pad shows. */
+interface Column {
+  side: Side;
+  points: number;
+  games: number;
+}
 
 interface State {
   /** Points in this game. */
@@ -97,23 +104,15 @@ const clearPad = handler<void, State>((_, s) => {
 
 /** Up to five tally marks. The fifth one crosses the other four. */
 function marks(count: number): string {
-  // This draws nothing. The page refuses an empty text as a path.
-  if (count <= 0) return "M0 0";
-  if (count === 1) return "M6 4v22";
-  if (count === 2) return "M6 4v22M14 4v22";
-  if (count === 3) return "M6 4v22M14 4v22M22 4v22";
+  if (count === 1) return "M18 4v22";
+  if (count === 2) return "M14 4v22M22 4v22";
+  if (count === 3) return "M10 4v22M18 4v22M26 4v22";
   if (count === 4) return "M6 4v22M14 4v22M22 4v22M30 4v22";
   return "M6 4v22M14 4v22M22 4v22M30 4v22M1 22L35 8";
 }
 
 function nameOf(side: Side): string {
   return side === "us" ? "Us" : "Them";
-}
-
-/** The width of the drawing, so that the marks stay in the middle. */
-function tallyWidth(games: number): number {
-  const drawn = Math.min(games, 15);
-  return Math.floor(drawn / 5) * 44 + drawn % 5 * 8 + 4;
 }
 
 function gamesWon(games: number): string {
@@ -141,7 +140,12 @@ function columnStyle(side: Side): string {
 }
 
 export default pattern((s: PatternState<State>) => {
-  const sides: Side[] = ["us", "them"];
+  const columns: Column[] = [
+    { side: "us", points: s.us, games: s.usGames },
+    { side: "them", points: s.them, games: s.themGames },
+  ];
+  // Larger steps save presses in a long game.
+  const steps = s.goal > 100 ? [5, 10, 50] : [1, 5, 10];
   const winner = winnerOf(s.us, s.them, s.goal);
   const standing = standingOf(s.us, s.them, s.goal);
   const addPoints = add(s);
@@ -161,49 +165,47 @@ export default pattern((s: PatternState<State>) => {
         <section style="display:grid;grid-template-columns:minmax(0, 1fr);gap:1rem;box-sizing:border-box;width:100%;max-width:36rem;margin:0 auto;padding:1rem">
           <div style="border-radius:0.5rem;border-top:1.25rem solid var(--cf-theme-color-primary);background-color:var(--cf-theme-color-surface);box-shadow:0 3px 14px #0003">
             <div style="display:grid;grid-template-columns:minmax(0, 1fr) minmax(0, 1fr)">
-              {sides.map((side) => (
-                <div style={columnStyle(side)}>
-                  <h2 style="margin:0;font-size:1.25rem">{nameOf(side)}</h2>
+              {columns.map((column) => (
+                <div style={columnStyle(column.side)}>
+                  <h2 style="margin:0;font-size:1.25rem">
+                    {nameOf(column.side)}
+                  </h2>
                   <strong style="font-size:4.5rem;line-height:1;font-variant-numeric:tabular-nums">
-                    {side === "us" ? s.us : s.them}
+                    {column.points}
                   </strong>
                   {winner === undefined && (
                     <div style="display:flex;gap:0.25rem">
-                      {[1, 5, 10].map((points) => (
+                      {steps.map((step) => (
                         <cf-button
                           size="lg"
                           color="neutral"
-                          aria-label={`${points} for ${nameOf(side)}`}
-                          onClick={() => addPoints({ side, points })}
+                          aria-label={`${step} for ${nameOf(column.side)}`}
+                          onClick={() =>
+                            addPoints({ side: column.side, points: step })}
                         >
-                          {points}
+                          {step}
                         </cf-button>
                       ))}
                     </div>
                   )}
                   {/* Three groups of five. The text below counts on. */}
-                  <svg
-                    viewBox={`0 0 ${
-                      tallyWidth(side === "us" ? s.usGames : s.themGames)
-                    } 30`}
-                    width={tallyWidth(side === "us" ? s.usGames : s.themGames)}
-                    height="30"
-                  >
-                    {[0, 1, 2].map((group) => (
-                      <path
-                        d={marks(
-                          (side === "us" ? s.usGames : s.themGames) - 5 * group,
-                        )}
-                        transform={`translate(${group * 44} 0)`}
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2.5"
-                        stroke-linecap="round"
-                      />
-                    ))}
-                  </svg>
+                  <div style="display:flex;gap:0.5rem;height:30px">
+                    {[0, 1, 2].map((group) =>
+                      column.games > 5 * group && (
+                        <svg viewBox="0 0 36 30" width="36" height="30">
+                          <path
+                            d={marks(column.games - 5 * group)}
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2.5"
+                            stroke-linecap="round"
+                          />
+                        </svg>
+                      )
+                    )}
+                  </div>
                   <span style="color:var(--cf-theme-color-text-muted)">
-                    {gamesWon(side === "us" ? s.usGames : s.themGames)}
+                    {gamesWon(column.games)}
                   </span>
                 </div>
               ))}
@@ -245,14 +247,18 @@ export default pattern((s: PatternState<State>) => {
           )}
           <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:0.5rem">
             {s.lastPoints > 0 && (
-              <cf-button color="neutral" onClick={undo(s)}>
-                Undo the last points
+              <cf-button
+                color="neutral"
+                aria-label={`Undo ${s.lastPoints} for ${nameOf(s.lastSide)}`}
+                onClick={undo(s)}
+              >
+                Undo {s.lastPoints} for {nameOf(s.lastSide)}
               </cf-button>
             )}
             {s.asking
               ? (
                 <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:0.5rem">
-                  <span>Clear all points and games?</span>
+                  <span>Clear everything?</span>
                   <cf-button color="primary" onClick={clearPad(s)}>
                     Yes, clear
                   </cf-button>
