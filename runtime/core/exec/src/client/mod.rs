@@ -16,6 +16,7 @@ use crate::{
     subs::{BrowserMounts, Subscription, ViewWindow},
 };
 
+mod arms;
 mod image;
 #[cfg(test)]
 mod local_model;
@@ -35,6 +36,8 @@ pub mod tab_lists;
 pub mod views;
 mod waiting;
 use commonfabric_core_ir::identity::Id;
+#[cfg(not(target_arch = "wasm32"))]
+pub use prediction::Unpredicted;
 pub use prediction::{AllocationCause, Creation, Target};
 pub mod release;
 mod session;
@@ -695,6 +698,10 @@ pub struct BrowserCore {
     /// server use it.
     #[cfg(not(target_arch = "wasm32"))]
     pub never_waits: bool,
+    /// Why the last press was not computed here. A program that compares pages
+    /// reports it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub unpredicted: Option<Unpredicted>,
     pending: Vec<Pending>,
     /// The values per tab of every instance, whether or not a page shows it.
     session_local: Vec<SessionOverlay>,
@@ -2147,6 +2154,10 @@ impl BrowserCore {
         mode: GestureMode,
         publish: impl FnOnce(Submission) -> Result<R, Refusal>,
     ) -> Result<R, Refusal> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.unpredicted = None;
+        }
         let time = seconds(now_ms)?;
         let (preview, behind, waited) = match mode {
             GestureMode::Preview => (true, 0, 0),
@@ -2562,6 +2573,12 @@ impl BrowserCore {
         }
         // A checked directory view can omit durable state from the browser.
         // As with unbound wishes, only the server can resolve that state.
+        let lacks_input = |handler: &HandlerId| {
+            verified.handlers[handler].state.values().any(|id| {
+                !world.inputs.contains_key(id)
+                    && (verified.inputs[id].wish.is_some() || verified.inputs[id].default.is_none())
+            })
+        };
         let remote = match binding.target {
             EventBindingTarget::Handler { handler }
             | EventBindingTarget::Reviewed { handler, .. }
@@ -2571,11 +2588,7 @@ impl BrowserCore {
                         .values()
                         .any(|v| matches!(v, GesturePayload::Files(_)))
                     || matches!(binding.target, EventBindingTarget::Reviewed { .. })
-                    || verified.handlers[&handler].state.values().any(|id| {
-                        !world.inputs.contains_key(id)
-                            && (verified.inputs[id].wish.is_some()
-                                || verified.inputs[id].default.is_none())
-                    }) =>
+                    || lacks_input(&handler) =>
             {
                 Some(handler)
             }
@@ -2923,6 +2936,29 @@ impl BrowserCore {
                     observed.fields.insert((row.clone(), *field), value);
                 }
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let handler = remote.or(match &target {
+                Target::Handler(id, _) => Some(*id),
+                _ => None,
+            });
+            self.unpredicted = if projected {
+                Some(Unpredicted::Part)
+            } else if let Target::Verb(_) = target {
+                Some(Unpredicted::Verb)
+            } else if binding.prediction == Prediction::ConfirmedOnly {
+                Some(Unpredicted::Server)
+            } else if handler.as_ref().is_some_and(lacks_input) {
+                Some(Unpredicted::Inputs)
+            } else if remote.is_some() {
+                Some(Unpredicted::Server)
+            } else if capture_declared {
+                Some(Unpredicted::Rows)
+            } else {
+                // The handler can take another branch at the server's time.
+                (observed.time && edits.is_empty()).then_some(Unpredicted::Server)
+            };
         }
         let independent_of;
         let mut lists = TabLists::new();
