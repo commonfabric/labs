@@ -149,7 +149,7 @@ fn referring_plan() -> ExecutablePlan {
 }
 
 #[test]
-fn only_unconfigured_imports_need_to_scan_for_stored_handles() {
+fn imports_need_to_scan_for_stored_handles() {
     let read = |plan: &ExecutablePlan, configured: bool| {
         loaded(
             plan,
@@ -160,10 +160,10 @@ fn only_unconfigured_imports_need_to_scan_for_stored_handles() {
         .unwrap()
         .scanned
     };
-    assert!(!read(&importing_plan(), false).contains(&REL));
-    let plan = referring_plan();
-    assert!(read(&plan, false).contains(&REL));
-    assert!(!read(&plan, true).contains(&REL));
+    for configured in [false, true] {
+        assert!(!read(&importing_plan(), configured).contains(&REL));
+        assert!(read(&referring_plan(), configured).contains(&REL));
+    }
 }
 
 #[test]

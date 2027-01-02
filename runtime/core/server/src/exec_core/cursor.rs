@@ -1229,10 +1229,10 @@ pub(crate) fn loaded(
         relations.extend(&appends);
         relations.extend(search.map(|(_, r)| r));
     }
-    // Without a configured binding table, composition discovers providers
-    // from stored handles. Their dependencies include the target space even
-    // when the selected view reads a different relation.
-    if composes && inputs.is_none() && !plan.interface.requires.is_empty() {
+    // Composition discovers providers from stored handles. Their dependencies
+    // include the target space even when the selected view reads a different
+    // relation.
+    if composes && !plan.interface.requires.is_empty() {
         for (&id, relation) in &plan.relations {
             if super::demand::carries_instances(plan, relation)? {
                 relations.insert(id);

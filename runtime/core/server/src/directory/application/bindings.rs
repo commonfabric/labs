@@ -6,7 +6,7 @@ use super::*;
 pub(super) use crate::exec_core::window::{ReadFailure, view_image};
 use crate::{
     exec_core::{
-        demand::{passes_storage, shows_members},
+        demand::{passes_storage, shows_members, stores_patterns},
         embedded, install,
     },
     protocol::{Dictionaries, ServerMessage, SubscribeMessage},
@@ -364,6 +364,7 @@ fn draws_parts(installed: &InstancePlan, assets: Option<&crate::http::PlanAssets
         return Some(true);
     }
     let mut plans = vec![];
+    let mut reads = false;
     for hash in assets.part_hashes([installed.hash]).ok()? {
         let child = assets.entries.get(&hash)?.installed.verified();
         if hash != installed.hash
@@ -371,11 +372,22 @@ fn draws_parts(installed: &InstancePlan, assets: Option<&crate::http::PlanAssets
         {
             return Some(true);
         }
+        // A part of a page can read a field of an instance that it was given.
+        let drawn = child.templates.values().map(|template| template.view);
+        reads |= hash != installed.hash && child.shows_member_exports(drawn);
         plans.push(child.executable());
+    }
+    // Only the server can look up the pattern that a row names (DATA-72).
+    if plans
+        .iter()
+        .any(|plan| !plan.interface.ref_sites.is_empty())
+        && plans.iter().any(|plan| stores_patterns(plan))
+    {
+        return Some(true);
     }
     // The browser does not get an instance that a row names. Only it has the
     // fields that a part keeps.
-    let shows = !parts.keep_field && plans.iter().any(|plan| shows_members(plan));
+    let shows = !parts.keep_field && (reads || plans.iter().any(|plan| shows_members(plan)));
     Some(shows || passes_storage(assets, plans))
 }
 

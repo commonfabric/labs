@@ -3427,9 +3427,11 @@ impl Live {
         current: &mut Projection,
         trail: &Trail,
     ) -> Option<()> {
+        // The lock has the names that connect a plan to another instance. Without
+        // it, the values of other instances are unavailable to the page.
         if installed.branch.is_some()
             || installed.plan.interface.requires.is_empty()
-            || installed.ui.as_ref().is_some_and(Ui::configured)
+            || installed.lock.is_none()
         {
             return Some(());
         }

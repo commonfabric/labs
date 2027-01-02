@@ -1456,6 +1456,85 @@ async fn a_chosen_pattern_that_has_only_a_view_is_shown() {
     }
 }
 
+/// Keeps patterns that a handler chose and instances that it made, and shows the
+/// answer of a model. So the directory serves it, also as the root of its space.
+const ASKING: &str = r#"
+import {generateText,handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternRef,type PatternState,type PerSession} from "@commonfabric/pattern-language";
+type Titled = {title:string;[UI]:JSX.Element};
+type Kind = PatternRef<{},Titled>;
+type State = {kinds:Default<{kind:Kind}[],[]>;made:Default<{use:InstanceRef<Titled>}[],[]>};
+const Rule = pattern((s:PatternState<{text:Default<string,"a rule">}>)=>({title:s.text,[UI]:<i>{s.text}</i>}));
+const Help = pattern((s:PatternState<{text:Default<string,"some help">}>)=>({title:s.text,[UI]:<b>{s.text}</b>}));
+PART
+const rule = handler<void,State>((_,s)=>{s.kinds.push({kind:Rule.bind({})});});
+const help = handler<void,State>((_,s)=>{s.kinds.push({kind:Help.bind({})});});
+const makeRule = handler<void,State>((_,s)=>{const use:InstanceRef<Titled> = Rule({});s.made.push({use});});
+const makeHelp = handler<void,State>((_,s)=>{const use:InstanceRef<Titled> = Help({});s.made.push({use});});
+export const Page = pattern((s:PatternState<State>)=>({
+    rule:rule(s), help:help(s), makeRule:makeRule(s), makeHelp:makeHelp(s),
+    [UI]:<main><h1>{generateText({prompt:""}).result ?? "idle"}</h1>PLACE</main>
+}));
+"#;
+
+/// The page and a part of it can each show a chosen pattern, an instance, or a
+/// field of an instance.
+#[tokio::test]
+async fn a_page_that_asks_a_model_shows_chosen_patterns_and_made_instances() {
+    // A pattern that the page does not use would be a second entry of the source.
+    let card = "const Card = pattern((s:PatternState<{kind:Kind}>)=>({[UI]:<p><s.kind/></p>}));";
+    let line = "const Line = pattern((s:PatternState<{use:InstanceRef<Titled>}>)=>({[UI]:<p>{s.use.title}</p>}));";
+    let side = "const Side = pattern((s:PatternState<{text:PerSession<Default<string,\"beside\">>}>)=>({[UI]:<span>{s.text}</span>}));";
+    let cases = [
+        ("{s.kinds.map(k=><p><k.kind/></p>)}", "help"),
+        ("<Side/>{s.kinds.map(k=><p><k.kind/></p>)}", "help"),
+        ("{s.kinds.map(k=><Card kind={k.kind}/>)}", "help"),
+        ("{s.made.map(m=><p>{m.use}</p>)}", "makeHelp"),
+        ("{s.made.map(m=><p>{m.use.title}</p>)}", "makeHelp"),
+        ("{s.made.map(m=><Line use={m.use}/>)}", "makeHelp"),
+    ];
+    let mut failed = vec![];
+    for (place, more) in cases {
+        for rooted in [false, true] {
+            // The tab stays on its thread.
+            let local = tokio::task::LocalSet::new();
+            let run = local.spawn_local(async move {
+                let dir = tempfile::tempdir().unwrap();
+                let server = Server::start(dir.path(), 99).await;
+                let parts = [("<Side", side), ("<Card", card), ("<Line", line)];
+                let part = parts.iter().find(|(name, _)| place.contains(name));
+                let source = ASKING
+                    .replace("PLACE", place)
+                    .replace("PART", part.map_or("", |(_, source)| source));
+                let modules = [("main.tsx", source.as_str())];
+                let none = |_: &PlanLock| Default::default();
+                let (made, lock, space) =
+                    install_instance(&server, 10, "main.tsx", &modules, none, rooted).await;
+                let Value::Bytes(app) = result(&made) else {
+                    panic!("{made:?}")
+                };
+                let app = (space.0, app.as_slice().try_into().unwrap());
+                let mut owner = server.connect(1).await;
+                // Each page has one of the two lists and not the other one.
+                call(&mut owner, app, "rule", 20, vec![]).await;
+                call(&mut owner, app, "makeRule", 21, vec![]).await;
+                let (mut tab, render) = Tab::open(&server, "the page", app, &lock).await;
+                assert_eq!(times(&render, "a rule"), 1);
+                call(&mut owner, app, more, 22, vec![]).await;
+                tab.follow("the page", vec!["some help"]).await;
+                let (_, render) = Tab::open(&server, "the page", app, &lock).await;
+                let shown = ["a rule", "some help"].map(|text| times(&render, text));
+                assert_eq!(shown, [1, 1]);
+                let beside = usize::from(place.contains("<Side"));
+                assert_eq!(times(&render, "beside"), beside);
+            });
+            if local.run_until(run).await.is_err() {
+                failed.push((place, rooted));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "(place, root): {failed:?}");
+}
+
 /// The verb `install`, which takes references to patterns, links the two.
 #[tokio::test]
 async fn linked_patterns_can_be_saved_again() {
