@@ -730,7 +730,12 @@ impl<'a> Lower<'a, '_> {
                         && self.provider_call(f, e).is_some() =>
                 {
                     let call = self.provider_call(f, e).unwrap();
-                    if let Expression::Identifier(child) = e.get_inner_expression() {
+                    if let Expression::Identifier(child) = e.get_inner_expression()
+                        && self
+                            .applications
+                            .get(&(f.file.clone(), call.span.start))
+                            .is_some_and(|provider| provider.has_view)
+                    {
                         let made = match call.callee.get_inner_expression() {
                             Expression::Identifier(id) => Some(id.name.as_str()),
                             other => other
