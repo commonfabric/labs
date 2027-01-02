@@ -91,6 +91,22 @@ export const limits = test("the jar cannot be overdrawn", (t) => {
   ];
 });
 
+export const visitor = test("a reader only looks", (t) => {
+  const ada = t.owner("Ada");
+  const milo = t.writer("Milo");
+  const kim = t.reader("Kim");
+  const page = PocketMoney({});
+  return [
+    milo.sends(page.join, { name: "Milo" }),
+    milo.sends(page.ask, { what: "Kite", price: "5" }),
+    ada.sees(field("Your name").count, 1),
+    kim.sees(field("Your name").count, 0),
+    kim.lacks(button("Give Milo $5.00 for Kite")),
+    kim.sends(page.ask, { what: "Kite", price: "5" }).refused("handler"),
+    kim.sees(page.left, 2350),
+  ];
+});
+
 export const deposits = test("only a parent puts money in", (t) => {
   const ada = t.owner("Ada");
   const milo = t.writer("Milo");

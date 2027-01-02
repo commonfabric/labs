@@ -10,17 +10,21 @@
  * press, and this record holds the texts that the button showed.
  *
  * What is protected: no purchase exists that a parent has not approved with a
- * press on the button that named the thing, the price and who asked. An event
- * without the record of this press is refused, also if a parent sends it with
- * `cf call`. An agent that works for a parent can read the page and has no
- * press to show. An owner cannot install a version of this pattern that drops
- * the condition.
+ * press on the button below. An event without the record of this press is
+ * refused, also if a parent sends it with `cf call`. An agent that works for a
+ * parent can read the page and has no press to show. If a text on the button
+ * changes or the wish goes away during the press, nothing is bought. An owner
+ * cannot install a version of this pattern in which `purchases` needs no press.
  *
  * What is not protected:
  * - Everybody in this space can read everything here. The press limits who
  *   writes, not who reads.
  * - Putting money in asks for the role `owner` and for no press, so a program
  *   that works for a parent can do it.
+ * - An owner can install a version with other words on the button, or one that
+ *   keeps its purchases in a new list without the condition.
+ * - Somebody without a profile types their own name, and could type another
+ *   person's.
  * - The server believes what the parent's browser reports about the button and
  *   the press. It cannot know who sat in front of it.
  */
@@ -177,13 +181,20 @@ const LIST =
 const HEADING = "margin:0;font-size:1.125rem;font-weight:650";
 const QUIET =
   "margin:0;font-size:0.875rem;color:var(--cf-theme-color-text-muted)";
+/**
+ * A press counts only if the parent could read all of the button. The text of a
+ * button stays on one line, so a long wish needs this.
+ */
+const WRAP = "white-space:normal;overflow-wrap:anywhere";
 const AMOUNT = "white-space:nowrap";
 const LINE = "display:flex;justify-content:space-between;gap:1rem";
 
 export default pattern((s: PatternState<State>, { viewer }) => {
   const me = s.people.find((person) => person.principal === viewer);
   const ownName = nameIn(s.profile, viewer);
-  const isParent = myRole() === "owner";
+  const role = myRole();
+  const isParent = role === "owner";
+  const canWrite = role === "owner" || role === "writer";
   const left = total(s.deposits) - total(s.purchases);
   return {
     left,
@@ -203,7 +214,10 @@ export default pattern((s: PatternState<State>, { viewer }) => {
         <main style="display:flex;flex-direction:column;gap:1.25rem;box-sizing:border-box;width:100%;max-width:56rem;margin:0 auto;padding:1.5rem 1rem 3rem">
           <h1 style="margin:0;font-size:1.75rem">Pocket money</h1>
 
-          {me === undefined && (
+          {!canWrite && (
+            <p style={QUIET}>You can look at the jar, but not ask.</p>
+          )}
+          {canWrite && me === undefined && (
             <section aria-label="Join" style={CARD}>
               <p style="margin:0">
                 Join first, so that the others see who asks and who approves.
@@ -259,7 +273,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                   <p style={QUIET}>
                     {isParent
                       ? "Nobody has asked for anything."
-                      : "What would you like to buy? Ask below."}
+                      : "Nothing is waiting for an answer."}
                   </p>
                 )}
                 <ul style={LIST}>
@@ -280,7 +294,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                             ? `${dollars(ask.cents - left)} more is needed.`
                             : `${dollars(left - ask.cents)} would be left.`}
                         </p>
-                        <div style="display:flex;flex-wrap:wrap;gap:0.5rem">
+                        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem">
                           {isParent && ask.cents <= left && (
                             <cf-button
                               color="primary"
@@ -292,7 +306,9 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                               discloses={[ask.name, price, ask.what]}
                               onClick={() => approve(s)({ ask })}
                             >
-                              Give {ask.name} {price} for {ask.what}
+                              <span style={WRAP}>
+                                Give {ask.name} {price} for {ask.what}
+                              </span>
                             </cf-button>
                           )}
                           {isParent && !ask.declined && (
