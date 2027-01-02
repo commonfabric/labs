@@ -93,13 +93,17 @@ function check(name: string, date: string): void {
   }
 }
 
-const keep = handler<{ name: string; date: string }, State>((e, s) => {
-  check(e.name, e.date);
+/**
+ * The button sends no values. What the page shows can lack the last letter if
+ * somebody presses right after typing it, and the fields in `s` have it.
+ */
+const keep = handler<void, State>((_, s) => {
+  check(s.name, s.date);
   // With about 95 nights the page would be more work than a page may do.
   if (s.nights.length >= 80) {
     throw new Error("There is room for 80 nights. Remove one first.");
   }
-  s.nights.push({ name: e.name.trim(), date: e.date });
+  s.nights.push({ name: s.name.trim(), date: s.date });
 });
 
 /**
@@ -385,7 +389,7 @@ export default pattern((s: PatternState<State>, { time }) => {
               {/* A press, or Enter in a field, also submits the form. */}
               <button
                 type="submit"
-                onClick={() => keep(s)({ name: s.name, date: s.date })}
+                onClick={keep(s)}
                 style="min-height:2.75rem;padding:0 1.25rem;border:none;border-radius:var(--cf-theme-border-radius);font-weight:600;cursor:pointer;background-color:var(--cf-theme-color-accent);color:var(--cf-theme-color-accent-foreground)"
               >
                 See its moon
