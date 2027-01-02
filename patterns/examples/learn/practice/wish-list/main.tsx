@@ -21,15 +21,19 @@
  *
  * What is not protected:
  *
- * - An owner of the space can get at the promises. With `cf bind` on `givers`, or
- *   with a new version of this pattern, they become a guest. Whoever made the
- *   page can use `cf bind` too, even if they no longer own the space. The page
- *   warns while the person who wishes is a guest, and not after they have put the
- *   list back. If they own the space, the guests can read that here. Somebody
- *   else has to make the page if the secret matters.
+ * - An owner of the space can get at the promises. They become a guest with
+ *   `cf bind` on `givers`, with a new version of this pattern, or if they take
+ *   back with `cf undo` that the first guest gives a present, and then press "I
+ *   give a present" first. Whoever made the page can use `cf bind` too, even if
+ *   they no longer own the space. The page warns while the person who wishes is a
+ *   guest, and not after they have put the list back. After `cf undo` it only
+ *   shows their name among the guests. If they own the space, the guests can read
+ *   that here. Somebody else has to make the page if the secret matters.
  * - Each change of the space has a number, and `cf read` shows the latest one. It
  *   grows with a promise too, and also if a guest takes one back. An owner sees
- *   the times in `cf history`. Neither says what has changed.
+ *   the times in "History" on the page. Neither says what has changed.
+ * - Whoever wrote down a wish can make it vanish with `cf undo`, also if it is
+ *   taken. Nothing tells the guests.
  * - Everybody sees who the guests are. A guest can tell the secret, and can let
  *   in the wrong person.
  * - Two guests who press at the same moment both get the wish. The page tells
@@ -166,11 +170,24 @@ export default pattern((s: PatternState<State>, { viewer }) => {
             </section>
           )}
           {waits && (
-            <p role="status" aria-label="Waiting" style={quiet}>
-              🚪 {namesOf(s.people, s.givers)}{" "}
-              can let you in. Until then you do not see what is taken, so ask
-              before you buy something.
-            </p>
+            <div style={stack}>
+              <p role="status" aria-label="Waiting" style={quiet}>
+                🚪 {namesOf(s.people, s.givers)}{" "}
+                can let you in. Until then you do not see what is taken, so ask
+                before you buy something.
+              </p>
+              {joined && s.wisher === undefined && (
+                <div style={right}>
+                  <cf-button
+                    size="sm"
+                    variant="ghost"
+                    onClick={itIsMyBirthday(s)}
+                  >
+                    No, it is my birthday
+                  </cf-button>
+                </div>
+              )}
+            </div>
           )}
 
           {wishes && (
@@ -193,6 +210,12 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     It is not my birthday
                   </cf-button>
                 </div>
+              )}
+              {s.givers.length > 0 && (
+                <p style={quiet}>
+                  If it is not your birthday, {namesOf(s.people, s.givers)}{" "}
+                  can change that.
+                </p>
               )}
             </div>
           )}
@@ -236,6 +259,21 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     </cf-button>
                   </div>
                 ))}
+              {
+                /* At the right, because "No, it is my birthday" comes to lie at
+                  the left. */
+              }
+              {joined && wisher !== undefined && (
+                <div style={right}>
+                  <cf-button
+                    size="sm"
+                    variant="ghost"
+                    onClick={notMyBirthday(s)}
+                  >
+                    It is not the birthday of {name}
+                  </cf-button>
+                </div>
+              )}
               {joined && s.wisher === undefined && s.givers.length === 1 && (
                 <div>
                   <cf-button

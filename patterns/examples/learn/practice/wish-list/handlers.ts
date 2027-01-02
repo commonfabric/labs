@@ -76,8 +76,15 @@ export const itIsMyBirthday = handler<void, State>((_, s, { issuer }) => {
   s.wisher = issuer;
 });
 
-/** For a wrong press. Once there is a guest, nobody changes sides. */
+/**
+ * For a wrong press. Once there is a guest, only a guest can do this, so that
+ * the person who wishes does not change sides without them.
+ */
 export const notMyBirthday = handler<void, State>((_, s, { issuer }) => {
+  if (s.givers.includes(issuer)) {
+    s.wisher = undefined;
+    return;
+  }
   if (s.wisher !== issuer) throw new Error("It is not your birthday here.");
   if (s.givers.length > 0) throw new Error("You have guests already.");
   s.wisher = undefined;

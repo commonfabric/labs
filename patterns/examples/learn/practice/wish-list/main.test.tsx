@@ -208,12 +208,40 @@ export const sides = test("nobody who wishes becomes a guest", (t) => {
     mia.sends(list.iGive, undefined).refused("handler"),
     ben.presses(button("🎁 I give a present")),
     ben.sends(list.itIsMyBirthday, undefined).refused("handler"),
-    ben.sends(list.notMyBirthday, undefined).refused("handler"),
+    ada.sends(list.notMyBirthday, undefined).refused("handler"),
     // From now on, Mia would read the promises if she changed sides.
     mia.lacks(button("It is not my birthday")),
     mia.sends(list.notMyBirthday, undefined).refused("handler"),
     mia.sends(list.iGive, undefined).refused("handler"),
     ada.sees(list.givers, (g) => g.length === 1),
+  ];
+});
+
+export const mistakes = test("a wrong press can be put right", (t) => {
+  const ada = t.owner("Ada");
+  const mia = t.writer("Mia");
+  const ben = t.writer("Ben");
+  const list = WishList({
+    people: [
+      { principal: ada, name: "Ada" },
+      { principal: mia, name: "Mia" },
+      { principal: ben, name: "Ben" },
+    ],
+    givers: [ada],
+  });
+  return [
+    // Mia, whose birthday it is, presses the wrong button, and so does Ben.
+    mia.presses(button("🎁 I give a present")),
+    ben.presses(button("🎂 It is my birthday")),
+    mia.lacks(button("No, it is my birthday")),
+    ada.presses(button("It is not the birthday of Ben")),
+    mia.presses(button("No, it is my birthday")),
+    // Mia does not wait to be let in any more, so nobody lets her in.
+    ada.lacks(button("Let Mia in")),
+    ada.sees(list.asking, []),
+    ben.presses(button("🎁 I give a present")),
+    ada.presses(button("Let Ben in")),
+    ada.sees(list.givers, (g) => g.length === 2),
   ];
 });
 

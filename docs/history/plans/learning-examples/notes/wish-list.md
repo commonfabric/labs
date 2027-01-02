@@ -62,6 +62,16 @@ promises. The undo has no effect if a later event changed the same record, so a 
 hand can miss it. A rule "whoever is A cannot become B" does not hold if that same person
 can undo becoming A. In the pattern, a guest now has to let in each further guest.
 
+### With `cf undo --sender`, an owner empties a role that a guest has filled
+
+Kind: surprise. Severity: blocks a promise against an owner. Checked: run once, on a server.
+
+The first guest becomes one without being asked, if `givers` is empty. An owner undid that
+event of the first guest with `cf undo SPACE EVENT --sender GUEST`. The promises stayed.
+The owner then pressed "I give a present", was the first guest, and read them. No binding
+and no new version was needed. On a branch the same undo was refused (`not-found`). A
+writer who tried it with `--sender` got `role`.
+
 ### `WriteAuthorizedBy` on the list of a role does not stop `cf bind`
 
 Kind: documentation. Severity: costs time. Checked: run once, on a server.
