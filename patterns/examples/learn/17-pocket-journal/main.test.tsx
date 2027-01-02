@@ -45,31 +45,20 @@ export const writesLater = test("keeps a page for another day", (t) => {
   ];
 });
 
-export const continues = test("opens an entry again on its own day", (t) => {
+export const continues = test("writes more on the day of an entry", (t) => {
   const ada = t.owner("Ada");
   const journal = PocketJournal({
     entries: [{ day: "2026-05-01", text: "Planted beans." }],
   });
   return [
     ada.presses(button("Write more on 2026-05-01")),
-    ada.sees(journal.entries, []),
-    ada.sends(journal.write, { text: " Twelve of them." }),
+    ada.sends(journal.write, { text: "Twelve of them." }),
+    // The button would give the page that is open now to another day.
+    ada.sees(button("Write more on 2026-05-01").disabled, true),
     ada.presses(button("Close the page")),
     ada.sees(journal.entries, [
-      { day: "2026-05-01", text: "Planted beans. Twelve of them." },
+      { day: "2026-05-01", text: "Planted beans.\n\nTwelve of them." },
     ]),
-  ];
-});
-
-export const keepsOpenPage = test("does not replace an open page", (t) => {
-  const ada = t.owner("Ada");
-  const journal = PocketJournal({
-    entries: [{ day: "2026-05-01", text: "Planted beans." }],
-  });
-  return [
-    ada.sends(journal.write, { text: "Half a thought" }),
-    ada.presses(button("Write more on 2026-05-01")).refused("handler"),
-    ada.sees(journal.page, "Half a thought"),
   ];
 });
 

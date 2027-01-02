@@ -62,7 +62,10 @@ interface State {
  */
 const MOST = 20;
 
-/** Moves the open page into the journal. A day has only one entry. */
+/**
+ * Moves the open page into the journal. A day has only one entry, so a second
+ * page for the same day continues it.
+ */
 const closePage = handler<void, State>((_, s, ctx) => {
   const text = s.page.trim();
   // The second of two quick presses finds the page empty.
@@ -78,7 +81,7 @@ const closePage = handler<void, State>((_, s, ctx) => {
   s.pageDay = "";
 });
 
-/** Writes about another day, such as yesterday. */
+/** Chooses the day of the open page, such as yesterday or that of an entry. */
 const setDay = handler<{ day: string }, State>(({ day }, s) => {
   // While somebody types, a date field sends "" whenever the day does not exist
   // yet. Storing that would empty the field under their hands.
@@ -87,14 +90,6 @@ const setDay = handler<{ day: string }, State>(({ day }, s) => {
   const date = Temporal.PlainDate.from(day);
   // A date field also sends the year 202 while somebody types 2026.
   if (date.year >= 1000) s.pageDay = date.toString();
-});
-
-/** Takes an entry out of the journal and puts its text on the open page. */
-const openAgain = handler<{ entry: Entry }, State>(({ entry }, s) => {
-  if (s.page.trim() !== "") throw new Error("Close the open page first.");
-  s.page = entry.text;
-  s.pageDay = entry.day;
-  s.entries.remove(entry);
 });
 
 /** Adds to the open page without an editor, for example from a program. */
@@ -217,7 +212,8 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                         <cf-button
                           variant="ghost"
                           aria-label={`Write more on ${entry.day}`}
-                          onClick={() => openAgain(s)({ entry })}
+                          disabled={s.page.trim() !== ""}
+                          onClick={() => setDay(s)({ day: entry.day })}
                         >
                           Write more
                         </cf-button>
