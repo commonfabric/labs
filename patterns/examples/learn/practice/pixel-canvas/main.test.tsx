@@ -1,6 +1,6 @@
 /**
- * Two people paint on one sheet. `cf test` cannot drag, so the squares of a line
- * are sent here as the page sends them for the button "Paint this square".
+ * Two people paint on one sheet. `cf test` cannot drag, so these tests send what
+ * the page sends for a drag, and for the button "Paint this square".
  */
 
 import { button, test } from "@commonfabric/pattern-language/test";
@@ -45,6 +45,26 @@ export const together = test("two people paint on the same sheet", (t) => {
   ];
 });
 
+export const drag = test("a fast line has no gaps", (t) => {
+  const ada = t.owner("Ada");
+  const canvas = PixelCanvas({});
+  return [
+    ada.presses(button("Begin a new sheet")),
+    ada.sends(canvas.beginLine, ({ read }) => ({
+      sheet: read(canvas.pictures)[2].sheet,
+      x: 0.03,
+      y: 0.1,
+    })),
+    ada.sends(canvas.drawLine, { x: 0.34, y: 0.1 }),
+    // The right edge belongs to the last square.
+    ada.sends(canvas.drawLine, { x: 1, y: 0.1 }),
+    ada.sees(canvas.picture, (lines) => lines[1] === "................"),
+    ada.sends(canvas.paint, { color: "b" }),
+    ada.sees(canvas.picture, (lines) => lines[1] === "bbbbbbbbbbbbbbbb"),
+    ada.sees(canvas.picture, (lines) => lines[0] === "................"),
+  ];
+});
+
 export const buttons = test("paints without a pointer", (t) => {
   const ada = t.owner("Ada");
   const canvas = PixelCanvas({});
@@ -79,6 +99,8 @@ export const again = test("a new sheet keeps the old picture", (t) => {
     ada.sees(canvas.picture, (lines) => lines[0] === "................"),
     ada.presses(button("Paint on picture 1 again")),
     ben.sees(canvas.picture, (lines) => lines[0] === "g.............yy"),
+    // A blank sheet is not on the wall.
+    ada.lacks(button("Paint on picture 3 again")),
   ];
 });
 

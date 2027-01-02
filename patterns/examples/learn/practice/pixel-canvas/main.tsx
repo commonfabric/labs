@@ -49,6 +49,13 @@ interface Paint {
   color: string;
 }
 
+interface Arrow {
+  name: string;
+  sign: string;
+  across: number;
+  down: number;
+}
+
 /** How many pictures of the wall are on the page at the same time. */
 const AT_ONCE = 4;
 
@@ -65,6 +72,13 @@ export default pattern((s: PatternState<State>) => {
     { letter: "g", name: "Green", color: "#4b9a57" },
     { letter: ".", name: "Paper", color: "#fffdf6" },
   ];
+  const arrows: Arrow[] = [
+    { name: "Left", sign: "←", across: -1, down: 0 },
+    { name: "Up", sign: "↑", across: 0, down: -1 },
+    { name: "Down", sign: "↓", across: 0, down: 1 },
+    { name: "Right", sign: "→", across: 1, down: 0 },
+  ];
+  const chosen = paints.find((p) => p.letter === s.color);
   const role = myRole();
   const canPaint = role === "owner" || role === "writer";
   const sheet = s.easel ?? s.sheets.at(0);
@@ -96,6 +110,7 @@ export default pattern((s: PatternState<State>) => {
 
   const begin = beginLine(s);
   const draw = drawLine(s);
+  const clear = clearLine(s);
   const put = paint(s);
   const pick = choose(s);
   const go = step(s);
@@ -106,6 +121,8 @@ export default pattern((s: PatternState<State>) => {
     pictures: s.sheets.map((one) => ({ sheet: one, pixels: one.pixels })),
     painters,
     join: join(s),
+    beginLine: begin,
+    drawLine: draw,
     paint: put,
     newSheet: newSheet(s),
     putOnEasel: show,
@@ -116,17 +133,26 @@ export default pattern((s: PatternState<State>) => {
           {sheet !== undefined && (
             <section
               aria-label="Easel"
-              style="display:grid;gap:1rem;flex:1 1 20rem;max-width:36rem;min-width:0"
+              style="display:grid;gap:1rem;flex:1 1 20rem;max-width:36rem;min-width:0;align-self:start"
             >
-              {
-                /* Letting go counts on the frame too, in case a line runs over
-                  the edge of the paper. */
-              }
               <div
                 style={frame}
                 onPointerUp={() => put({ color: s.color })}
-                onClick={clearLine(s)}
+                onClick={clear}
               >
+                {
+                  /* A line that runs over the edge ends on the frame, because
+                    the page does not hear of a button that is let go further
+                    out. An event calls one handler, so this takes two elements. */
+                }
+                {line.length > 0 && (
+                  <div onPointerMove={clear}>
+                    <div
+                      style={over}
+                      onPointerMove={() => put({ color: s.color })}
+                    />
+                  </div>
+                )}
                 <div style="position:relative;display:grid;aspect-ratio:1">
                   <svg
                     viewBox={`0 0 ${SIDE} ${SIDE}`}
@@ -136,12 +162,15 @@ export default pattern((s: PatternState<State>) => {
                   >
                     <rect width={SIDE} height={SIDE} fill="#fffdf6" />
                     {paints.map((p, i) => <path d={drawn[i]} fill={p.color} />)}
-                    {paints.map((p) => (
-                      <path
-                        d={p.letter === s.color ? drawnLine : "M0 0"}
-                        fill={p.color}
-                      />
-                    ))}
+                    {
+                      /* Pale until it is painted. A finger that scrolls the
+                        page leaves such a line, and the next press removes it. */
+                    }
+                    <path
+                      d={drawnLine}
+                      fill={chosen?.color ?? "none"}
+                      opacity={0.6}
+                    />
                     <path
                       d={gridPath()}
                       fill="none"
@@ -211,35 +240,15 @@ export default pattern((s: PatternState<State>) => {
                 <details>
                   <summary>Paint with buttons</summary>
                   <div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem;padding-top:0.75rem">
-                    <cf-button
-                      variant="outline"
-                      aria-label="Left"
-                      onClick={() => go({ across: -1, down: 0 })}
-                    >
-                      ←
-                    </cf-button>
-                    <cf-button
-                      variant="outline"
-                      aria-label="Up"
-                      onClick={() =>
-                        go({ across: 0, down: -1 })}
-                    >
-                      ↑
-                    </cf-button>
-                    <cf-button
-                      variant="outline"
-                      aria-label="Down"
-                      onClick={() => go({ across: 0, down: 1 })}
-                    >
-                      ↓
-                    </cf-button>
-                    <cf-button
-                      variant="outline"
-                      aria-label="Right"
-                      onClick={() => go({ across: 1, down: 0 })}
-                    >
-                      →
-                    </cf-button>
+                    {arrows.map((a) => (
+                      <cf-button
+                        variant="outline"
+                        aria-label={a.name}
+                        onClick={() => go({ across: a.across, down: a.down })}
+                      >
+                        {a.sign}
+                      </cf-button>
+                    ))}
                     {spot !== undefined && (
                       <cf-button
                         color="primary"
@@ -267,12 +276,12 @@ export default pattern((s: PatternState<State>) => {
           >
             <h1 style="margin:0;font-size:1.5rem">One picture, many hands</h1>
             <p style="margin:0;overflow-wrap:anywhere">
-              {painters.some((p) => p.sheet === sheet)
+              {painters.some((p) =>
+                  p.sheet === sheet
+                )
                 ? `Painted by ${
                   painters.filter((p) => p.sheet === sheet)
-                    .map((p) =>
-                      `${p.name} (${p.squares})`
-                    ).join(", ")
+                    .map((p) => `${p.name} (${p.squares})`).join(", ")
                 }`
                 : "Nobody has painted on this sheet yet."}
             </p>
@@ -306,7 +315,9 @@ export default pattern((s: PatternState<State>) => {
                       </svg>
                       <p style={quiet}>
                         {painters.filter((p) => p.sheet === one)
-                          .map((p) => p.name).join(", ")}
+                          .map((p) =>
+                            p.name
+                          ).join(", ")}
                       </p>
                       {canPaint && (
                         <cf-button

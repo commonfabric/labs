@@ -4,11 +4,11 @@ export const quiet =
   "margin:0;color:var(--cf-theme-color-text-muted);font-size:0.875rem";
 export const heading = "margin:0.5rem 0 0;font-size:1rem";
 
-/** The frame around the paper, wide enough to let go of a line there. */
+/** The frame around the paper, wide enough to notice a line that leaves it. */
 export const frame =
-  "padding:1.25rem;background-color:var(--cf-theme-color-surface);border:1px solid var(--cf-theme-color-border);border-radius:0.25rem;user-select:none";
+  "position:relative;padding:1.25rem;background-color:var(--cf-theme-color-surface);border:1px solid var(--cf-theme-color-border);border-radius:0.25rem;user-select:none";
 
-/** Lies over the drawing and takes the pointer. */
+/** Covers the element around it and takes the pointer. */
 export const over = "position:absolute;inset:0;cursor:crosshair";
 
 export const wall =
