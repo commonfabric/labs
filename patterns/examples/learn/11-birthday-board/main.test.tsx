@@ -1,7 +1,8 @@
 /**
  * The clock of a test starts on November 14, 2023, and only `wait` moves it.
  *
- * A test submits a form by its role and its label, and not by its button.
+ * In a browser, one press on "Add birthday" adds the person and then submits the
+ * form, which empties it. A test sends the two events one after the other.
  */
 
 import {
@@ -60,17 +61,43 @@ export const leapDay = test("celebrates February 29 every year", (t) => {
   ];
 });
 
-export const adds = test("adds a birthday and removes it again", (t) => {
+export const adds = test("adds a birthday and empties the form", (t) => {
   const ada = t.owner("Ada");
   const page = Birthdays({ people: [] });
   return [
     ada.fills(field("Name"), "Lea"),
-    ada.presses(control("form", "Add a birthday")).refused("handler"),
-    ada.fills(field("Day of birth"), "2020-03-31"),
+    ada.presses(button("Add birthday")).refused("handler"),
+    // What was refused stays in the form.
     ada.presses(control("form", "Add a birthday")),
+    ada.fills(field("Day of birth"), "2020-03-31"),
+    ada.presses(button("Add birthday")),
+    ada.presses(control("form", "Add a birthday")),
+    // The second of two quick presses finds the form empty.
+    ada.presses(button("Add birthday")),
     ada.sees(page.board, [{ name: "Lea", event: "turns 4" }]),
-    ada.presses(button("Remove Lea")),
-    ada.sees(page.board, []),
+  ];
+});
+
+export const removes = test("brings back who was removed last", (t) => {
+  const ada = t.owner("Ada");
+  const page = Birthdays({
+    people: [
+      { name: "Noor", month: 1, day: 23, year: 1994 },
+      { name: "Jonas", month: 2, day: 29, year: 2016 },
+      { name: "Priya", month: 12, day: 12 },
+    ],
+  });
+  return [
+    ada.presses(button("Remove Priya")),
+    // The second of two quick presses hits the person who moves up.
+    ada.presses(button("Remove Noor")),
+    ada.sees(page.board, [{ name: "Jonas" }]),
+    ada.presses(button("Undo")),
+    ada.lacks(button("Undo")),
+    ada.sees(page.board, [
+      { name: "Noor", event: "turns 30" },
+      { name: "Jonas" },
+    ]),
   ];
 });
 
@@ -105,7 +132,7 @@ export const newborn = test("waits a year for a first birthday", (t) => {
     ada.fills(field("Day of birth"), "2023-11-15"),
     // A date field sends this while somebody types over a day.
     ada.fills(field("Day of birth"), ""),
-    ada.presses(control("form", "Add a birthday")),
+    ada.presses(button("Add birthday")),
     ada.sees(page.board, [{ event: "turns 1", countdown: "in 367 days" }]),
     wait({ days: 1 }),
     ada.sees(page.board, [{ event: "turns 1", countdown: "in 366 days" }]),
@@ -118,9 +145,9 @@ export const refuses = test("refuses a day that cannot be right", (t) => {
   return [
     ada.fills(field("Name"), "Lea"),
     ada.fills(field("Day of birth"), "2023-11-16"),
-    ada.presses(control("form", "Add a birthday")).refused("handler"),
+    ada.presses(button("Add birthday")).refused("handler"),
     ada.fills(field("Day of birth"), "0094-01-23"),
-    ada.presses(control("form", "Add a birthday")).refused("handler"),
+    ada.presses(button("Add birthday")).refused("handler"),
     ada.sees(page.board, []),
   ];
 });

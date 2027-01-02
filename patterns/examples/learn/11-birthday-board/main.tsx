@@ -5,8 +5,8 @@
  * Shows whose birthday is next, and everybody else in the order of the days.
  *
  * New here: calendar dates with `Temporal.PlainDate`, a list that is sorted by
- * a value the page computes, and a birthday that exists only in leap years.
- * `dates.ts` finds the next birthday and writes dates in words.
+ * a value the page computes, and a form with several fields. `dates.ts` finds the
+ * next birthday, also for somebody born on February 29, and writes dates in words.
  */
 
 import {
@@ -49,6 +49,9 @@ interface State {
     { name: "Priya"; month: 12; day: 12 },
   ]>;
 
+  /** The person who was removed last, so that they can come back. */
+  removed?: { name: string; month: number; day: number; year?: number };
+
   // What this tab has typed into the form.
   name: PerSession<Default<string, "">>;
   born: PerSession<Default<string, "">>;
@@ -89,33 +92,72 @@ const chooseAge = handler<{ checked: boolean }, State>((e, s) => {
   s.showAge = e.checked;
 });
 
-const add = handler<void, State>((_, s, { utcDay }) => {
-  const name = s.name.trim();
-  if (name === "") throw new Error("Whose birthday is it?");
-  if (s.born === "") throw new Error("Choose the day of birth.");
+/** The day in the date field, or `undefined` if nobody can be born on it. */
+function birthDate(text: string, utcDay: number) {
+  if (text === "") return undefined;
   // A date field sends a text such as "1994-01-23", which `from` reads.
-  const born = Temporal.PlainDate.from(s.born);
+  const born = Temporal.PlainDate.from(text);
   // `utcDay` is the day in UTC. In Sydney, the next day has already begun for
   // half of that day, so a baby born today may seem to be born tomorrow.
   const tomorrow = dateOf(utcDay + 1);
-  if (Temporal.PlainDate.compare(born, tomorrow) > 0) {
-    throw new Error("This day is still to come.");
-  }
+  if (Temporal.PlainDate.compare(born, tomorrow) > 0) return undefined;
   // A date field takes "94" as the year 94.
-  if (born.year < 1900) throw new Error("Write all four digits of the year.");
+  return born.year < 1900 ? undefined : born;
+}
+
+interface Entry {
+  name: string;
+  born: string;
+  showAge: boolean;
+}
+
+const add = handler<Entry, State>((e, s, { utcDay }) => {
+  // The second of two quick presses finds the form empty.
+  if (e.name === "" && e.born === "") return;
+  const name = e.name.trim();
+  if (name === "") throw new Error("Whose birthday is it?");
+  const born = birthDate(e.born, utcDay);
+  if (born === undefined) {
+    throw new Error("Choose a day up to today, and write the whole year.");
+  }
   s.people.push({
     name,
     month: born.month,
     day: born.day,
-    year: s.showAge ? born.year : undefined,
+    year: e.showAge ? born.year : undefined,
   });
+});
+
+/**
+ * Empties the form. `add` changes what everybody shares, so the server runs it,
+ * and its answer comes late. It would meet the next name that somebody types.
+ * This handler changes only fields of the tab, so the browser runs it at once.
+ * The page sends `utcDay`, because only the server has the one of a handler.
+ */
+const clearForm = handler<{ utcDay: number }, State>(({ utcDay }, s) => {
+  // `add` refuses such an entry, and then the form stays.
+  if (s.name.trim() === "") return;
+  if (birthDate(s.born, utcDay) === undefined) return;
   s.name = "";
   s.born = "";
   s.showAge = true;
 });
 
+/**
+ * The next person moves up under the pointer, so the second press of a double
+ * click can remove that one too. `putBack` is for that one.
+ */
 const forget = handler<{ person: Person }, State>(({ person }, s) => {
+  const { name, month, day, year } = person;
+  s.removed = { name, month, day, year };
   s.people.remove(person);
+});
+
+const putBack = handler<void, State>((_, s) => {
+  if (s.removed === undefined) return;
+  const { name, month, day, year } = s.removed;
+  s.people.push({ name, month, day, year });
+  s.removed = undefined;
 });
 
 export default pattern((s: PatternState<State>, { utcDay }) => {
@@ -147,7 +189,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
     [TITLE]: "Birthdays",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#b0305c", dark: "#f59dbb" } }}>
-        <main style="overflow-wrap:anywhere;grid-template-columns:minmax(0, 1fr);max-width:34rem;margin:0 auto;padding:1.5rem 1rem 3rem;display:grid;gap:2rem">
+        <div style="overflow-wrap:anywhere;grid-template-columns:minmax(0, 1fr);max-width:34rem;margin:0 auto;padding:1.5rem 1rem 3rem;display:grid;gap:2rem">
           <header style="display:flex;justify-content:space-between;align-items:baseline;gap:1rem">
             <h1 style="margin:0;font-size:1.25rem">Birthdays</h1>
             <span style="color:var(--cf-theme-color-text-muted)">
@@ -258,10 +300,22 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
             ))}
           </ol>
 
+          {s.removed !== undefined && (
+            <div
+              role="status"
+              style="position:sticky;bottom:1rem;display:flex;align-items:center;gap:1rem;padding:0.5rem 1rem;border:1px solid var(--cf-theme-color-border);border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-surface)"
+            >
+              <span style="flex:1;min-width:0">
+                {s.removed.name} is removed.
+              </span>
+              <cf-button variant="outline" onClick={putBack(s)}>Undo</cf-button>
+            </div>
+          )}
+
           <form
             role="form"
             aria-label="Add a birthday"
-            onSubmit={add(s)}
+            onSubmit={() => clearForm(s)({ utcDay })}
             style="display:grid;gap:0.75rem"
           >
             <h2 style="margin:0;font-size:1rem">Add somebody</h2>
@@ -288,14 +342,17 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
               />
               Show how old they turn
             </label>
+            {/* A press, or Enter in a field, also submits the form. */}
             <button
               type="submit"
+              onClick={() =>
+                add(s)({ name: s.name, born: s.born, showAge: s.showAge })}
               style="justify-self:start;padding:0.5rem 1rem;border:none;border-radius:var(--cf-theme-border-radius);font-weight:600;background-color:var(--cf-theme-color-accent);color:var(--cf-theme-color-accent-foreground)"
             >
               Add birthday
             </button>
           </form>
-        </main>
+        </div>
       </cf-theme>
     ),
   };
