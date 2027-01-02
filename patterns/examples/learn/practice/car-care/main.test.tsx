@@ -213,10 +213,16 @@ export const undone =
       ada.sees(page.services, []),
       ada.presses(button("Bicycle")),
       ada.sees(page.services, [{ due: "13 days late" }]),
+      ada.presses(button("Change Chain")),
       ada.presses(button("Done: Chain")),
+      // The field would still show the day before.
+      ada.lacks(field("Last done on")),
       ada.presses(button("Done: Chain")),
       ada.sees(page.stored, [{ day: "2023-11-14", at: 800 }]),
+      ada.presses(button("Change Chain")),
+      ada.sees(field("Last done on").value, "2023-11-14"),
       ada.presses(button("Undo")),
+      ada.lacks(field("Last done on")),
       ada.sees(page.stored, [{ day: "2023-05-01", at: 100 }]),
       ada.lacks(button("Undo")),
     ];
@@ -246,6 +252,8 @@ export const changes = test("changes the limits of a new service", (t) => {
       ({ read }) => ({ service: read(page.stored)[0], value: "2023-11-16" }),
     ).refused("handler"),
     ada.sees(page.stored, [{ day: "2023-11-15" }]),
+    // The page writes no day into the field while somebody types there.
+    ada.sees(field("Last done on").value, "2023-11-14"),
     ada.presses(button("Remove")),
     ada.presses(button("Yes, remove it")),
     ada.sees(page.services, []),

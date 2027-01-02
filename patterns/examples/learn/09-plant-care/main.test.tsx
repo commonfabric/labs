@@ -34,6 +34,13 @@ export const corrects = test("takes the day from a date field", (t) => {
     ada.sees(sill.plants, [{ name: "Ivy", when: "Water in 10 days" }]),
     ada.fills(field("Last watered"), "2000-01-31"),
     ada.sees(sill.summary, "Water today: 1 of 1 plants"),
+    // The page writes no day into the field while somebody types there.
+    ada.sees(field("Last watered").value, "2023-11-14"),
+    // After "Water", the field would show a day that is not right any more.
+    ada.presses(button("Water Ivy")),
+    ada.lacks(field("Last watered")),
+    ada.presses(button("Change Ivy")),
+    ada.sees(field("Last watered").value, "2023-11-14"),
     ada.presses(button("Remove this plant")),
     ada.sees(sill.plants, []),
     ada.lacks(field("Last watered")),

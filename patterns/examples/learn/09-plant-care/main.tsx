@@ -30,6 +30,13 @@ import {
 interface State {
   plants: Default<Plant[], StartingPlants>;
   selected: PerSession<Plant | undefined>;
+
+  /**
+   * What the date field shows: the day from when the plant was selected. It does
+   * not follow the changes that somebody types. A day that comes back into the
+   * field at that moment would make it begin the year again.
+   */
+  shownDay: PerSession<Default<string, "">>;
 }
 
 /** The date of a day that is counted from January 1, 1970. */
@@ -58,12 +65,15 @@ function whenText(days: number): string {
 }
 
 /** `ctx.utcDay` is the number of the present day, as the page gets it below. */
-const water = handler<{ plant: Plant }, State>(({ plant }, _, ctx) => {
+const water = handler<{ plant: Plant }, State>(({ plant }, s, ctx) => {
   plant.watered = dateOf(ctx.utcDay);
+  // The date field would still show the day before.
+  if (s.selected === plant) s.selected = undefined;
 });
 
 const select = handler<{ plant: Plant }, State>(({ plant }, s) => {
   s.selected = plant;
+  s.shownDay = dateText(plant.watered);
 });
 
 const close = handler<void, State>((_, s) => {
@@ -105,6 +115,7 @@ const add = handler<{ name: string }, State>(({ name }, s) => {
   if (name.trim() === "") throw new Error("Enter the name of the plant.");
   s.plants.push({ name: name.trim(), kind: "peace lily", everyDays: 7 });
   s.selected = s.plants.at(-1);
+  s.shownDay = "";
 });
 
 const remove = handler<{ plant: Plant }, State>(({ plant }, s) => {
@@ -207,7 +218,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                 <input
                   aria-label="Last watered"
                   type="date"
-                  value={dateText(plant.watered)}
+                  value={s.shownDay}
                   onChange={(e) => setWatered(s)({ plant, date: e.value })}
                 />
               </label>
