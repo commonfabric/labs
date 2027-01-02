@@ -96,8 +96,8 @@ Pull requests are those of `commonfabric/labs` on January 2, 2027.
 | 10 | [`cf test` passes what fails in a browser, and refuses what a server opens](#10-cf-test-passes-what-fails-in-a-browser-and-refuses-what-a-server-opens) | 12 and 11 | test, browser | yes, repeated in part | none found |
 | 11 | [`interface` means a stored row, and the message does not say so](#11-interface-means-a-stored-row-and-the-message-does-not-say-so) | 10 | test | yes, repeated | none found |
 | 12 | [Starting rows hold few types, and their file cannot be imported](#12-starting-rows-hold-few-types-and-their-file-cannot-be-imported) | 16 | test | yes, repeated | none found |
-| 13 | [`cf-button` has a wrong name or none for a screen reader](#13-cf-button-has-a-wrong-name-or-none-for-a-screen-reader) | 4 seen, 3 more changed | browser | yes | none found |
-| 14 | [`cf-button` and `cf-input` do not take part in a form](#14-cf-button-and-cf-input-do-not-take-part-in-a-form) | 4 | browser, test | yes | none found |
+| 13 | [`cf-button` has a wrong name or none for a screen reader](#13-cf-button-has-a-wrong-name-or-none-for-a-screen-reader) | 12 | browser | yes | none found |
+| 14 | [`cf-button` and `cf-input` do not take part in a form](#14-cf-button-and-cf-input-do-not-take-part-in-a-form) | 5 | browser, test | yes | none found |
 | 15 | [A date field loses what a person types](#15-a-date-field-loses-what-a-person-types) | 6 | browser | yes | none found |
 | 16 | [No page can learn the day where its reader is](#16-no-page-can-learn-the-day-where-its-reader-is) | 7 | browser, test | yes | none found |
 | 17 | [Live values are lost in four ways](#17-live-values-are-lost-in-four-ways) | 2 | browser | yes | none found |
@@ -788,23 +788,28 @@ Notes: [b40](notes/b40.md), [b34-35](notes/b34-35.md),
 **What happens.** A button whose text is computed keeps its first name. After
 three presses the page shows "Save practice at 84", and a screen reader says
 "Save practice at 72". A button that appears later, under a condition, can have
-no name.
+no name. On a reviewed button with `discloses`, the name then has the new text
+twice: `Yes to “Shoes stay in the hall. Always.”Shoes stay in the hall. Always.`
 
 ```text
 <cf-button>{s.saved ? "Correct this night" : "Save this night"}</cf-button>
 ```
 
-**Who is affected.** People who use a screen reader, in 12, 15, 24 and 38, and
-in every pattern with such a button. 06, 19 and 26 had the same form and were
-changed too.
+**Who is affected.** People who use a screen reader, in 06, 12, 15, 19, 24, 26,
+28, 29, 35, 38, `bedtime-story` and `house-rules`, and in every pattern with
+such a button. 35 and `house-rules` had the doubled name.
 
 **Cause** (read, and traced in a browser). `_syncAriaLabel` in
 `ui/src/v2/components/cf-button/cf-button.ts:154` copies the text into
 `aria-label` in `firstUpdated` and on `slotchange` (lines 113-114). A change of
-the characters in a text node fires no `slotchange`.
+the characters in a text node fires no `slotchange`. For the doubled name
+(read): while the old name is there, `client/src/render/described.ts` adds a
+hidden copy of the disclosed text to the button. That changes the slot, and
+`cf-button` copies both texts.
 
 **What the examples do.** They set `aria-label`, which finding 2 then makes
-risky, or use two buttons under two conditions.
+risky, or use two buttons under two conditions. 28 has a native button, because
+the title on it can be private.
 
 **Confirmed** by several runs. A call of `_syncAriaLabel()` by hand repaired
 both cases. `cf test` reads the text and finds the right name.
@@ -823,8 +828,9 @@ does nothing either. Enter in a `cf-input` does not submit the form around it
 even if that form has a native submit button; with a native `<input>` it does.
 No message appears.
 
-**Who is affected.** Everybody who uses a keyboard, in 04, 15, `lent-things` and
-`quote-jar`. The note on levels 3 and 4 found one more form with three fields.
+**Who is affected.** Everybody who uses a keyboard, in 04, 15, 38 (both forms),
+`lent-things` and `quote-jar`. The note on levels 3 and 4 found one more form
+with three fields.
 
 **Cause** (read). `cf-button.ts:196-206` looks only for a `cf-form` around it.
 HTML sends a form with several fields on Enter only if it has a submit button.
@@ -1218,6 +1224,7 @@ section](#security-and-privacy).
 | After `cf undo`, the row of an event is gone, and its entry stays in a list that a later event has extended. In `flat-hunt` the list then said that all had rated, and a rating was missing | the next handler repairs the list | twice, on a server | [flat](notes/flat.md) |
 | After an owner has changed a role, a press is refused, and `cf call` of the same verb is not (`message-in-a-bottle`) | none | once, cause not found | [vp8](notes/vp8.md) |
 | The button "Public profile" shows "Membership change unavailable" in a space made with `cf create`. `ui/src/v2/components/access.ts:34` | `cf` | twice | [b21-22](notes/b21-22.md) |
+| Nobody can remove or empty an older private row while the group of its readers has a member who came later (36). Ben writes a private note, an owner adds Ada to `children`, and Ben's removal is refused with `policy`, until Ada leaves the group. Cause: the note keeps the readers that it got when it was written. Reading it makes the removal private to them, and the removal has to fit the list, whose readers now include Ada (`admit`, `core/exec/src/runtime/machine/state.rs:1384` and `:1558`). LABEL-47 treats a removal as a write of the list, but the proposed §8.12.5 in `commonfabric/specs` #173, which is open, does not ask for this refusal: for a list that may hide rows, the removal has to fit the readers of the row, here Ben alone. LABEL-131 speaks only of replaced values. The open #11828 adds a check of the row's readers; its description names no repair of this case | the owner takes the new member out, the writer removes the note, and the owner adds the member again. The page of 36 says so | in a browser and repeated with the test of 36; the cause is read | [w3](notes/w3.md) |
 | Two people who remove the same thing: one reads "What this action needs does not exist" (28). The refusal comes before the handler runs, so its own message never appears (`moving-boxes`) | none | once each | [v28-30](notes/v28-30.md), [vp9](notes/vp9.md) |
 
 ### Presence
@@ -1464,6 +1471,7 @@ could link from its start.
 | Read another instance's rows | `isUnavailable` is for fields, `myRole` for queries. A removed instance looks like a closed one |
 | Choose the lifetime and the readers | Repair the example of a profile |
 | Choose the lifetime and the readers | A value for a role belongs in an instance of its own (finding 7) |
+| Show each reader the rows they may read | That a new member of the group of readers blocks the removal of older rows, until the runtime permits it ([w3](notes/w3.md)) |
 | New: Keep a value closed until a condition holds | The list that nobody is shown, as in `flat-hunt`, when a label is better, and `once` for the opening, so that an undo does not close it again ([flat](notes/flat.md)) |
 | Choose the lifetime and the readers | What `Confidential` does not promise: owners and makers, updates, branches, undo, order, number and time. That a list which is not exported is hidden by its addresses only, and that only a label refuses |
 | Choose the lifetime and the readers | Label the field of the event, and why |
