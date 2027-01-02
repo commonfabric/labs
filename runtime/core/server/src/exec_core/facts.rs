@@ -142,8 +142,10 @@ pub struct Control {
 }
 
 impl Control {
-    /// Whether the browser could show the whole result if it could also compute
-    /// the views that have one of `computed` as their only needs.
+    /// Whether the browser could compute every view that the control changes if it
+    /// could also compute the views that have one of `computed` as their only
+    /// needs. Whether it can run the handler is a question of its own
+    /// ([`Self::step`]).
     pub fn follows_with(&self, computed: &[Need]) -> bool {
         self.held_by.iter().all(|need| computed.contains(need))
     }

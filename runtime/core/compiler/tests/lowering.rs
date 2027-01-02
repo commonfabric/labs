@@ -11890,7 +11890,8 @@ fn a_guest_input_can_be_an_optional_file() {
         req.modules["contract.ts"].replace("count:number", "count:number;icon?:BlobRef")
     );
     req.modules.insert("contract.ts".into(), contract);
-    accepted(&req);
+    let (_, plan) = accepted(&req);
+    assert!(plan.templates.values().any(|t| t.root.gives_files()));
 }
 
 #[test]

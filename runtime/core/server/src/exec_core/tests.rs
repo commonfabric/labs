@@ -2965,14 +2965,16 @@ export const Page = pattern((s: PatternState<State>) => ({
             panic!("Missing page")
         };
         let peer = &core.bindings.peers[&actor.id];
-        assert_eq!(peer.recipient.confirmed_rows(1).count(), 1);
+        let refused = Stored::text(&"javascript:forbidden".into());
+        let rows: Vec<_> = peer.recipient.confirmed_rows(1).collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].row.fields[&url], refused);
         let views = peer.recipient.views(1).unwrap();
         let mut shown = views.iter().filter(|((id, _), _)| id.0 != root);
         // The browser computes the list with the text fields. Nothing asks for
         // the rows of the other one.
         assert_eq!(shown.clone().count(), 1);
         assert!(shown.all(|(_, view)| view.rows.len() == 1));
-        let refused = Stored::text(&"javascript:forbidden".into());
         let fields = views.values().flat_map(|view| &view.rows);
         assert!(
             fields

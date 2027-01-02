@@ -167,7 +167,8 @@ impl Subscription {
         Some(views)
     }
 
-    /// Returns only an actual delivered column of the named subscription.
+    /// Finds the file that a request asks for in what the named subscription was
+    /// sent, as [`delivered_file`] says.
     pub(in crate::directory) fn file(
         &self,
         sub: u32,

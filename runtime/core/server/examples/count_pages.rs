@@ -69,9 +69,10 @@ mod native {
         ("Views with other instances", &[Need::Mounts]),
     ];
 
-    /// For how many controls the browser can show everything that changes. Each
-    /// line includes the ones above it. A control whose author wrote a preview
-    /// counts in the last column only.
+    /// For how many controls the browser can compute every view that changes. Each
+    /// line includes the ones above it. Nothing here says whether the browser can run
+    /// the handler. A control whose author wrote a preview counts in the last column
+    /// only.
     fn table(controls: &[Control]) -> String {
         let changes = |c: &&Control| !matches!(c.shown, Shown::Unread | Shown::Unknown);
         let (previews, controls): (Vec<_>, Vec<_>) =

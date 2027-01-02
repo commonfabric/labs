@@ -103,7 +103,7 @@ and a fixed length, if every field of the row is already on the page.
 | One of these two, and the time | 22 | Step 3 |
 | A row that is found by the value of a field | 110 | Step 4 for a short list, otherwise the answer |
 | A whole list in another way, such as `length` or `for` | 166 | Step 4 for a short list, otherwise the answer |
-| Another instance, a trusted control, the owner, a file or a random number | 117 | Never. They keep the sign of step 0 |
+| Another instance, a trusted control, the owner, a file or a random number | 117 | Never, except that a press shows at once if it only reads a wish or a field of another instance that the page has. The others keep the sign of step 0 |
 
 The other 482 controls have a predicted handler, for example for typed text.
 

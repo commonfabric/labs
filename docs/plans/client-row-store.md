@@ -35,12 +35,14 @@ of the controls change something that a view of their page reads. For 538 of the
 the browser can compute every view that changes, and for 175 it can compute some.
 `server/examples/count_pages.rs` counts this.
 
-The table says for how many of the 1,000 controls the browser could show
-everything that changes. Each line includes the ones above it. It assumes that the
-person may read the rows and that the lists are short. The count treats each entry
-as the first page of its space. For 151 of the controls the author wrote what the
-page shows until the answer (`data-pending-*`). These have a column of their own,
-because the page shows the author's text and not the result.
+The table says for how many of the 1,000 controls the browser could compute
+every view that changes. It does not say whether the browser can also run the
+handler, which the [paired run](#the-paired-run) shows. Each line includes the
+ones above it. It assumes that the person may read the rows and that the lists
+are short. The count treats each entry as the first page of its space. For 151
+of the controls the author wrote what the page shows until the answer
+(`data-pending-*`). These have a column of their own, because the page shows the
+author's text and not the result.
 
 | The browser can also compute | Controls, of 849 | With a preview, of 151 |
 | --- | ---: | ---: |

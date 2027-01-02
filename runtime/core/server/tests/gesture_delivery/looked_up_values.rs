@@ -187,7 +187,8 @@ async fn a_press_copies_at_once_a_field_that_the_page_has() {
     }
 }
 
-/// As in the tests above, but a row can lack the instance.
+/// As in the tests above, but a row can lack the instance. So can, in the second
+/// page, the line from which the press takes it.
 #[tokio::test]
 async fn a_row_with_an_optional_instance_shows_a_field_once_the_page_has_it() {
     let optional = PAGE
@@ -199,18 +200,26 @@ async fn a_row_with_an_optional_instance_shows_a_field_once_the_page_has_it() {
             "isUnavailable(one.card.title) ? \"\" : one.card.title",
             "one.card?.title ?? \"none\"",
         );
-    for mut app in pages_of(&optional, "", "string", "A line").await {
-        press(&mut app, "Make").await;
-        let picked = app.submit(0, click("Pick"));
-        assert!(shown(&app, 0, "i").is_empty());
-        app.settle(picked).await;
-        for person in [0, 1] {
-            assert_eq!(shown(&app, person, "i"), ["First"]);
+    let both = optional
+        .replace("interface Line { card:", "interface Line { card?:")
+        .replace(
+            "line.card.rename();",
+            "const card = line.card; if (card) card.rename();",
+        );
+    for source in [optional, both] {
+        for mut app in pages_of(&source, "", "string", "A line").await {
+            press(&mut app, "Make").await;
+            let picked = app.submit(0, click("Pick"));
+            assert!(shown(&app, 0, "i").is_empty());
+            app.settle(picked).await;
+            for person in [0, 1] {
+                assert_eq!(shown(&app, person, "i"), ["First"]);
+            }
+            let again = app.submit(0, click("Pick"));
+            assert_eq!(shown(&app, 0, "i"), ["First", "First"]);
+            app.settle(again).await;
+            app.shutdown().await;
         }
-        let again = app.submit(0, click("Pick"));
-        assert_eq!(shown(&app, 0, "i"), ["First", "First"]);
-        app.settle(again).await;
-        app.shutdown().await;
     }
 }
 
