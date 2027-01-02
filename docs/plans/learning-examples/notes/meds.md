@@ -39,6 +39,15 @@ five. On November 3 it would begin at three (computed by hand, not run). The rig
 less: `hour < 4 ? days - 1 : days`. The guide says
 nothing about it in "Read and compute with dates".
 
+### An open page changes to the new day by itself
+
+Kind: confirmation. Checked: run in a browser, with a copy whose clock was moved.
+
+The page stood open and nobody touched it. Six seconds after the quarter of an hour that
+was four o'clock on its clock, on a day when the clocks had changed at two, it showed the new
+day with no dose marked. A press that still names the day before counts for that day, and
+an older one is refused.
+
 ### One list with headings holds fewer rows than one list for each group
 
 Kind: surprise. Severity: costs time. Checked: run with `cf test`.
