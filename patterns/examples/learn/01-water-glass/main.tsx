@@ -5,7 +5,9 @@
  * Counts today's glasses of water and shows them as a glass that fills.
  *
  * New here: a stored value with a default, handlers that change it, values
- * that the page derives from it, and a drawing that follows it.
+ * that the page derives from it, a drawing that follows it, and buttons that
+ * are only there when they are useful. The two comments in the first lines are
+ * the same in every pattern.
  */
 
 import {
@@ -26,7 +28,11 @@ interface State {
   goal: Default<number, 8>;
 }
 
-/** A handler is the only place where a stored value can change. */
+/**
+ * A stored value changes only in a handler. The first argument is the event. A
+ * press of a button brings no data with it, hence `void` and `_`. The second
+ * argument is the state.
+ */
 const drink = handler<void, State>((_, s) => {
   s.glasses = s.glasses + 1;
 });
@@ -55,29 +61,39 @@ function encouragement(glasses: number, goal: number): string {
 
 export default pattern((s: PatternState<State>) => {
   // The page computes these again whenever `glasses` or `goal` changes.
+  // The water is 176 high in the drawing when the goal is reached.
   const level = 176 * share(s.glasses, s.goal);
   const message = encouragement(s.glasses, s.goal);
   return {
+    // Tests, other patterns and agents can read these values and call these
+    // handlers. `drink(s)` connects the handler to the state of this page.
     glasses: s.glasses,
     message,
     drink: drink(s),
     undo: undo(s),
     startOver: startOver(s),
+    // People see the title and the page.
     [TITLE]: "Water today",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#2a7fb8", dark: "#7cc4ee" } }}>
         <main style="display:grid;justify-items:center;gap:1rem;padding:2rem 1rem;text-align:center">
           <h1 style="margin:0;font-size:1.25rem">Water today</h1>
-          <svg viewBox="0 0 160 220" width="160" height="220">
+          {/* The text below says the same, so a screen reader skips this. */}
+          <svg
+            viewBox="0 0 160 220"
+            width="160"
+            height="220"
+            aria-hidden="true"
+          >
             <rect
-              x="22"
-              y={204 - level}
-              width="116"
+              x="20"
+              y={206 - level}
+              width="120"
               height={level}
               fill="#6db8e3"
             />
             <path
-              d="M14 12 L24 206 L136 206 L146 12"
+              d="M20 12 L20 206 L140 206 L140 12"
               fill="none"
               stroke="currentColor"
               stroke-width="6"
