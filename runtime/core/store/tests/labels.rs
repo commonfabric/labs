@@ -1181,6 +1181,29 @@ fn a_reader_rejects_a_rewritten_class_even_after_a_local_commit() {
 }
 
 #[test]
+fn a_local_append_does_not_hide_a_rewritten_class_from_a_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("classes");
+    let mut store = Store::open(&path).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let first = labels
+        .write(&mut store, |tx| tx.intern_class(private("first")))
+        .unwrap();
+    let mut reader = store.reader().unwrap();
+    let (before, _) = load(&mut reader);
+    assert_eq!(before.class_shape(first), labels.class_shape(first));
+    labels
+        .write(&mut store, |tx| tx.intern_class(private("second")))
+        .unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE label_dict SET class=x'ff' WHERE id=?", [first])
+        .unwrap();
+    let result = reader.read(|s| Ok(LabelStore::load(s))).unwrap();
+    assert!(matches!(result, Err(Error::Decode(_))));
+}
+
+#[test]
 fn a_large_dictionary_reads_its_classes_once_per_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path().join("many")).unwrap();
@@ -1250,6 +1273,16 @@ fn load(reader: &mut Reader) -> (LabelStore, u64) {
 #[test]
 fn a_reader_loads_only_the_label_records_that_follow_its_last_load() {
     let directory = tempfile::tempdir().unwrap();
+    // The writer vouches for the prefix across commits. Within a snapshot
+    // the reader can reuse the same records on its own.
+    let read = |reader: &mut Reader, store: &Store| {
+        reader.take_work();
+        let loaded = reader
+            .read(|s| Ok(LabelStore::load_with_writer(s, store)))
+            .unwrap()
+            .unwrap();
+        (loaded, reader.take_work().rows_read)
+    };
     let mut again = vec![];
     for classes in [3, 60] {
         let path = directory.path().join(classes.to_string());
@@ -1264,7 +1297,7 @@ fn a_reader_loads_only_the_label_records_that_follow_its_last_load() {
             })
             .unwrap();
         let mut reader = store.reader().unwrap();
-        let (_, first) = load(&mut reader);
+        let (_, first) = read(&mut reader, &store);
         assert!(first > classes, "{first}");
         let (_, second) = load(&mut reader);
 
@@ -1276,7 +1309,7 @@ fn a_reader_loads_only_the_label_records_that_follow_its_last_load() {
                 Ok((factored_private("new"), id))
             })
             .unwrap();
-        let (current, third) = load(&mut reader);
+        let (current, third) = read(&mut reader, &store);
         assert_eq!(current.position(), labels.position());
         assert_eq!(*current.shapes(), *labels.shapes());
         assert_eq!(current.find_class(&class), Some(id));

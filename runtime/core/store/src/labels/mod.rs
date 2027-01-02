@@ -349,25 +349,22 @@ impl LabelCache {
         {
             return Ok(old == data);
         }
-        let heads = db.query(LABEL_HEADS, [], read_heads)?[0];
-        let kept = label_heads(self.atoms.len(), self.classes.len(), self.position);
-        // Local writes append. An external writer can replace a class in
-        // place, even between a local commit and this reader's snapshot.
-        if let (Some((old, _)), Some((data, _))) = (self.version, version)
-            && old != data
-        {
-            if let Some((snapshot, store)) = writer
-                && let Some(mark) = &self.writer
-            {
-                if !snapshot.writer_unchanged(store, mark)? {
-                    return Ok(false);
-                }
-                if kept == heads {
-                    self.version = version;
-                }
-            } else if kept == heads {
+        // Even a growing table can have a rewritten class in its prefix.
+        // Only the writer can rule out an external commit after a local one.
+        let changed = matches!((self.version, version),
+            (Some((old, _)), Some((data, _))) if old != data);
+        if changed {
+            let (Some((snapshot, store)), Some(mark)) = (writer, &self.writer) else {
+                return Ok(false);
+            };
+            if !snapshot.writer_unchanged(store, mark)? {
                 return Ok(false);
             }
+        }
+        let heads = db.query(LABEL_HEADS, [], read_heads)?[0];
+        let kept = label_heads(self.atoms.len(), self.classes.len(), self.position);
+        if changed && kept == heads {
+            self.version = version;
         }
         Ok(kept.iter().zip(&heads).all(|(kept, head)| kept <= head))
     }
@@ -454,6 +451,7 @@ impl LabelStore {
     }
 
     /// Rebuilds a read-only label state from the same snapshot as its rows.
+    /// A changed SQLite data version requires a full read without the writer.
     pub fn load(snapshot: &Snapshot<'_>) -> Result<Self> {
         Self::load_cached(&snapshot.db().read_only(), Some(snapshot), None)
     }
