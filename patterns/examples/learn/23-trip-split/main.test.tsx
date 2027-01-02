@@ -3,6 +3,7 @@
 import { button, field, test } from "@commonfabric/pattern-language/test";
 
 import Profile from "../testing/profile.tsx";
+import { Full } from "./full.fixture.tsx";
 import TripSplit from "./main.tsx";
 
 export const settles = test("splits what three people paid", (t) => {
@@ -202,5 +203,76 @@ export const typed = test("takes a typed name beside a profile", (t) => {
     ada.sends(card.rename, { displayName: "Ada Lovelace" }),
     ada.sends(trip.join, { name: "Countess" }),
     ada.sees(trip.people, [{ name: "Countess" }]),
+  ];
+});
+
+export const pages = test("shows 30 expenses at once", (t) => {
+  const ada = t.owner("Ada");
+  const trip = TripSplit({
+    expenses: [
+      { title: "Lunch 1", icon: "🥪", cents: 100 },
+      { title: "Lunch 2", icon: "🥪", cents: 100 },
+      { title: "Lunch 3", icon: "🥪", cents: 100 },
+      { title: "Lunch 4", icon: "🥪", cents: 100 },
+      { title: "Lunch 5", icon: "🥪", cents: 100 },
+      { title: "Lunch 6", icon: "🥪", cents: 100 },
+      { title: "Lunch 7", icon: "🥪", cents: 100 },
+      { title: "Lunch 8", icon: "🥪", cents: 100 },
+      { title: "Lunch 9", icon: "🥪", cents: 100 },
+      { title: "Lunch 10", icon: "🥪", cents: 100 },
+      { title: "Lunch 11", icon: "🥪", cents: 100 },
+      { title: "Lunch 12", icon: "🥪", cents: 100 },
+      { title: "Lunch 13", icon: "🥪", cents: 100 },
+      { title: "Lunch 14", icon: "🥪", cents: 100 },
+      { title: "Lunch 15", icon: "🥪", cents: 100 },
+      { title: "Lunch 16", icon: "🥪", cents: 100 },
+      { title: "Lunch 17", icon: "🥪", cents: 100 },
+      { title: "Lunch 18", icon: "🥪", cents: 100 },
+      { title: "Lunch 19", icon: "🥪", cents: 100 },
+      { title: "Lunch 20", icon: "🥪", cents: 100 },
+      { title: "Lunch 21", icon: "🥪", cents: 100 },
+      { title: "Lunch 22", icon: "🥪", cents: 100 },
+      { title: "Lunch 23", icon: "🥪", cents: 100 },
+      { title: "Lunch 24", icon: "🥪", cents: 100 },
+      { title: "Lunch 25", icon: "🥪", cents: 100 },
+      { title: "Lunch 26", icon: "🥪", cents: 100 },
+      { title: "Lunch 27", icon: "🥪", cents: 100 },
+      { title: "Lunch 28", icon: "🥪", cents: 100 },
+      { title: "Lunch 29", icon: "🥪", cents: 100 },
+      { title: "Lunch 30", icon: "🥪", cents: 100 },
+      { title: "Lunch 31", icon: "🥪", cents: 100 },
+    ],
+  });
+  return [
+    ada.sends(trip.join, { name: "Ada" }),
+    ada.lacks(button("I paid: Lunch 1")),
+    ada.sees(button("I paid: Lunch 2").count, 1),
+    ada.sees(button("I paid: Lunch 31").count, 1),
+    ada.sees(trip.total, 3100),
+    ada.presses(button("Earlier")),
+    ada.lacks(button("I paid: Lunch 31")),
+    ada.presses(button("I paid: Lunch 1")),
+    // The second of two quick presses finds nothing earlier.
+    ada.sends(trip.turn, { by: -30 }),
+    ada.sees(button("I paid: Lunch 2").count, 1),
+    ada.presses(button("Later")),
+    ada.lacks(button("Not paid by me: Lunch 1")),
+    ada.sees(button("I paid: Lunch 31").count, 1),
+    // Something new is at the end, so the page goes there.
+    ada.presses(button("Earlier")),
+    ada.sends(trip.add, { title: "Ice cream", amount: "7.01" }),
+    ada.sees(button("Not paid by me: Ice cream").count, 1),
+  ];
+});
+
+export const full = test("takes 300 expenses and no more", (t) => {
+  const ada = t.owner("Ada");
+  const trip = Full({ expenses: [] });
+  return [
+    ada.sends(trip.join, { name: "Ada" }),
+    ada.sends(trip.fill, { count: 299 }),
+    ada.sends(trip.add, { title: "Ice cream", amount: "7.01" }),
+    ada.sends(trip.add, { title: "Coffee", amount: "3.20" }).refused("handler"),
+    ada.sees(trip.count, 300),
   ];
 });

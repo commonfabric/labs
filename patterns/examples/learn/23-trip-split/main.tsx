@@ -131,6 +131,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
     add: added,
     removeExpense: removed,
     record: recorded,
+    turn: go,
     [TITLE]: "Lake weekend",
     [UI]: (
       <div style="display:grid;gap:1.75rem;width:100%;max-width:36rem;margin:0 auto;padding:1.5rem 1rem 3rem;box-sizing:border-box">
