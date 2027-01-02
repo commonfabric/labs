@@ -125,6 +125,10 @@ export interface Deployment {
       }
     >;
     refresh(delay?: number): Promise<void>;
+
+    /** Ends every session. Others open only after the next `refresh()`. */
+    disconnect(): void;
+
     close(): void;
   };
 }
@@ -212,6 +216,9 @@ export async function browserDeployment(
           sockets.close();
         }
         return refreshing;
+      },
+      disconnect() {
+        sockets.close();
       },
       close() {
         closed = true;

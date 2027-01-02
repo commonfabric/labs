@@ -243,19 +243,24 @@ fn deploy(dir: &Path, id: &str) -> Value {
     m
 }
 
-async fn check_asset(addr: SocketAddr, file: &Value) {
+/// Returns the head and the body of the answer to a `GET` of `path`.
+async fn answer(addr: SocketAddr, path: &str) -> (String, Vec<u8>) {
     let mut socket = TcpStream::connect(addr).await.unwrap();
-    let path = file["path"].as_str().unwrap();
     socket
         .write_all(
             format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
         )
         .await
         .unwrap();
-    let mut response = vec![];
-    socket.read_to_end(&mut response).await.unwrap();
-    let end = response.windows(4).position(|p| p == b"\r\n\r\n").unwrap() + 4;
-    let headers = std::str::from_utf8(&response[..end]).unwrap();
+    let mut head = vec![];
+    socket.read_to_end(&mut head).await.unwrap();
+    let end = head.windows(4).position(|p| p == b"\r\n\r\n").unwrap() + 4;
+    let body = head.split_off(end);
+    (String::from_utf8(head).unwrap(), body)
+}
+
+async fn check_asset(addr: SocketAddr, file: &Value) {
+    let (headers, body) = answer(addr, file["path"].as_str().unwrap()).await;
     assert!(headers.starts_with("HTTP/1.1 200"));
     assert!(headers.contains("cache-control: public, max-age=31536000, immutable"));
     assert!(headers.contains(&format!(
@@ -269,11 +274,8 @@ async fn check_asset(addr: SocketAddr, file: &Value) {
     ] {
         assert_eq!(headers.contains(header), file["name"] == "index.html");
     }
-    assert_eq!(file["length"], response.len() - end);
-    assert_eq!(
-        file["sha256"],
-        hex::encode(Sha256::digest(&response[end..]))
-    );
+    assert_eq!(file["length"], body.len());
+    assert_eq!(file["sha256"], hex::encode(Sha256::digest(&body)));
 }
 
 #[tokio::test]
@@ -326,6 +328,23 @@ async fn t_conn_9_a_tab_finishes_its_build_after_replacement_and_restart() {
     let server = Server::start(dir.path()).await;
     let err = server.task.await.unwrap().unwrap_err();
     assert!(err.to_string().contains("digest mismatch"));
+}
+
+/// The browser keeps a page that the person leaves, and opens no page from a
+/// stored copy (CLIENT-146).
+#[tokio::test]
+async fn a_page_can_come_back_but_opens_only_from_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    deploy(&dir.path().join("public"), "shell");
+    let server = Server::start(dir.path()).await;
+    for path in ["/", "/join?instance=1"] {
+        let (head, _) = answer(server.addr, path).await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{path}: {head}");
+        assert!(head.contains("cache-control: no-cache\r\n"), "{head}");
+        assert!(head.contains("vary: *\r\n"), "{head}");
+        assert!(!head.contains("no-store"), "{head}");
+    }
+    server.shutdown().await;
 }
 
 #[tokio::test]

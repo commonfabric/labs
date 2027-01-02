@@ -185,6 +185,25 @@ dedicated worker.
   code for faults or for debugging output.
 - **CLIENT-13.** Any page that ships with the runtime, a demonstration
   included, opens its session and authenticates the way the product does.
+- **CLIENT-146.** A browser can keep a page that the person leaves, and show it
+  again when they go back. The shell lets it do so:
+
+  - _The document._ The server sends the document of a page with `Cache-Control:
+    no-cache` and `Vary: *`. With `no-store` the browser would not keep the
+    page. Without `Vary: *` it could open a page from a stored copy of the
+    document, which can be of an older build.
+  - _When the person leaves_, the page closes its connections, so the server
+    ends its views. The browser decides how long it keeps the page. Some pages
+    end as if the browser did not keep them. One is a page on which an action, a
+    typed text or another change waits: ending it sends what it can (CLIENT-136)
+    and leaves the text to the next page. The others have no connection, are
+    embedded in another site, or do not show the current state of a pattern.
+  - _When the person comes back_, the page checks that the browser is still
+    signed in as the same person and persona, and removes what has expired.
+    Nothing of the page is visible before that. Then it shows what it showed, at
+    the same place, and connects at once. If that takes longer than a second, it
+    says that the connection is interrupted. A page that had ended, and one for
+    another person, is loaded again.
 
 Behavior is claimed for this module only where a browser test exercises it
 against the registered components (T-CLIENT-1).
@@ -3243,6 +3262,13 @@ run in a native application in place of a browser.
   text typed between the presses, both are stored. A press that uses what the
   press before it chose acts on the new choice. A press that uses no field of
   the tab goes out at once.
+- **T-CLIENT-44. Going back.** A person types a text that only their tab has,
+  opens another page and goes back. The page is the same document, shows the
+  text, and takes the next press, also the second time. A new version of the
+  pattern that was installed meanwhile reaches the page. If a press waited for
+  the connection when the person left, the page is loaded again and works. If
+  the browser is no longer signed in, the page asks for an identity, and nothing
+  that it showed is visible.
 
 ## Interfaces to other modules
 

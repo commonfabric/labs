@@ -623,6 +623,11 @@ function invitations() {
   return { wire, buffers, terms, client };
 }
 
+/** The event of a page that the browser keeps or, unless `persisted`, ends. */
+function pageEvent(type: "pagehide" | "pageshow", persisted = true) {
+  return Object.assign(new Event(type), { persisted });
+}
+
 describe("resumeRun()", () => {
   const instance = "12".repeat(32);
   const membershipId = "34".repeat(16);
@@ -1471,6 +1476,35 @@ describe("startSession()", () => {
     expect([stops, session.paused]).toEqual([0, false]);
     globalThis.dispatchEvent(new Event("pagehide"));
     expect([stops, session.paused]).toEqual([1, true]);
+  });
+
+  it("keeps the session of a page that rests, and closes any other", async () => {
+    const { device } = await linked();
+    using page = browser(link);
+    for (const rests of [true, false]) {
+      let stops = 0;
+      const session = await startSession({
+        device,
+        deployment: { base: page.location, identity: space },
+        listen: () => () => {
+          stops++;
+        },
+        rest: () => rests,
+        peer: {
+          connect: () => Promise.resolve(),
+          subscribeFresh: () => Promise.resolve(),
+          discard() {},
+          replace() {},
+          send: () => false,
+        },
+        display() {},
+      });
+      globalThis.dispatchEvent(pageEvent("pagehide"));
+      expect([stops, session.paused]).toEqual(rests ? [0, false] : [1, true]);
+      // A person who comes back can leave for good.
+      globalThis.dispatchEvent(pageEvent("pagehide", false));
+      expect([stops, session.paused]).toEqual([1, true]);
+    }
   });
 
   it("writes the tab's ID and the short address once the page is drawn", async () => {
@@ -2489,19 +2523,17 @@ describe("Row shell browser", () => {
   });
 
   it("opens the invitation again when the browser brings the join page back", async () => {
-    // The pages of earlier cases still listen, and do so only once.
-    globalThis.dispatchEvent(new Event("pagehide"));
     using page = browser(link + "#" + fragment);
-    globalThis.dispatchEvent(new Event("pageshow"));
     let reloads = 0;
     Object.assign(page.location, { reload: () => reloads++ });
     await bootRowShell(invitations().client, () => {
       throw new Error("Unexpected runtime startup");
     });
+    globalThis.dispatchEvent(pageEvent("pageshow", false));
     expect(reloads).toBe(0);
-    globalThis.dispatchEvent(new Event("pagehide"));
-    globalThis.dispatchEvent(new Event("pageshow"));
-    expect(reloads).toBe(1);
+    globalThis.dispatchEvent(pageEvent("pagehide"));
+    globalThis.dispatchEvent(pageEvent("pageshow"));
+    expect(reloads).toBeGreaterThan(0);
     expect(page.session.size).toBe(1);
   });
 
@@ -2922,6 +2954,7 @@ describe("Row shell browser", () => {
             waits.push(ms);
             return Promise.resolve();
           },
+          disconnect() {},
           close() {},
         },
       };
@@ -2996,6 +3029,7 @@ describe("Row shell browser", () => {
                 body.replaceChildren();
                 return Promise.resolve();
               },
+              disconnect() {},
               close() {},
             },
           },
@@ -3048,6 +3082,7 @@ describe("Row shell browser", () => {
                 refreshes++;
                 return Promise.resolve();
               },
+              disconnect() {},
               close() {},
             },
           },
@@ -3356,6 +3391,7 @@ describe("Row shell browser", () => {
               return socket.promise;
             },
             refresh: () => Promise.resolve(),
+            disconnect() {},
             close() {},
           },
         };

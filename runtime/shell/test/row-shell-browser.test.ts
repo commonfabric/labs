@@ -3294,3 +3294,125 @@ export default pattern((s:PatternState<Open>)=>({
     );
   });
 });
+
+describe("row-shell-browser: going back", { ignore: unavailable }, () => {
+  const draftPage = new URL("./optional-draft.fixture.tsx", import.meta.url);
+
+  /** Types a draft, and marks the element that shows it. */
+  async function drawDraft(page: Page) {
+    const draft = page.locator("cf-input input");
+    await draft.waitFor();
+    await draft.pressSequentially("Milk");
+    const shown = page.locator('span:text-is("Milk")');
+    await shown.waitFor();
+    await settled(page);
+    await shown.evaluate((span) => span.dataset.drawn = "once");
+    return page.locator("span[data-drawn=once]");
+  }
+
+  /** Waits until the view has the server's answer to everything typed. */
+  const settled = (page: Page) =>
+    page.evaluate(() =>
+      (globalThis as typeof globalThis & {
+        commonfabric: { viewSettled(): Promise<void> };
+      }).commonfabric.viewSettled()
+    );
+
+  /** Opens another page of the space, as a person does. */
+  async function leave(page: Page) {
+    await page.getByRole("link", { name: "Members" }).click();
+    await page.locator("cf-input input").waitFor({ state: "detached" });
+  }
+
+  /** Goes back, and waits until the page is visible. */
+  async function goBack(page: Page) {
+    await page.evaluate(() => history.back()).catch(() => {
+      // The page that asked is gone.
+    });
+    await page.locator("cf-input input").waitFor();
+  }
+
+  it("shows the page as the person left it, and takes the next press", async () => {
+    await exerciseInstance(draftPage, async (page) => {
+      const kept = await drawDraft(page);
+      await leave(page);
+      await goBack(page);
+      expect(await kept.textContent()).toBe("Milk");
+      await page.getByRole("button", { name: "Save draft" }).click();
+      await page.locator('p:text-is("Milk")').waitFor();
+      expect(await kept.count()).toBe(1);
+
+      // It can be left and opened again any number of times.
+      await leave(page);
+      await goBack(page);
+      await page.locator("cf-input input").pressSequentially("Bread");
+      await page.getByRole("button", { name: "Save draft" }).click();
+      await page.locator('p:text-is("Bread")').waitFor();
+      expect(await kept.count()).toBe(1);
+    });
+  });
+
+  it("shows what has changed while the person was away", async () => {
+    await exerciseInstance(draftPage, async (page, _key, update) => {
+      await drawDraft(page);
+      await page.evaluate(() => document.documentElement.dataset.kept = "yes");
+      await leave(page);
+      await update((text) =>
+        text.replace("<section>", '<section title="Next">')
+      );
+      await goBack(page);
+      await page.locator('section[title="Next"]').waitFor();
+      await page.getByRole("button", { name: "Save draft" }).click();
+      await page.locator('p:text-is("Milk")').waitFor();
+      expect(await page.locator("html[data-kept]").count()).toBe(1);
+    });
+  });
+
+  it("loads the page again when a press waited as the person left", async () => {
+    await exerciseInstance(draftPage, async (page) => {
+      let online = Promise.resolve();
+      const sockets: WebSocketRoute[] = [];
+      await page.locator("cf-input input").waitFor();
+      await page.routeWebSocket(/\/ws$/, async (route) => {
+        await online;
+        route.connectToServer();
+        sockets.push(route);
+      });
+      await page.reload();
+      const kept = await drawDraft(page);
+      const back = Promise.withResolvers<void>();
+      online = back.promise;
+      await Promise.all(sockets.splice(0).map((socket) => socket.close()));
+      await page.getByText("Connection interrupted.").waitFor();
+      await page.getByRole("button", { name: "Save draft" }).click();
+      await page.goto(new URL("/build-manifest.json", page.url()).href);
+      back.resolve();
+      await goBack(page);
+      await kept.waitFor({ state: "detached" });
+      await page.locator("cf-input input").pressSequentially("Bread");
+      await page.getByRole("button", { name: "Save draft" }).click();
+      await page.locator('p:text-is("Bread")').waitFor();
+    });
+  });
+
+  it("shows nothing of the page once the browser is signed in as nobody", async () => {
+    await exerciseInstance(draftPage, async (page) => {
+      const kept = await drawDraft(page);
+      await leave(page);
+      await page.evaluate(async () => {
+        const open = indexedDB.open("cf.row");
+        await new Promise((done) => open.onsuccess = done);
+        const tx = open.result.transaction("records", "readwrite");
+        for (const version of [1, 2]) {
+          tx.objectStore("records").delete("cf.row.device.v" + version);
+        }
+        await new Promise((done) => tx.oncomplete = done);
+        open.result.close();
+      });
+      await page.evaluate(() => history.back()).catch(() => {});
+      await page.getByLabel("Identity key file").waitFor();
+      expect(await kept.count()).toBe(0);
+      expect(await page.getByText("Milk").count()).toBe(0);
+    });
+  });
+});

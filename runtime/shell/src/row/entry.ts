@@ -95,6 +95,9 @@ import { askBeforeLeaving, findObstacle, showWaiting } from "./waiting.ts";
 // Embedding applications can serve the same verified inventory independently.
 export { embeddingBuild };
 
+/** How long a page that the person has come back to connects without a word. */
+const COME_BACK_NOTICE_MS = 1_000;
+
 type ActionView = Pick<
   NonNullable<Awaited<ReturnType<typeof mountPattern>>>,
   "send"
@@ -120,6 +123,14 @@ export function sendRowAction(
   const event = decodeClientMessage(bytes);
   if (event.kind !== "event") throw new Error("Expected a journaled action");
   return pattern ? pattern.send(bytes) : connection.driver.invoke(event);
+}
+
+/** Hides all that the document shows, and keeps its layout. */
+function hide(hidden: boolean) {
+  const { style } = document.documentElement;
+  style.visibility = hidden ? "hidden" : "";
+  // An element inside can be visible in a hidden one.
+  style.opacity = hidden ? "0" : "";
 }
 
 /** Returns the server identity pinned by the page, when present. */
@@ -428,6 +439,9 @@ async function browserRuntime(
   let shown = false;
   // The number of times that the page has lost its connection.
   let interruptions = 0;
+  // The connection that the page closed when the person left it, until it has
+  // another one.
+  let rested: WebSocket | undefined;
   const statementKey = "cf.row.delegation." + server.identity;
   const statements = binaryRecords();
   const legacy = localStorage.getItem(statementKey);
@@ -637,18 +651,27 @@ async function browserRuntime(
     }
   }
 
-  /** Says that the page has lost its connection, and opens it on another. */
-  function recover(error?: unknown) {
+  /**
+   * Says that the page has lost its connection, and opens it on another. A page
+   * that the person has come back to connects at once, and says so only if that
+   * takes long.
+   */
+  function recover(error?: unknown, back = false) {
     const previous = primary;
     const turn = ++interruptions;
     session.disconnected();
     const kept = movable();
-    if (kept) kept.interrupted();
-    else {
+    if (!kept) {
       release();
       showInterruption(error);
-    }
-    reconnect().catch((error) => {
+    } else if (back) {
+      setTimeout(() => {
+        if (turn === interruptions && primary === previous) {
+          movable()?.interrupted();
+        }
+      }, COME_BACK_NOTICE_MS);
+    } else kept.interrupted();
+    reconnect(back).catch((error) => {
       // The new connection was lost as well, and that recovery goes on.
       if (turn !== interruptions) return;
       interruption()?.remove();
@@ -666,15 +689,56 @@ async function browserRuntime(
     interruption()?.remove();
   }
 
-  /** Rechecks the pinned deployment after the requested restart interval. */
-  async function reconnect() {
+  /**
+   * Closes the connections of a page that the person leaves and the browser
+   * keeps. A page with a waiting action or text closes instead: that sends what
+   * it can, and leaves the text to the next page. So does a page that shows no
+   * view that can move to another connection.
+   */
+  function rest() {
+    if (
+      !movable() || current?.embed || stopped || ending || !isConnected() ||
+      pattern!.unentered.length || session.pending.length ||
+      holdsWrites(primary.socket) || primary.driver.holdsWrites ||
+      unsavedShown()
+    ) return false;
+    pattern!.keepTexts();
+    if (unsavedTexts(server.identity, device.principal)?.waiting) return false;
+    hide(true);
+    rested = primary.socket;
+    retire();
+    server.channels?.disconnect();
+    return true;
+  }
+
+  /**
+   * Shows the page again. The person can have signed out meanwhile, or chosen
+   * another persona, and a value can have expired. The page stays hidden until
+   * it has checked that.
+   */
+  async function comeBack() {
+    const persona = sessionStorage.getItem(personaKey) ?? rootDevice.principal;
+    if (
+      persona !== principal || !await login.holds(server, rootDevice) ||
+      !await pattern?.catchUp()
+    ) return location.reload();
+    hide(false);
+    recover(undefined, true);
+  }
+
+  /**
+   * Rechecks the pinned deployment after the requested restart interval, or at
+   * once for a person who has come `back`.
+   */
+  async function reconnect(back = false) {
     // A restart can end every session on a connection. Retire the whole
     // group before the remaining close notices can start another recovery.
     const previous = primary;
     let opened = shown;
     while (!stopped && !ending) {
       retire();
-      await server.channels?.refresh(backoff.next(opened));
+      await server.channels?.refresh(back ? 0 : backoff.next(opened));
+      back = false;
       opened = false;
       if (stopped || ending) return;
       try {
@@ -708,7 +772,10 @@ async function browserRuntime(
     );
     const { socket } = primary;
     socket.addEventListener("close", () => {
-      if (ending || stopped || !current || primary.socket !== socket) return;
+      if (
+        ending || stopped || !current || primary.socket !== socket ||
+        rested === socket
+      ) return;
       recover();
     }, { once: true });
   }
@@ -929,6 +996,12 @@ async function browserRuntime(
       return interruptions > 0;
     },
     subscriptions: () => pattern?.subscriptions ?? 1,
+    rest,
+    comeBack() {
+      if (!rested || primary.socket !== rested) return false;
+      comeBack().catch(() => location.reload());
+      return true;
+    },
     peer: {
       async connect() {
         if (!current) {

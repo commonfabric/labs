@@ -329,6 +329,7 @@ export class ServedPage implements Disposable {
         open: () =>
           Promise.resolve({ socket: this.#open() as unknown as WebSocket }),
         refresh: () => Promise.resolve(),
+        disconnect: () => {},
         close: () => {},
       },
     };

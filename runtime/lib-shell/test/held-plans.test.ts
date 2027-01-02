@@ -178,6 +178,7 @@ class Browser {
         inUse: false,
         open: () => Promise.resolve({ socket: socket as unknown as WebSocket }),
         refresh: () => Promise.resolve(),
+        disconnect: () => socket.close(),
         close: () => socket.close(),
       },
     };

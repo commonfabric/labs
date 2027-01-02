@@ -259,6 +259,7 @@ async function handshake(root = new SigningKey(), lifetimeMs = 30_000n) {
         inUse: false,
         open: () => Promise.resolve({ socket: socket as WebSocket }),
         refresh: () => Promise.resolve(),
+        disconnect: () => {},
         close: () => socket.close(),
       },
     },
@@ -1319,6 +1320,7 @@ describe("Compiled-row shell", () => {
         inUse: false,
         open: () => Promise.resolve({ socket: socket as unknown as WebSocket }),
         refresh: () => Promise.resolve(),
+        disconnect() {},
         close() {},
       },
     }, new SigningKey()).catch((error) => error);

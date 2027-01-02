@@ -439,10 +439,16 @@ export function deviceLogin(
   }
 
   globalThis.addEventListener("hashchange", changed);
-  globalThis.addEventListener("pagehide", dispose, { once: true });
+  globalThis.addEventListener("pagehide", leave);
+
+  function leave({ persisted }: PageTransitionEvent) {
+    // The browser can bring this page back, and a link can be opened there.
+    if (persisted) discardPending();
+    else dispose();
+  }
 
   function dispose() {
-    globalThis.removeEventListener("pagehide", dispose);
+    globalThis.removeEventListener("pagehide", leave);
     globalThis.removeEventListener("hashchange", changed);
     discardPending();
   }
@@ -557,6 +563,20 @@ export function deviceLogin(
       );
       if (!device) throw new Error("Sign-in canceled");
       return { device, connection: undefined };
+    },
+
+    /** Whether this browser is still signed in as `device`. */
+    async holds(
+      server: Deployment,
+      device: Pick<DeviceIdentity, "did" | "principal">,
+    ) {
+      const current = await DeviceIdentity.restore(
+        localStorage,
+        now,
+        server.identity,
+      );
+      return current?.did === device.did &&
+        current.principal === device.principal;
     },
   };
 }

@@ -59,7 +59,8 @@ describe("manifest", () => {
       host.serve(new Request("https://embed.invalid" + path));
     expect(await get(path).json()).toEqual(manifest);
     expect(await get("/build-manifest.json").json()).toEqual(manifest);
-    expect(get("/").headers.get("cache-control")).toBe("no-store");
+    expect(get("/").headers.get("cache-control")).toBe("no-cache");
+    expect(get("/").headers.get("vary")).toBe("*");
     expect(new Uint8Array(await get("/").arrayBuffer())).toEqual(
       files["index.html"],
     );
