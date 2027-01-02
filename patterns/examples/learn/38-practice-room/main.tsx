@@ -19,7 +19,8 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import { join, nameIn, nameOf, type Person } from "../people.ts";
+import { Join } from "../join.tsx";
+import { join, nameOf, type Person } from "../people.ts";
 import type { MetronomeContract } from "./contract.ts";
 import {
   addPiece,
@@ -111,7 +112,6 @@ function pieceStyle(chosen: boolean): string {
 }
 
 export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
-  const own = nameIn(s.profile, viewer);
   const me = s.people.find((p) => p.principal === viewer);
   const piece = s.pieces.find((p) => p === s.chosen) ?? s.pieces.at(0);
   // A tab that has not moved the metronome begins where its person left off.
@@ -145,22 +145,14 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
         <main style="display:grid;gap:1rem;box-sizing:border-box;width:100%;max-width:62rem;margin:0 auto;padding:1.25rem 1rem 3rem">
           <header style="display:flex;flex-wrap:wrap;gap:0.75rem;align-items:center;justify-content:space-between">
             <h1 style="margin:0;font-size:1.6rem">Practice room</h1>
-            {me === undefined && own !== "" && (
-              <cf-button
-                variant="outline"
-                onClick={() => join(s)({})}
-              >
-                Join as {own}
-              </cf-button>
-            )}
-            {me === undefined && own === "" && (
-              <cf-input
-                aria-label="Your name"
-                placeholder="Your name, then Enter"
-                oncf-submit={(e) => join(s)({ name: e.value })}
-              />
-            )}
           </header>
+
+          <Join
+            why="Join to keep a log. The others see your name beside it."
+            people={s.people}
+            profile={s.profile}
+            join={join(s)}
+          />
 
           <div style="display:flex;flex-wrap:wrap;gap:1rem;align-items:flex-start">
             <div style={COLUMN}>
@@ -365,32 +357,37 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
               {s.log.length > 0 && (
                 <section style={CARD} aria-label="Log">
                   <h2 style={H2}>Log</h2>
-                  {s.log.toReversed().slice(0, 20).map((entry) => (
-                    <div style="display:flex;gap:0.6rem;align-items:flex-start">
-                      <cf-avatar size="sm" name={nameOf(entry.by)} />
-                      <div style="flex:1">
-                        <div>
-                          {nameOf(entry.by)}: {entry.piece.title}
+                  {s.log.toReversed().slice(0, 20).map((entry) => {
+                    // A button takes only a label that everybody here may read.
+                    // So the label comes before the names, which can be private.
+                    const label = `Remove ${entry.piece.title}`;
+                    return (
+                      <div style="display:flex;gap:0.6rem;align-items:flex-start">
+                        <cf-avatar size="sm" name={nameOf(entry.by)} />
+                        <div style="flex:1">
+                          <div>
+                            {nameOf(entry.by)}: {entry.piece.title}
+                          </div>
+                          <div style={QUIET}>
+                            {dayName(entry.day, utcDay)}, {entry.minutes} min at
+                            {" "}
+                            {entry.tempo}
+                          </div>
+                          {entry.note !== "" && <div>{entry.note}</div>}
                         </div>
-                        <div style={QUIET}>
-                          {dayName(entry.day, utcDay)}, {entry.minutes} min at
-                          {" "}
-                          {entry.tempo}
-                        </div>
-                        {entry.note !== "" && <div>{entry.note}</div>}
+                        {entry.by.principal === viewer && (
+                          <cf-button
+                            size="sm"
+                            variant="ghost"
+                            aria-label={label}
+                            onClick={() => drop({ entry })}
+                          >
+                            Remove
+                          </cf-button>
+                        )}
                       </div>
-                      {entry.by.principal === viewer && (
-                        <cf-button
-                          size="sm"
-                          variant="ghost"
-                          aria-label={`Remove ${entry.piece.title}`}
-                          onClick={() => drop({ entry })}
-                        >
-                          Remove
-                        </cf-button>
-                      )}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </section>
               )}
             </div>
