@@ -75,6 +75,7 @@ export const save = handler<{ piece: Piece; tempo: number }, State>(
       throw new Error("Enter how many minutes you practiced, such as 15.");
     }
     const note = s.note.trim();
+    // Days are UTC days: late in the evening in America, it is already tomorrow.
     s.log.push({ piece, by: me, minutes, tempo, note, day: utcDay });
     s.seconds = 0;
     s.minutes = "";
