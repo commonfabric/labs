@@ -62,16 +62,18 @@ export const adds = test("adds a phrase to the open situation", (t) => {
     ada.presses(button("Spanish")),
     ada.presses(button("Travel")),
     ada.fills(field("What it means"), " Straight ahead "),
-    ada.presses(control("form", "New phrase")).refused("handler"),
+    ada.presses(button("Add the phrase")).refused("handler"),
     ada.fills(field("The phrase"), " Todo derecho "),
     ada.fills(field("Search the phrases"), "station"),
+    ada.presses(button("Add the phrase")),
+    // A browser submits the form with the same press, and that empties it.
     ada.presses(control("form", "New phrase")),
     // The search is over, so that the new phrase is on the page.
     ada.sees(book.phrases, [
       { meaning: "Straight ahead", text: "Todo derecho", sound: "" },
     ]),
     // The form is empty again, so it cannot add the phrase twice.
-    ada.presses(control("form", "New phrase")).refused("handler"),
+    ada.presses(button("Add the phrase")).refused("handler"),
     ben.sees(book.phrases, []),
     ben.presses(button("Spanish")),
     ben.presses(button("Travel")),

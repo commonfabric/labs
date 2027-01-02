@@ -99,10 +99,7 @@ const typeSound = handler<{ value: string }, State>((e, s) => {
   s.sound = e.value;
 });
 
-/**
- * Adds the phrase that the page shows in its form. A second quick press finds
- * the form empty, and the page sends nothing.
- */
+/** Adds the phrase that the page shows in its form. */
 const add = handler<Entry, State>((entry, s) => {
   const meaning = entry.meaning.trim();
   const text = entry.text.trim();
@@ -116,11 +113,21 @@ const add = handler<Entry, State>((entry, s) => {
     text,
     sound: entry.sound.trim(),
   });
+  // A search could hide the new phrase.
+  s.query = "";
+});
+
+/**
+ * Empties the form after a press on its button. `add` runs on the server, so its
+ * answer would come so late that it meets what the person types next. This
+ * handler only changes what belongs to the tab, and runs in the browser at once.
+ */
+const clearForm = handler<void, State>((_, s) => {
+  // `add` refuses these, and then the fields stay as they are.
+  if (s.meaning.trim() === "" || s.text.trim() === "") return;
   s.meaning = "";
   s.text = "";
   s.sound = "";
-  // A search could hide the new phrase.
-  s.query = "";
 });
 
 const remove = handler<{ phrase: Phrase }, State>(({ phrase }, s) => {
@@ -320,14 +327,7 @@ export default pattern((s: PatternState<State>) => {
                   <form
                     role="form"
                     aria-label="New phrase"
-                    onSubmit={() =>
-                      add(s)({
-                        language: s.language,
-                        situation: s.situation,
-                        meaning: s.meaning,
-                        text: s.text,
-                        sound: s.sound,
-                      })}
+                    onSubmit={clearForm(s)}
                     style="display:grid;gap:0.75rem;margin:1rem 0 0"
                   >
                     <input
@@ -351,7 +351,20 @@ export default pattern((s: PatternState<State>) => {
                       value={s.sound}
                       onInput={typeSound(s)}
                     />
-                    <button type="submit">Add the phrase</button>
+                    {/* A press, or Enter in a field, also submits the form. */}
+                    <button
+                      type="submit"
+                      onClick={() =>
+                        add(s)({
+                          language: s.language,
+                          situation: s.situation,
+                          meaning: s.meaning,
+                          text: s.text,
+                          sound: s.sound,
+                        })}
+                    >
+                      Add the phrase
+                    </button>
                   </form>
                 </details>
               </div>
