@@ -14,6 +14,7 @@ pub use writer_audit::{immediate_writer_changes, record_writer_changes};
 pub mod succession;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::time::Duration;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
@@ -58,7 +59,7 @@ fn require_bindings(
     Ok(())
 }
 
-/// Trusted diagnostics. A host applies its disclosure policy before release.
+/// Trusted diagnostics, which can name rows. `Display` gives what an owner may see.
 #[derive(Debug)]
 pub enum Error {
     Unauthorized,
@@ -82,6 +83,22 @@ pub enum Error {
     InvalidGeneration,
     Pending,
     Aborted,
+}
+
+/// The reason that a space's owners may see. It names no row, because a row can
+/// belong to someone whose rows the owners may not know of.
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Integrity { target, policy, .. } => f
+                .debug_struct("Integrity")
+                .field("target", target)
+                .field("policy", policy)
+                .finish(),
+            Self::IncompatibleRows(_) => f.write_str("IncompatibleRows"),
+            error => write!(f, "{error:?}"),
+        }
+    }
 }
 
 impl From<binding::Error> for Error {
