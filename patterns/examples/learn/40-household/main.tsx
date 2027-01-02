@@ -33,6 +33,7 @@ import {
   addChore,
   chooseEvery,
   removeChore,
+  setAway,
   undo,
 } from "../21-family-chores/chores.ts";
 import { rhythm, turnText } from "../21-family-chores/turns.ts";
@@ -58,7 +59,7 @@ import {
   Tabs,
 } from "./front.tsx";
 import { Groceries, ToBuy } from "./groceries.tsx";
-import { finish, jobOf, setAway, type State as JobState } from "./jobs.ts";
+import { finish, jobOf, type State as JobState } from "./jobs.ts";
 import {
   cook,
   forget,

@@ -11,10 +11,10 @@ import {
   type Verb,
 } from "@commonfabric/pattern-language";
 
-import type { Chore, Turn } from "../21-family-chores/turns.ts";
+import type { Away, Chore, Turn } from "../21-family-chores/turns.ts";
 import { nameOf, type Person, pictureOf } from "../people.ts";
 import { dateOf, monthOf, weekdayOf } from "./calendar.ts";
-import { type Away, jobOf } from "./jobs.ts";
+import { jobOf } from "./jobs.ts";
 import { quiet } from "./styles.ts";
 
 export function greeting(zone: string, now: number): string {

@@ -1,29 +1,21 @@
 /** Whose turn each chore is and when it is due, on the clock of the home. */
 
-import {
-  type Default,
-  handler,
-  type Principal,
-} from "@commonfabric/pattern-language";
+import { handler, type Principal } from "@commonfabric/pattern-language";
 
 import type { State as ChoreState } from "../21-family-chores/chores.ts";
 import {
+  atHome,
+  type Away,
   type Chore,
   latest,
+  outdated,
   type Turn,
   whoseTurn,
 } from "../21-family-chores/turns.ts";
 import type { Person } from "../people.ts";
 import { dayIn, type State as CalendarState } from "./calendar.ts";
 
-/** Somebody takes no turns for now. */
-export interface Away {
-  person: Person;
-}
-
-export interface State extends ChoreState, CalendarState {
-  away: Default<Away[], []>;
-}
+export interface State extends ChoreState, CalendarState {}
 
 /** What the page needs to know about a chore today. */
 export interface Job {
@@ -53,11 +45,7 @@ function daysLeft(
     : Math.max(0, dayIn(zone, last.at) + chore.every - today);
 }
 
-/**
- * `allTurns` may hold the turns of other chores too. Somebody who is away gets no
- * turn. Without that, each chore would wait for them until they are back, since
- * it is always the turn of the person who did it longest ago.
- */
+/** `allTurns` may hold the turns of other chores too. */
 export function jobOf(
   chore: Chore,
   chores: Chore[],
@@ -69,20 +57,17 @@ export function jobOf(
 ): Job {
   const turns = allTurns.filter((t) => t.chore === chore);
   const last = latest(turns);
-  const here = people.filter((p) => !away.some((a) => a.person === p));
   return {
     left: daysLeft(chore, last, zone, today),
-    next: whoseTurn(here, turns, chores.indexOf(chore))?.principal,
+    next: whoseTurn(atHome(people, away), turns, chores.indexOf(chore))
+      ?.principal,
     doneBy: last !== undefined && dayIn(zone, last.at) === today
       ? last.by
       : undefined,
   };
 }
 
-/**
- * Does what `finish` of 21 does, with the days of the home. It also deletes turns
- * that no longer matter, so that the page is as fast after a year as at first.
- */
+/** Does what `finish` of 21 does, with the days of the home. */
 export const finish = handler<{ chore: Chore }, State>(
   ({ chore }, s, { issuer, time }) => {
     if (!s.people.some((p) => p.principal === issuer)) {
@@ -90,25 +75,12 @@ export const finish = handler<{ chore: Chore }, State>(
     }
     if (!s.chores.includes(chore)) throw new Error("That chore is gone.");
     const turns = s.turns.filter((t) => t.chore === chore);
-    const last = latest(turns);
-    if (daysLeft(chore, last, s.zone, dayIn(s.zone, time)) > 0) {
+    const today = dayIn(s.zone, time);
+    if (daysLeft(chore, latest(turns), s.zone, today) > 0) {
       throw new Error("Somebody has just done that.");
     }
-    // Keep the last one from before, which counts again after an undo.
     const mine = turns.filter((t) => t.by === issuer);
-    const before = latest(mine);
-    for (const turn of mine) {
-      if (turn !== before) s.turns.remove(turn);
-    }
+    for (const turn of outdated(mine, today)) s.turns.remove(turn);
     s.turns.push({ chore, by: issuer, at: time });
-  },
-);
-
-/** Anybody can say who is away, because the traveler may forget it. */
-export const setAway = handler<{ person: Person; away: boolean }, State>(
-  ({ person, away }, s) => {
-    const mark = s.away.find((a) => a.person === person);
-    if (away && mark === undefined) s.away.push({ person });
-    if (!away && mark !== undefined) s.away.remove(mark);
   },
 );

@@ -11,6 +11,7 @@ import {
 } from "@commonfabric/pattern-language";
 
 import {
+  type Away,
   type Chore,
   inDays,
   rhythm,
@@ -18,7 +19,7 @@ import {
   turnText,
 } from "../21-family-chores/turns.ts";
 import { nameOf, type Person } from "../people.ts";
-import { type Away, jobOf } from "./jobs.ts";
+import { jobOf } from "./jobs.ts";
 import {
   card,
   chip,
