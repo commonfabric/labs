@@ -18,6 +18,7 @@ import {
   GROW,
   LIST,
   MORE,
+  OPEN,
   QUIET,
   REMOVE,
   ROW,
@@ -29,6 +30,10 @@ interface VetBookInput {
   visits: Visit[];
   people: Person[];
   today: string;
+
+  /** The visit that shows the button to remove it. */
+  opened?: Visit;
+  open: Verb<{ visit: Visit }>;
   remove: Verb<{ visit: Visit }>;
   removeAny: Verb<{ visit: Visit }>;
 }
@@ -73,20 +78,29 @@ export const VetBook = pattern((s: PatternState<VetBookInput>, { viewer }) => {
                 <span style={QUIET}>, {who(s.people, v.by)}</span>
               </span>
               {canWrite && (isOwner || v.by === viewer) && (
-                <details style={MORE}>
-                  <summary>More</summary>
+                <div style={MORE}>
                   <button
                     type="button"
-                    style={REMOVE}
-                    aria-label={`Remove the visit of ${v.day}`}
-                    onClick={isOwner
-                      ? () =>
-                        s.removeAny({ visit: v })
-                      : () => s.remove({ visit: v })}
+                    style={OPEN}
+                    aria-label={`More: the visit of ${v.day}`}
+                    aria-expanded={s.opened === v}
+                    onClick={() => s.open({ visit: v })}
                   >
-                    Remove
+                    More
                   </button>
-                </details>
+                  {s.opened === v && (
+                    <button
+                      type="button"
+                      style={REMOVE}
+                      aria-label={`Remove the visit of ${v.day}`}
+                      onClick={isOwner
+                        ? () => s.removeAny({ visit: v })
+                        : () => s.remove({ visit: v })}
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
               )}
             </li>
           ))}

@@ -25,7 +25,8 @@ export const Curve = pattern((s: PatternState<CurveInput>) => {
     : weights.map((w) => ({ day: w.day, grams: w.grams }));
   const scale = scaleOf(points);
   const newest = weights.at(-1);
-  const before = weights.at(-2);
+  // Two people can weigh the cat on one day, so compare with an earlier one.
+  const before = weights.filter((w) => w.day < (newest?.day ?? "")).at(-1);
   const first = points[0]?.day ?? s.today;
   const end = points.at(-1)?.day ?? s.today;
   return {

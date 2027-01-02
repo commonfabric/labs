@@ -17,6 +17,7 @@ import {
   GROW,
   LIST,
   MORE,
+  OPEN,
   PAPER,
   PART,
   PARTS,
@@ -30,6 +31,10 @@ interface SheetInput {
   meals: number;
   lines: Line[];
   people: Person[];
+
+  /** The line that shows the button to remove it. */
+  opened?: Line;
+  open: Verb<{ line: Line }>;
   add: Verb<{ part: Part; text: string }>;
   remove: Verb<{ line: Line }>;
   removeAny: Verb<{ line: Line }>;
@@ -82,20 +87,30 @@ export const Sheet = pattern((s: PatternState<SheetInput>, { viewer }) => {
                       <li style={ROW}>
                         <span style={GROW}>{line.text}</span>
                         {canWrite && (isOwner || line.by === viewer) && (
-                          <details style={MORE}>
-                            <summary>More</summary>
+                          <div style={MORE}>
                             <button
                               type="button"
-                              style={REMOVE}
-                              aria-label={`Remove: ${line.text}`}
-                              onClick={isOwner
-                                ? () =>
-                                  s.removeAny({ line })
-                                : () => s.remove({ line })}
+                              style={OPEN}
+                              aria-label={`More: ${line.text}`}
+                              aria-expanded={s.opened === line}
+                              onClick={() =>
+                                s.open({ line })}
                             >
-                              Remove
+                              More
                             </button>
-                          </details>
+                            {s.opened === line && (
+                              <button
+                                type="button"
+                                style={REMOVE}
+                                aria-label={`Remove: ${line.text}`}
+                                onClick={isOwner
+                                  ? () => s.removeAny({ line })
+                                  : () => s.remove({ line })}
+                              >
+                                Remove
+                              </button>
+                            )}
+                          </div>
                         )}
                       </li>
                     ))}

@@ -30,6 +30,13 @@ export interface State extends People {
   visits: Default<Visit[], []>;
   lines: Default<Line[], []>;
 
+  // The row of each list that shows "Remove" in this tab.
+  openMeal: PerSession<Feeding | undefined>;
+  openWeight: PerSession<Weight | undefined>;
+  openVisit: PerSession<Visit | undefined>;
+  openLine: PerSession<Line | undefined>;
+  openPerson: PerSession<Person | undefined>;
+
   // What this tab has typed. Without a day, the forms take today.
   typedKg: PerSession<Default<string, "">>;
   weighedOn: PerSession<string | undefined>;
@@ -60,6 +67,35 @@ export const feed = handler<void, State>((_, s, { issuer, time }) => {
     s.feedings.remove(oldest);
   }
 });
+
+/**
+ * One row of a list at a time shows "Remove". When it goes, the next row moves
+ * up under the pointer. That one has no "Remove", so the second press of a
+ * double click does not remove it too.
+ */
+export const openMeal = handler<{ meal: Feeding }, State>(({ meal }, s) => {
+  s.openMeal = meal;
+});
+
+export const openWeight = handler<{ weight: Weight }, State>(
+  ({ weight }, s) => {
+    s.openWeight = weight;
+  },
+);
+
+export const openVisit = handler<{ visit: Visit }, State>(({ visit }, s) => {
+  s.openVisit = visit;
+});
+
+export const openLine = handler<{ line: Line }, State>(({ line }, s) => {
+  s.openLine = line;
+});
+
+export const openPerson = handler<{ person: Person }, State>(
+  ({ person }, s) => {
+    s.openPerson = person;
+  },
+);
 
 /**
  * Everybody removes only what they entered. `RequiresOwner` lets an owner of

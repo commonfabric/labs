@@ -132,22 +132,57 @@ export const mistakes = test("a person removes what they entered", (t) => {
     ben.sends(page.join, { name: "Ben" }),
     cleo.sends(page.join, { name: "Cleo" }),
     ben.presses(button("I fed the cat")),
-    cleo.lacks(button("Remove this meal")),
+    cleo.lacks(button("More: the meal from today at 5:13 PM")),
+    ben.presses(button("More: the meal from today at 5:13 PM")),
     ben.presses(button("Remove this meal")),
     cleo.sees(page.answer, "Not yet"),
 
     ben.fills(field("Kilograms"), "4.35"),
     ben.presses(button("Save weight")),
-    cleo.lacks(button("Remove the weight of 2023-11-14")),
+    cleo.lacks(button("More: the weight of 2023-11-14")),
+    ben.presses(button("More: the weight of 2023-11-14")),
     ben.presses(button("Remove the weight of 2023-11-14")),
     cleo.sees(page.weights, []),
 
     // An owner who has not joined removes anything too.
     cleo.presses(button("I fed the cat")),
+    ada.presses(button("More: the meal from today at 5:13 PM")),
     ada.presses(button("Remove this meal")),
     cleo.sees(page.answer, "Not yet"),
   ];
 });
+
+export const double =
+  test("a double click removes one row and not the next", (t) => {
+    const ada = t.owner("Ada");
+    const page = OurCat({});
+    return [
+      ada.sends(page.join, { name: "Ada" }),
+      ada.fills(field("Kilograms"), "4.35"),
+      ada.presses(button("Save weight")),
+      ada.fills(field("Kilograms"), "4.2"),
+      ada.fills(field("Day of the weight"), "2023-10-02"),
+      ada.presses(button("Save weight")),
+
+      // Only one row at a time shows its button.
+      ada.presses(button("More: the weight of 2023-10-02")),
+      ada.presses(button("More: the weight of 2023-11-14")),
+      ada.lacks(button("Remove the weight of 2023-10-02")),
+      ada.presses(button("Remove the weight of 2023-11-14")),
+      ada.lacks(button("Remove the weight of 2023-10-02")),
+      ada.sees(page.weights, [{ day: "2023-10-02" }]),
+
+      ada.presses(button("I fed the cat")),
+      wait({ minutes: 15 }),
+      ada.presses(button("I fed the cat again")),
+      ada.presses(button("More: the meal from today at 5:13 PM")),
+      ada.presses(button("More: the meal from today at 5:28 PM")),
+      ada.sees(button("Remove this meal").count, 1),
+      ada.presses(button("Remove this meal")),
+      ada.lacks(button("Remove this meal")),
+      ada.sees(page.answer, "Yes"),
+    ];
+  });
 
 export const crafted =
   test("nobody removes what somebody else entered", (t) => {
@@ -237,6 +272,8 @@ export const own = test("a writer removes their visit and their line", (t) => {
     ben.presses(button("Save visit")),
     ben.sends(page.addLine, { part: "calls", text: "  Ada, 555 0142 " }),
     ben.sees(page.lines, [{ part: "calls", text: "Ada, 555 0142" }]),
+    // Somebody who has left the page can still take back what they wrote.
+    ben.sends(page.leave, undefined),
     ben.sends(
       page.removeVisit,
       ({ read }) => ({ visit: read(page.visits)[0] }),
@@ -282,8 +319,9 @@ export const line = test("the curve says how much the weight changed", (t) => {
   const curve = Curve({
     today: "2023-11-14",
     weights: [
-      { by: ada, day: "2023-11-14", grams: 4350 },
+      { by: ada, day: "2023-11-14", grams: 4300 },
       { by: ben, day: "2023-10-02", grams: 4100 },
+      { by: ben, day: "2023-11-14", grams: 4350 },
     ],
   });
   return [
@@ -291,7 +329,7 @@ export const line = test("the curve says how much the weight changed", (t) => {
       control("status", "Weight now").textContent,
       "4.35 kg 0.25 kg more than on October 2, 2023",
     ),
-    ada.sees(control("img", "Curve of 2 weights", curve).count, 1),
+    ada.sees(control("img", "Curve of 3 weights", curve).count, 1),
   ];
 });
 
@@ -412,7 +450,7 @@ export const reader = test("a reader sees all and changes nothing", (t) => {
     ada.presses(button("I fed the cat")),
     kim.sees(page.answer, "Yes"),
     kim.lacks(button("I fed the cat again")),
-    kim.lacks(button("Remove this meal")),
+    kim.lacks(button("More: the meal from today at 5:13 PM")),
     kim.sends(page.join, { name: "Kim" }).refused("role"),
     kim.sends(page.feed, undefined).refused("handler"),
     kim.sends(
@@ -487,7 +525,9 @@ export const profiles = test("a meal has the name from a profile", (t) => {
     ben.sees(page.given, [{ who: "Ada" }]),
     ada.fills(field("Kilograms", page), "4.35"),
     ada.presses(button("Save weight", page)),
+    ada.presses(button("More: the weight of 2023-11-14", page)),
     ada.presses(button("Remove the weight of 2023-11-14", page)),
+    ada.presses(button("More: the meal from today at 5:13 PM", page)),
     ada.presses(button("Remove this meal", page)),
     ada.presses(button("I fed the cat", page)),
     ben.sees(page.answer, "Yes"),

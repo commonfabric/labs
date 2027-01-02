@@ -17,6 +17,7 @@ import {
   HEADING,
   LIST,
   MORE,
+  OPEN,
   QUIET,
   REMOVE,
   ROW,
@@ -25,6 +26,10 @@ import {
 interface CrewInput {
   cat: string;
   people: Person[];
+
+  /** The person that shows the button to remove it. */
+  opened?: Person;
+  open: Verb<{ person: Person }>;
   leave: Verb<void>;
   remove: Verb<{ person: Person }>;
 }
@@ -44,22 +49,32 @@ export const Crew = pattern((s: PatternState<CrewInput>, { viewer }) => {
               <cf-avatar name={nameOf(person)} size="sm" />
               <span style={GROW}>{nameOf(person)}</span>
               {canWrite && (isOwner || person.principal === viewer) && (
-                <details style={MORE}>
-                  <summary>More</summary>
+                <div style={MORE}>
                   <button
                     type="button"
-                    style={REMOVE}
-                    aria-label={person.principal === viewer
-                      ? "Leave"
-                      : `Take off: ${person.name}`}
-                    onClick={isOwner
-                      ? () =>
-                        s.remove({ person })
-                      : s.leave}
+                    style={OPEN}
+                    aria-label={`More: ${person.name}`}
+                    aria-expanded={s.opened === person}
+                    onClick={() =>
+                      s.open({ person })}
                   >
-                    {person.principal === viewer ? "Leave" : "Take off"}
+                    More
                   </button>
-                </details>
+                  {s.opened === person && (
+                    <button
+                      type="button"
+                      style={REMOVE}
+                      aria-label={person.principal === viewer
+                        ? "Leave"
+                        : `Take off: ${person.name}`}
+                      onClick={isOwner
+                        ? () => s.remove({ person })
+                        : s.leave}
+                    >
+                      {person.principal === viewer ? "Leave" : "Take off"}
+                    </button>
+                  )}
+                </div>
               )}
             </li>
           ))}

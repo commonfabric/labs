@@ -16,6 +16,8 @@
  *   code of an alarm there, and nothing else that the neighbor should not keep.
  * - Anybody who may write can join under any name, and can say that they fed
  *   the cat when they did not.
+ * - The page cannot know where the cat lives. Until somebody chooses a place, at
+ *   the end of the page, the meals and days are those of New York.
  * - The page cannot remind anybody. It shows a late meal only to who looks.
  * - It keeps the last 100 meals. Nobody can enter a meal for an earlier time.
  * - What somebody removes is gone. There is no button to bring it back.
@@ -40,6 +42,11 @@ import {
   clearWeight,
   feed,
   leave,
+  openLine,
+  openMeal,
+  openPerson,
+  openVisit,
+  openWeight,
   removeAnyFeeding,
   removeAnyLine,
   removeAnyVisit,
@@ -75,6 +82,7 @@ import {
   LABEL,
   LIST,
   MORE,
+  OPEN,
   PAGE,
   QUIET,
   REMOVE,
@@ -220,20 +228,33 @@ export default pattern((s: PatternState<State>, { viewer, time }) => {
                           {who(s.people, f.by)}, {whenText(zone, f.at, now)}
                         </span>
                         {canWrite && (isOwner || f.by === viewer) && (
-                          <details style={MORE}>
-                            <summary>More</summary>
+                          <div style={MORE}>
                             <button
                               type="button"
-                              style={REMOVE}
-                              aria-label="Remove this meal"
-                              onClick={isOwner
-                                ? () =>
-                                  removeAnyFeeding(s)({ feeding: f })
-                                : () => removeFeeding(s)({ feeding: f })}
+                              style={OPEN}
+                              aria-label={`More: the meal from ${
+                                whenText(zone, f.at, now)
+                              }`}
+                              aria-expanded={s.openMeal === f}
+                              onClick={() =>
+                                openMeal(s)({ meal: f })}
                             >
-                              Remove
+                              More
                             </button>
-                          </details>
+                            {s.openMeal === f && (
+                              <button
+                                type="button"
+                                style={REMOVE}
+                                aria-label="Remove this meal"
+                                onClick={isOwner
+                                  ? () => removeAnyFeeding(s)({ feeding: f })
+                                  : () =>
+                                    removeFeeding(s)({ feeding: f })}
+                              >
+                                Remove
+                              </button>
+                            )}
+                          </div>
                         )}
                       </li>
                     ))}
@@ -300,20 +321,30 @@ export default pattern((s: PatternState<State>, { viewer, time }) => {
                           <span style={QUIET}>, {who(s.people, w.by)}</span>
                         </span>
                         {canWrite && (isOwner || w.by === viewer) && (
-                          <details style={MORE}>
-                            <summary>More</summary>
+                          <div style={MORE}>
                             <button
                               type="button"
-                              style={REMOVE}
-                              aria-label={`Remove the weight of ${w.day}`}
-                              onClick={isOwner
-                                ? () =>
-                                  removeAnyWeight(s)({ weight: w })
-                                : () => removeWeight(s)({ weight: w })}
+                              style={OPEN}
+                              aria-label={`More: the weight of ${w.day}`}
+                              aria-expanded={s.openWeight === w}
+                              onClick={() =>
+                                openWeight(s)({ weight: w })}
                             >
-                              Remove
+                              More
                             </button>
-                          </details>
+                            {s.openWeight === w && (
+                              <button
+                                type="button"
+                                style={REMOVE}
+                                aria-label={`Remove the weight of ${w.day}`}
+                                onClick={isOwner
+                                  ? () => removeAnyWeight(s)({ weight: w })
+                                  : () => removeWeight(s)({ weight: w })}
+                              >
+                                Remove
+                              </button>
+                            )}
+                          </div>
                         )}
                       </li>
                     ))}
@@ -328,6 +359,8 @@ export default pattern((s: PatternState<State>, { viewer, time }) => {
                 visits={s.visits}
                 people={s.people}
                 today={today}
+                opened={s.openVisit}
+                open={openVisit(s)}
                 remove={removeVisit(s)}
                 removeAny={removeAnyVisit(s)}
               />
@@ -391,6 +424,8 @@ export default pattern((s: PatternState<State>, { viewer, time }) => {
             meals={s.meals}
             lines={s.lines}
             people={s.people}
+            opened={s.openLine}
+            open={openLine(s)}
             add={addLine(s)}
             remove={removeLine(s)}
             removeAny={removeAnyLine(s)}
@@ -399,6 +434,8 @@ export default pattern((s: PatternState<State>, { viewer, time }) => {
           <Crew
             cat={s.cat}
             people={s.people}
+            opened={s.openPerson}
+            open={openPerson(s)}
             leave={leave(s)}
             remove={removePerson(s)}
           />

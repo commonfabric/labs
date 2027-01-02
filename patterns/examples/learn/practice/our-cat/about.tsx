@@ -26,7 +26,7 @@ interface AboutInput {
 export const About = pattern((s: PatternState<AboutInput>) => ({
   [UI]: (
     <details>
-      <summary>About the cat</summary>
+      <summary>About the cat and where it lives</summary>
       <div style={`${FORM};padding-top:0.75rem`}>
         <label style={LABEL}>
           Name

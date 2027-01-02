@@ -46,3 +46,28 @@ With `display:flex;flex-direction:row-reverse` on the `<details>`, the button op
 to the left of "More", and the row keeps almost the same height. After a removal,
 the text of the next row is under the pointer. Two rows that a person has both
 opened are still removed by one double click on the first.
+
+### Only one row at a time shows "Remove"
+
+Kind: a form that works, found by a second tester. Checked: run in Chrome in all five
+lists of the page, two presses 40 to 300 ms apart.
+
+Two rows that were both opened with "More" went with one double click. Now the page
+keeps the chosen row of each list in a `PerSession` field, as 18 does, and only that row
+has the button. `cf test` can show this, unlike a `<details>` that is open. These
+shorter forms do not work:
+
+- `<details name="more">`, with which a browser keeps one open at a time, is refused with
+  `invalid attribute name`. `key` is refused too.
+- One `PerSession` field for rows of several types is refused with `give each record a
+  distinct literal tag`.
+- A part that keeps the field itself (`opened: PerSession<Line | undefined>` in its input,
+  which the page does not pass) passes `cf test`. In the browser, after an upgrade of an
+  installed page, "This page does not exist, or you cannot open it." stood in its place for
+  one writer, and the server wrote `Execution refused phase=part step=mount … error=Missing`.
+  The owner and another writer still saw the part. `REFUSALS.md` has this message for a part
+  with a draft. I did not try it in a new space.
+
+With presses 40 and 120 ms apart, the second one can still name the row that is just going.
+It removes nothing, and the page says "What this action needs does not exist, or you cannot
+open it."

@@ -26,13 +26,11 @@ export const LIST = "display:grid;gap:0.5rem;margin:0;padding:0";
 export const ROW =
   "display:flex;align-items:start;justify-content:space-between;gap:0.75rem";
 export const GROW = "flex:1;min-width:0";
-/**
- * The button to remove a row is closed at first, and opens to the left of
- * "More". The next row moves up when one goes. Then only its text is under the
- * pointer, so the second press of a double click does nothing.
- */
+/** "Remove" opens to the left of "More", so the row keeps its height. */
 export const MORE =
-  "display:flex;flex-direction:row-reverse;gap:0.5rem;font-size:0.875rem";
+  "display:flex;flex-direction:row-reverse;align-items:center;gap:0.5rem;height:1.75rem;margin:-0.125rem 0";
+export const OPEN =
+  "padding:0.25rem 0;border:0;background-color:transparent;color:inherit;font-family:inherit;font-size:0.875rem;text-decoration:underline;cursor:pointer";
 
 /**
  * For a native button. A name from a profile can be private, and a `cf-button`
