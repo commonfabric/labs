@@ -17,7 +17,8 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import { join, nameIn, nameOf, pictureOf } from "../../people.ts";
+import { Join } from "../../join.tsx";
+import { join, nameOf, pictureOf } from "../../people.ts";
 import {
   ask,
   askNoMore,
@@ -49,7 +50,6 @@ import {
 
 export default pattern((s: PatternState<State>, { viewer }) => {
   const me = s.people.find((p) => p.principal === viewer);
-  const ownName = nameIn(s.profile, viewer);
   const role = myRole();
   const canWrite = role === "owner" || role === "writer";
 
@@ -122,29 +122,12 @@ export default pattern((s: PatternState<State>, { viewer }) => {
               You can look at the table, but not offer anything.
             </p>
           )}
-          {canWrite && me === undefined && (
-            <div style={section}>
-              {ownName !== "" && (
-                <cf-button
-                  color="primary"
-                  variant="solid"
-                  size="lg"
-                  onClick={() => joinHere({})}
-                >
-                  I am coming: {ownName}
-                </cf-button>
-              )}
-              <cf-message-input
-                aria-label="Your name"
-                placeholder={ownName === ""
-                  ? "Are you coming? Your name"
-                  : "Or under another name"}
-                buttonText="I am coming"
-                oncf-send={(e) =>
-                  joinHere({ name: e.message })}
-              />
-            </div>
-          )}
+          <Join
+            why="Are you coming? Join to offer something. The others see your name."
+            people={s.people}
+            profile={s.profile}
+            join={joinHere}
+          />
 
           <section
             aria-label="The table"
@@ -297,7 +280,8 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                   aria-label="Ask for something"
                   placeholder="What else does the table need?"
                   buttonText="Ask"
-                  oncf-send={(e) => askFor({ title: e.message })}
+                  oncf-send={(e) =>
+                    askFor({ title: e.message })}
                 />
               </div>
             </details>

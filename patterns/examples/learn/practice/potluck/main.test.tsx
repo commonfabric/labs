@@ -151,7 +151,7 @@ export const profiles = test("a guest appears as in their profile", (t) => {
   const party = Potluck({ profile });
   return [
     ada.sends(profile.rename, { displayName: "Ada" }),
-    ada.presses(button("I am coming: Ada", party)),
+    ada.sends(party.join, {}),
     ada.presses(button("Bring: Cake", party)),
     ada.sends(profile.rename, { displayName: "Ada L." }),
     ben.sees(party.places, (p) => p[7].who === "Ada L."),
