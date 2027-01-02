@@ -53,6 +53,10 @@ function counted(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`;
 }
 
+function addStyle(shown: boolean): string {
+  return shown ? "display:grid;gap:0.4rem" : "display:none";
+}
+
 /** The first photo of a moment, or a drawing, and who has told about it. */
 const Cover = pattern(
   (s: PatternState<{ moment: Moment; photos: Photo[]; stories: Story[] }>) => {
@@ -97,6 +101,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
   const show = look(s);
   const go = turn(s);
   const keep = tell(s);
+  const addHere = addPhotos(s);
   const dropPhoto = removePhoto(s);
   const dropMoment = removeMoment(s);
 
@@ -107,7 +112,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
     stories: s.stories,
     join: join(s),
     addMoment: addMoment(s),
-    addPhotos: addPhotos(s),
+    addPhotos: addHere,
     removePhoto: dropPhoto,
     removeMoment: dropMoment,
     [TITLE]: s.name,
@@ -230,13 +235,28 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                   );
                 })}
               </div>
-              {me !== undefined && (
-                <div style="display:grid;gap:0.4rem">
-                  <h3 style="margin:0;font-size:1rem">Add your photos</h3>
-                  <cf-file oncf-files={addPhotos(s)} />
-                </div>
-              )}
+            </section>
+          )}
 
+          {
+            /* Each moment has a control of its own, and the page shows that of
+                the open one. So a press on "Next" or "All moments" during an
+                upload changes neither where the photos go nor whether they
+                arrive. With one control and `moment: open`, they would go to
+                the moment that is open when the upload ends. */
+          }
+          {me !== undefined &&
+            s.moments.map((moment) => (
+              <div style={addStyle(moment === open)}>
+                <h3 style="margin:0;font-size:1rem">Add your photos</h3>
+                <cf-file
+                  oncf-files={(e) => addHere({ moment, files: e.files })}
+                />
+              </div>
+            ))}
+
+          {open !== undefined && (
+            <section aria-label="Stories" style="display:grid;gap:1.25rem">
               {told.map((t) => (
                 <article style="display:flex;gap:0.75rem;align-items:flex-start">
                   <cf-avatar name={nameOf(t.by)} />
@@ -285,7 +305,8 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                 <div>
                   <cf-button
                     variant="ghost"
-                    onClick={() => dropMoment({ moment: open })}
+                    onClick={() =>
+                      dropMoment({ moment: open })}
                   >
                     Remove this moment
                   </cf-button>

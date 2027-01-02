@@ -84,17 +84,15 @@ function isPicture(file: BlobRef): boolean {
 }
 
 /**
- * Adds photos to the open moment. The space has stored the files before this
+ * Adds photos to a moment. The space has stored the files before this
  * runs, and the event holds a reference to each. A file can be of any kind,
  * so the handler looks at its type and leaves out what is no picture.
  */
 export const addPhotos = handler<
-  { files: { file: BlobRef; name: string }[] },
+  { moment: Moment; files: { file: BlobRef; name: string }[] },
   State
->(({ files }, s, { issuer }) => {
+>(({ moment, files }, s, { issuer }) => {
   const by = member(s.people, issuer);
-  const moment = s.open;
-  if (moment === undefined) throw new Error("Open a moment first.");
   const pictures = files.filter((f) => isPicture(f.file));
   if (pictures.length === 0) {
     throw new Error("Choose photos in the format JPEG, PNG, GIF or WebP.");
@@ -126,7 +124,8 @@ export const addMoment = handler<{ title: string }, State>(
 
 /** Removes an empty moment. Nobody can remove what others have added to it. */
 export const removeMoment = handler<{ moment: Moment }, State>(
-  ({ moment }, s) => {
+  ({ moment }, s, { issuer }) => {
+    member(s.people, issuer);
     if (
       s.photos.some((p) => p.moment === moment) ||
       s.stories.some((t) => t.moment === moment)

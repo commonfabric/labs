@@ -46,21 +46,28 @@ export const photos = test("adds the pictures among the files", (t) => {
   return [
     ben.sends(album.addMoment, { title: "Rain" }).refused("handler"),
     ada.sends(album.join, { name: "Ada" }),
-    ada.presses(button("Open Fog on the first morning")),
-    ada.sends(album.addPhotos, {
+    // The files of an upload can arrive when another moment is open.
+    ada.presses(button("Open The long way to the viewpoint")),
+    ada.sends(album.addPhotos, ({ read }) => ({
+      moment: read(album.moments)[0],
       files: [
         { name: "boat.png", file: mockFile("image/png", "boat") },
         { name: "list.txt", file: mockFile("text/plain", "bread") },
         { name: "cake.jpg", file: mockFile("image/jpeg", "cake") },
       ],
-    }),
+    })),
     ben.sees(album.photos, [
-      { name: "boat.png", file: mockFile("image/png", "boat") },
+      {
+        name: "boat.png",
+        file: mockFile("image/png", "boat"),
+        moment: { title: "Fog on the first morning" },
+      },
       { name: "cake.jpg", file: mockFile("image/jpeg", "cake") },
     ]),
-    ada.sends(album.addPhotos, {
+    ada.sends(album.addPhotos, ({ read }) => ({
+      moment: read(album.moments)[0],
       files: [{ name: "list.txt", file: mockFile("text/plain", "bread") }],
-    }).refused("handler"),
+    })).refused("handler"),
   ];
 });
 
@@ -71,9 +78,10 @@ export const ownPhotos = test("lets nobody remove another's photo", (t) => {
   return [
     ada.sends(album.join, { name: "Ada" }),
     ada.presses(button("Open Fog on the first morning")),
-    ada.sends(album.addPhotos, {
+    ada.sends(album.addPhotos, ({ read }) => ({
+      moment: read(album.moments)[0],
       files: [{ name: "fog.png", file: mockFile("image/png", "fog") }],
-    }),
+    })),
     ada.lacks(button("Remove this moment")),
     ben.presses(button("Open Fog on the first morning")),
     ben.lacks(button("Remove fog.png")),
@@ -81,6 +89,11 @@ export const ownPhotos = test("lets nobody remove another's photo", (t) => {
       photo: read(album.photos)[0],
     })).refused("handler"),
     ada.presses(button("Remove fog.png")),
+    // Ben has not joined.
+    ben.lacks(button("Remove this moment")),
+    ben.sends(album.removeMoment, ({ read }) => ({
+      moment: read(album.moments)[0],
+    })).refused("handler"),
     ada.presses(button("Remove this moment")),
     ben.sees(album.moments, (moments) => moments.length === 2),
   ];
@@ -106,30 +119,26 @@ export const keeps = test("keeps a moment that somebody added to", (t) => {
     ada.presses(button("Save your story")),
     ada.presses(control("form", "Story")),
     ben.sees(album.stories, []),
-    ada.sends(album.addPhotos, {
+    ada.sends(album.addPhotos, ({ read }) => ({
+      moment: read(album.moments)[0],
       files: [{ name: "fog.png", file: mockFile("image/png", "fog") }],
-    }),
+    })),
     ben.sends(album.removeMoment, ({ read }) => ({
       moment: read(album.moments)[0],
     })).refused("handler"),
   ];
 });
 
-export const gone = test("adds nothing to a removed moment", (t) => {
+export const gone = test("closes a moment that somebody removed", (t) => {
   const ada = t.owner("Ada");
   const ben = t.writer("Ben");
   const album = PhotoMemories({});
   return [
     ada.sends(album.join, { name: "Ada" }),
-    ben.sends(album.join, { name: "Ben" }),
     ben.presses(button("Open Fog on the first morning")),
     ada.presses(button("Open Fog on the first morning")),
     ada.presses(button("Remove this moment")),
-    // A photo of Ben's that was still on its way comes too late.
-    ben.sends(album.addPhotos, {
-      files: [{ name: "fog.png", file: mockFile("image/png", "fog") }],
-    }).refused("handler"),
-    ada.sees(album.photos, []),
+    ben.lacks(button("Next")),
     ben.presses(button("Open Soup after the rain")),
   ];
 });
