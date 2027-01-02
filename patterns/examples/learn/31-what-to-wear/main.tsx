@@ -47,7 +47,8 @@ interface State {
 
   /**
    * The town that this person chose. A request cannot read a `PerSession`
-   * value, so it is `PerUser`.
+   * value, so it is `PerUser`. It is `undefined` again for everybody who chose
+   * a town that somebody removes.
    */
   town?: PerUser<Town>;
 
@@ -81,6 +82,10 @@ const addTown = handler<{ text: string }, State>(({ text }, s) => {
   });
 });
 
+const removeTown = handler<{ town: Town }, State>(({ town }, s) => {
+  s.towns.remove(town);
+});
+
 const setFeel = handler<{ feel: Feel }, State>(({ feel }, s) => {
   s.feel = feel;
 });
@@ -106,6 +111,7 @@ function lineStyle(waiting: boolean): string {
 }
 
 export default pattern((s: PatternState<State>) => {
+  // The first town stands in for a choice. There is none in an empty list.
   const town = s.town ?? s.towns[0];
 
   // The request goes out when somebody looks at the page. Without an address
@@ -146,11 +152,13 @@ export default pattern((s: PatternState<State>) => {
   return {
     waiting: answer.pending,
     problem,
+    town: town?.name,
     degrees,
     rain,
     today: today.map((garment) => garment.name),
     chooseTown: chooseTown(s),
     addTown: addTown(s),
+    removeTown: removeTown(s),
     setFeel: setFeel(s),
     setRain: setRain(s),
     useForecast: useForecast(s),
@@ -177,6 +185,12 @@ export default pattern((s: PatternState<State>) => {
             {s.feel === undefined && problem !== undefined && (
               <p style="margin:0;color:var(--cf-theme-color-text-muted)">
                 {explain(problem)} Say below how it feels outside.
+              </p>
+            )}
+            {s.feel === undefined && town === undefined && (
+              <p style="margin:0;color:var(--cf-theme-color-text-muted)">
+                There is no town to ask about. Add one below, or say how it
+                feels outside.
               </p>
             )}
             {forecast !== undefined && (
@@ -286,7 +300,27 @@ export default pattern((s: PatternState<State>) => {
           <Wardrobe clothes={s.clothes} />
 
           <section style="display:grid;gap:0.75rem">
-            <h2 style="margin:0;font-size:1rem">Another town</h2>
+            <h2 style="margin:0;font-size:1rem">Towns</h2>
+            <ul style="display:grid;grid-template-columns:repeat(auto-fill, minmax(15rem, 1fr));gap:0 2rem;margin:0;padding:0">
+              {s.towns.map((each) => (
+                <li style="display:flex;align-items:center;gap:0.5rem">
+                  <span style="flex:1">
+                    {each.name}{" "}
+                    <small style="color:var(--cf-theme-color-text-muted)">
+                      {each.latitude}, {each.longitude}
+                    </small>
+                  </span>
+                  <cf-button
+                    variant="ghost"
+                    size="sm"
+                    aria-label={`Remove ${each.name}`}
+                    onClick={() => removeTown(s)({ town: each })}
+                  >
+                    Remove
+                  </cf-button>
+                </li>
+              ))}
+            </ul>
             <cf-message-input
               aria-label="Town with coordinates"
               placeholder="Porto 41.15 -8.61"

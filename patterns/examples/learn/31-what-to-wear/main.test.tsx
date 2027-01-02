@@ -139,3 +139,32 @@ export const addsTown = test("adds a town by its coordinates", (t) => {
     ada.sees(page.waiting, true),
   ];
 });
+
+export const removesTowns =
+  test("goes back to the first town when a chosen one is removed", (t) => {
+    const ada = t.owner("Ada");
+    const ben = t.writer("Ben");
+    const page = WhatToWear({
+      towns: [
+        { name: "Lisbon", latitude: "38.72", longitude: "-9.14" },
+        { name: "Oslo", latitude: "59.91", longitude: "10.75" },
+      ],
+    });
+    return [
+      ada.presses(button("Oslo")),
+      ben.presses(button("Oslo")),
+      ben.sees(page.town, "Oslo"),
+      ada.presses(button("Remove Oslo")),
+      ada.sees(page.town, "Lisbon"),
+      ben.sees(page.town, "Lisbon"),
+      ada.presses(button("Remove Lisbon")),
+      // Without a town the page asks nobody and still shows clothes.
+      ben.sees(page.town, undefined),
+      ben.sees(page.waiting, false),
+      ben.sees(page.problem, undefined),
+      ben.sees(page.degrees, 15),
+      ben.sends(page.addTown, { text: "Porto 41.15 -8.61" }),
+      ada.sees(page.town, "Porto"),
+      ada.sees(page.waiting, true),
+    ];
+  });
