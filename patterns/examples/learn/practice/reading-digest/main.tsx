@@ -29,7 +29,6 @@ import {
   hostOf,
   instructions,
   LONGEST,
-  type NewPage,
   type Page,
   pageFrom,
   summaryOf,
@@ -63,10 +62,20 @@ interface State {
   long: PerSession<Default<boolean, false>>;
 }
 
-const add = handler<NewPage, State>((page, s) => {
+/**
+ * The form sends only `ask`, and the handler takes the title and the text from
+ * `s`. What the page shows can lack the last letter if somebody presses right
+ * after typing it.
+ */
+const add = handler<
+  { title?: string; text?: string; ask: boolean },
+  State
+>((e, s) => {
+  const title = e.title ?? s.title;
+  const text = e.text ?? s.text;
   // The second of two quick presses finds the form empty,
-  if (page.text === "" && page.title === "") return;
-  const row = pageFrom(page);
+  if (text === "" && title === "") return;
+  const row = pageFrom({ title, text, ask: e.ask });
   // or brings the same page again.
   if (s.pages.at(-1)?.given === row.given) return;
   s.pages.push(row);
@@ -365,16 +374,14 @@ export default pattern((s: PatternState<State>) => {
                   <button
                     type="submit"
                     style={buttonStyle(true)}
-                    onClick={() =>
-                      add(s)({ title: s.title, text: s.text, ask: true })}
+                    onClick={() => add(s)({ ask: true })}
                   >
                     Save and summarize
                   </button>
                   <button
                     type="submit"
                     style={buttonStyle(false)}
-                    onClick={() =>
-                      add(s)({ title: s.title, text: s.text, ask: false })}
+                    onClick={() => add(s)({ ask: false })}
                   >
                     Only save
                   </button>
