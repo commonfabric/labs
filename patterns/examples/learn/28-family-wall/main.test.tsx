@@ -16,11 +16,14 @@ export const makes = test("makes a piece with the typed name", (t) => {
   return [
     ada.sees(wall.titles, []),
     ben.fills(field("Its name"), "  Our kite "),
-    ben.presses(button("🖍️ Picture")),
+    ben.presses(field("Its name")),
     ada.sees(wall.titles, ["Our kite"]),
     ada.presses(button("🧲 Poem")),
-    ada.presses(button("📅 Countdown")),
-    ben.sees(wall.titles, ["Our kite", "Poem", "The next big day"]),
+    ada.fills(field("Its name"), "Soup"),
+    ada.presses(field("Its name")),
+    ben.sends(wall.make, { kind: "countdown", title: "Holidays" }),
+    ben.sees(wall.titles, ["Our kite", "Soup", "Holidays"]),
+    ben.sends(wall.make, { kind: "poem", title: " " }).refused("handler"),
     ada.lacks(button("Hang the first three")),
   ];
 });
@@ -36,8 +39,28 @@ export const unknown = test("hangs a piece that it does not know", (t) => {
     ada.sends(wall.hang, { piece: shells }).refused("handler"),
     ada.presses(button("Take down Shell collection", wall)),
     ben.sees(wall.titles, []),
-    ada.presses(button("Hang it up again", wall)),
+    ada.presses(button("Hang Shell collection up again", wall)),
     ben.sees(wall.titles, ["Shell collection"]),
+    ada.presses(button("Take down Shell collection", wall)),
+    // The same piece gets its old frame back and no second one.
+    ben.sends(wall.hang, { piece: shells }),
+    ada.sees(wall.titles, ["Shell collection"]),
+  ];
+});
+
+export const takesDown = test("hangs two pieces again", (t) => {
+  const ada = t.owner("Ada");
+  const wall = FamilyWall({});
+  return [
+    ada.sends(wall.make, { kind: "poem", title: "Soup" }),
+    ada.sends(wall.make, { kind: "poem", title: "Moon" }),
+    // The second of two quick presses can hit the piece that moved up.
+    ada.presses(button("Take down Soup")),
+    ada.presses(button("Take down Moon")),
+    ada.sees(wall.titles, []),
+    ada.presses(button("Hang Moon up again")),
+    ada.presses(button("Hang Soup up again")),
+    ada.sees(wall.titles, ["Soup", "Moon"]),
   ];
 });
 
@@ -46,7 +69,7 @@ export const signed = test("shows the name that somebody typed", (t) => {
   const ben = t.writer("Ben");
   const wall = FamilyWall({});
   return [
-    ben.presses(button("🧲 Poem")),
+    ben.sends(wall.make, { kind: "poem", title: "Soup" }),
     ada.sees(wall.hungBy, ["Hung by someone"]),
     ben.sends(wall.join, { name: "Benny" }),
     ada.sees(wall.hungBy, ["Hung by Benny"]),

@@ -17,7 +17,6 @@ import {
   pattern,
   type PatternState,
   type PerSession,
-  type PerUser,
   type Principal,
   TITLE,
   UI,
@@ -38,12 +37,17 @@ interface Piece {
   title: string;
 }
 
+type Kind = "picture" | "countdown" | "poem";
+
 /** A place on the wall. The piece itself stays an instance of its own. */
 interface Frame {
   piece: InstanceRef<Piece>;
 
   /** Who hung it. The name is in `people`, once that person has joined. */
   by: Principal;
+
+  /** Whether somebody has taken it down. It can be hung again. */
+  down: boolean;
 }
 
 /** `People` adds the people who joined, with their names. */
@@ -54,11 +58,8 @@ interface State extends People {
   /** The piece that the viewer chose under "Pieces for sharing" at home. */
   fromHome?: Wish<InstanceRef<Piece>, "home", "shareablePiece">;
 
-  /** The title that this tab types for the next piece. */
-  title: PerSession<Default<string, "">>;
-
-  /** What each person took down last. */
-  takenDown?: PerUser<InstanceRef<Piece>>;
+  /** The kind that this tab has chosen for the next piece. */
+  kind: PerSession<Default<Kind, "picture">>;
 }
 
 /**
@@ -67,8 +68,10 @@ interface State extends People {
  * `hangUp` is inside, because only code in a handler can add a row.
  */
 const begin = handler<void, State>((_, s, { issuer, utcDay }) => {
+  // The second of two quick presses finds the pieces of the first.
+  if (s.frames.length > 0) return;
   const hangUp = (piece: InstanceRef<Piece>) => {
-    s.frames.push({ piece, by: issuer });
+    s.frames.push({ piece, by: issuer, down: false });
   };
   const picture: InstanceRef<Piece> = Picture({
     title: "Grandma's garden",
@@ -94,42 +97,35 @@ const begin = handler<void, State>((_, s, { issuer, utcDay }) => {
   hangUp(poem);
 });
 
-type Kind = "picture" | "countdown" | "poem";
-
-/** Makes an empty piece of one kind, with the typed name or a usual one. */
+/** Makes an empty piece of one kind. */
 const make = handler<{ kind: Kind; title: string }, State>(
   ({ kind, title }, s, { issuer, utcDay }) => {
     const name = title.trim();
+    if (name === "") throw new Error("Give the piece a name.");
     const hangUp = (piece: InstanceRef<Piece>) => {
-      s.frames.push({ piece, by: issuer });
+      s.frames.push({ piece, by: issuer, down: false });
     };
     switch (kind) {
       case "picture": {
-        const picture: InstanceRef<Piece> = Picture({
-          title: name === "" ? "Picture without a name" : name,
-        });
+        const picture: InstanceRef<Piece> = Picture({ title: name });
         hangUp(picture);
         break;
       }
       case "countdown": {
         const today = new Temporal.PlainDate(1970, 1, 1).add({ days: utcDay });
         const countdown: InstanceRef<Piece> = Countdown({
-          title: name === "" ? "The next big day" : name,
+          title: name,
           date: today.add({ days: 7 }),
         });
         hangUp(countdown);
         break;
       }
       case "poem": {
-        const poem: InstanceRef<Piece> = Poem({
-          title: name === "" ? "Poem" : name,
-          line: [],
-        });
+        const poem: InstanceRef<Piece> = Poem({ title: name, line: [] });
         hangUp(poem);
         break;
       }
     }
-    s.title = "";
   },
 );
 
@@ -139,30 +135,29 @@ const make = handler<{ kind: Kind; title: string }, State>(
  */
 const hang = handler<{ piece: InstanceRef<Piece> }, State>(
   ({ piece }, s, { issuer }) => {
-    if (s.frames.some((frame) => frame.piece === piece)) {
+    const frame = s.frames.find((frame) => frame.piece === piece);
+    if (frame === undefined) {
+      s.frames.push({ piece, by: issuer, down: false });
+    } else if (frame.down) {
+      frame.down = false;
+    } else {
       throw new Error("This piece hangs here already.");
     }
-    s.frames.push({ piece, by: issuer });
   },
 );
 
-/** Removes the frame. The piece goes on existing, so it can come back. */
-const takeDown = handler<{ frame: Frame }, State>(({ frame }, s) => {
-  s.takenDown = frame.piece;
-  s.frames.remove(frame);
-});
+/**
+ * Takes a piece down or hangs it again. Nothing is removed, because the next
+ * piece moves into the gap, where a second quick press takes it down too.
+ */
+const setDown = handler<{ frame: Frame; down: boolean }, State>(
+  ({ frame, down }) => {
+    frame.down = down;
+  },
+);
 
-const hangAgain = handler<void, State>((_, s, { issuer }) => {
-  const { takenDown } = s;
-  if (takenDown === undefined) return;
-  if (!s.frames.some((frame) => frame.piece === takenDown)) {
-    s.frames.push({ piece: takenDown, by: issuer });
-  }
-  s.takenDown = undefined;
-});
-
-const nameNext = handler<{ value: string }, State>(({ value }, s) => {
-  s.title = value;
+const chooseKind = handler<{ kind: Kind }, State>(({ kind }, s) => {
+  s.kind = kind;
 });
 
 /** A piece may be removed, or lie in a space that this viewer cannot open. */
@@ -175,22 +170,27 @@ function hungBy(frame: Frame, people: Person[]): string {
   return `Hung by ${person === undefined ? "someone" : nameOf(person)}`;
 }
 
+const PLAIN =
+  "flex:none;padding:0.375rem;border:0;background:transparent;color:var(--cf-theme-color-primary);font-family:inherit;font-size:0.875rem;cursor:pointer";
+
 export default pattern((s: PatternState<State>) => {
-  const { fromHome, takenDown } = s;
+  const { fromHome } = s;
+  const hanging = s.frames.filter((frame) => !frame.down);
   const kinds: { kind: Kind; label: string }[] = [
     { kind: "picture", label: "🖍️ Picture" },
     { kind: "countdown", label: "📅 Countdown" },
     { kind: "poem", label: "🧲 Poem" },
   ];
   return {
-    titles: s.frames.map((frame) => titleOf(frame.piece)),
-    hungBy: s.frames.map((frame) => hungBy(frame, s.people)),
+    titles: hanging.map((frame) => titleOf(frame.piece)),
+    hungBy: hanging.map((frame) => hungBy(frame, s.people)),
     hang: hang(s),
+    make: make(s),
     join: join(s),
     [TITLE]: s.name,
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#8a4f1d", dark: "#e0a468" } }}>
-        <main style="display:grid;gap:1.5rem;box-sizing:border-box;width:100%;max-width:72rem;margin:0 auto;padding:1.5rem 1rem 3rem">
+        <div style="display:grid;gap:1.5rem;box-sizing:border-box;width:100%;max-width:72rem;margin:0 auto;padding:1.5rem 1rem 3rem">
           <h1 style="margin:0;text-align:center;font-size:1.5rem">{s.name}</h1>
 
           {s.frames.length === 0 && (
@@ -212,7 +212,7 @@ export default pattern((s: PatternState<State>) => {
           )}
 
           <div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(18rem, 1fr));align-items:start;gap:1.75rem">
-            {s.frames.map((frame) => (
+            {hanging.map((frame) => (
               <article style="display:grid;gap:0.5rem">
                 <div style="contain:paint;padding:1rem;border:10px solid var(--cf-theme-color-primary);border-radius:3px;background-color:var(--cf-theme-color-background);box-shadow:0 6px 14px rgba(0,0,0,0.25)">
                   {frame.piece}
@@ -233,8 +233,8 @@ export default pattern((s: PatternState<State>) => {
                   <button
                     type="button"
                     aria-label={`Take down ${titleOf(frame.piece)}`}
-                    onClick={() => takeDown(s)({ frame })}
-                    style="flex:none;padding:0.375rem;border:0;background:transparent;color:var(--cf-theme-color-primary);font-family:inherit;font-size:0.875rem;cursor:pointer"
+                    onClick={() => setDown(s)({ frame, down: true })}
+                    style={PLAIN}
                   >
                     Take down
                   </button>
@@ -243,41 +243,49 @@ export default pattern((s: PatternState<State>) => {
             ))}
           </div>
 
-          {takenDown !== undefined && (
-            <p role="status" style="margin:0;text-align:center">
-              {titleOf(takenDown)} is off the wall.{" "}
-              <cf-button
-                size="sm"
-                variant="outline"
-                onClick={hangAgain(s)}
+          {s.frames.filter((frame) =>
+            frame.down
+          ).map((frame) => (
+            <p style="margin:0;text-align:center">
+              {titleOf(frame.piece)} is off the wall.{" "}
+              <button
+                type="button"
+                aria-label={`Hang ${titleOf(frame.piece)} up again`}
+                onClick={() => setDown(s)({ frame, down: false })}
+                style={PLAIN}
               >
                 Hang it up again
-              </cf-button>
+              </button>
             </p>
-          )}
+          ))}
 
           <section style="display:grid;justify-items:center;gap:0.75rem;padding-top:1rem;border-top:1px solid var(--cf-theme-color-border)">
             <h2 style="margin:0;font-size:1.125rem">Make something new</h2>
-            <input
-              aria-label="Its name"
-              placeholder="Its name, for example Our kite"
-              value={s.title}
-              onInput={(e) =>
-                nameNext(s)({ value: e.value })}
-              style="box-sizing:border-box;width:100%;max-width:24rem;padding:0.625rem 0.75rem;font-size:1rem;color:var(--cf-theme-color-text);background-color:var(--cf-theme-color-background);border:1px solid var(--cf-theme-color-border);border-radius:var(--cf-theme-border-radius)"
-            />
-            <div style="display:flex;flex-wrap:wrap;justify-content:center;gap:0.5rem">
+            <div
+              role="group"
+              aria-label="Kind"
+              style="display:flex;flex-wrap:wrap;justify-content:center;gap:0.5rem"
+            >
               {kinds.map(({ kind, label }) => (
                 <cf-button
-                  variant="outline"
-                  onClick={() => make(s)({ kind, title: s.title })}
+                  variant={kind === s.kind ? "solid" : "outline"}
+                  aria-pressed={kind === s.kind}
+                  onClick={() => chooseKind(s)({ kind })}
                 >
                   {label}
                 </cf-button>
               ))}
             </div>
+            <div style="width:100%;max-width:24rem">
+              <cf-message-input
+                aria-label="Its name"
+                placeholder="Its name, for example Our kite"
+                buttonText="Hang it up"
+                oncf-send={(e) => make(s)({ kind: s.kind, title: e.message })}
+              />
+            </div>
             {fromHome !== undefined &&
-              !s.frames.some((frame) => frame.piece === fromHome) && (
+              !hanging.some((frame) => frame.piece === fromHome) && (
               <cf-button
                 variant="ghost"
                 onClick={() => hang(s)({ piece: fromHome })}
@@ -292,7 +300,7 @@ export default pattern((s: PatternState<State>) => {
               join={join(s)}
             />
           </section>
-        </main>
+        </div>
       </cf-theme>
     ),
   };
