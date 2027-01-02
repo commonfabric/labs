@@ -1,0 +1,164 @@
+/** @jsxImportSource @commonfabric/pattern-language */
+/** @jsxImportSourceTypes @commonfabric/pattern-language */
+
+/**
+ * The whole grocery list, for the shop. It shows the rows of the page and keeps
+ * none of its own. The dinners of the week can put their ingredients on it.
+ */
+
+import {
+  pattern,
+  type PatternState,
+  UI,
+  type Verb,
+} from "@commonfabric/pattern-language";
+
+import type { Item } from "../06-grocery-list/list.ts";
+import type { Dinner } from "../14-week-of-meals/dinners.ts";
+import {
+  dinnersWith,
+  isShopped,
+  needsOf,
+  nextDay,
+  type Recipe,
+  type Shopped,
+} from "./kitchen.ts";
+import { card, chip, grow, heading, quiet, row, wrap } from "./styles.ts";
+
+interface Input {
+  items: Item[];
+  dinners: Dinner[];
+  recipes: Recipe[];
+  shopped: Shopped[];
+  today: number;
+  canChange: boolean;
+  add: Verb<{ name: string }>;
+  tick: Verb<{ item: Item; got: boolean }>;
+  remove: Verb<{ item: Item }>;
+  putAway: Verb<void>;
+  shopFor: Verb<{ dinner: Dinner; day: number }>;
+}
+
+/** The whole line is the checkbox, so that a thumb in the shop can hit it. */
+const CHECK =
+  "flex:1;min-width:0;display:flex;align-items:center;gap:0.75rem;min-height:3.25rem;padding:0.25rem 0;border:0;background-color:transparent;color:var(--cf-theme-color-primary);font-family:inherit;font-size:1.0625rem;text-align:left;cursor:pointer";
+
+function nameStyle(got: boolean): string {
+  return got
+    ? "text-decoration:line-through;color:var(--cf-theme-color-text-muted)"
+    : "font-weight:500;color:var(--cf-theme-color-text)";
+}
+
+/** The planned dinners whose ingredients nobody has put on the list. */
+function isWaiting(
+  dinner: Dinner,
+  recipes: Recipe[],
+  shopped: Shopped[],
+  today: number,
+): boolean {
+  const { evening } = dinner;
+  return evening !== undefined && needsOf(dinner, recipes) !== "" &&
+    !isShopped(dinner, nextDay(evening, today), shopped);
+}
+
+export const Groceries = pattern((p: PatternState<Input>) => {
+  const inBasket = p.items.filter((item) => item.got).length;
+  const waiting = p.dinners.filter((dinner) =>
+    isWaiting(dinner, p.recipes, p.shopped, p.today)
+  );
+  return {
+    [UI]: (
+      <section style={card}>
+        <h2 style={heading}>Groceries</h2>
+        {p.canChange && (
+          <cf-message-input
+            aria-label="What to buy"
+            placeholder="What is missing?"
+            buttonText="Add"
+            oncf-send={(e) => p.add({ name: e.message })}
+          />
+        )}
+        {p.canChange && waiting.length > 0 && (
+          <div style={wrap}>
+            <span style={quiet}>Shop for</span>
+            {waiting.map((dinner) => (
+              <button
+                type="button"
+                style={chip(false)}
+                onClick={() =>
+                  p.shopFor({
+                    dinner,
+                    day: nextDay(dinner.evening ?? "Monday", p.today),
+                  })}
+              >
+                {dinner.picture} {dinner.name}, {dinner.evening}
+              </button>
+            ))}
+          </div>
+        )}
+        {p.items.length === 0 && <p style={quiet}>There is nothing to get.</p>}
+        <div>
+          {p.items.map((item) => {
+            const reason = dinnersWith(item.name, p.dinners, p.recipes);
+            return (
+              <div
+                style={`${row};border-top:1px solid var(--cf-theme-color-border)`}
+              >
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-label={item.name}
+                  aria-checked={item.got}
+                  disabled={!p.canChange}
+                  style={CHECK}
+                  onClick={() => p.tick({ item, got: !item.got })}
+                >
+                  <svg viewBox="0 0 24 24" width="24" height="24">
+                    <circle
+                      cx="12"
+                      cy="12"
+                      r="10"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.5"
+                    />
+                    {item.got && (
+                      <path
+                        d="M7 12.5 L10.5 16 L17 8.5"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2.5"
+                      />
+                    )}
+                  </svg>
+                  <span style={grow}>
+                    <span style={nameStyle(item.got)}>{item.name}</span>
+                    {reason !== "" && (
+                      <span style={`${quiet};display:block`}>for {reason}</span>
+                    )}
+                  </span>
+                </button>
+                {p.canChange && (
+                  <cf-button
+                    variant="ghost"
+                    color="neutral"
+                    size="lg"
+                    aria-label={`Remove ${item.name}`}
+                    onClick={() => p.remove({ item })}
+                  >
+                    ×
+                  </cf-button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        {p.canChange && inBasket > 0 && (
+          <cf-button variant="outline" onClick={p.putAway}>
+            Put away what is in the basket
+          </cf-button>
+        )}
+      </section>
+    ),
+  };
+});
