@@ -38,7 +38,7 @@ pub(crate) fn rename_handles(datum: &mut Datum, name: &impl Fn(Id) -> Id) {
 
 /// Visits references in values, including the bindings of a configured pattern.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn rename_references(datum: &mut Datum, name: &impl Fn(&mut Reference)) {
+pub fn rename_references(datum: &mut Datum, name: &impl Fn(&mut Reference)) {
     let rename = |item: &mut Datum| rename_references(item, name);
     match std::rc::Rc::make_mut(&mut datum.value) {
         Value::Reference(Reference::Pattern { bindings, .. }) => {

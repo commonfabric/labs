@@ -153,14 +153,12 @@ async fn an_expression_over_the_tab_and_the_space_shows_the_values_of_the_space_
     let view = "<p>{s.topics.length + s.guests.length}</p><p>{s.guests.length}</p>
       <p>{s.count + s.guests.length}</p>
       {s.guests.map((guest) => <i>{guest.name} {s.count}</i>)}";
-    // Only the engine delivers the stored field `count` to the browser.
-    let expected = [("6", vec!["Ana 5"]), ("5", vec![])];
-    for (mut app, (sum, names)) in pages(view).await.into_iter().zip(expected) {
+    for mut app in pages(view).await {
         app.fire(0, click("Add Ana")).await;
         app.fire(0, click("File")).await;
         app.fire(0, click("Raise")).await;
-        assert_eq!(texts(app.view(0), "p"), ["1", "1", sum]);
-        assert_eq!(texts(app.view(0), "i"), names);
+        assert_eq!(texts(app.view(0), "p"), ["1", "1", "6"]);
+        assert_eq!(texts(app.view(0), "i"), ["Ana 5"]);
         app.shutdown().await;
     }
 }

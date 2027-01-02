@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::*;
+use super::{arms::Arms, *};
 use crate::{
     Reference, RowKey,
     availability::{Outcome, Unavailable},
@@ -62,7 +62,7 @@ pub type Changes = PlanTable<Slot, Vec<Edit>>;
 pub type Delivered = PlanTable<(QueryId, u32), Outcome<QueryOutput>>;
 
 /// Visits regions and lists in slot order, rightmost child first.
-fn regions_and_lists(root: &TemplateNode) -> impl Iterator<Item = &TemplateNode> {
+pub(super) fn regions_and_lists(root: &TemplateNode) -> impl Iterator<Item = &TemplateNode> {
     let mut nodes = vec![root];
     std::iter::from_fn(move || {
         while let Some(node) = nodes.pop() {
@@ -2378,12 +2378,16 @@ pub(super) fn projected_rooms(
 
 /// A projection can copy a session input directly into both a hole and a
 /// captured event argument. Keep those copies in sync between keystrokes
-/// and the next confirmed window. Computed values remain server-owned.
+/// and the next confirmed window, also with what a handler is predicted to
+/// write. A region that an edit opens also gets the values that follow from
+/// constants and the tab's inputs. Every other computed value remains
+/// server-owned.
 pub(super) fn overlay(
     evaluator: &Evaluator,
     policy: &BrowserPolicy,
     request: &BrowserSubscription,
     local: &[SessionOverlay],
+    predicted: &[Staged],
     outputs: &mut Delivered,
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
@@ -2394,6 +2398,7 @@ pub(super) fn overlay(
         .iter()
         .filter(|state| state.belongs(&request.space, &request.instance, plan.header.lineage))
         .flat_map(|state| &state.edits)
+        .chain(predicted)
         .filter_map(|edit| match &edit.change {
             RowChange::Set(key, field, _) => Some((key.relation, *field)),
             _ => None,
@@ -2441,6 +2446,7 @@ pub(super) fn overlay(
             copies: PlanMap::new(),
             shared: PlanMap::new(),
         };
+        let mut own = PlanMap::new();
         for (i, arg) in arguments.iter().enumerate() {
             if let QueryArgument::Shared { field, .. } = arg
                 && let Some(body) = shared
@@ -2458,17 +2464,25 @@ pub(super) fn overlay(
                 }) = query.parameters.iter().find(|p| p.id == *id)
                 && let Some(field) = policy.inputs.get(input)
                 && plan.relations[&field.relation].scope == Scope::PerSession
-                && edited.contains(&(field.relation, field.field))
             {
-                drafts.copies.insert(
-                    ValueId((sources.len() + i) as u32),
-                    evaluator.input(*input, labels)?,
-                );
+                let slot = ValueId((sources.len() + i) as u32);
+                if edited.contains(&(field.relation, field.field)) {
+                    let value = evaluator.input(*input, labels)?;
+                    drafts.copies.insert(slot, value.clone());
+                    own.insert(slot, value);
+                } else if !plan.relations[&field.relation].presence()
+                    && let Ok(value) = evaluator.input(*input, labels)
+                {
+                    own.insert(slot, value);
+                }
             }
         }
         if !drafts.copies.is_empty() {
+            let arms = Arms::new(&drafts, &own, *id, body, root, labels);
             for row in output.iter_mut().flat_map(|o| &mut o.rows) {
+                let kept = arms.keep(&row.record);
                 replace(&drafts, body, root, &mut row.record, labels)?;
+                arms.fill(&mut row.record, kept, labels)?;
             }
         }
     }
@@ -2476,17 +2490,42 @@ pub(super) fn overlay(
 }
 
 /// The session inputs a projection copies, by the parameter that holds each.
-struct Drafts<'a> {
-    plan: &'a ExecutablePlan,
-    copies: PlanMap<ValueId, Datum>,
+pub(super) struct Drafts<'a> {
+    pub plan: &'a ExecutablePlan,
+    pub copies: PlanMap<ValueId, Datum>,
     /// Where another function made each value that the rows share. Its
     /// parameters are the leading parameters of the row's function.
     shared: PlanMap<ValueId, (&'a Block, ValueId)>,
 }
 
-fn replace(
-    drafts: &Drafts<'_>,
-    body: &Block,
+impl<'a> Drafts<'a> {
+    /// Where a value of a row is made, which can be in the function that makes
+    /// the values of all rows.
+    pub fn origin(&self, body: &'a Block, slot: ValueId) -> (&'a Block, ValueId) {
+        match producer(body, slot) {
+            None => self.shared.get(&slot).copied().unwrap_or((body, slot)),
+            // A field of a record that the rows share. The compiler makes such a
+            // record for the values that exceed the parameters of a row's function.
+            Some((_, Operation::RecordGet { record, field }))
+                if producer(body, *record).is_none() =>
+            {
+                let shared = self.shared.get(record).and_then(|&(body, record)| {
+                    let (_, Operation::RecordNew { fields }) = producer(body, record)? else {
+                        return None;
+                    };
+                    let entry = fields.iter().find(|entry| entry.field == *field)?;
+                    Some((body, entry.value))
+                });
+                shared.unwrap_or((body, slot))
+            }
+            Some(_) => (body, slot),
+        }
+    }
+}
+
+fn replace<'a>(
+    drafts: &Drafts<'a>,
+    body: &'a Block,
     slot: ValueId,
     datum: &mut Datum,
     labels: &mut LabelDictionary,
@@ -2512,22 +2551,13 @@ fn replace(
         *datum = Datum::new((*input.value).clone(), label);
         return Ok(());
     }
-    let Some((at, operation)) = producer(body, slot) else {
-        return match drafts.shared.get(&slot) {
-            Some(&(body, slot)) => replace(drafts, body, slot, datum, labels),
-            None => Ok(()),
-        };
-    };
-    // A field of a record that the rows share. The compiler makes such a record
-    // for the values that exceed the parameters of a row's function.
-    if let Operation::RecordGet { record, field } = operation
-        && producer(body, *record).is_none()
-        && let Some(&(body, record)) = drafts.shared.get(record)
-        && let Some((_, Operation::RecordNew { fields })) = producer(body, record)
-        && let Some(entry) = fields.iter().find(|entry| entry.field == *field)
-    {
-        return replace(drafts, body, entry.value, datum, labels);
+    let (made, origin) = drafts.origin(body, slot);
+    if !std::ptr::eq(made, body) {
+        return replace(drafts, made, origin, datum, labels);
     }
+    let Some((at, operation)) = producer(body, slot) else {
+        return Ok(());
+    };
     match (operation, Rc::make_mut(&mut datum.value)) {
         (Operation::RecordGet { record, field }, Value::Array(items)) if !items.is_empty() => {
             // A conditional region can capture an array of records in a

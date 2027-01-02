@@ -3185,6 +3185,14 @@ uses the same filter and order as it does for confirmed rows. A refusal
 undoes the prediction. Trusted displays and evidence of who authored a
 new value wait for confirmation.
 
+A write to a field with `Confidential` or `MaxConfidentiality` shows at once if
+the readers of the new value fit the field. If they do not, the page shows
+nothing and the server decides about the write. A write waits for the server if
+the field records who wrote it or for whom (`AuthoredByCurrentUser`,
+`AuthoredForCurrentUser`), limits which handlers may write it
+(`WriteAuthorizedBy`) or asks for other evidence about its value
+(`RequiresIntegrity`).
+
 A handler can use `ctx.time` (whole seconds) or `Date.now()` (those seconds
 times 1,000). The page uses the time of the press on its clock. The server
 uses its own clock, so the confirmed time may move a row in a sorted list.

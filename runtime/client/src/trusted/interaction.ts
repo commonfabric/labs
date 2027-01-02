@@ -1039,6 +1039,7 @@ export const understoodFeatures = [
   "unanswered-events",
   "list-reason",
   "tab-list-changes",
+  "computed-views",
   "first-view",
   editorOccurrence,
   "first-drawing",
@@ -1068,6 +1069,7 @@ const coreFeatures: readonly Feature[] = [
   "unanswered-events",
   "list-reason",
   "tab-list-changes",
+  "computed-views",
 ];
 
 /**
