@@ -607,6 +607,10 @@ struct Earlier {
     shown: std::ops::Range<u32>,
     mounts: BrowserMounts,
     trees: slots::Trees,
+
+    /// If the person entered something, such as a letter, when this view ended:
+    /// what the next one would have shown without it.
+    without: Option<(BrowserMounts, slots::Trees)>,
 }
 
 impl Earlier {
@@ -614,6 +618,7 @@ impl Earlier {
     fn forget(&mut self) {
         self.mounts = Default::default();
         self.trees = Default::default();
+        self.without = None;
     }
 }
 
@@ -1952,7 +1957,10 @@ impl BrowserCore {
                 self.subscriptions
                     .rekey(subscription, old, new, &mut self.staged);
                 for earlier in self.earlier.get_mut(&subscription).into_iter().flatten() {
-                    earlier.mounts.rekey(subscription, old, new, &mut vec![]);
+                    let without = earlier.without.as_mut().map(|(mounts, _)| mounts);
+                    for mounts in [&mut earlier.mounts].into_iter().chain(without) {
+                        mounts.rekey(subscription, old, new, &mut vec![]);
+                    }
                 }
             }
         }
@@ -2056,8 +2064,17 @@ impl BrowserCore {
 
     /// Finds a painted template in what the page showed at `made` baselines.
     fn occurrence(&self, painted: &InstanceRef, made: u32) -> Option<slots::Occurrence<'_>> {
+        self.occurrence_on(painted, |id| self.page(id, made))
+    }
+
+    /// Finds a painted template in the page that `page` has for a subscription.
+    fn occurrence_on<'a>(
+        &'a self,
+        painted: &InstanceRef,
+        page: impl Fn(u32) -> Option<(&'a BrowserMounts, &'a slots::Trees)>,
+    ) -> Option<slots::Occurrence<'a>> {
         self.snapshots.iter().find_map(|(&id, snapshot)| {
-            let (mounts, trees) = self.page(id, made)?;
+            let (mounts, trees) = page(id)?;
             let Some(node) = mounts.root(id).and_then(|root| root.find(painted)) else {
                 return trees.occurrence(id, painted);
             };
@@ -2234,6 +2251,7 @@ impl BrowserCore {
             )? {
                 return publish(outdated());
             }
+            let row = self.entered_row(&gesture.instance, made).or(row);
             (template, row, None)
         } else {
             let Some(mut child) = place.event(&gesture, &self.plans) else {
@@ -2296,6 +2314,9 @@ impl BrowserCore {
                     Some(current) => child.world = current.world,
                     None if expired => return Err(Refusal::Unavailable),
                     None => return publish(outdated()),
+                }
+                if let Some(row) = self.entered_row(&gesture.instance, made) {
+                    child.row = Some(row);
                 }
             }
             (TemplateId(0), child.row.take(), Some(child))
@@ -2430,6 +2451,18 @@ impl BrowserCore {
             Vec::new()
         } else {
             waiting::tab_values(&verified, &world, &self.session_local, &request)
+        };
+        let entry = matches!(
+            gesture.event_type.index_key(),
+            b"input" | b"change" | b"cf-input" | b"cf-change"
+        );
+        let without = if !entry || preview {
+            None
+        } else if self.shows_current(time) {
+            Some((self.subscriptions.clone(), self.trees.clone()))
+        } else {
+            let (mounts, trees, _) = self.prepare_tick(time, None)?;
+            Some((mounts, trees))
         };
         let authority = PlanTable::new();
         let bindings = PlanTable::new();
@@ -2667,10 +2700,6 @@ impl BrowserCore {
             return publish(outdated());
         }
         // Text and other entries go out in the order in which they are made.
-        let entry = matches!(
-            gesture.event_type.index_key(),
-            b"input" | b"change" | b"cf-input" | b"cf-change"
-        );
         #[cfg(not(target_arch = "wasm32"))]
         let entry = entry || self.never_waits;
         let running = match &target {
@@ -3275,6 +3304,7 @@ impl BrowserCore {
         if preview {
             return submit(BrowserBatch::default());
         }
+        let page = self.baselines;
         let result = if unchanged {
             submit(BrowserBatch::default())
         } else {
@@ -3289,6 +3319,17 @@ impl BrowserCore {
             self.pending.pop();
         }
         let reply = result?;
+        if let Some((mut mounts, mut trees)) = without.filter(|_| self.baselines != page) {
+            for (&id, history) in self.earlier.iter_mut() {
+                // The core forgets a view that the person may no longer read.
+                let last = history
+                    .last_mut()
+                    .filter(|e| e.shown.end == self.baselines && e.mounts.root(id).is_some());
+                if let Some(last) = last {
+                    last.without = Some((mounts.take(id), trees.take(id).painted()));
+                }
+            }
+        }
         self.last_event = self.last_event.max(next_event);
         Ok(reply)
     }
@@ -3359,6 +3400,37 @@ impl BrowserCore {
             .get(&id)
             .and_then(|v| v.last())
             .is_some_and(|e| made < e.shown.end)
+    }
+
+    /// The row of a painted template at `made` baselines, with what has changed
+    /// in it since then because the person entered something (CLIENT-10).
+    /// Returns nothing if they entered nothing. The caller has checked that the
+    /// template stands for the same row since then.
+    fn entered_row(&self, painted: &InstanceRef, made: u32) -> Option<OutputRow> {
+        let shown = self.occurrence(painted, made)?;
+        let mut entered = PlanTable::new();
+        for earlier in self.earlier.get(&shown.subscription)? {
+            let Some((mounts, trees)) = &earlier.without else {
+                continue;
+            };
+            if earlier.shown.end <= made {
+                continue;
+            }
+            let before = self.occurrence_on(painted, |_| Some((mounts, trees)))?;
+            let after = self.occurrence(painted, earlier.shown.end)?;
+            let before = before.row?.fields().ok()?;
+            let changed = (after.row?.fields().ok()?.iter())
+                .filter(|(field, now)| before.get(field) != Some(now));
+            entered.extend(changed.map(|(field, now)| (*field, now.clone())));
+        }
+        if entered.is_empty() {
+            return None;
+        }
+        let mut row = shown.row?.clone();
+        let mut fields = row.fields().ok()?.clone();
+        fields.extend(entered);
+        row.record = Datum::new(Value::Record(fields), row.record.label.clone());
+        self.confirmed_row(Some(&row))
     }
 
     /// Returns the published mounts and provenance at the gesture's paint.
@@ -3615,6 +3687,7 @@ impl BrowserCore {
                 shown: start..next,
                 mounts: mounts.take(id),
                 trees: children.take(id).painted(),
+                without: None,
             });
             if withdrawn.contains(&id) {
                 // Keep only the boundaries. A queued gesture cannot fall through
