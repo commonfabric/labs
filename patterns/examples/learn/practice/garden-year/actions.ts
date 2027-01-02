@@ -100,10 +100,10 @@ export const choosePots = handler<{ checked: boolean }, State>((e, s) => {
   s.pots = e.checked;
 });
 
-/** Takes the numbers as a seed packet gives them, and stores garden weeks. */
-export const add = handler<void, State>((_, s) => {
-  const name = s.name.trim();
-  if (name === "") throw new Error("Write what you want to grow.");
+/** The garden weeks of a crop, from the numbers that a seed packet gives. */
+function weeksOf(
+  s: { weeks: string; side: string; ripe: string; pots: boolean },
+): { plant: number; sow: number; pick: number } {
   const weeks = Number(s.weeks);
   const ripe = Number(s.ripe);
   if (s.weeks === "" || !Number.isInteger(weeks) || weeks < 0 || weeks > 16) {
@@ -112,8 +112,6 @@ export const add = handler<void, State>((_, s) => {
   if (!Number.isInteger(ripe) || ripe < 2 || ripe > 30) {
     throw new Error("A crop here is ripe 2 to 30 weeks after sowing.");
   }
-  // The page computes with each crop, and its work has a limit.
-  if (s.crops.length >= 40) throw new Error("The beds hold 40 crops.");
   const sow = FROST_WEEK + (s.side === "before" ? -weeks : weeks);
   // Plants from the house go out two weeks after the last frost, or when they
   // have had three weeks in their pots.
@@ -123,6 +121,15 @@ export const add = handler<void, State>((_, s) => {
   if (s.pots && pick <= plant) {
     throw new Error("This is ripe before it can leave the house.");
   }
+  return { plant, sow, pick };
+}
+
+export const add = handler<{ name: string }, State>((e, s) => {
+  const name = e.name.trim();
+  if (name === "") throw new Error("Write what you want to grow.");
+  // The page computes with each crop, and its work has a limit.
+  if (s.crops.length >= 40) throw new Error("The beds hold 40 crops.");
+  const { plant, sow, pick } = weeksOf(s);
   s.crops.push({
     name,
     color: "#d9a441",
@@ -133,5 +140,15 @@ export const add = handler<void, State>((_, s) => {
     pickEnd: pick + 4,
     growing: true,
   });
+});
+
+/**
+ * Empties the name after a press on the button of the form. `add` runs on the
+ * server, so its answer would come so late that it meets what the person types
+ * next. This handler runs in the browser at once.
+ */
+export const clearForm = handler<void, State>((_, s) => {
+  // The name stays after an error in the numbers.
+  weeksOf(s);
   s.name = "";
 });

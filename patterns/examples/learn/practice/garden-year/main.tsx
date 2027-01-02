@@ -21,6 +21,7 @@ import {
   add,
   choosePots,
   chooseSide,
+  clearForm,
   finish,
   forget,
   grow,
@@ -295,28 +296,54 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
           </section>
 
           {resting.length > 0 && (
-            <section aria-label="Not this year">
+            <section aria-label="Not this year" style="display:grid;gap:0.5rem">
               <h2 style="margin:0;font-size:1rem">Not this year</h2>
               {resting.map((crop) => (
                 <div style={choicesStyle}>
                   <span style="flex:1 1 8rem;min-width:0;overflow-wrap:anywhere">
                     {crop.name}
                   </span>
-                  <cf-button
-                    variant="outline"
-                    aria-label={`Grow ${crop.name} again`}
-                    onClick={() => grow(s)({ crop, growing: true })}
-                  >
-                    Grow it again
-                  </cf-button>
-                  <cf-button
-                    variant="ghost"
-                    color="neutral"
-                    aria-label={`Remove ${crop.name} for good`}
-                    onClick={() => forget(s)({ crop })}
-                  >
-                    Remove for good
-                  </cf-button>
+                  {
+                    /* The next crop moves up, so a removal takes two steps. A
+                      second quick press on "Remove for good" meets "Keep". */
+                  }
+                  {crop === s.selected && (
+                    <cf-button
+                      aria-label={`Yes, remove ${crop.name}`}
+                      onClick={() => forget(s)({ crop })}
+                    >
+                      Yes, remove
+                    </cf-button>
+                  )}
+                  {crop === s.selected && (
+                    <cf-button
+                      variant="ghost"
+                      color="neutral"
+                      aria-label={`Keep ${crop.name}`}
+                      onClick={() => select(s)({ crop: undefined })}
+                    >
+                      Keep it for another year
+                    </cf-button>
+                  )}
+                  {crop !== s.selected && (
+                    <cf-button
+                      variant="outline"
+                      aria-label={`Grow ${crop.name} again`}
+                      onClick={() => grow(s)({ crop, growing: true })}
+                    >
+                      Grow it again
+                    </cf-button>
+                  )}
+                  {crop !== s.selected && (
+                    <cf-button
+                      variant="ghost"
+                      color="neutral"
+                      aria-label={`Remove ${crop.name} for good`}
+                      onClick={() => select(s)({ crop })}
+                    >
+                      Remove for good
+                    </cf-button>
+                  )}
                 </div>
               ))}
             </section>
@@ -325,7 +352,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
           <form
             role="form"
             aria-label="Add a crop"
-            onSubmit={add(s)}
+            onSubmit={clearForm(s)}
             style={`${choicesStyle};row-gap:0.75rem`}
           >
             <h2 style="flex:1 0 100%;margin:0;font-size:1rem">
@@ -378,7 +405,12 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
             >
               Start it in pots indoors
             </cf-checkbox>
-            <button type="submit" style={submitStyle}>
+            {/* A press, or Enter in a field, also submits the form. */}
+            <button
+              type="submit"
+              style={submitStyle}
+              onClick={() => add(s)({ name: s.name })}
+            >
               Add it to the beds
             </button>
           </form>

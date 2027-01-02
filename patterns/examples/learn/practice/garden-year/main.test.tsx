@@ -185,8 +185,16 @@ export const takesBack = test("takes back a step", (t) => {
     ada.sees(page.jobs, [{ task: "Sow outdoors", open: true }]),
     ada.presses(button("Not this year")),
     ada.sees(page.jobs, []),
+    // A removal takes two steps.
+    ada.presses(button("Remove Radishes for good")),
+    ada.presses(button("Keep Radishes")),
     ada.presses(button("Grow Radishes again")),
     ada.sees(page.jobs, [{ name: "Radishes" }]),
+    ada.presses(button("Show Radishes")),
+    ada.presses(button("Not this year")),
+    ada.presses(button("Remove Radishes for good")),
+    ada.presses(button("Yes, remove Radishes")),
+    ada.sees(page.crops, []),
   ];
 });
 
@@ -194,15 +202,18 @@ export const adds = test("adds a crop from a seed packet", (t) => {
   const ada = t.owner("Ada");
   const page = GardenYear({ frostMonth: 1, frostDay: 9, crops: [] });
   return [
-    ada.presses(control("form", "Add a crop")).refused("handler"),
+    ada.presses(button("Add it to the beds")).refused("handler"),
     ada.fills(field("Crop"), " Basil "),
     ada.fills(field("Weeks from the last frost"), "6"),
     ada.fills(field("Weeks until it is ripe"), "1"),
+    ada.presses(button("Add it to the beds")).refused("handler"),
+    // A browser submits the form with the same press. The name stays.
     ada.presses(control("form", "Add a crop")).refused("handler"),
     ada.fills(field("Weeks until it is ripe"), "12"),
     ada.fills(field("Weeks from the last frost"), ""),
-    ada.presses(control("form", "Add a crop")).refused("handler"),
+    ada.presses(button("Add it to the beds")).refused("handler"),
     ada.fills(field("Weeks from the last frost"), "6"),
+    ada.presses(button("Add it to the beds")),
     ada.presses(control("form", "Add a crop")),
     ada.sees(page.crops, [
       { name: "Basil", sow: 14, sowEnd: 17, pick: 26, pickEnd: 30 },
@@ -210,16 +221,17 @@ export const adds = test("adds a crop from a seed packet", (t) => {
     ada.sees(page.jobs, [{ name: "Basil", when: "from November 28" }]),
     ada.fills(field("Crop"), "Dill"),
     ada.presses(button("after")),
+    ada.presses(button("Add it to the beds")),
     ada.presses(control("form", "Add a crop")),
     ada.sees(page.crops, [{ name: "Basil" }, { name: "Dill", sow: 26 }]),
     // Sown ten weeks after the last frost, this is ripe in the next garden year.
     ada.fills(field("Crop"), "Leeks"),
     ada.fills(field("Weeks from the last frost"), "10"),
     ada.fills(field("Weeks until it is ripe"), "20"),
-    ada.presses(control("form", "Add a crop")).refused("handler"),
+    ada.presses(button("Add it to the beds")).refused("handler"),
     // Three weeks in pots, and ripe after two.
     ada.fills(field("Weeks until it is ripe"), "2"),
     ada.presses(control("checkbox", "Start it in pots indoors")),
-    ada.presses(control("form", "Add a crop")).refused("handler"),
+    ada.presses(button("Add it to the beds")).refused("handler"),
   ];
 });
