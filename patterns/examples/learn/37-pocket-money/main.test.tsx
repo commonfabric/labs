@@ -5,6 +5,7 @@ import {
   control,
   field,
   test,
+  wait,
 } from "@commonfabric/pattern-language/test";
 
 import PocketMoney from "./main.tsx";
@@ -20,10 +21,15 @@ export const approves = test("a parent approves what a child asks", (t) => {
     milo.fills(field("What you would like"), "Comic book"),
     milo.fills(field("Amount"), "4.50"),
     milo.presses(button("Ask")),
+    // A browser submits the form with the same press, and that empties it.
+    milo.presses(control("form", "Ask for something")),
+    milo.presses(button("Ask")),
     milo.lacks(button("Give Milo $4.50 for Comic book")),
     ada.presses(button("Give Milo $4.50 for Comic book")),
     milo.sees(page.left, 1900),
-    milo.sees(page.asks, []),
+    // The wish stays in its place, and a second press does nothing.
+    milo.sees(page.asks, [{ what: "Comic book", given: true }]),
+    ada.presses(button("Give Milo $4.50 for Comic book")).refused("evidence"),
     milo.sees(page.purchases, [{
       what: "Comic book",
       cents: 450,
@@ -33,6 +39,8 @@ export const approves = test("a parent approves what a child asks", (t) => {
     milo.sees(control("note", "Purchase").all.textContent, [
       "Comic book for Milo, approved by Ada−$4.50",
     ]),
+    milo.sends(page.ask, { what: "Stickers", price: "3" }),
+    milo.sees(page.asks, [{ what: "Stickers", given: false }]),
   ];
 });
 
@@ -79,15 +87,18 @@ export const limits = test("the jar cannot be overdrawn", (t) => {
     ada.lacks(button("Give Milo $4.50 for Cinema")),
     ada.reviews(
       page.approve,
-      ({ read }) => ({ ask: read(page.asks)[0] }),
+      ({ read }) => ({ ask: read(page.asks)[1] }),
       "Approve",
       "PocketMoney",
       ["PocketMoney"],
     ).refused("evidence"),
     ada.presses(button("Not now")),
-    milo.sees(page.asks, [{ what: "Cinema", cents: 450, declined: true }]),
+    milo.sees(page.asks, [
+      { what: "Stickers", given: true },
+      { what: "Cinema", cents: 450, declined: true },
+    ]),
     milo.presses(button("Take back")),
-    milo.sees(page.asks, []),
+    milo.sees(page.asks, [{ what: "Stickers" }]),
   ];
 });
 
@@ -121,5 +132,20 @@ export const deposits = test("only a parent puts money in", (t) => {
     ada.fills(field("Amount"), "2.5"),
     ada.presses(button("Put it in")),
     milo.sees(page.left, 750),
+  ];
+});
+
+export const weekly = test("the weekly money comes once a week", (t) => {
+  const ada = t.owner("Ada");
+  const page = PocketMoney({ deposits: [] });
+  return [
+    // Two quick presses.
+    ada.sends(page.payWeek, undefined),
+    ada.sends(page.payWeek, undefined),
+    ada.sees(page.left, 500),
+    ada.lacks(button("Put in this week's $5.00")),
+    wait({ days: 7 }),
+    ada.presses(button("Put in this week's $5.00")),
+    ada.sees(page.left, 1000),
   ];
 });

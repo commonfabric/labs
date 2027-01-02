@@ -61,6 +61,9 @@ interface Ask {
   by: Principal;
   name: string;
   declined: Default<boolean, false>;
+
+  /** An approved wish stays in its place until its person asks again. */
+  given: Default<boolean, false>;
 }
 
 /** Something that a parent approved. */
@@ -73,6 +76,9 @@ interface Purchase {
 
 interface State extends People {
   weekly: Default<number, 500>;
+
+  /** The last week, counted from 1970, whose money is in the jar. */
+  paidWeek: Default<number, 0>;
   deposits: Default<Deposit[], [
     { what: "Weekly money"; cents: 500 },
     { what: "Birthday money from Grandma"; cents: 1000 },
@@ -102,29 +108,46 @@ function total(rows: readonly { cents: number }[]): number {
   return rows.reduce((sum, row) => sum + row.cents, 0);
 }
 
-const setWhat = handler<{ detail: { value: string } }, State>(
-  ({ detail }, s) => {
-    s.what = detail.value;
-  },
-);
+/** The number of the week of a day. A week begins on Monday, in UTC. */
+function weekOf(utcDay: number): number {
+  return Math.floor((utcDay + 3) / 7);
+}
 
-const setPrice = handler<{ detail: { value: string } }, State>(
-  ({ detail }, s) => {
-    s.price = detail.value;
-  },
-);
+const setWhat = handler<{ value: string }, State>(({ value }, s) => {
+  s.what = value;
+});
+
+const setPrice = handler<{ value: string }, State>(({ value }, s) => {
+  s.price = value;
+});
+
+/**
+ * Empties the form after a press on its button. `ask` and `putIn` run on the
+ * server, and if they did this, it would come so late that it meets what the
+ * person types next. This handler changes only what belongs to the tab, so it
+ * runs in the browser at once.
+ */
+const clearForm = handler<void, State>((_, s) => {
+  // The other handlers refuse such a form, and then it stays.
+  if (s.what.trim() === "" || centsIn(s.price) === 0) return;
+  s.what = "";
+  s.price = "";
+});
 
 const ask = handler<{ what: string; price: string }, State>(
   (e, s, { issuer }) => {
     const me = s.people.find((person) => person.principal === issuer);
     const what = e.what.trim();
     const cents = centsIn(e.price);
+    // The second of two quick presses finds both fields empty.
+    if (what === "" && e.price.trim() === "") return;
     if (me === undefined) throw new Error("Join the page first.");
     if (what === "") throw new Error("Write what you would like.");
     if (cents === 0) throw new Error("Write the price like 4.50.");
+    for (const old of s.asks.filter((a) => a.given && a.by === issuer)) {
+      s.asks.remove(old);
+    }
     s.asks.push({ what, cents, by: issuer, name: nameOf(me) });
-    s.what = "";
-    s.price = "";
   },
 );
 
@@ -138,15 +161,17 @@ const putIn = handler<RequiresOwner<{ what: string; price: string }>, State>(
   (e, s) => {
     const what = e.what.trim();
     const cents = centsIn(e.price);
+    if (what === "" && e.price.trim() === "") return;
     if (what === "") throw new Error("Write where the money comes from.");
     if (cents === 0) throw new Error("Write the amount like 4.50.");
     s.deposits.push({ what, cents });
-    s.what = "";
-    s.price = "";
   },
 );
 
-const payWeek = handler<RequiresOwner<void>, State>((_, s) => {
+/** Once a week, also after two quick presses or a press of each parent. */
+const payWeek = handler<RequiresOwner<void>, State>((_, s, { utcDay }) => {
+  if (s.paidWeek === weekOf(utcDay)) return;
+  s.paidWeek = weekOf(utcDay);
   s.deposits.push({ what: "Weekly money", cents: s.weekly });
 });
 
@@ -158,6 +183,9 @@ const decline = handler<RequiresOwner<{ ask: Ask }>, State>(({ ask }) => {
  * The one way to a purchase. The server has checked the role and the press
  * before this runs. The handler still checks what no press can show: that the
  * money is there.
+ *
+ * The wish stays in the list. If it left at once, the next one would come under
+ * the pointer, and the second press of a double click would approve that too.
  */
 const approve = handler<RequiresOwner<{ ask: Ask }>, State>(
   ({ ask }, s, { issuer }) => {
@@ -171,7 +199,7 @@ const approve = handler<RequiresOwner<{ ask: Ask }>, State>(
       name: ask.name,
       approvedBy: parent === undefined ? "a parent" : nameOf(parent),
     });
-    s.asks.remove(ask);
+    ask.given = true;
   },
 );
 
@@ -188,14 +216,19 @@ const QUIET =
  */
 const WRAP = "white-space:normal;overflow-wrap:anywhere";
 const AMOUNT = "white-space:nowrap";
+const FIELD =
+  "box-sizing:border-box;width:100%;min-height:2.5rem;padding:0 0.75rem;border:1px solid var(--cf-theme-color-border);border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-background);color:inherit;font-family:inherit;font-size:1rem";
+const SUBMIT =
+  "justify-self:start;align-self:flex-start;min-height:2.5rem;padding:0 1rem;border:0;border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-primary);color:var(--cf-theme-color-primary-foreground);font-family:inherit;font-size:1rem;cursor:pointer";
 const LINE = "display:flex;justify-content:space-between;gap:1rem";
 
-export default pattern((s: PatternState<State>, { viewer }) => {
+export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   const me = s.people.find((person) => person.principal === viewer);
   const role = myRole();
   const isParent = role === "owner";
   const canWrite = role === "owner" || role === "writer";
   const left = total(s.deposits) - total(s.purchases);
+  const paid = s.paidWeek === weekOf(utcDay);
   return {
     left,
     people: s.people,
@@ -211,7 +244,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
     [TITLE]: "Pocket money",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#17694a", dark: "#7fd6ab" } }}>
-        <main style="display:flex;flex-direction:column;gap:1.25rem;box-sizing:border-box;width:100%;max-width:56rem;margin:0 auto;padding:1.5rem 1rem 3rem">
+        <div style="display:flex;flex-direction:column;gap:1.25rem;box-sizing:border-box;width:100%;max-width:56rem;margin:0 auto;padding:1.5rem 1rem 3rem">
           <h1 style="margin:0;font-size:1.75rem">Pocket money</h1>
 
           {!canWrite && (
@@ -234,10 +267,13 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                 {dollars(left)}
               </p>
               <p style={QUIET}>in the jar</p>
-              {isParent && (
+              {isParent && !paid && (
                 <cf-button variant="outline" onClick={payWeek(s)}>
                   Put in this week's {dollars(s.weekly)}
                 </cf-button>
+              )}
+              {isParent && paid && (
+                <p style={QUIET}>This week's money is in.</p>
               )}
             </section>
 
@@ -266,18 +302,21 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                           <strong style={AMOUNT}>{price}</strong>
                         </div>
                         <p style={QUIET}>
-                          {ask.name} asked. {ask.declined
+                          {ask.name} asked. {ask.given
+                            ? "The answer is: yes."
+                            : ask.declined
                             ? "The answer is: not now."
                             : ask.cents > left
                             ? `${dollars(ask.cents - left)} more is needed.`
                             : `${dollars(left - ask.cents)} would be left.`}
                         </p>
                         <div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem">
-                          {isParent && ask.cents <= left && (
+                          {isParent && (ask.given || ask.cents <= left) && (
                             <cf-button
                               color="primary"
                               variant="solid"
                               size="lg"
+                              disabled={ask.given}
                               data-ui-pattern="PocketMoney"
                               data-ui-event-integrity="PocketMoney"
                               data-ui-action="Approve"
@@ -289,7 +328,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                               </span>
                             </cf-button>
                           )}
-                          {isParent && !ask.declined && (
+                          {isParent && !ask.declined && !ask.given && (
                             <cf-button
                               variant="ghost"
                               onClick={() => decline(s)({ ask })}
@@ -297,7 +336,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                               Not now
                             </cf-button>
                           )}
-                          {ask.by === viewer && (
+                          {ask.by === viewer && !ask.given && (
                             <cf-button
                               variant="ghost"
                               onClick={() => takeBack(s)({ ask })}
@@ -313,15 +352,16 @@ export default pattern((s: PatternState<State>, { viewer }) => {
               </section>
 
               {me !== undefined && (
-                <section
-                  aria-label={isParent ? "Put money in" : "Ask"}
+                <form
+                  role="form"
+                  aria-label={isParent ? "Put money in" : "Ask for something"}
+                  onSubmit={clearForm(s)}
                   style={CARD}
                 >
                   <h2 style={HEADING}>
                     {isParent ? "Put money in" : "Ask for something"}
                   </h2>
-                  <cf-input
-                    size="lg"
+                  <input
                     aria-label={isParent
                       ? "Where it comes from"
                       : "What you would like"}
@@ -329,39 +369,37 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                       ? "Raking the leaves"
                       : "A comic book"}
                     value={s.what}
-                    oncf-input={setWhat(s)}
+                    onInput={setWhat(s)}
+                    style={FIELD}
                   />
-                  <cf-input
-                    size="lg"
+                  <input
                     aria-label="Amount"
                     placeholder="How much, such as 4.50"
                     value={s.price}
-                    oncf-input={setPrice(s)}
+                    onInput={setPrice(s)}
+                    style={FIELD}
                   />
-                  <div>
-                    {isParent
-                      ? (
-                        <cf-button
-                          size="lg"
-                          onClick={() =>
-                            putIn(s)({ what: s.what, price: s.price })}
-                        >
-                          Put it in
-                        </cf-button>
-                      )
-                      : (
-                        <cf-button
-                          color="primary"
-                          variant="solid"
-                          size="lg"
-                          onClick={() =>
-                            ask(s)({ what: s.what, price: s.price })}
-                        >
-                          Ask
-                        </cf-button>
-                      )}
-                  </div>
-                </section>
+                  {isParent
+                    ? (
+                      <button
+                        type="submit"
+                        style={SUBMIT}
+                        onClick={() =>
+                          putIn(s)({ what: s.what, price: s.price })}
+                      >
+                        Put it in
+                      </button>
+                    )
+                    : (
+                      <button
+                        type="submit"
+                        style={SUBMIT}
+                        onClick={() => ask(s)({ what: s.what, price: s.price })}
+                      >
+                        Ask
+                      </button>
+                    )}
+                </form>
               )}
 
               <section aria-label="What happened" style={CARD}>
@@ -392,7 +430,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
               </section>
             </div>
           </div>
-        </main>
+        </div>
       </cf-theme>
     ),
   };
