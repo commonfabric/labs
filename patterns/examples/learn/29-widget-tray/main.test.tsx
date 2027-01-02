@@ -53,6 +53,11 @@ export const note = test("keeps what somebody wrote", (t) => {
   const rules = Sticky({ name: "House rules" });
   return [
     ben.fills(field("House rules"), "No phones at the table."),
+    // Nobody sees a half-written rule, and Ada can write hers meanwhile.
+    ada.sees(rules.text, "Whoever loses makes the tea."),
+    ada.lacks(button("Keep it")),
+    ben.presses(button("Keep it")),
+    ben.lacks(button("Keep it")),
     ada.sees(rules.text, "No phones at the table."),
   ];
 });

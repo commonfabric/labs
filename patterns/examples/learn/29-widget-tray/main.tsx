@@ -72,7 +72,7 @@ const take = handler<{ kind: "counter" | "dice" | "note" }, State>(
   },
 );
 
-/** Puts any tool on the tray. Another pattern can call this with its own. */
+/** Puts any tool on the tray. A page in the same space can send its own. */
 const put = handler<{ icon: string; name: string; tool: Tool }, State>(
   ({ icon, name, tool }, s) => {
     s.widgets.push({ icon, name, tool });
@@ -106,6 +106,7 @@ const watchGame = handler<void, State>((_, s) => {
   });
 });
 
+/** A tool that was bound to the game goes on showing it. */
 const endGame = handler<void, State>((_, s) => {
   s.game = undefined;
 });
