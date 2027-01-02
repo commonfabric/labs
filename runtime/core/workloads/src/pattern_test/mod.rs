@@ -7,7 +7,10 @@ use commonfabric_core_exec::{
     space_instance as space,
 };
 use commonfabric_core_ir::{
-    bundle::content_hash, identity::SpaceIdentity, pattern_test::*, plan::*,
+    bundle::content_hash,
+    identity::{Id, SpaceIdentity},
+    pattern_test::*,
+    plan::*,
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::{
@@ -27,12 +30,15 @@ mod children;
 mod controls;
 mod effects;
 mod execution;
+mod fixture;
 mod gesture;
 mod parts;
 mod presence;
 mod rules;
 mod setup;
 mod value;
+
+pub use fixture::{Fixture, create_spaces, role_of};
 
 const START: i64 = 1_700_000_000_000;
 /// The budget of a query. A handler has the server's, `HANDLER_BASE_FUEL`.
@@ -171,7 +177,12 @@ pub fn run_test_plan(plan: &TestPlan, seed: u64, dump_dir: Option<&Path>) -> Rep
                     .map_err(debug)?;
                 let path = temp.as_ref().map(|dir| dir.path().join("space.sqlite"));
                 let key = content_hash(&[seed.to_le_bytes(), (i as u64).to_le_bytes()].concat());
-                let mut runner = setup::open(plan, test, key, path.as_deref())?;
+                let mut runner = setup::open(
+                    plan,
+                    test,
+                    key,
+                    setup::Origin::seeded(&key, path.as_deref()),
+                )?;
                 if let Some(dir) = temp {
                     let _ = dir.keep();
                     result.store = path;
@@ -277,6 +288,9 @@ struct Runner<'a> {
     /// A control's own open or expanded state where the view binds none, as
     /// the component keeps it between presses in one actor's page.
     toggled: Map<(usize, usize, controls::Toggle), bool>,
+    /// What the first event of a step created, by the place in the code. A
+    /// server gives the same places identifiers of its own.
+    created: Map<(SiteId, u64), Id>,
 }
 
 impl Runner<'_> {

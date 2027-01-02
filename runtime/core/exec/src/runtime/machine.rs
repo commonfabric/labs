@@ -1169,6 +1169,8 @@ impl<'p> Machine<'p, '_, '_> {
                 message.extend("\" of another instance is not available.".encode_utf16());
                 return Err(RunFault::FailedAssertion(Text::from_utf16(&message)).into());
             }
+        } else {
+            self.overlay.reads.missing_input = true;
         }
         Err(Failure::read_refused())
     }

@@ -23,6 +23,8 @@ const file = {
   mediaType: "image/png",
   size: 10n,
 };
+const { space, hash, mediaType } = file;
+const name = { space, hash, mediaType };
 
 describe("file sources", () => {
   it("refuses navigable destinations and bare hashes", () => {
@@ -96,7 +98,7 @@ describe("file sources", () => {
     ])).toEqual([]);
     expect(await read.promise).toEqual({
       subId: 7,
-      location: { view: 1, row, column: 0 },
+      location: { view: 1, row, column: 0, file: name },
     });
     renderer.dispose();
   });
@@ -132,7 +134,7 @@ describe("file sources", () => {
     expect(renderer.apply([mount(1, 1), stage, setHole(2, 0, file), place]))
       .toEqual([]);
     const { location, signal } = await started.promise;
-    expect(location).toEqual({ view: 1, row, column: 0 });
+    expect(location).toEqual({ view: 1, row, column: 0, file: name });
     expect(signal.aborted).toBe(false);
     renderer.apply([setHole(2, 0, undefined)]);
     expect(signal.aborted).toBe(true);
@@ -168,7 +170,13 @@ describe("pictures from an address", () => {
     const base = new URL("https://rows.example/spaces/");
     return {
       requests,
-      session: fileSession(base, () => "token", file.space, "44".repeat(32)),
+      session: fileSession(
+        base,
+        () => "token",
+        file.space,
+        "44".repeat(32),
+        () => true,
+      ),
     };
   }
 

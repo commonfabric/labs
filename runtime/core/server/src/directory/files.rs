@@ -65,6 +65,7 @@ pub(super) enum Fetched {
     Refused,
 }
 
+/// Where a page shows the file that it asks for.
 #[derive(Clone)]
 pub(crate) struct Location {
     pub instance: SpaceId,
@@ -72,6 +73,24 @@ pub(crate) struct Location {
     pub row: SpaceId,
     pub column: u32,
     pub path: Vec<u32>,
+
+    /// The file, if the page can have computed the view. The server did not send
+    /// the view then, and looks for the file in what the page computes from.
+    pub file: Option<Reference>,
+}
+
+/// The name of a file in a request.
+#[derive(Clone)]
+pub(crate) struct Reference {
+    pub space: SpaceId,
+    pub hash: [u8; 32],
+    pub media_type: String,
+}
+
+impl Reference {
+    pub fn names(&self, file: &BlobRef) -> bool {
+        self.space == file.space && self.hash == file.hash && self.media_type == file.media_type
+    }
 }
 
 /// Whether the peer has a role that reads in the space of `live` now.

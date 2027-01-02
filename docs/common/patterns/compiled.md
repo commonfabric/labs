@@ -3183,22 +3183,39 @@ the affected views need. With those rows, a handler can check
 `items.includes(item)`, change a field, add a row or remove one. The page
 uses the same filter and order as it does for confirmed rows. A refusal
 undoes the prediction. Trusted displays and evidence of who authored a
-new value wait for confirmation.
+new value wait for confirmation. So does a link to a row that the press adds or
+to an address that the person just typed. Until then the page shows its
+children.
+
+A field with `Confidential` limits who may read it, and one with
+`MaxConfidentiality` limits how confidential the values written to it may be. A
+write to either shows at once if the new value keeps to that limit. If it does
+not, the page shows nothing and the server decides about the write. A write
+waits for the server if the field records who wrote it or for whom
+(`AuthoredByCurrentUser`, `AuthoredForCurrentUser`), limits which handlers may
+write it (`WriteAuthorizedBy`) or asks for other evidence about its value
+(`RequiresIntegrity`), also beside one of these limits.
 
 A handler can use `ctx.time` (whole seconds) or `Date.now()` (those seconds
 times 1,000). The page uses the time of the press on its clock. The server
 uses its own clock, so the confirmed time may move a row in a sorted list.
 A handler that uses `ctx.random()` waits for the server.
 
-Counting a shared list, finding an item by a field and removing completed
-items can show at once when the page holds the complete list. A complete
-empty list counts as zero. With only a finished view, even an empty one,
-the page waits for the server. It also waits for personal lists and for
-writes to shared rows that depend on a list of this tab.
+A handler can read a wish or a field of another instance. The press shows at once
+if the page has the value. The page has what a wish of the handler finds, and the
+fields of other instances that it shows. Otherwise, and if the person may not read
+the value, the press waits for the server.
+
+Counting a list, finding an item by a field and removing completed items can
+show at once when the page holds the complete list. For a list that each person
+has (`PerUser`), these are the items of this person. A complete empty list
+counts as zero. With only a finished view, even an empty one, the page waits for
+the server. It also waits for writes to shared rows that depend on a list of
+this tab.
 
 `cf check` and `cf save` give a `CLIENT-50` notice for a binding that cannot
-run on the page. A binding that can run may still wait for a missing row or
-list. The notice is for information. It remains when the control shows a
+run on the page. A binding that can run may still wait for a missing row, list
+or value of another instance. The notice is for information. It remains when the control shows a
 pending action.
 
 A pressed control that still waits for the server's answer after 150 ms, and

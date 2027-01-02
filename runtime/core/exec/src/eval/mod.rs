@@ -252,6 +252,9 @@ pub struct Evaluator<'a> {
     #[cfg(not(target_arch = "wasm32"))]
     pub repeated_calls: Option<&'a RepeatedCalls>,
     pub(crate) delivered: Option<(&'a crate::client::views::Delivered, &'a [Datum])>,
+    /// Set in a browser, which decides by itself where the links of the views
+    /// that it computes lead. The server decides that after it has computed.
+    pub(crate) links: Option<&'a crate::client::views::Links>,
     pub(crate) empty_rooms: Option<&'a PlanTable<QueryId, PlanKeys<FieldUse>>>,
     pub(crate) depth: usize,
     /// Set where a view is read. A failed expression of the view then gives a
@@ -352,6 +355,7 @@ impl<'a> Evaluator<'a> {
             #[cfg(not(target_arch = "wasm32"))]
             repeated_calls: None,
             delivered: None,
+            links: None,
             empty_rooms: None,
             depth: 0,
             isolated: false,
@@ -856,7 +860,7 @@ impl<'a> Evaluator<'a> {
         if let Err(fault) = &run.result
             && match fault.fault {
                 RunFault::MissingRow => {
-                    run.observations.missing_list
+                    run.observations.missing_input
                         || run.observations.rows.iter().any(|key| {
                             !self.world.rows.contains_key(key)
                                 && !run.observations.allocations.contains_key(&key.id)
@@ -1066,6 +1070,9 @@ impl<'a> Evaluator<'a> {
         let def = self.plan.inputs.get(&id).ok_or(Refusal::Missing)?;
         self.world.withheld.read_input(&id);
         let Some((row, field)) = self.world.inputs.get(&id) else {
+            if let Some(found) = self.world.looked_up.get(&id) {
+                return Ok(found.clone());
+            }
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             if def.wish.is_some() {
                 return self.wish(id, labels).map_err(|error| {

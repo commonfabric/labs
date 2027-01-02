@@ -854,10 +854,10 @@ impl Machine<'_, '_, '_> {
                             (kind != LibraryOpId::VIEW_UNAVAILABLE).then_some(field),
                         );
                         world.withheld.read_member(&member);
-                        let status = world
-                            .member_unavailable
-                            .get(&member)
-                            .ok_or_else(Failure::read_refused)?;
+                        let Some(status) = world.member_unavailable.get(&member) else {
+                            self.overlay.reads.missing_input = true;
+                            return Err(Failure::read_refused());
+                        };
                         let answer = match *status.value {
                             Value::Bool(missing) => missing && kind != LibraryOpId::MEMBER_SYNCING,
                             Value::Reason(UnavailableReason::Syncing) => true,

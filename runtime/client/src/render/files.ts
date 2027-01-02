@@ -31,6 +31,9 @@ export interface FileLocation {
   readonly row: string;
   readonly column: number;
   readonly path?: readonly number[];
+
+  /** The file there. The server does not know a view that the page computes. */
+  readonly file?: Pick<BlobRef, "space" | "hash" | "mediaType">;
 }
 
 /** The picture types that the server stores from an address, with extensions. */
@@ -45,12 +48,15 @@ const PICTURES = new Map([
  * Keeps the bearer token in the authenticated host for one mounted instance.
  * Each request, and each repeat of one, carries what `token` returns then. A
  * view can move to a new session, and the server refuses the old one's token.
+ * `takesNames` says whether that session's server offers `computed-files`. Only
+ * such a server takes the name of a file in a request.
  */
 export function fileSession(
   base: URL,
   token: () => string,
   space: string,
   instance: string,
+  takesNames: () => boolean,
 ) {
   const origin = base.origin;
   const post = (
@@ -153,9 +159,10 @@ export function fileSession(
         return extension && "Picture" + extension;
       });
     },
-    async read(location: FileLocation, signal: AbortSignal) {
-      const body = JSON.stringify({ space, instance, ...location });
+    async read({ file, ...place }: FileLocation, signal: AbortSignal) {
       for (let attempt = 1;; attempt++) {
+        const location = takesNames() ? { ...place, file } : place;
+        const body = JSON.stringify({ space, instance, ...location });
         const response = await post(
           "/api/fetch",
           "application/json",
@@ -284,16 +291,16 @@ export function fileWriter(
   clear();
 
   async function load(
-    ref: Pick<BlobRef, "size" | "mediaType">,
+    { size, ...ref }: Pick<BlobRef, "space" | "hash" | "size" | "mediaType">,
     signal: AbortSignal,
   ) {
     // A list's holes can arrive before ListInsert gives the item its row.
     await Promise.resolve();
     if (signal.aborted || !session) return;
     try {
-      const file = await session.read(locate(), signal);
+      const file = await session.read({ ...locate(), file: ref }, signal);
       if (signal.aborted) return;
-      if (BigInt(file.size) !== ref.size || file.type !== ref.mediaType) {
+      if (BigInt(file.size) !== size || file.type !== ref.mediaType) {
         throw new Error("File changed");
       }
       // A download cannot double as a navigable HTML or SVG document.
@@ -325,13 +332,13 @@ export function fileWriter(
         !value || typeof value !== "object" || !("kind" in value) ||
         value.kind !== "blob" || !("size" in value) ||
         typeof value.size !== "bigint" ||
-        !("mediaType" in value) || typeof value.mediaType !== "string"
+        !("mediaType" in value) || typeof value.mediaType !== "string" ||
+        !("space" in value) || typeof value.space !== "string" ||
+        !("hash" in value) || typeof value.hash !== "string"
       ) return false;
       pending = new AbortController();
-      void load(
-        { size: value.size, mediaType: value.mediaType },
-        pending.signal,
-      );
+      const { space, hash, size, mediaType } = value;
+      void load({ space, hash, size, mediaType }, pending.signal);
       return true;
     },
     dispose: clear,

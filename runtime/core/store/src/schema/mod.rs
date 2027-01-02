@@ -144,6 +144,25 @@ impl Value {
             }
     }
 
+    /// Yields each file reference that the values hold, at any depth.
+    pub fn files<'a>(
+        values: impl IntoIterator<Item = &'a Self>,
+    ) -> impl Iterator<Item = &'a BlobRef> {
+        let mut pending: Vec<_> = values.into_iter().collect();
+        std::iter::from_fn(move || {
+            while let Some(value) = pending.pop() {
+                match value {
+                    Self::Blob(file) => return Some(&**file),
+                    Self::Record(fields) => pending.extend(fields.values()),
+                    Self::Array(items) => pending.extend(items.iter().flatten()),
+                    Self::Union(_, Some(value)) => pending.push(value),
+                    _ => {}
+                }
+            }
+            None
+        })
+    }
+
     /// Uses the operator library's code-point text representation.
     pub fn text(text: &Text) -> Self {
         Self::Text(text.index_key().to_vec())

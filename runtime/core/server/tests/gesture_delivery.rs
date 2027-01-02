@@ -21,35 +21,63 @@ mod bundle;
 mod called_lists;
 #[path = "support/collection_reads.rs"]
 mod collection_reads;
+#[path = "gesture_delivery/directory_rows.rs"]
+mod directory_rows;
+#[path = "gesture_delivery/drawn_links.rs"]
+mod drawn_links;
 #[path = "gesture_delivery/emptied_fields.rs"]
 mod emptied_fields;
+#[path = "gesture_delivery/files.rs"]
+mod files;
 #[allow(dead_code)]
 #[path = "support/first_drawing.rs"]
 mod first_drawing;
 #[path = "support/gesture.rs"]
 mod gesture;
+#[path = "gesture_delivery/given_inputs.rs"]
+mod given_inputs;
 #[path = "gesture_delivery/hidden_fields.rs"]
 mod hidden_fields;
+#[path = "gesture_delivery/looked_up_values.rs"]
+mod looked_up_values;
 #[path = "gesture_delivery/missed_changes.rs"]
 mod missed_changes;
 #[path = "gesture_delivery/new_rows.rs"]
 mod new_rows;
+#[path = "gesture_delivery/own_lists.rs"]
+mod own_lists;
 #[path = "gesture_delivery/own_rows.rs"]
 mod own_rows;
 #[path = "gesture_delivery/paired_pages.rs"]
 mod paired_pages;
 #[path = "gesture_delivery/part_inputs.rs"]
 mod part_inputs;
+#[path = "gesture_delivery/press_inputs.rs"]
+mod press_inputs;
 #[path = "gesture_delivery/private_conditions.rs"]
 mod private_conditions;
 #[path = "gesture_delivery/private_presses.rs"]
 mod private_presses;
+#[path = "gesture_delivery/private_writes.rs"]
+mod private_writes;
+#[path = "gesture_delivery/returned_views.rs"]
+mod returned_views;
+#[path = "gesture_delivery/revealed_parts.rs"]
+mod revealed_parts;
+#[path = "support/review.rs"]
+mod review;
 #[path = "gesture_delivery/reviewed_arguments.rs"]
 mod reviewed_arguments;
+#[path = "gesture_delivery/row_references.rs"]
+mod row_references;
+#[path = "gesture_delivery/shown_patterns.rs"]
+mod shown_patterns;
 #[path = "gesture_delivery/shown_tab_lists.rs"]
 mod shown_tab_lists;
 #[path = "gesture_delivery/tab_lists.rs"]
 mod tab_lists;
+#[path = "gesture_delivery/text_fields.rs"]
+mod text_fields;
 #[path = "gesture_delivery/updated_pattern.rs"]
 mod updated_pattern;
 #[path = "gesture_delivery/waiting_press.rs"]
@@ -2787,7 +2815,7 @@ export const List = pattern((s: PatternState<State>) => {
 "#;
 
 #[tokio::test]
-async fn guest_row_supplier_commits_without_optimistic_prediction() {
+async fn an_event_of_a_guest_shows_its_result_before_the_answer() {
     let plan = compile_modules([
         ("main.tsx".into(), r#"
 import { guest, handler, pattern, principalOf, UI, type PatternState, type Default } from "@commonfabric/pattern-language";
@@ -2820,8 +2848,7 @@ export const List = pattern((s: PatternState<State>) => ({
     }
     assert_eq!(app.view(1).one("span").text, "0");
     let result = app.guest_bump(1).await;
-    // Guest verbs are ConfirmedOnly, so the predicted view stays unchanged until commit.
-    assert_eq!(result.submission.predicted.one("span").text, "0");
+    assert_eq!(result.submission.predicted.one("span").text, "1");
     assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
     assert_eq!(app.view(0).one("span").text, "1");
     assert_eq!(app.view(1).one("span").text, "1");
@@ -2864,7 +2891,8 @@ interface State"#)
     let args = event_arguments(&event.arguments, &LabelDictionary::new().public()).unwrap();
     assert!(matches!(&*args.value, Value::Record(fields)
         if matches!(&*fields[&0].value, Value::Reference(Reference::Row(_)))));
-    assert_eq!(rows(&result.submission.predicted), ["A:0", "A:0"]);
+    // The list is beside the frame, so the browser computes it.
+    assert_eq!(rows(&result.submission.predicted), ["A:0", "A:1"]);
     assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
     assert_eq!(rows(app.view(0)), ["A:0", "A:1"]);
     app.reload(1).await;
@@ -4726,11 +4754,15 @@ async fn serve_demand(
 
 /// Installs a pattern together with the source that it was compiled from.
 fn install_source(root: &std::path::Path, source: &str, compiled: &CompiledPlan) {
+    install_source_in(root, 7, source, compiled);
+}
+
+fn install_source_in(root: &std::path::Path, n: u8, source: &str, compiled: &CompiledPlan) {
     use commonfabric_core_store::binding::{SourceFiles, SourcePlan, Store};
 
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
-    installed::synthetic(root, 7, &plan);
-    let mut store = Store::open(installed::path(root, 7)).unwrap();
+    installed::synthetic(root, n, &plan);
+    let mut store = Store::open(installed::path(root, n)).unwrap();
     let files = SourceFiles {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.as_bytes().to_vec())].into(),
@@ -6344,10 +6376,7 @@ async fn signed_socket(addr: std::net::SocketAddr, signer: u8) -> socket::Socket
         .headers_mut()
         .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
     let (inner, _) = connect_async(request).await.unwrap();
-    let mut socket = Socket {
-        inner,
-        instance: [0; 32],
-    };
+    let mut socket = Socket::new(inner);
     let challenge = socket.next().await.unwrap().unwrap().into_data();
     let Control::Challenge {
         identity, nonce, ..

@@ -87,6 +87,8 @@ use commonfabric_core_server::{
     queue::SpaceCore,
 };
 use std::fs;
+
+/// Serves the spaces in `root`, and accepts small files.
 pub async fn serve(
     root: &Path,
 ) -> (
@@ -100,7 +102,13 @@ pub async fn serve(
         r#"{"idle_ms":0,"sweep_ms":10}"#,
     )
     .unwrap();
-    serve_with_policy(root, Default::default()).await
+    let policy = CreationPolicy {
+        max_file_bytes: 1024,
+        max_pending_file_bytes: 1024,
+        upload_lifetime_ms: 60_000,
+        ..Default::default()
+    };
+    serve_with_policy(root, policy).await
 }
 
 pub async fn serve_with_policy(

@@ -625,6 +625,22 @@ pub(super) struct Roots {
     pub(super) local: Arc<BTreeMap<[u8; 32], Arc<Snapshot>>>,
 }
 
+impl Roots {
+    /// Which messages the browser of `actor` understands. This says nothing about
+    /// what the person may read. No browser answers for a session that has ended.
+    pub fn abilities(&self, actor: ActingSession) -> demand::Abilities {
+        let session = self.sessions.get(&actor.id);
+        session.map_or_else(Default::default, |session| demand::Abilities {
+            parts: session.parts,
+            computed_views: session.computed_views,
+            computed_links: session.computed_links,
+            looked_up_values: session.looked_up_values,
+            computed_files: session.computed_files,
+            removed_rows: session.removed_rows,
+        })
+    }
+}
+
 enum SnapshotRows {
     Dynamic {
         rows: Vec<ConfirmedRow>,
@@ -1027,6 +1043,10 @@ impl Snapshot {
             rows: SnapshotRows::Dynamic { rows, lock },
         };
         Ok(Some(Arc::new(snapshot)))
+    }
+
+    pub(super) fn instance(&self) -> [u8; 32] {
+        self.policy.instance
     }
 
     pub(super) fn lineage(&self) -> LineageId {

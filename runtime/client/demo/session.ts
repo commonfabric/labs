@@ -15,7 +15,6 @@ import {
   bindBootstrapKey,
   type SessionOptions,
   sessionSocket,
-  socketWelcome,
 } from "../src/host/transport.ts";
 import { browserSupport } from "../src/boot/manifest.ts";
 
@@ -66,6 +65,7 @@ export async function connectDirectory(
     return {
       socket,
       token: welcome.token.toHex(),
+      offers: welcome.offers,
       metadata: { ...metadata, viewers: keys.map((key) => key.did) },
     };
   } catch (error) {
@@ -85,7 +85,7 @@ export async function openSession(
   signers: SessionSigners,
   understands?: SessionOptions["understands"],
 ) {
-  const { socket, metadata, token } = await connectDirectory(
+  const { socket, metadata, token, offers } = await connectDirectory(
     origin,
     viewer,
     signers,
@@ -102,7 +102,6 @@ export async function openSession(
       throw new Error("Unknown instance or development signer");
     }
     const root = "hash" in target ? target : target.root;
-    const offers = socketWelcome(socket)?.offers;
     const sub: SubscribeMessage = {
       kind: "subscribe",
       requestId: 1,
@@ -144,6 +143,7 @@ export async function openSession(
       if (key === instance.planHash && sha256(bytes).toHex() === key) {
         return {
           token,
+          offers,
           planHash: key,
           frame,
           request,

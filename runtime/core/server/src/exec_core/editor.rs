@@ -134,6 +134,7 @@ impl BrowserBindings {
             dictionary,
             &mounts::Roster::new(&session),
             &at.path,
+            self.roots.abilities(actor).computed_views,
         )?;
         let row = &part.world.inputs.get(&input)?.0;
         if part.plan.verified().hash().0 != at.plan

@@ -402,6 +402,7 @@ mod tests {
             row: [1; 32],
             column: 1,
             path: vec![],
+            file: None,
         };
         let file = shared.read_file(&pool, id, outsider.clone(), at).await;
         assert!(file.is_none());

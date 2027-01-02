@@ -30,7 +30,8 @@ use commonfabric_core_server::{
     exec_core::Bootstrap,
     http::{PlanAssets, serve_directory},
     protocol::{
-        ClientMessage, EventMessage, FrameMessage, Outcome, ReasonClass, ServerMessage, Unsupported,
+        ClientMessage, EventMessage, FirstMessage, FrameMessage, Outcome, ReasonClass,
+        ServerMessage, Unsupported,
     },
 };
 use commonfabric_core_store::{
@@ -366,29 +367,35 @@ impl Page {
 
     async fn connect(&self, signer: u8) -> (Socket, [u8; 32], Vec<u8>) {
         let (socket, token) = socket::open_engine(format!("ws://{}/ws", self.addr), signer).await;
-        let (socket, first) = socket::subscription(
+        let (socket, first) = self.subscribe(socket).await;
+        (socket, token, first.rows)
+    }
+
+    async fn subscribe(&self, socket: Socket) -> (Socket, FirstMessage) {
+        socket::subscription(
             socket,
             installed::id(self.space).to_vec(),
             self.instance.to_vec(),
             false,
             self.view,
         )
-        .await;
-        (socket, token, first.rows)
+        .await
     }
 
-    /// Opens the page of principal 1 and waits until it has the picture that
-    /// the home of principal 1 offers.
+    /// Opens the page of principal 1 and waits until its browser shows that it has
+    /// the picture that the home of principal 1 offers.
     async fn with_picture(&self) -> Socket {
         let text = "available".encode_utf16().flat_map(u16::to_le_bytes);
         let text = text.collect::<Vec<_>>();
-        let (mut owner, _, mut shown) = self.connect(1).await;
-        while !shown.windows(text.len()).any(|part| part == text) {
-            let ServerMessage::Frame(frame) = socket::receive(&mut owner).await else {
-                panic!()
-            };
-            let deltas = frame.deltas.into_iter();
-            shown = deltas.flat_map(|delta| delta.delta).collect();
+        let shows = |render: Vec<u8>| render.windows(text.len()).any(|part| part == text);
+        let (socket, _) = socket::open_engine(format!("ws://{}/ws", self.addr), 1).await;
+        let (mut owner, first) = self.subscribe(socket).await;
+        let mut browser = commonfabric_core_abi::Core::default();
+        let first = ServerMessage::First(first).encode().unwrap();
+        let mut shown = shows(socket::paint(&mut browser, &first));
+        while !shown {
+            let message = socket::receive(&mut owner).await;
+            shown = shows(socket::paint(&mut browser, &message.encode().unwrap()));
         }
         owner
     }
@@ -1070,6 +1077,110 @@ async fn t_effect_20_a_list_shows_the_files_of_the_instances_that_have_one() {
     assert_eq!((status, body.as_slice()), (200, b"picture".as_slice()));
     cover.leave(&mut viewer).await;
     refused(&site, token, &locations[0]).await;
+    drop((author, owner, viewer));
+    site.stop().await;
+}
+
+/// Places the picture of [`add_picture`] where the server has not put it, as the
+/// page does for a view that it computes itself.
+fn computed(page: &Page, file_space: u8) -> Json {
+    json!({
+        "space": hex(&installed::id(page.space)), "instance": hex(&page.instance),
+        "view": page.view, "row": hex(&[111; 32]), "column": 0, "path": [],
+        "file": {
+            "space": hex(&installed::id(file_space)),
+            "hash": hex(&commonfabric_core_ir::bundle::content_hash(b"picture")),
+            "mediaType": "image/png",
+        },
+    })
+}
+
+/// Checks that the server sends the bytes of the picture at `at`.
+async fn served(page: &Page, token: [u8; 32], at: &Json) {
+    let request = at.to_string();
+    let (status, _, body) = page.post(token, "fetch", request.as_bytes(), "").await;
+    assert_eq!((status, body.as_slice()), (200, b"picture".as_slice()));
+}
+
+#[tokio::test]
+async fn t_effect_59_a_page_names_the_file_in_a_view_that_it_computes() {
+    let source = SOURCE
+        .replace("Default, PerSpace,", "Default, PerSpace, PerUser,")
+        .replace("type State={", "type State={ mine:PerUser<Default<Entry[],[]>>;")
+        .replace(
+            "const copy=",
+            r#"const keep=handler<{file:BlobRef},State>(({file},s)=>{s.mine.push({file,name:"own"});});
+const empty=handler<void,State>((_,s)=>{for(const own of s.mine)s.mine.remove(own);});
+const copy="#,
+        )
+        .replace("return {append,", "return {keep:keep(s), append,")
+        .replace(
+            "<div>{",
+            "<div><button onClick={duplicate}>Copy</button><button onClick={empty(s)}>Empty</button>{s.mine.map(f=><img src={f.file} alt={f.name}/>)}{",
+        );
+    let dir = tempfile::tempdir().unwrap();
+    let site = Site::install(dir.path(), 60_000, &gesture::compile(&source)).await;
+    let at = computed(&site, 7);
+    let mut unnamed = at.clone();
+    unnamed.as_object_mut().unwrap().remove("file");
+
+    // The picture that one person keeps is no one else's.
+    let (mut writer, _) = add_picture(&site, 2, "keep").await;
+    let (_own, own_token, _) = site.connect(2).await;
+    served(&site, own_token, &at).await;
+    refused(&site, own_token, &unnamed).await;
+    let (_before, token, _) = site.connect(3).await;
+    refused(&site, token, &at).await;
+
+    let (_shared, _) = add_picture(&site, 2, "append").await;
+    let (mut reader, token, _) = site.connect(3).await;
+    served(&site, token, &at).await;
+    for (field, other) in [
+        ("hash", hex(&[5; 32])),
+        ("space", hex(&installed::id(8))),
+        ("mediaType", "image/gif".into()),
+    ] {
+        let mut another = at.clone();
+        another["file"][field] = json!(other);
+        refused(&site, token, &another).await;
+    }
+
+    let outcome = site.invoke(&mut writer, "drop", None).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    refused(&site, token, &at).await;
+    served(&site, own_token, &at).await;
+    site.leave(&mut reader).await;
+    refused(&site, token, &at).await;
+    site.stop().await;
+}
+
+#[tokio::test]
+async fn t_effect_59_a_page_names_the_file_of_an_instance_that_it_reads() {
+    let source = BOOKS
+        .replace(
+            "export const Shelf=",
+            "const clear=handler<void,State>((_,s)=>{for(const b of s.books)s.books.remove(b);});\nexport const Shelf=",
+        )
+        .replace(
+            "<p>Shelf</p>",
+            r#"<div><button onClick={clear(s)}>Clear</button>
+ {s.books.map(b=>b.cover.picture!==undefined&&<img src={b.cover.picture} alt="Cover"/>)}</div>"#,
+        );
+    let dir = tempfile::tempdir().unwrap();
+    let cover = gesture::compile(COVER);
+    seed(dir.path(), 8, &cover);
+    let mut site = Site::install(dir.path(), 60_000, &gesture::compile(HOME)).await;
+    site.page = Page::beside_root(dir.path(), site.addr, 7, &source);
+    let cover = Page::new(dir.path(), site.addr, 8, &cover);
+    let (author, _) = add_picture(&cover, 1, "choose").await;
+    let (mut owner, ..) = site.connect(1).await;
+    add_link(&site, &mut owner, &cover).await;
+
+    let (mut viewer, token, _) = site.connect(3).await;
+    let at = computed(&site, 8);
+    served(&site, token, &at).await;
+    cover.leave(&mut viewer).await;
+    refused(&site, token, &at).await;
     drop((author, owner, viewer));
     site.stop().await;
 }

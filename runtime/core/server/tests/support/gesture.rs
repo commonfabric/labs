@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 use tokio_tungstenite::tungstenite::Message;
 
-const SPACE: u8 = 7;
+pub(super) const SPACE: u8 = 7;
 
 /// The inputs of a compiled pattern that a fixture binds to stored fields.
 pub fn stored_inputs(compiled: &CompiledPlan, plan: &ExecutablePlan) -> Vec<[u32; 3]> {
@@ -110,6 +110,11 @@ pub fn carries(message: &ServerMessage, text: &str) -> bool {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct View {
     elements: Vec<Element>,
+
+    /// The title that the page gives to the shell.
+    #[serde(default)]
+    pub title: Option<String>,
+
     pub refused: bool,
     replaced: bool,
     wait: Option<Wait>,
@@ -235,6 +240,33 @@ pub struct Delivery {
     pub answer: Option<FrameMessage>,
 }
 
+/// A request of a page for files.
+#[derive(Deserialize)]
+struct FileRequest {
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl FileRequest {
+    /// Returns the status of the server's answer, and the answer for the page.
+    async fn send(&self, addr: SocketAddr) -> (u16, Value) {
+        let mut headers = format!("Content-Length: {}\r\n", self.body.len());
+        for (name, value) in &self.headers {
+            headers.push_str(&format!("{name}: {value}\r\n"));
+        }
+        let answer = request_with(addr, "POST", &self.path, &headers, &self.body).await;
+        let (status, headers, body) = answer;
+        let mut lines = headers.lines().filter_map(|line| line.split_once(": "));
+        let media_type = lines.find(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+        let media_type = media_type.map_or("", |(_, value)| value);
+        (
+            status,
+            json!({ "status": status, "mediaType": media_type, "body": body }),
+        )
+    }
+}
+
 struct Renderer(Child);
 
 impl Renderer {
@@ -296,6 +328,8 @@ pub struct Viewer {
     commands: Vec<u8>,
     /// The space and the view of a page of `visit` that opened again.
     page: Option<([u8; 32], u32)>,
+    /// The instance and the view of a page of `watch_provider`.
+    provided: Option<([u8; 32], u32)>,
     /// An event that the page wants to send again with its values.
     restated: Option<EventMessage>,
 }
@@ -334,6 +368,15 @@ impl Viewer {
         Self::start(socket, first, signer)
     }
 
+    /// Opens a view of an instance that is not the main page of the space.
+    async fn provided(socket: Socket, page: ([u8; 32], u32), signer: u8) -> Self {
+        let space = key(SPACE).did().digest().to_vec();
+        let (socket, first) = subscription(socket, space, page.0.to_vec(), false, page.1).await;
+        let mut viewer = Self::start(socket, first, signer);
+        viewer.provided = Some(page);
+        viewer
+    }
+
     fn start(socket: Socket, first: FirstMessage, signer: u8) -> Self {
         let mut viewer = Self {
             signer,
@@ -353,11 +396,28 @@ impl Viewer {
             received: vec![],
             commands: vec![],
             page: None,
+            provided: None,
             restated: None,
         };
+        viewer.identify();
         viewer.offer_event_values(3);
         viewer.deliver(&ServerMessage::First(first), 0);
         viewer
+    }
+
+    /// Gives the page what it needs to ask for files in this session.
+    fn identify(&mut self) {
+        let Socket {
+            token,
+            space,
+            instance,
+            ..
+        } = &self.socket;
+        let session = json!({
+            "token": hex(token), "space": hex(space), "instance": hex(instance),
+        });
+        let session = serde_json::to_vec(&session).unwrap();
+        assert!(self.renderer.request(b'I', &session).is_empty());
     }
 
     /// Says to the core whether the server offers `called-values` (1), and also
@@ -576,7 +636,7 @@ pub struct Harness {
     hash: PlanHash,
     root: u32,
     viewers: Vec<Viewer>,
-    providers: BTreeMap<String, ([u8; 32], u32)>,
+    pub(super) providers: BTreeMap<String, ([u8; 32], u32)>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<HostResult<()>>,
     _dir: tempfile::TempDir,
@@ -1018,13 +1078,23 @@ impl Harness {
     /// Opens each page again as a page that does not learn how its lists change.
     #[allow(dead_code)]
     pub async fn reopen_older(&mut self) {
+        self.reopen_with(&["base"]).await;
+    }
+
+    /// Opens each page again as a page that understands only these features.
+    #[allow(dead_code)]
+    pub async fn reopen_with(&mut self, features: &[&str]) {
         for viewer in &mut self.viewers {
             let url = format!("ws://{}/ws", self.addr);
-            let base = vec!["base".into()];
-            let opened = open_with_features(url, viewer.signer, browser(), None, base).await;
-            let (socket, first) =
-                view_in(opened, self.addr, SPACE, self.hash, false, self.root).await;
-            *viewer = Viewer::start(socket, first, viewer.signer);
+            let features = features.iter().map(ToString::to_string).collect();
+            let opened = open_with_features(url, viewer.signer, browser(), None, features).await;
+            *viewer = if let Some(page) = viewer.provided {
+                Viewer::provided(opened.0, page, viewer.signer).await
+            } else {
+                let (socket, first) =
+                    view_in(opened, self.addr, SPACE, self.hash, false, self.root).await;
+                Viewer::start(socket, first, viewer.signer)
+            };
         }
     }
 
@@ -1120,17 +1190,9 @@ impl Harness {
 
     /// Subscribe directly to the installed provider, independently of the reader.
     pub async fn watch_provider(&mut self, name: &str, signer: u8) -> usize {
-        let (instance, view) = self.providers[name];
         let socket = authenticate_url(format!("ws://{}/ws", self.addr), signer).await;
-        let (socket, first) = subscription(
-            socket,
-            key(SPACE).did().digest().to_vec(),
-            instance.to_vec(),
-            false,
-            view,
-        )
-        .await;
-        self.viewers.push(Viewer::start(socket, first, signer));
+        let viewer = Viewer::provided(socket, self.providers[name], signer).await;
+        self.viewers.push(viewer);
         self.viewers.len() - 1
     }
 
@@ -1343,6 +1405,7 @@ impl Harness {
     pub fn make(&mut self, actor: usize, gesture: Gesture<'_>) -> Made {
         let viewer = &mut self.viewers[actor];
         let request = viewer.renderer.request(b'G', &gesture.select(&viewer.view));
+        assert!(!request.is_empty(), "Expected one bound gesture");
         let page = viewer.paint_count;
         viewer.queued.push(page);
         Made {
@@ -1350,6 +1413,56 @@ impl Harness {
             request,
             page,
         }
+    }
+
+    /// Passes the requests of a page for files to the server, and the answers to
+    /// the page. Returns the status of each answer.
+    #[allow(dead_code)]
+    pub async fn transfer(&mut self, actor: usize) -> Vec<u16> {
+        self.exchange(actor).await.0
+    }
+
+    /// Also returns the gesture of a person whose files the server has now.
+    async fn exchange(&mut self, actor: usize) -> (Vec<u16>, Vec<u8>) {
+        let viewer = &mut self.viewers[actor];
+        let requests = viewer.renderer.request(b'F', &[]);
+        let requests: Vec<FileRequest> = serde_json::from_slice(&requests).unwrap();
+        let mut answers = vec![];
+        for request in &requests {
+            answers.push(request.send(self.addr).await);
+        }
+        let (statuses, answers): (Vec<_>, Vec<_>) = answers.into_iter().unzip();
+        let answers = serde_json::to_vec(&answers).unwrap();
+        let elements = viewer.renderer.request(b'A', &answers);
+        viewer.view.elements = serde_json::from_slice(&elements).unwrap();
+        (statuses, viewer.renderer.read())
+    }
+
+    /// Picks pictures with these names and texts in the page's file control, and
+    /// hands the core the press that follows once the server has them.
+    #[allow(dead_code)]
+    pub async fn pick(&mut self, actor: usize, pictures: &[(&str, &str)]) -> Submission {
+        let files = pictures
+            .iter()
+            .map(|(name, text)| json!({ "name": name, "text": text }));
+        let files = json!({ "files": files.collect::<Vec<_>>() });
+        let viewer = &mut self.viewers[actor];
+        let gesture = on("cf-file", "cf-files", files).select(&viewer.view);
+        assert!(viewer.renderer.request(b'G', &gesture).is_empty());
+        let mut request = vec![];
+        for _ in pictures {
+            let (statuses, gesture) = self.exchange(actor).await;
+            assert_eq!(statuses, [200]);
+            request = gesture;
+        }
+        assert!(!request.is_empty(), "Expected one bound gesture");
+        let page = self.viewers[actor].paint_count;
+        self.viewers[actor].queued.push(page);
+        self.submit_made(Made {
+            actor,
+            request,
+            page,
+        })
     }
 
     /// Hands the core a gesture that a person can have made on an earlier page.
@@ -1394,6 +1507,7 @@ impl Harness {
     pub fn submit_at(&mut self, actor: usize, gesture: Gesture<'_>, millis: f64) -> Submission {
         let viewer = &mut self.viewers[actor];
         let mut encoded = viewer.renderer.request(b'G', &gesture.select(&viewer.view));
+        assert!(!encoded.is_empty(), "Expected one bound gesture");
         encoded.splice(5..5, millis.to_le_bytes());
         self.submit_timed(actor, encoded)
     }
@@ -1556,7 +1670,12 @@ impl Harness {
     pub async fn reload(&mut self, index: usize) {
         let viewer = &mut self.viewers[index];
         viewer.socket.close(None).await.unwrap();
-        *viewer = Viewer::open(self.addr, self.hash, self.root, viewer.signer).await;
+        *viewer = if let Some(page) = viewer.provided {
+            let socket = authenticate_url(format!("ws://{}/ws", self.addr), viewer.signer).await;
+            Viewer::provided(socket, page, viewer.signer).await
+        } else {
+            Viewer::open(self.addr, self.hash, self.root, viewer.signer).await
+        };
     }
 
     /// Returns what the page would bring to a new session, or nothing if it
@@ -1834,7 +1953,9 @@ impl Harness {
         let viewer = &mut self.viewers[index];
         viewer.connected = true;
         socket.instance = viewer.socket.instance;
+        socket.space = std::mem::take(&mut viewer.socket.space);
         viewer.socket = socket;
+        viewer.identify();
         viewer.offer_event_values(event_values);
     }
 
@@ -1937,6 +2058,34 @@ impl Harness {
     /// and excludes the first person's private results. The server holds the
     /// Home of the first person, which says what is revoked.
     pub async fn read_for_the_first(&mut self, signer: u8) -> usize {
+        let reads = vec![key(self.viewers[1].signer).did().clone()];
+        let socket = Self::reader(self.addr, signer, Some(reads)).await;
+        let instance = self.viewers[0].socket.instance.to_vec();
+        let space = installed::id(SPACE).to_vec();
+        let (socket, first) = subscription(socket, space, instance, false, self.root).await;
+        self.viewers.push(Viewer::start(socket, first, signer));
+        self.viewers.len() - 1
+    }
+
+    /// Opens the page of a provider as a profile of the first person does. The
+    /// session of `signer` also reads what that person may read.
+    #[allow(dead_code)]
+    pub async fn watch_as_profile(&mut self, name: &str, signer: u8) -> usize {
+        let (instance, view) = self.providers[name];
+        let socket = Self::reader(self.addr, signer, None).await;
+        let space = installed::id(SPACE).to_vec();
+        let (socket, first) = subscription(socket, space, instance.to_vec(), false, view).await;
+        self.viewers.push(Viewer::start(socket, first, signer));
+        self.viewers.len() - 1
+    }
+
+    /// Opens a session of `signer` that reads for the first person, up to what
+    /// the people in `reads` may read.
+    async fn reader(
+        addr: SocketAddr,
+        signer: u8,
+        reads: Option<Vec<commonfabric_core_identity::MlDsa65Did>>,
+    ) -> Socket {
         use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor, Role, Scope};
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         let now = now.as_millis() as u64;
@@ -1945,10 +2094,10 @@ impl Harness {
             role: Role::Reader,
             further: false,
             verbs: Covered::Only(vec![]),
-            reads: Some(vec![key(self.viewers[1].signer).did().clone()]),
+            reads,
         };
         let grant = ReadDelegation::issue(
-            &key(self.viewers[0].signer),
+            &key(1),
             key(signer).did().clone(),
             Some(key(99).did().clone()),
             ReadsFor,
@@ -1959,13 +2108,9 @@ impl Harness {
         .unwrap()
         .encode()
         .unwrap();
-        let url = format!("ws://{}/ws", self.addr);
-        let (socket, _) = open_with_reader(url, signer, browser(), Some(&grant)).await;
-        let instance = self.viewers[0].socket.instance.to_vec();
-        let space = installed::id(SPACE).to_vec();
-        let (socket, first) = subscription(socket, space, instance, false, self.root).await;
-        self.viewers.push(Viewer::start(socket, first, signer));
-        self.viewers.len() - 1
+        let url = format!("ws://{addr}/ws");
+        let opened = open_with_reader(url, signer, browser(), Some(&grant)).await;
+        opened.0
     }
 
     /// Waits until the server ends a page's connection. Before that, the page

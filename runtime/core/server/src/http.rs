@@ -57,7 +57,7 @@ use crate::{
     HostResult,
     auth::{Auth, PROTOCOL, hex},
     compile::{CompileConfig, CompileError, CompilePool},
-    directory::files::Location,
+    directory::files::{Location, Reference},
     exec_core::lookups,
     page_policy,
     plans::verified::{PlanAsset, SpacePlans, configured, intact},
@@ -2409,6 +2409,16 @@ struct FileRequest {
     column: u32,
     #[serde(default)]
     path: Vec<u32>,
+    file: Option<FileName>,
+}
+
+/// The file itself, from a page that can compute the view.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FileName {
+    space: String,
+    hash: String,
+    media_type: String,
 }
 
 async fn fetch_file(
@@ -2425,12 +2435,21 @@ async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> O
     let peer = session_peer(state, headers)?;
     let request: FileRequest = serde_json::from_slice(body).ok()?;
     let decode = crate::auth::decode_hex::<32>;
+    let file = match request.file {
+        Some(file) => Some(Reference {
+            space: decode(&file.space)?,
+            hash: decode(&file.hash)?,
+            media_type: file.media_type,
+        }),
+        None => None,
+    };
     let at = Location {
         instance: decode(&request.instance)?,
         row: decode(&request.row)?,
         view: request.view,
         column: request.column,
         path: request.path,
+        file,
     };
     let space = decode(&request.space)?;
     let directory = &state.directory.shared;

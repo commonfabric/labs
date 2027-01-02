@@ -811,6 +811,7 @@ impl Host {
                         row: *id.as_bytes(),
                         column,
                         path,
+                        file: None,
                     });
                 }
             }
@@ -2718,6 +2719,7 @@ async fn a_fetch_waits_for_the_other_spaces_that_its_file_needs() -> HostResult<
     let read = || {
         let at = Location {
             path: at.path.clone(),
+            file: None,
             ..at
         };
         shared.read_file(&host.lookups, host.home, client.peer.clone(), at)

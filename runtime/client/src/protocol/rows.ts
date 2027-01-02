@@ -514,8 +514,9 @@ function mountedWindows(r: FrameReader): DeliveredMount[] {
     r.u32();
     r.blob();
   });
-  // Reserved input counts introduce the viewer role, space members,
-  // undrawn slots, removed rows and mounted views, in that order.
+  // Reserved input counts introduce the viewer role, space members, undrawn
+  // slots, removed rows, the views that the page computes, the addresses of
+  // their links, the values looked up for them and mounted views, in that order.
   let count = r.u32();
   if (count === 0xffff_fffe) {
     r.u8();
@@ -524,7 +525,10 @@ function mountedWindows(r: FrameReader): DeliveredMount[] {
   if (count === 0xffff_fffd) {
     r.list(() => {
       r.bytes(33);
-      if (r.bool()) r.bytes(32);
+      const subject = r.u8();
+      if (subject === 1) r.bytes(32); // A person.
+      else if (subject === 2) r.text(); // A group.
+      else if (subject !== 0) throw new TypeError("Invalid space member");
     });
     count = r.u32();
   }
@@ -534,6 +538,18 @@ function mountedWindows(r: FrameReader): DeliveredMount[] {
   }
   if (count === 0xffff_fffb) {
     r.list(() => r.bytes(32));
+    count = r.u32();
+  }
+  if (count === 0xffff_fffa) {
+    r.list(() => r.u32());
+    count = r.u32();
+  }
+  if (count === 0xffff_fff9) {
+    r.list(() => [r.blob(), r.list(() => r.bytes(32))]);
+    count = r.u32();
+  }
+  if (count === 0xffff_fff8) {
+    r.blob();
     count = r.u32();
   }
   const mounts = count === 0xffff_ffff

@@ -867,23 +867,44 @@ export default pattern((s: PatternState<State>) => {
         )
         .replace("CHANGE", "item.count = s.items.length;");
     let (_, plan) = accepted(&request(&personal));
-    assert_eq!(predictions(&plan), [Prediction::ConfirmedOnly]);
+    assert!(matches!(
+        predictions(&plan)[..],
+        [Prediction::Predict { .. }]
+    ));
 }
 
 #[test]
 fn a_write_through_a_bound_input_respects_the_columns_policy() {
     let source = r#"
-import {handler, pattern, type Confidential, type Default, type MaxConfidentiality, type PatternState, UI} from '@commonfabric/pattern-language';
+import {handler, pattern, type AuthoredByCurrentUser, type Confidential, type Default, type MaxConfidentiality, type PatternState, UI} from '@commonfabric/pattern-language';
 type Alice = readonly [{type:'https://commonfabric.org/cfc/atom/User'; subject:'alice'}];
-type State = { size: POLICY<Default<number, 1>, Alice> };
+type State = { size: TYPE };
 const change = handler<void, State>((_, s) => { s.size = 2; });
 export default pattern((s: PatternState<State>) => ({
   [UI]: <button onClick={change(s)}>{s.size}</button>
 }));
 "#;
-    for policy in ["Confidential", "MaxConfidentiality"] {
-        let (_, plan) = accepted(&request(&source.replace("POLICY", policy)));
-        assert_eq!(predictions(&plan), [Prediction::ConfirmedOnly], "{policy}");
+    // The browser can check who may read the value, and the server must check
+    // who wrote it.
+    for (ty, local) in [
+        ("Confidential<Default<number, 1>, Alice>", true),
+        ("MaxConfidentiality<Default<number, 1>, Alice>", true),
+        ("AuthoredByCurrentUser<Default<number, 1>>", false),
+        (
+            "MaxConfidentiality<AuthoredByCurrentUser<Default<number, 1>>, Alice>",
+            false,
+        ),
+        (
+            "Confidential<AuthoredByCurrentUser<Default<number, 1>>, Alice>",
+            false,
+        ),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("TYPE", ty)));
+        let [prediction] = &predictions(&plan)[..] else {
+            panic!("{ty}")
+        };
+        let predicted = matches!(prediction, Prediction::Predict { .. });
+        assert_eq!(predicted, local, "{ty}");
     }
 }
 
@@ -9310,9 +9331,10 @@ fn session_local_needs_only_session_state_and_no_server_authority() {
     assert_eq!(prediction(&trusted), Prediction::ConfirmedOnly);
 }
 
-/// CLIENT-50. The browser does not hold the members of another instance.
+/// CLIENT-50. The page can have a member of another instance, but it need not. So
+/// the server always runs such a handler too.
 #[test]
-fn a_handler_that_uses_a_member_of_an_instance_waits_for_the_server() {
+fn a_handler_that_uses_a_member_of_an_instance_is_predicted() {
     use commonfabric_core_ir::plan::{Prediction, TemplateNode};
     let source = r#"
     import {handler,isUnavailable,pattern,UI,type Default,type InstanceRef,type PatternState,type PerSession} from '@commonfabric/pattern-language';
@@ -9322,14 +9344,15 @@ fn a_handler_that_uses_a_member_of_an_instance_waits_for_the_server() {
     const set=handler<void,S>((_,s)=>{BODY});
     export const App=pattern((s:PatternState<S>)=>({[UI]:<button onClick={set(s)}>Set</button>}));
     "#;
-    for (body, confirmed) in [
+    for (body, local) in [
         ("s.total=1;", false),
-        ("s.draft=1;", false),
-        ("s.total=s.board.count;", true),
-        ("s.total=s.board.count; s.draft=0;", true),
-        ("s.total=size(s.board);", true),
-        ("s.total=size(s.board); s.draft=0;", true),
-        ("if(isUnavailable(s.board.count)) s.total=1;", true),
+        ("s.draft=1;", true),
+        ("s.draft=s.board.count;", false),
+        ("s.draft=size(s.board);", false),
+        ("s.total=s.board.count;", false),
+        ("s.total=s.board.count; s.draft=0;", false),
+        ("s.total=size(s.board);", false),
+        ("if(isUnavailable(s.board.count)) s.total=1;", false),
     ] {
         let (_, plan) = accepted(&request(&source.replace("BODY", body)));
         let TemplateNode::Element { events, .. } = &plan.templates.values().next().unwrap().root
@@ -9337,11 +9360,41 @@ fn a_handler_that_uses_a_member_of_an_instance_waits_for_the_server() {
             panic!()
         };
         let prediction = &events.values().next().unwrap().prediction;
-        assert_eq!(
-            *prediction == Prediction::ConfirmedOnly,
-            confirmed,
-            "{body}: {prediction:?}"
-        );
+        let expected = match local {
+            true => matches!(prediction, Prediction::SessionLocal),
+            false => matches!(prediction, Prediction::Predict { .. }),
+        };
+        assert!(expected, "{body}: {prediction:?}");
+    }
+}
+
+/// CLIENT-50. The lookup of a wish can fail or still run. So the server always runs
+/// such a handler too, also if it changes only the tab.
+#[test]
+fn a_handler_that_uses_a_wish_is_predicted() {
+    use commonfabric_core_ir::plan::{Prediction, TemplateNode};
+    let source = r#"
+    import {handler,pattern,UI,type Default,type PatternState,type PerSession,type Wish} from '@commonfabric/pattern-language';
+    type S={name?:Wish<string,'home','title'>; draft:PerSession<Default<string,''>>};
+    const set=handler<void,S>((_,s)=>{BODY});
+    export const App=pattern((s:PatternState<S>)=>({[UI]:<button onClick={set(s)}>Set</button>}));
+    "#;
+    for (body, local) in [
+        ("s.draft='';", true),
+        ("s.draft=s.name??'';", false),
+        ("if(s.name===undefined) s.draft='';", false),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("BODY", body)));
+        let TemplateNode::Element { events, .. } = &plan.templates.values().next().unwrap().root
+        else {
+            panic!()
+        };
+        let prediction = &events.values().next().unwrap().prediction;
+        let expected = match local {
+            true => matches!(prediction, Prediction::SessionLocal),
+            false => matches!(prediction, Prediction::Predict { .. }),
+        };
+        assert!(expected, "{body}: {prediction:?}");
     }
 }
 
@@ -11837,7 +11890,8 @@ fn a_guest_input_can_be_an_optional_file() {
         req.modules["contract.ts"].replace("count:number", "count:number;icon?:BlobRef")
     );
     req.modules.insert("contract.ts".into(), contract);
-    accepted(&req);
+    let (_, plan) = accepted(&req);
+    assert!(plan.templates.values().any(|t| t.root.gives_files()));
 }
 
 #[test]

@@ -544,7 +544,7 @@ fn inline_style(css: &str, key: &str) -> Result<String> {
 
 impl Runner<'_> {
     /// Returns the view that shows the pattern in a browser.
-    fn presentation(&self, index: usize) -> Option<ViewId> {
+    pub(super) fn presentation(&self, index: usize) -> Option<ViewId> {
         let source = self.instances[index].source;
         let root = &source.plans.last().unwrap().root;
         self.instances[index]

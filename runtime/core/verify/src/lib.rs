@@ -7,7 +7,7 @@ pub use css::{refused_declaration, safe_style};
 
 mod plan;
 mod prediction;
-pub use prediction::{Needs, predictable};
+pub use prediction::{Needs, member_fields, predictable};
 pub mod ref_writes;
 pub mod upgrade;
 
