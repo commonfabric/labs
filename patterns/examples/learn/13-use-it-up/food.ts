@@ -57,7 +57,10 @@ function color(seconds: number): string {
   }
 }
 
-/** A bar that is full on the first day and empty when the time is over. */
+/**
+ * A bar that is full on the first day and gets shorter. A bit of it stays when
+ * the time is over, so that the color still shows.
+ */
 export function barStyle(seconds: number, days: number): string {
   const share = Math.max(0.04, Math.min(1, seconds / (days * DAY)));
   return `display:block;height:100%;border-radius:inherit;width:${

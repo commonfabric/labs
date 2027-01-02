@@ -61,7 +61,10 @@ export function average(numbers: number[]): number {
   return numbers.length === 0 ? 0 : sum / numbers.length;
 }
 
-/** The place of a time in the chart, which goes from 9 PM to 11 AM. */
+/**
+ * The place of a time in the chart, which goes from 9 PM to 11 AM. Any other
+ * time is put at the edge, so sleep in the afternoon is only a dot there.
+ */
 export function down(minutes: number): number {
   return Math.max(0, Math.min(840, minutes + 180)) / 4;
 }

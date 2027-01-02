@@ -9,7 +9,9 @@
  * two events.
  *
  * Whoever may only read the page can write a draft, but not hang it up. The
- * server refuses that press, and the page says so without code for it here.
+ * server refuses that press, and the page says so without code for it here. The
+ * draft is gone then too. Example 21 shows a control only to people who can use
+ * it.
  */
 
 import {
