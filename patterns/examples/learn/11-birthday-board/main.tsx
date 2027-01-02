@@ -61,27 +61,18 @@ function countdown(days: number): string {
   return `in ${days} days`;
 }
 
-/** What the page says about one person. */
-function upcoming(person: Person, today: Temporal.PlainDate) {
-  const date = nextBirthday(person, today);
-  const days = today.until(date).days;
-  return {
-    person,
-    name: person.name,
-    days,
-    countdown: countdown(days),
-    date: inWords(date),
-    month: monthName(date.month).slice(0, 3),
-    day: date.day,
-    event: person.year === undefined
-      ? "has a birthday"
-      : `turns ${date.year - person.year}`,
-    detail: [
-      person.year === undefined ? "" : `turns ${date.year - person.year}`,
-      weekdayName(date),
-      person.month === 2 && person.day === 29 ? "born February 29" : "",
-    ].filter((part) => part !== "").join(" · "),
-  };
+/** Such as "turns 33", or an empty text without a year of birth. */
+function turns(person: Person, date: Temporal.PlainDate): string {
+  return person.year === undefined ? "" : `turns ${date.year - person.year}`;
+}
+
+/** The line below the name in the list, such as "turns 33 · Saturday". */
+function detail(person: Person, date: Temporal.PlainDate): string {
+  return [
+    turns(person, date),
+    weekdayName(date),
+    person.month === 2 && person.day === 29 ? "born February 29" : "",
+  ].filter((part) => part !== "").join(" · ");
 }
 
 const typeName = handler<{ value: string }, State>((e, s) => {
@@ -131,9 +122,14 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
   // The day changes at midnight in UTC. The page shows which day it takes for
   // today, because that can differ from the day where you are.
   const today = dateOf(utcDay);
-  // Compute the days for each person first, and then sort by them.
+  // Compute the days for each person first, and then sort by them. This list holds
+  // only what the sort and the filters below need. The texts are made where the
+  // page shows them, because a sorted list with many texts is much more work.
   const board = s.people
-    .map((person) => upcoming(person, today))
+    .map((person) => {
+      const date = nextBirthday(person, today);
+      return { person, date, days: today.until(date).days };
+    })
     .toSorted((a, b) => a.days - b.days);
   // Two people can share a day, so the first place is a list too.
   const wait = board[0]?.days ?? 0;
@@ -142,10 +138,10 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
   const remove = forget(s);
   return {
     board: board.map((row) => ({
-      name: row.name,
-      countdown: row.countdown,
-      date: row.date,
-      event: row.event,
+      name: row.person.name,
+      countdown: countdown(row.days),
+      date: inWords(row.date),
+      event: turns(row.person, row.date) || "has a birthday",
     })),
     add: add(s),
     [TITLE]: "Birthdays",
@@ -199,20 +195,21 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
               {next.map((row) => (
                 <div style="display:grid;gap:0.25rem">
                   <strong style="font-size:2.25rem;line-height:1.15">
-                    {row.name}
+                    {row.person.name}
                   </strong>
                   <span style="font-size:1.25rem">
-                    {row.event} {row.countdown}
+                    {turns(row.person, row.date) || "has a birthday"}{" "}
+                    {countdown(row.days)}
                   </span>
                   <span style="color:var(--cf-theme-color-text-muted)">
-                    {row.date}
+                    {inWords(row.date)}
                   </span>
                   <span>
                     <cf-button
                       color="neutral"
                       variant="ghost"
                       size="sm"
-                      aria-label={`Remove ${row.name}`}
+                      aria-label={`Remove ${row.person.name}`}
                       onClick={() => remove({ person: row.person })}
                     >
                       Remove
@@ -234,24 +231,24 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                   style="display:grid;justify-items:center;width:3rem;border-radius:0.5rem;overflow:hidden;border:1px solid var(--cf-theme-color-border)"
                 >
                   <span style="justify-self:stretch;text-align:center;font-size:0.6875rem;font-weight:600;padding:0.125rem 0;background-color:var(--cf-theme-color-accent);color:var(--cf-theme-color-accent-foreground)">
-                    {row.month}
+                    {monthName(row.date.month).slice(0, 3)}
                   </span>
                   <span style="font-size:1.25rem;font-weight:700;padding:0.125rem 0">
-                    {row.day}
+                    {row.date.day}
                   </span>
                 </span>
                 <span style="flex:1;min-width:0;display:grid">
-                  <strong>{row.name}</strong>
+                  <strong>{row.person.name}</strong>
                   <span style="font-size:0.875rem;color:var(--cf-theme-color-text-muted)">
-                    {row.detail}
+                    {detail(row.person, row.date)}
                   </span>
                 </span>
-                <span style="font-size:0.875rem">{row.countdown}</span>
+                <span style="font-size:0.875rem">{countdown(row.days)}</span>
                 <cf-button
                   color="neutral"
                   variant="ghost"
                   size="icon"
-                  aria-label={`Remove ${row.name}`}
+                  aria-label={`Remove ${row.person.name}`}
                   onClick={() =>
                     remove({ person: row.person })}
                 >
