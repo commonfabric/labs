@@ -36,14 +36,35 @@ export const staysOne = test("tells a single time for each cake", (t) => {
     ada.sees(shop.notices, (rows) => rows.length === 1),
     // The box is unfolded and folded again. The order is ready twice.
     ada.sends(
-      shop.toggle,
-      ({ read }) => ({ order: read(shop.orders)[0], step: "box" }),
+      shop.mark,
+      ({ read }) => ({ order: read(shop.orders)[0], step: "box", done: false }),
     ),
     ada.sends(
-      shop.toggle,
-      ({ read }) => ({ order: read(shop.orders)[0], step: "box" }),
+      shop.mark,
+      ({ read }) => ({ order: read(shop.orders)[0], step: "box", done: true }),
     ),
     ada.sees(shop.notices, (rows) => rows.length === 1),
+  ];
+});
+
+export const together = test("two people mark the same step", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const shop = CakeOrders({});
+  return [
+    ada.sends(shop.order, { flavor: "lemon", occasion: "Picnic" }),
+    // Both pages showed the step as open when Ada and Ben pressed it.
+    ada.sends(
+      shop.mark,
+      ({ read }) => ({ order: read(shop.orders)[0], step: "iced", done: true }),
+    ),
+    ben.sends(
+      shop.mark,
+      ({ read }) => ({ order: read(shop.orders)[0], step: "iced", done: true }),
+    ),
+    ada.sees(shop.orders, [{ iced: true, card: false, box: false }]),
+    ben.presses(button("Cake iced")),
+    ada.sees(shop.orders, [{ iced: false }]),
   ];
 });
 

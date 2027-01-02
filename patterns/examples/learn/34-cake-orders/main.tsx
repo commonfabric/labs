@@ -75,18 +75,22 @@ const placeOrder = handler<{ flavor: Flavor; occasion: string }, State>(
   },
 );
 
-/** Any friend can take any step. No press knows whether it is the last one. */
-const toggleStep = handler<{ order: Order; step: Step }, State>(
-  ({ order, step }) => {
+/**
+ * Any friend can take any step. No press knows whether it is the last one. The
+ * event says what the step becomes, so two people who mark the same step at the
+ * same time agree.
+ */
+const markStep = handler<{ order: Order; step: Step; done: boolean }, State>(
+  ({ order, step, done }) => {
     switch (step) {
       case "iced":
-        order.iced = !order.iced;
+        order.iced = done;
         break;
       case "card":
-        order.card = !order.card;
+        order.card = done;
         break;
       case "box":
-        order.box = !order.box;
+        order.box = done;
         break;
     }
   },
@@ -133,7 +137,7 @@ function flavorName(flavor: Flavor): string {
 export default pattern((s: PatternState<State>, { viewer }) => {
   const choose = chooseFlavor(s);
   const order = placeOrder(s);
-  const toggle = toggleStep(s);
+  const mark = markStep(s);
   const pickUp = collect(s);
   const tell = announce(s);
 
@@ -153,7 +157,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
     notices: s.notices,
     calls,
     order,
-    toggle,
+    mark,
     collect: pickUp,
     // `once` can only call a verb that the pattern returns.
     tell,
@@ -266,21 +270,24 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     <cf-button
                       variant={cake.iced ? "solid" : "outline"}
                       aria-pressed={cake.iced}
-                      onClick={() => toggle({ order: cake, step: "iced" })}
+                      onClick={() =>
+                        mark({ order: cake, step: "iced", done: !cake.iced })}
                     >
                       Cake iced
                     </cf-button>
                     <cf-button
                       variant={cake.card ? "solid" : "outline"}
                       aria-pressed={cake.card}
-                      onClick={() => toggle({ order: cake, step: "card" })}
+                      onClick={() =>
+                        mark({ order: cake, step: "card", done: !cake.card })}
                     >
                       Card written
                     </cf-button>
                     <cf-button
                       variant={cake.box ? "solid" : "outline"}
                       aria-pressed={cake.box}
-                      onClick={() => toggle({ order: cake, step: "box" })}
+                      onClick={() =>
+                        mark({ order: cake, step: "box", done: !cake.box })}
                     >
                       Box folded
                     </cf-button>
