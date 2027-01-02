@@ -13,7 +13,8 @@ export const everybody = test("a rule counts with everybody's yes", (t) => {
     ben.sends(page.join, { name: "Ben" }),
     ada.sees(page.rules, [{ counts: false, missing: "Ada, Ben" }]),
     ada.presses(button("Yes to “Shoes off.”")),
-    ada.lacks(button("Yes to “Shoes off.”")),
+    // The button stays in its place, and a second press does nothing.
+    ada.presses(button("Yes to “Shoes off.”")).refused("evidence"),
     ada.sees(page.rules, [{ counts: false, missing: "Ben" }]),
     ada.sees(control("note", "Rule").count, 0),
     ben.sees(control("status", "One proposal waits for your yes.").count, 1),

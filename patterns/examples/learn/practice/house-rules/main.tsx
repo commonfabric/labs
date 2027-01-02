@@ -130,16 +130,20 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                 <p role="note" aria-label="Rule" style={agreedText}>
                   {rule.text}
                 </p>
+                {/* Closed, so that a double click takes back only one yes. */}
                 {me !== undefined && (
-                  <cf-button
-                    size="sm"
-                    variant="ghost"
-                    aria-label={`Take back my yes: ${rule.text}`}
-                    onClick={() =>
-                      takeBack(s)({ rule })}
-                  >
-                    Take back my yes
-                  </cf-button>
+                  <details>
+                    <summary style={quiet}>Not any more?</summary>
+                    <cf-button
+                      size="sm"
+                      variant="outline"
+                      aria-label={`Take back my yes: ${rule.text}`}
+                      onClick={() =>
+                        takeBack(s)({ rule })}
+                    >
+                      Take back my yes
+                    </cf-button>
+                  </details>
                 )}
               </div>
             ))}
@@ -183,6 +187,28 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     {rule.wordedBy !== undefined && (
                       <p style={quiet}>Words by {rule.wordedBy}</p>
                     )}
+                    {
+                      /* The button stays in its place after the yes. Otherwise
+                        "Take it back" would come under the pointer, and a double
+                        click would press both. */
+                    }
+                    {me !== undefined && (
+                      <div>
+                        <cf-button
+                          color="primary"
+                          variant="solid"
+                          size="lg"
+                          disabled={mine}
+                          data-ui-pattern="HouseRules"
+                          data-ui-event-integrity="HouseRules"
+                          data-ui-action="SayYes"
+                          discloses={[rule.text]}
+                          onClick={() => sayYes(s)({ rule })}
+                        >
+                          <span style={wrap}>Yes to “{rule.text}”</span>
+                        </cf-button>
+                      </div>
+                    )}
                     {(mine || before !== "") && (
                       <div style={row}>
                         <span style={said}>
@@ -197,22 +223,6 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                           onClick={() => takeBack(s)({ rule })}
                         >
                           Take it back
-                        </cf-button>
-                      </div>
-                    )}
-                    {me !== undefined && !mine && (
-                      <div>
-                        <cf-button
-                          color="primary"
-                          variant="solid"
-                          size="lg"
-                          data-ui-pattern="HouseRules"
-                          data-ui-event-integrity="HouseRules"
-                          data-ui-action="SayYes"
-                          discloses={[rule.text]}
-                          onClick={() => sayYes(s)({ rule })}
-                        >
-                          <span style={wrap}>Yes to “{rule.text}”</span>
                         </cf-button>
                       </div>
                     )}
