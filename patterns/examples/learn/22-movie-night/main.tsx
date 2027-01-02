@@ -39,6 +39,9 @@ interface State extends People {
   /** Shared, because everybody needs the votes of all to see the result. */
   votes: Default<Vote[], []>;
 
+  /** The film that was removed last, so that it can come back. */
+  removed?: { title: string; about: string; icon: string; minutes?: number };
+
   /** The title for this evening, once the vote is closed. */
   chosen?: string;
 
@@ -74,6 +77,8 @@ const vote = handler<{ film: Film; yes: boolean }, State>(
 
 /** Ends the vote. After a tie, chance decides among the leading films. */
 const close = handler<RequiresOwner<void>, State>((_, s, { random }) => {
+  // The second of two quick presses must not draw again.
+  if (s.chosen !== undefined) return;
   const best = leading(s.films, s.votes);
   if (best.length === 0) throw new Error("Nobody has voted yet.");
   s.chosen = best.at(Math.floor(random() * best.length))?.title;
@@ -94,11 +99,24 @@ const suggest = handler<{ title: string }, State>(({ title }, s) => {
   s.films.push({ title: trimmed, about: "", icon: "🎬" });
 });
 
+/**
+ * The next film moves up, so the second of two quick presses can remove that one
+ * too. `putBack` is for that film.
+ */
 const removeFilm = handler<{ film: Film }, State>(({ film }, s) => {
   if (s.votes.some((v) => v.film === film)) {
     throw new Error("Somebody wants to see this one.");
   }
+  const { title, about, icon, minutes } = film;
+  s.removed = { title, about, icon, minutes };
   s.films.remove(film);
+});
+
+const putBack = handler<void, State>((_, s) => {
+  if (s.removed === undefined) return;
+  const { title, about, icon, minutes } = s.removed;
+  s.films.push({ title, about, icon, minutes });
+  s.removed = undefined;
 });
 
 export default pattern((s: PatternState<State>, { viewer }) => {
@@ -125,6 +143,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
   const chooseStay = setStay(s);
   const add = suggest(s);
   const remove = removeFilm(s);
+  const back = putBack(s);
 
   return {
     people: s.people.map((p) => ({ name: nameOf(p) })),
@@ -145,7 +164,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
     [TITLE]: "Movie night",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#a61e2e", dark: "#f2b84b" } }}>
-        <main style="display:grid;gap:1.25rem;width:100%;max-width:48rem;margin:0 auto;padding:1.5rem 1rem;box-sizing:border-box">
+        <div style="display:grid;gap:1.25rem;width:100%;max-width:48rem;margin:0 auto;padding:1.5rem 1rem;box-sizing:border-box">
           <header style="display:grid;justify-items:center;gap:0.5rem;padding:1.5rem 1rem;border:6px dotted var(--cf-theme-color-primary);border-radius:1rem;text-align:center;background-color:var(--cf-theme-color-surface)">
             <span style={quiet}>
               {open ? "Movie night" : "Tonight we watch"}
@@ -265,6 +284,13 @@ export default pattern((s: PatternState<State>, { viewer }) => {
             })}
           </div>
 
+          {open && me !== undefined && s.removed !== undefined && (
+            <div role="status" style={row}>
+              <cf-button variant="outline" onClick={back}>Undo</cf-button>
+              <span>{s.removed.title} is off the list.</span>
+            </div>
+          )}
+
           {open && me !== undefined && (
             <cf-message-input
               aria-label="Another film"
@@ -285,7 +311,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                 Vote again
               </cf-button>
             ))}
-        </main>
+        </div>
       </cf-theme>
     ),
   };

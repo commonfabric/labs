@@ -59,7 +59,9 @@ export const closes = test("the owner closes the vote", (t) => {
     ben.presses(button("Vote: Spirited Away")),
     ben.lacks(button("Close the vote")),
     ben.sends(night.close, undefined).refused("role"),
-    ada.presses(button("Close the vote")),
+    // The second of two quick presses does not draw again.
+    ada.sends(night.close, undefined),
+    ada.sends(night.close, undefined),
     // Chance decides after a tie, for both in the same way.
     ben.sees(
       night.result,
@@ -109,5 +111,14 @@ export const suggests = test("a film that nobody wants can go", (t) => {
     ben.presses(button("Vote: The Red Turtle")),
     ben.presses(button("Remove: The Red Turtle")),
     ada.sees(night.films, (f) => f.length === 6),
+    // The second of two quick presses hits the next film, which can come back.
+    ben.presses(button("Remove: Spirited Away")),
+    ben.presses(button("Remove: The Princess Bride")),
+    ben.presses(button("Undo")),
+    ben.lacks(button("Undo")),
+    ada.sees(
+      night.films,
+      (f) => f.length === 5 && f[4].title === "The Princess Bride",
+    ),
   ];
 });
