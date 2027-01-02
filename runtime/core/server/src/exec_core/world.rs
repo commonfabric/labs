@@ -1683,8 +1683,9 @@ impl Worlds {
         let rows = |entry: &Projection| {
             let mut checked = entry.row_classes();
             checked.retain(|&id| id != 0);
+            let missing: Vec<_> = entry.world.tombstones.keys().collect();
             let mut rows = vec![format!(
-                "{:?} {:?} {checked:?} {:?}",
+                "{:?} {:?} {checked:?} {:?} {missing:?}",
                 entry.references, entry.expired, entry.states
             )];
             for relation in &entry.activated {
