@@ -10,7 +10,7 @@ import type { SearchSpan } from "@commonfabric/pattern-language";
 export function highlight(text: string, spans: readonly SearchSpan[]): string {
   const fixed = [
     ...text.matchAll(
-      /`[^`]*`|!\[[^\]]*\]|\]\([^)]*\)|<[^>]*>|https?:\/\/[^\s)]+/g,
+      /`[^`]*`|~~~.*?~~~|!\[[^\]]*\]|\]\([^)]*\)|<[^>]*>|https?:\/\/[^\s)]+/gs,
     ),
   ].map((found) => ({
     start: found.index,

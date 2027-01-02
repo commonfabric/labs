@@ -131,6 +131,22 @@ export const keepsMarkdown = test("marks no word inside an address", (t) => {
   ];
 });
 
+export const keepsCode = test("marks no word inside a block of code", (t) => {
+  const ada = t.owner("Ada");
+  const journal = PocketJournal({
+    entries: [{
+      day: "2026-05-01",
+      text: "heron\n\n~~~\nheron ~ 1\n~~~\n\n```\nheron\n```\n\nheron",
+    }],
+  });
+  return [
+    ada.fills(field("Search the journal"), "heron"),
+    ada.sees(journal.found, [
+      "**heron**\n\n~~~\nheron ~ 1\n~~~\n\n```\nheron\n```\n\n**heron**",
+    ]),
+  ];
+});
+
 export const shortens = test("shows the best 20 pages of a search", (t) => {
   const ada = t.owner("Ada");
   const journal = PocketJournal({
