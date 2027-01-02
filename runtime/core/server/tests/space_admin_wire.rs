@@ -7321,6 +7321,8 @@ mod older_fields;
 mod older_indexes;
 #[path = "support/open_again.rs"]
 mod open_again;
+#[path = "support/optional_fields.rs"]
+mod optional_fields;
 #[path = "support/page_limits.rs"]
 mod page_limits;
 #[path = "support/pages_of_others.rs"]
