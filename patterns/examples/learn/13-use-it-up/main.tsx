@@ -6,7 +6,8 @@
  * An unused page shows example food, until somebody puts in the first.
  *
  * New here: the present hour with `time`, states that follow from the time that
- * is left, and a button that takes back the last removal.
+ * is left, and a button that takes back the last removal. `food.ts` has the
+ * starting food, and what the page says and shows for the time that is left.
  */
 
 import {
@@ -18,130 +19,52 @@ import {
   TITLE,
   UI,
 } from "@commonfabric/pattern-language";
-
-/** Something that people buy again and again. */
-interface Usual {
-  name: string;
-  picture: string;
-
-  /** How many days it usually keeps. */
-  days: number;
-}
+import {
+  advice,
+  barStyle,
+  DAY,
+  dotStyle,
+  HOUR,
+  type StartingUsuals,
+  timeLeft,
+  urgencyOf,
+  type Usual,
+} from "./food.ts";
 
 /** Something that is in the fridge now. */
 interface Food {
-  name: string;
-  picture: string;
-  days: number;
+  /** What it is. Many foods can refer to the same row. */
+  usual: Usual;
 
   /** The time to eat it by, in seconds since 1970. */
   useBy: number;
 }
 
 /** What `undo` needs to know about the food that was taken out last. */
-type Removal = {
-  name: string;
-  picture: string;
-  days: number;
-  useBy: number;
-  eaten: boolean;
-};
+type Removal = { usual: Usual; useBy: number; eaten: boolean };
 
 interface State {
   foods: Default<Food[], []>;
   last?: Removal;
   eaten: Default<number, 0>;
   wasted: Default<number, 0>;
-  usuals: Default<Usual[], [
-    { name: "Milk"; picture: "🥛"; days: 7 },
-    { name: "Spinach"; picture: "🥬"; days: 4 },
-    { name: "Strawberries"; picture: "🍓"; days: 3 },
-    { name: "Chicken"; picture: "🍗"; days: 2 },
-    { name: "Fish"; picture: "🐟"; days: 1 },
-    { name: "Leftovers"; picture: "🍲"; days: 3 },
-    { name: "Avocado"; picture: "🥑"; days: 4 },
-    { name: "Tomatoes"; picture: "🍅"; days: 6 },
-    { name: "Cheese"; picture: "🧀"; days: 14 },
-    { name: "Eggs"; picture: "🥚"; days: 21 },
-  ]>;
+  usuals: Default<Usual[], StartingUsuals>;
 
   // What this tab has typed into the field for other food.
   name: PerSession<Default<string, "">>;
 }
 
-const HOUR = 3600;
-const DAY = 86400;
-
-type Urgency = "over" | "today" | "soon" | "fine";
-
 /**
- * The state of food that has this many seconds left. The page counts from the
- * start of the present hour, so food that keeps one day can have 25 hours left.
+ * The time to eat something by. It starts with the present hour, because the
+ * page counts whole hours too. So the food is over exactly when an hour begins.
  */
-function urgencyOf(seconds: number): Urgency {
-  if (seconds < 0) return "over";
-  if (seconds < DAY + HOUR) return "today";
-  if (seconds < 3 * DAY + HOUR) return "soon";
-  return "fine";
-}
-
-/** Such as "16 hours left" or "3 days left". */
-function timeLeft(seconds: number): string {
-  const distance = Math.abs(seconds);
-  const inHours = distance < 2 * DAY;
-  const count = Math.max(1, Math.round(distance / (inHours ? HOUR : DAY)));
-  const unit = `${inHours ? "hour" : "day"}${count === 1 ? "" : "s"}`;
-  return seconds < 0 ? `${count} ${unit} over` : `${count} ${unit} left`;
-}
-
-function color(seconds: number): string {
-  switch (urgencyOf(seconds)) {
-    case "over":
-    case "today":
-      return "var(--cf-theme-color-error)";
-    case "soon":
-      return "var(--cf-theme-color-warning)";
-    case "fine":
-      return "var(--cf-theme-color-success)";
-  }
-}
-
-/** A bar that is full on the first day and empty when the time is over. */
-function barStyle(seconds: number, days: number): string {
-  const share = Math.max(0.04, Math.min(1, seconds / (days * DAY)));
-  return `height:100%;border-radius:inherit;width:${
-    share * 100
-  }%;background-color:${color(seconds)}`;
-}
-
-function dotStyle(seconds: number): string {
-  return `width:0.75rem;height:0.75rem;border-radius:50%;background-color:${
-    color(seconds)
-  }`;
-}
-
-/** The advice at the top, for the food with the least time. */
-function advice(name: string, seconds: number): string {
-  switch (urgencyOf(seconds)) {
-    case "over":
-      return `Look and smell first: ${name}`;
-    case "today":
-      return `Eat today: ${name}`;
-    case "soon":
-      return `Eat next: ${name}`;
-    case "fine":
-      return "Nothing is urgent";
-  }
+function useByIn(days: number, time: number): number {
+  return Math.floor(time / HOUR) * HOUR + days * DAY;
 }
 
 /** Food comes in with the days that it usually keeps. */
 const putIn = handler<{ usual: Usual }, State>(({ usual }, s, { time }) => {
-  s.foods.push({
-    name: usual.name,
-    picture: usual.picture,
-    days: usual.days,
-    useBy: time + usual.days * DAY,
-  });
+  s.foods.push({ usual, useBy: useByIn(usual.days, time) });
 });
 
 const typeName = handler<{ value: string }, State>((e, s) => {
@@ -149,16 +72,19 @@ const typeName = handler<{ value: string }, State>((e, s) => {
 });
 
 /**
- * Other food gets three days, which the buttons beside it can change. From then
+ * New food gets three days, which the buttons beside it can change. From then
  * on, its name is a button too.
  */
 const putInOther = handler<void, State>((_, s, { time }) => {
   const name = s.name.trim();
   if (name === "") throw new Error("What is it?");
-  s.foods.push({ name, picture: "🥡", days: 3, useBy: time + 3 * DAY });
-  if (s.usuals.find((usual) => usual.name === name) === undefined) {
+  if (name.length > 40) throw new Error("Use a name that fits on a button.");
+  if (!s.usuals.some((usual) => usual.name === name)) {
     s.usuals.push({ name, picture: "🥡", days: 3 });
   }
+  const usual = s.usuals.find((usual) => usual.name === name);
+  if (usual === undefined) return;
+  s.foods.push({ usual, useBy: useByIn(usual.days, time) });
   s.name = "";
 });
 
@@ -172,13 +98,7 @@ const takeOut = handler<{ food: Food; eaten: boolean }, State>(
   ({ food, eaten }, s) => {
     // Somebody else may have taken it out a moment ago.
     if (!s.foods.includes(food)) return;
-    s.last = {
-      name: food.name,
-      picture: food.picture,
-      days: food.days,
-      useBy: food.useBy,
-      eaten,
-    };
+    s.last = { usual: food.usual, useBy: food.useBy, eaten };
     if (eaten) s.eaten += 1;
     else s.wasted += 1;
     s.foods.remove(food);
@@ -189,12 +109,7 @@ const takeOut = handler<{ food: Food; eaten: boolean }, State>(
 const undo = handler<void, State>((_, s) => {
   const last = s.last;
   if (last === undefined) return;
-  s.foods.push({
-    name: last.name,
-    picture: last.picture,
-    days: last.days,
-    useBy: last.useBy,
-  });
+  s.foods.push({ usual: last.usual, useBy: last.useBy });
   if (last.eaten) s.eaten -= 1;
   else s.wasted -= 1;
   s.last = undefined;
@@ -207,9 +122,9 @@ export default pattern((s: PatternState<State>, { time }) => {
     .toSorted((a, b) => a.useBy - b.useBy)
     .map((food) => ({
       food,
-      name: food.name,
-      picture: food.picture,
-      days: food.days,
+      name: food.usual.name,
+      picture: food.usual.picture,
+      days: food.usual.days,
       left: food.useBy - now,
     }));
   const first = shelf[0];
@@ -227,7 +142,7 @@ export default pattern((s: PatternState<State>, { time }) => {
     [TITLE]: "Use it up",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#2b7a4b", dark: "#8fd6a8" } }}>
-        <main style="max-width:36rem;margin:0 auto;padding:1.5rem 1rem 3rem;display:grid;gap:1.5rem">
+        <main style="overflow-wrap:anywhere;grid-template-columns:minmax(0, 1fr);max-width:36rem;margin:0 auto;padding:1.5rem 1rem 3rem;display:grid;gap:1.5rem">
           <header style="display:grid;gap:0.25rem">
             <h1 style="margin:0;font-size:1rem;font-weight:600;color:var(--cf-theme-color-text-muted)">
               Use it up
@@ -273,7 +188,7 @@ export default pattern((s: PatternState<State>, { time }) => {
                 <div style="flex:1;min-width:0;display:grid;gap:0.25rem">
                   <div style="display:flex;justify-content:space-between;gap:0.5rem">
                     <strong>{row.name}</strong>
-                    <span style="font-size:0.875rem">
+                    <span style="font-size:0.875rem;white-space:nowrap">
                       {timeLeft(row.left)}
                     </span>
                   </div>
@@ -327,7 +242,7 @@ export default pattern((s: PatternState<State>, { time }) => {
             >
               <span style="flex:1;display:grid">
                 <span>
-                  {s.last.name} {s.last.eaten ? "eaten" : "thrown away"}.
+                  {s.last.usual.name} {s.last.eaten ? "eaten" : "thrown away"}.
                 </span>
                 <span style="font-size:0.875rem;color:var(--cf-theme-color-text-muted)">
                   So far {s.eaten} eaten, {s.wasted} thrown away

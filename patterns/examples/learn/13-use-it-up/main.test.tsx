@@ -40,6 +40,22 @@ export const ages = test("grows more urgent as time passes", (t) => {
   ];
 });
 
+// The test begins in the middle of an hour. Food is over when an hour begins.
+export const lastHour = test("counts the last hours", (t) => {
+  const ada = t.owner("Ada");
+  const fridge = UseItUp({});
+  return [
+    ada.presses(button("Put in Fish")),
+    ada.sees(fridge.shelf, [{ urgency: "today", left: "24 hours left" }]),
+    wait({ hours: 23 }),
+    ada.sees(fridge.shelf, [{ urgency: "today", left: "1 hour left" }]),
+    wait({ hours: 1 }),
+    ada.sees(fridge.shelf, [{ urgency: "over", left: "time is up" }]),
+    wait({ hours: 1 }),
+    ada.sees(fridge.shelf, [{ urgency: "over", left: "1 hour over" }]),
+  ];
+});
+
 export const takesBack = test("takes back the last removal", (t) => {
   const ada = t.owner("Ada");
   const fridge = UseItUp({});
@@ -63,6 +79,11 @@ export const learns = test("offers new food as a button afterwards", (t) => {
   const ada = t.owner("Ada");
   const fridge = UseItUp({});
   return [
+    ada.presses(control("form", "Put in something else")).refused("handler"),
+    ada.fills(
+      field("Something else"),
+      "Hummus with far more words than fit on one button",
+    ),
     ada.presses(control("form", "Put in something else")).refused("handler"),
     ada.fills(field("Something else"), "Hummus"),
     ada.presses(control("form", "Put in something else")),
