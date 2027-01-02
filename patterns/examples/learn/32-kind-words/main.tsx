@@ -19,7 +19,13 @@ import {
   TITLE,
   UI,
 } from "@commonfabric/pattern-language";
-import { type Advice, explain, instructions, type Tone } from "./words.ts";
+import {
+  type Advice,
+  explain,
+  instructions,
+  type Tone,
+  wordsOf,
+} from "./words.ts";
 
 /** Each person who opens the page has a letter of their own. */
 interface State {
@@ -41,7 +47,8 @@ interface State {
   /** Counts the questions. Each one has a number that was not used before. */
   attempt: PerUser<Default<number, 0>>;
 
-  /** The person's own words, while the letter holds a suggestion. */
+  /** The last suggestion that was taken, and the person's words before it. */
+  taken?: PerUser<string>;
   ownWords?: PerUser<string>;
 }
 
@@ -64,10 +71,12 @@ const dismiss = handler<void, State>((_, s) => {
   s.asked = undefined;
 });
 
-/** Takes the suggestion that the page showed, and keeps what it replaces. */
+/** Takes the suggestion that the page showed, and keeps the person's words. */
 const accept = handler<{ text: string }, State>(({ text }, s) => {
-  s.ownWords = s.letter;
+  // A second suggestion replaces the first one, which is not their own.
+  if (s.letter !== s.taken) s.ownWords = s.letter;
   s.letter = text;
+  s.taken = text;
   s.asked = undefined;
 });
 
@@ -100,9 +109,9 @@ export default pattern((s: PatternState<State>) => {
     },
     { phrase: "immediately", tip: "Name a day that works for you." },
   ];
-  const low = s.letter.toLowerCase();
+  const words = wordsOf(s.letter);
   const phrases = advice
-    .filter((each) => low.includes(each.phrase))
+    .filter((each) => words.includes(` ${each.phrase} `))
     .map((each) => each.phrase);
 
   return {
@@ -244,7 +253,7 @@ export default pattern((s: PatternState<State>) => {
             <h2 style="margin:0;font-size:1rem">Words to look at again</h2>
             <ul style="display:grid;gap:0.5rem;margin:0;padding:0">
               {advice.map((each) => (
-                low.includes(each.phrase) && (
+                words.includes(` ${each.phrase} `) && (
                   <li style="display:block;padding-left:0.75rem;border-left:3px solid var(--cf-theme-color-primary)">
                     <strong>“{each.phrase}”</strong> can sound harsh. {each.tip}
                   </li>

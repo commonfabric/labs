@@ -23,9 +23,34 @@ export const suggests =
       wait(1),
       ada.sees(page.suggestion, "Dear Jo, could I have the ladder back?"),
       ada.sees(page.letter, "Bring my ladder back."),
+      // Another tone counts from the next question on.
+      ada.presses(button("formal")),
+      ada.sees(page.suggestion, "Dear Jo, could I have the ladder back?"),
       ada.presses(button("Use this letter")),
       ada.sees(page.letter, "Dear Jo, could I have the ladder back?"),
       ada.sees(page.suggestion, undefined),
+      ada.presses(button("Put my own words back")),
+      ada.sees(page.letter, "Bring my ladder back."),
+    ];
+  });
+
+export const keepsOwnWords =
+  test("keeps the person's words through two suggestions", (t) => {
+    const ada = t.owner("Ada");
+    const page = KindWords({});
+    return [
+      ada.fills(field("Your note"), "Bring my ladder back."),
+      mock("model", { ok: "First letter" }),
+      mock("model", { ok: "Second letter" }),
+      ada.presses(button("Suggest a kinder letter")),
+      ada.sees(page.waiting, true),
+      wait(1),
+      ada.presses(button("Use this letter")),
+      ada.presses(button("Suggest a kinder letter")),
+      ada.sees(page.waiting, true),
+      wait(1),
+      ada.presses(button("Use this letter")),
+      ada.sees(page.letter, "Second letter"),
       ada.presses(button("Put my own words back")),
       ada.sees(page.letter, "Bring my ladder back."),
     ];
@@ -62,6 +87,8 @@ export const advises = test("finds harsh words without a model", (t) => {
     ada.sees(page.phrases, ["never", "have to", "ridiculous", "third time"]),
     ada.fills(field("Your note"), "You ALWAYS forget."),
     ada.sees(page.phrases, ["always"]),
+    ada.fills(field("Your note"), "Nevertheless, mustard… You MUST\nhave to!"),
+    ada.sees(page.phrases, ["have to", "must"]),
     ada.fills(field("Your note"), "  "),
     ada.sends(page.ask, undefined).refused("handler"),
   ];
@@ -79,6 +106,8 @@ export const twoPeople =
       ada.sees(page.waiting, true),
       wait(1),
       ada.sees(page.suggestion, "A letter for Ada"),
+      // Nobody asked for Ben, who neither waits nor sees the letter.
+      ben.sees(page.waiting, false),
       ben.sees(page.suggestion, undefined),
       ben.sees(page.phrases, ["never", "have to", "ridiculous", "third time"]),
     ];
