@@ -292,10 +292,12 @@ export default pattern((s: PatternState<State>, { viewer }) => {
 
             {!looking && (
               <div style="display:grid;gap:0.75rem">
+                {/* Without aria-label a screen reader keeps the first text. */}
                 <div style="display:flex;flex-wrap:wrap;gap:0.5rem">
                   {wishes.map((wish) => (
                     <cf-button
                       variant="outline"
+                      aria-label={wish}
                       data-ui-pattern="TripScout"
                       data-ui-event-integrity="TripScout"
                       data-ui-action="Ask"
