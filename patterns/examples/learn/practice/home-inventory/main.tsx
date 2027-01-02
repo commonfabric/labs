@@ -3,7 +3,7 @@
 
 /**
  * A floor plan that knows what is in which room, what it is worth, and where
- * the receipt is. For the day when the insurance asks.
+ * the receipt is, in case the insurance asks.
  *
  * Practice for level 2. Uses what 06, 07, 08 and 10 show. `home.ts` has the
  * starting things and the look of the plan.

@@ -93,7 +93,7 @@ function roomWidth(room: Room): number {
 export const planStyle =
   "display:grid;grid-template-columns:repeat(12, minmax(0, 1fr));grid-template-rows:7rem 5.5rem 7rem;border:5px solid var(--cf-theme-color-text);background-color:var(--cf-theme-color-surface)";
 
-/** Every room draws its own walls. The open one has the light on. */
+/** Every room draws its own walls. The open one has a colored floor. */
 export function roomStyle(room: Room, open: boolean): string {
   const floor = open ? "primary-soft" : "surface";
   return `grid-column:span ${
