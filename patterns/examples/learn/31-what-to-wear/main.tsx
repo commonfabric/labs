@@ -84,8 +84,8 @@ const setFeel = handler<{ feel: Feel }, State>(({ feel }, s) => {
   s.feel = feel;
 });
 
-const toggleRain = handler<void, State>((_, s) => {
-  s.rain = !s.rain;
+const setRain = handler<{ rain: boolean }, State>(({ rain }, s) => {
+  s.rain = rain;
 });
 
 const useForecast = handler<void, State>((_, s) => {
@@ -191,7 +191,7 @@ export default pattern((s: PatternState<State>) => {
     chooseTown: chooseTown(s),
     addTown: addTown(s),
     setFeel: setFeel(s),
-    toggleRain: toggleRain(s),
+    setRain: setRain(s),
     useForecast: useForecast(s),
     wash: wash(s),
     hang: hang(s),
@@ -284,7 +284,7 @@ export default pattern((s: PatternState<State>) => {
                   variant={s.rain ? "solid" : "outline"}
                   color={s.rain ? "primary" : "neutral"}
                   aria-pressed={s.rain}
-                  onClick={toggleRain(s)}
+                  onClick={() => setRain(s)({ rain: !s.rain })}
                 >
                   and raining
                 </cf-button>

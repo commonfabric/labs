@@ -51,6 +51,12 @@ export const worksWithoutService =
         "Lined trousers",
         "Winter boots",
       ]),
+      ada.presses(button("cold")),
+      ada.presses(button("and raining")),
+      ada.sees(page.rain, true),
+      // The event says what is true now, so the same answer twice changes nothing.
+      ada.sends(page.setRain, { rain: true }),
+      ada.sees(page.rain, true),
     ];
   });
 
