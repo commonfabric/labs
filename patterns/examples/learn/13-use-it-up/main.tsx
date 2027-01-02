@@ -3,7 +3,7 @@
 
 /**
  * Shows what is in the fridge, and what to eat first.
- * An unused page shows example food, until somebody puts in the first.
+ * An unused page shows example food, until somebody puts something in.
  *
  * New here: the present hour with `time`, states that follow from the time that
  * is left, and a button that takes back the last removal. `food.ts` has the
@@ -68,7 +68,7 @@ const putIn = handler<{ usual: Usual }, State>(({ usual }, s, { time }) => {
 });
 
 /**
- * New food gets three days, which the buttons beside it can change. From then
+ * New food gets three days, which its buttons can change. From then
  * on, its name is a button too.
  */
 const putInOther = handler<{ name: string }, State>((e, s, { time }) => {
@@ -93,9 +93,9 @@ const move = handler<{ food: Food; days: number }, State>(({ food, days }) => {
 });
 
 /**
- * Takes food out, and keeps a copy of it for `undo`. The next food moves up under
- * the pointer. It has no buttons until somebody presses it, so the second press
- * of a double click does not take it out too.
+ * Takes food out, and keeps a copy of it for `undo`. The next food moves up to
+ * the same place. It has no buttons until somebody presses it, so the second
+ * press of a double click does not take it out too.
  */
 const takeOut = handler<{ food: Food; eaten: boolean }, State>(
   ({ food, eaten }, s) => {
