@@ -181,7 +181,7 @@ read.
 | 05 to 07 | yes | yes |
 | 08 to 10 | yes | yes |
 | 11 to 13 | yes | yes |
-| 14 and 15 | yes | |
+| 14 and 15 | yes | yes |
 | 16 to 18 | yes | yes |
 | 19 and 20 | yes | yes |
 | 21 and 22 | yes | yes |
