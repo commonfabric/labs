@@ -224,6 +224,28 @@ directory of their own. The tools that link a test program against workspace
 libraries with `rustc` therefore pass the directory of every file Cargo
 reports, never one shared `deps` directory.
 
+### SQLite
+
+The `rusqlite` crate brings its own SQLite. Every crate of `runtime/core` that
+names `rusqlite` or `libsqlite3-sys` must name the same version, and the lock
+files of `runtime/core` and `runtime/client/integration/native` move together.
+
+`runtime/core/store/src/binding/probe.c` stands between SQLite and the file
+system. On macOS and Linux it stops the build at any SQLite version but the one
+it names. Compare these parts of the new amalgamation with the old one before
+you change that number:
+
+- the start of `struct unixFile`, and `UNIXFILE_DIRSYNC`;
+- the writes and syncs in `sqlite3WalFrames` and `walWriteOneFrame`, and their
+  order;
+- the same in `walCheckpoint`, and the place of `nBackfill` in the index of the
+  log.
+
+Then run all tests of the store, also on Linux. Its crash tests end the process
+in the middle of a commit and of a checkpoint. The version is part of the format
+of a text index, so each store rebuilds its text indexes from their rows after
+the update.
+
 ### GitHub Actions
 
 Every step under `.github/` that names an action outside this repository

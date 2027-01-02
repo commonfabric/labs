@@ -1434,7 +1434,6 @@ fn equivalent(source: &Path, copy: &Path) -> Result<()> {
             Ok(db
                 .prepare(&format!("SELECT * FROM {schema}.{table}"))?
                 .column_names()
-                .into_iter()
                 .map(str::to_owned)
                 .collect())
         };

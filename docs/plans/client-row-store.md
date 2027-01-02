@@ -233,7 +233,7 @@ These do not depend on each other.
 | --- | --- | --- | --- |
 | R1.1 | The `SPEC-PENDING` marker in `holds.rs` goes, and the links to specs#143 become section numbers. Module 30 states the rulings already | `server/src/exec_core/holds.rs`, `docs/specs/compiled-row-runtime/{08,30}`, `tasks/spec-snapshot.json` | specs#143 is merged |
 | R1.2 | A lifetime in a label works | See below | A value with a lifetime of one minute is gone from the server's answers and from an open page after one minute |
-| R1.3 | `rusqlite` 0.44 on the server | `store/Cargo.toml`, `Cargo.lock` | The store tests pass, a store written by the earlier version opens, and the server benchmarks stay within 5% |
+| R1.3 | `rusqlite` 0.44 on the server. Built | `store/Cargo.toml`, `Cargo.lock` | The store tests pass, a store written by the earlier version opens, and the server benchmarks stay within 5% |
 | R1.4 | The count and the paired run | `server/examples/count_pages.rs`, `server/src/exec_core/facts.rs`, `workloads/src/pattern_test/` | Both run in CI and write their numbers |
 
 **R1.2.** An author can say that a value lives for a number of seconds. CFC
@@ -260,13 +260,13 @@ value with a lifetime cannot be read at all. The change:
 This is the means for "stricter data" of ruling 1, so it comes first.
 
 **R1.3.** `rusqlite` supports `wasm32-unknown-unknown` from 0.38 on, through
-`sqlite-wasm-rs`. It needs neither `wasm-bindgen` nor Emscripten. The server uses
-0.32.1 with SQLite 3.46.0. One version for both keeps one set of SQL. A pool of
-file handles in the browser needs SQLite 3.54 or later, because earlier ones have
-a locking error that can damage the file. On macOS and Linux,
-`store/src/binding/probe.c` stops the build at any version but 3.46.0, because it
-reads the start of an internal structure of SQLite. That structure has to be
-compared with the new version first. The browser does not use this file. Read
+`sqlite-wasm-rs`. It needs neither `wasm-bindgen` nor Emscripten. The server
+uses 0.44 with SQLite 3.55.0. One version for both keeps one set of SQL. A pool
+of file handles in the browser needs SQLite 3.54 or later, because earlier ones
+have a locking error that can damage the file. On macOS and Linux,
+`store/src/binding/probe.c` stops the build at any other version, because it
+reads the start of an internal structure of SQLite and depends on the order in
+which SQLite writes its log. The browser does not use this file. Read
 [Dependencies](../development/DEPENDENCIES.md) for the procedure.
 
 **R1.4.** The count gets the table under

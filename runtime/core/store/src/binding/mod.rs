@@ -1838,7 +1838,7 @@ impl Store {
             self.readers.clone(),
             self.lock.is_none() && !self.projection,
         )?;
-        reader.db.let_reads_end();
+        reader.db.let_reads_end()?;
         reader.db.blob_work = self.db.blob_work.clone();
         Ok(reader)
     }
@@ -1964,7 +1964,7 @@ impl Store {
         query: impl FnOnce(&Snapshot<'_>) -> Result<T>,
     ) -> Result<(T, Work)> {
         if matches!(read, ReadConnection::Independent)
-            || !self.db.db.is_readonly(rusqlite::DatabaseName::Main)?
+            || !self.db.db.is_readonly(rusqlite::MAIN_DB)?
             || !self.db.db.is_autocommit()
         {
             let mut reader = self.reader()?;
@@ -3885,7 +3885,7 @@ mod tests {
         };
         assert_eq!(
             explain("EXPLAIN QUERY PLAN", 3),
-            ["SCAN plans USING INDEX plans_header"]
+            ["SCAN plans USING COVERING INDEX plans_header"]
         );
         let computed = explain("EXPLAIN", 1)
             .into_iter()
@@ -4035,7 +4035,7 @@ mod tests {
         .unwrap_err();
         assert!(
             matches!(error, Error::Sqlite(rusqlite::Error::SqliteFailure(error, _))
-            if error.extended_code == rusqlite::ffi::SQLITE_IOERR_FSYNC)
+            if error.extended_code.get() == rusqlite::ffi::SQLITE_IOERR_FSYNC)
         );
         let work = store.take_work();
         assert_eq!(work.syncs, 1, "{work:?}");
@@ -4147,7 +4147,7 @@ mod tests {
                 probe::with_failed_fullfsync(probe::FullSyncFailure::Portion, write).unwrap_err();
             assert!(
                 matches!(&error, Error::Sqlite(rusqlite::Error::SqliteFailure(error, _))
-                if error.extended_code == rusqlite::ffi::SQLITE_IOERR_WRITE),
+                if error.extended_code.get() == rusqlite::ffi::SQLITE_IOERR_WRITE),
                 "{error:?}"
             );
         };
@@ -4227,7 +4227,6 @@ mod tests {
         for failure in failures {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("lost");
-            let other = scattered(&dir.path().join("other"));
             let mut store = scattered(&path);
             fill(&mut store, 1, 100, b'a').unwrap();
             let mut before = store.reader().unwrap();
@@ -4251,10 +4250,9 @@ mod tests {
             let copy = |store: &Store| store.checkpointer().unwrap().backfill();
             let refused = probe::with_failed_fullfsync(failure, || copy(&store));
             assert!(matches!(refused, Err(Error::Sqlite(_))), "{refused:?}");
-            // SQLite shares one page memory between the connections of a process,
-            // so another one can take the pages that this one has. It then reads
-            // the rows from the log.
-            other.db.batch("PRAGMA shrink_memory").unwrap();
+            // A connection can drop a page from its memory at any time. It then
+            // reads the rows from the log.
+            store.db.batch("PRAGMA shrink_memory").unwrap();
             assert_eq!(
                 b"abz".map(|byte| filled(&store.db, byte)),
                 [50, 50, 0],

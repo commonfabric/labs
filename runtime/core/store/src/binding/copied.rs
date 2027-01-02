@@ -175,8 +175,8 @@ impl Database {
     /// Opens a connection at the store's position now, which stays there. The
     /// caller holds the writer.
     fn pin(store: &Store, refusal: &Arc<Refusal>) -> Result<(Self, Positions)> {
-        let db = Self::open(&store.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        db.let_reads_end();
+        let mut db = Self::open(&store.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.let_reads_end()?;
         // The snapshot begins with the first statement that reads, not here.
         db.batch("BEGIN DEFERRED")?;
         let positions = Snapshot {
@@ -186,14 +186,15 @@ impl Database {
             catalog: &store.catalog,
         }
         .image_positions()?;
-        db.only_reads(refusal.clone());
+        db.only_reads(refusal.clone())?;
         Ok((db, positions))
     }
 
     /// Denies each statement that does more than read, and notes it.
-    fn only_reads(&self, refusal: Arc<Refusal>) {
+    fn only_reads(&mut self, refusal: Arc<Refusal>) -> Result<()> {
         let strict = self.authorizing_read();
-        self.db
+        Ok(self
+            .db
             .authorizer(Some(move |context: AuthContext<'_>| match context.action {
                 AuthAction::Read { .. } | AuthAction::Select | AuthAction::Recursive => {
                     Authorization::Allow
@@ -210,7 +211,7 @@ impl Database {
                     refusal.note(|| Refused::Write(format!("{action:?}")));
                     Authorization::Deny
                 }
-            }));
+            }))?)
     }
 }
 
