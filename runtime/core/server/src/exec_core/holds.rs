@@ -310,7 +310,15 @@ impl Holds {
         let mut remaining = MAX_ROWS;
         let mut bytes = MAX_INPUT_BYTES;
         let mut requested = BTreeSet::new();
-        for relation in self.relations() {
+        // Without the value of a wish the view comes finished, so its rows take no
+        // room.
+        let finds = |inputs: &&Inputs| {
+            let mut wishes = inputs.wishes.iter().map(|&id| Lookup::Wish(id));
+            wishes.all(|wish| known.get(wish).is_some())
+        };
+        let views = self.views.values().filter(finds);
+        let relations = views.map(|inputs| &inputs.relations).chain(&self.handlers);
+        for &relation in relations.flatten() {
             if !requested.insert(relation) {
                 continue;
             }

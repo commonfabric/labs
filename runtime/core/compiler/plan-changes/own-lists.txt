@@ -1,1 +1,1 @@
-The browser can predict a handler that scans or looks up a list which each person has.
+The browser can predict a handler that scans or looks up a list which each person has. The press waits if the page does not have the whole list.

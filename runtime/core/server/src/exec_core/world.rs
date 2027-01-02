@@ -1249,6 +1249,10 @@ impl Worlds {
             return Some(Collection::Complete(rows));
         }
         if entry.loaded.contains(&relation) {
+            // `references` keeps the rows that have expired.
+            if entry.expired.contains(&relation) {
+                return None;
+            }
             let mut rows = entry.references.values().filter(|&&r| r == relation);
             return rows.nth(limit).map(|_| Collection::TooLong);
         }
