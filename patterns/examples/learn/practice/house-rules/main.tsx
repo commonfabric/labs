@@ -51,6 +51,7 @@ import {
   reword,
   sayYes,
   setAside,
+  startChange,
   type State,
   takeBack,
 } from "./rules.ts";
@@ -229,38 +230,66 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                       </div>
                     )}
                     {me !== undefined && (
-                      <details>
-                        <summary style={quiet}>
+                      <div>
+                        <cf-button
+                          size="sm"
+                          variant="ghost"
+                          aria-label={`Change or set aside: ${rule.text}`}
+                          disabled={s.changing === rule}
+                          onClick={() => startChange(s)({ rule })}
+                        >
                           Change it or set it aside
-                        </summary>
-                        <div style={stack}>
-                          <p style={quiet}>
-                            New words ask everybody again, also those who have
-                            said yes.
+                        </cf-button>
+                      </div>
+                    )}
+                    {me !== undefined && s.changing === rule && (
+                      <div style={stack}>
+                        <p style={quiet}>
+                          New words ask everybody again, also those who have
+                          said yes.
+                        </p>
+                        {rule.text !== s.wordsThen && (
+                          <p role="status" style={quiet}>
+                            Somebody has changed the words since you began. They
+                            are above.
                           </p>
-                          <cf-message-input
-                            aria-label={`New words for: ${rule.text}`}
-                            value={rule.text}
-                            buttonText="Change"
-                            oncf-send={(e) =>
-                              reword(s)({
-                                rule,
-                                was: rule.text,
-                                message: e.message,
-                              })}
-                          />
-                          <div>
-                            <cf-button
-                              size="sm"
-                              variant="outline"
-                              aria-label={`Set aside: ${rule.text}`}
-                              onClick={() => setAside(s)({ rule, aside: true })}
-                            >
-                              Set it aside
-                            </cf-button>
-                          </div>
+                        )}
+                        {
+                          /* The words from when the person began. With
+                              `rule.text`, new words of somebody else would
+                              replace what is not sent yet. */
+                        }
+                        <cf-message-input
+                          aria-label={`New words for: ${rule.text}`}
+                          value={s.wordsThen}
+                          buttonText="Change"
+                          oncf-send={(e) =>
+                            reword(s)({
+                              rule,
+                              was: rule.text,
+                              message: e.message,
+                            })}
+                        />
+                        <div>
+                          <cf-button
+                            size="sm"
+                            variant="outline"
+                            aria-label={`Set aside: ${rule.text}`}
+                            onClick={() =>
+                              setAside(s)({ rule, aside: true })}
+                          >
+                            Set it aside
+                          </cf-button>
+                          <cf-button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() =>
+                              startChange(s)({})}
+                          >
+                            Leave it as it is
+                          </cf-button>
                         </div>
-                      </details>
+                      </div>
                     )}
                   </article>
                 );

@@ -3,6 +3,7 @@
 import {
   type Default,
   handler,
+  type PerSession,
   type RequiresOwner,
   type TrustedActionWrite,
 } from "@commonfabric/pattern-language";
@@ -49,6 +50,10 @@ export interface State extends People {
   ]>;
 
   yeses: Default<Yes[], []>;
+
+  /** The rule that this tab changes, and its words when the person began. */
+  changing: PerSession<Rule | undefined>;
+  wordsThen: PerSession<Default<string, "">>;
 }
 
 /**
@@ -149,6 +154,12 @@ export const takeBack = handler<{ rule: Rule }, State>(
   },
 );
 
+/** Opens the field for new words. Without a rule, it closes the field. */
+export const startChange = handler<{ rule?: Rule }, State>(({ rule }, s) => {
+  s.changing = rule;
+  s.wordsThen = rule?.text ?? "";
+});
+
 /**
  * Everybody who lives here may change the words, because that takes nothing
  * from anybody: each yes was for the old words. `was` keeps two people from
@@ -167,6 +178,7 @@ export const reword = handler<
     if (rule.text !== was) {
       throw new Error("Somebody else has changed the words. Read them again.");
     }
+    s.changing = undefined;
     if (text === was) return;
     rule.text = text;
     rule.wordedBy = me.name;

@@ -1,6 +1,11 @@
 /** Checks when a rule counts, and that only a press makes a yes. */
 
-import { button, control, test } from "@commonfabric/pattern-language/test";
+import {
+  button,
+  control,
+  field,
+  test,
+} from "@commonfabric/pattern-language/test";
 
 import Profile from "../../testing/profile.tsx";
 import HouseRules from "./main.tsx";
@@ -128,6 +133,41 @@ export const words = test("new words need a new yes", (t) => {
   ];
 });
 
+export const together = test("new words do not replace what is typed", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const page = HouseRules({ rules: [{ text: "Shoes off." }] });
+  return [
+    ada.sends(page.join, { name: "Ada" }),
+    ben.sends(page.join, { name: "Ben" }),
+    ada.presses(button("Change or set aside: Shoes off.")),
+    ada.sees(field("New words for: Shoes off.").value, "Shoes off."),
+    ada.lacks(
+      control(
+        "status",
+        "Somebody has changed the words since you began. They are above.",
+      ),
+    ),
+    ben.presses(button("Change or set aside: Shoes off.")),
+    ben.fills(field("New words for: Shoes off."), "Shoes in the hall."),
+    ben.presses(field("New words for: Shoes off.")),
+    // The field of Ada has the words with which that person began.
+    ada.sees(field("New words for: Shoes in the hall.").value, "Shoes off."),
+    ada.sees(
+      control(
+        "status",
+        "Somebody has changed the words since you began. They are above.",
+      ).count,
+      1,
+    ),
+    ada.fills(field("New words for: Shoes in the hall."), "No shoes."),
+    ada.presses(field("New words for: Shoes in the hall.")),
+    ben.sees(page.rules, [{ text: "No shoes." }]),
+    // The field closes after the change.
+    ada.lacks(field("New words for: No shoes.")),
+  ];
+});
+
 export const press = test("only a press of that person makes a yes", (t) => {
   const ada = t.owner("Ada");
   const ben = t.writer("Ben");
@@ -154,6 +194,7 @@ export const proposals = test("people propose and set aside", (t) => {
     ada.sees(page.rules, [{ text: "No cats.", counts: false }]),
     ada.lacks(button("Yes to “No cats.”")),
     ada.sends(page.join, { name: "Ada" }),
+    ada.presses(button("Change or set aside: No cats.")),
     ada.presses(button("Set aside: No cats.")),
     ben.lacks(button("Yes to “No cats.”")),
     ben.presses(button("Bring back: No cats.")),
@@ -218,9 +259,11 @@ export const limits = test("the page stays small enough to open", (t) => {
   return [
     ada.sends(page.join, { name: "Ada" }),
     ada.sends(page.propose, { message: "Rule 31" }).refused("handler"),
+    ada.presses(button("Change or set aside: Rule 1")),
     ada.presses(button("Set aside: Rule 1")),
     ada.sends(page.propose, { message: "Rule 31" }),
     ada.presses(button("Bring back: Rule 1")).refused("handler"),
+    ada.presses(button("Change or set aside: Rule 2")),
     ada.presses(button("Set aside: Rule 2")),
     // 301 characters.
     ada.sends(page.propose, {
