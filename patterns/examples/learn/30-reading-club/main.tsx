@@ -84,6 +84,7 @@ const startShelf = handler<void, State>((_, s, { issuer }) => {
   const book = s.chosen ?? s.picks.at(0);
   if (book === undefined) throw new Error("The club has no book yet.");
   const shelf: ShelfRef = Shelf({
+    owner: issuer,
     books: [{ title: book.title, author: book.author, pages: book.pages }],
   });
   s.members.push({ person: issuer, shelf });

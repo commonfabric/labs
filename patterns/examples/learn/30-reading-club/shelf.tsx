@@ -15,6 +15,7 @@ import {
   type InstanceRef,
   pattern,
   type PatternState,
+  type Principal,
   TITLE,
   UI,
 } from "@commonfabric/pattern-language";
@@ -30,6 +31,13 @@ interface Book {
 
 interface State {
   books: Default<Book[], []>;
+
+  /**
+   * Whose shelf it is. Nobody else can change its books, but an owner of the space
+   * can put somebody else here. Without an owner, everybody who can write in the
+   * space can change the shelf.
+   */
+  owner?: Principal;
 }
 
 /** What a reader of a shelf can use. */
@@ -38,17 +46,27 @@ export type ShelfRef = InstanceRef<{
   progress: (title: string) => { owned: boolean; page: number; pages: number };
 }>;
 
-/** Takes the change and not the new page, so that quick presses all count. */
-const turn = handler<{ book: Book; by: number }, State>(({ book, by }) => {
-  book.page = Math.max(0, Math.min(book.pages, book.page + by));
-});
+/** The handlers ask this, and the view asks it to show only what works. */
+function mayChange(owner: Principal | undefined, person: Principal): boolean {
+  return owner === undefined || owner === person;
+}
 
-const finish = handler<{ book: Book }, State>(({ book }) => {
+/** Takes the change and not the new page, so that quick presses all count. */
+const turn = handler<{ book: Book; by: number }, State>(
+  ({ book, by }, s, { issuer }) => {
+    if (!mayChange(s.owner, issuer)) throw new Error("This is not your shelf.");
+    book.page = Math.max(0, Math.min(book.pages, book.page + by));
+  },
+);
+
+const finish = handler<{ book: Book }, State>(({ book }, s, { issuer }) => {
+  if (!mayChange(s.owner, issuer)) throw new Error("This is not your shelf.");
   book.page = book.pages;
 });
 
 /** Takes a line such as "Piranesi, Susanna Clarke, 272". */
-const add = handler<{ line: string }, State>(({ line }, s) => {
+const add = handler<{ line: string }, State>(({ line }, s, { issuer }) => {
+  if (!mayChange(s.owner, issuer)) throw new Error("This is not your shelf.");
   // The title comes first and may have commas of its own.
   const parts = line.trim().match(/^(.+?)\s*,\s*([^,]+?)\s*,\s*(\d{1,5})$/);
   if (parts === null || Number(parts[3]) === 0) {
@@ -62,7 +80,7 @@ function place(page: number, pages: number): string {
   return page >= pages ? "Finished" : `Page ${page} of ${pages}`;
 }
 
-export const Shelf = pattern((s: PatternState<State>) => ({
+export const Shelf = pattern((s: PatternState<State>, { viewer }) => ({
   title: "Bookshelf",
 
   /** A list of records. Its rows stay on the shelf. */
@@ -100,45 +118,49 @@ export const Shelf = pattern((s: PatternState<State>) => ({
             </div>
             <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.5rem">
               <span>{place(book.page, book.pages)}</span>
-              <div style="display:flex;gap:0.25rem">
-                <cf-button
-                  size="sm"
-                  variant="ghost"
-                  aria-label={`Back ten pages in ${book.title}`}
-                  onClick={() =>
-                    turn(s)({ book, by: -10 })}
-                >
-                  −10
-                </cf-button>
-                <cf-button
-                  size="sm"
-                  variant="outline"
-                  aria-label={`Read ten pages of ${book.title}`}
-                  onClick={() => turn(s)({ book, by: 10 })}
-                >
-                  +10 pages
-                </cf-button>
-                <cf-button
-                  size="sm"
-                  variant="ghost"
-                  aria-label={`Finish ${book.title}`}
-                  onClick={() => finish(s)({ book })}
-                >
-                  Finish
-                </cf-button>
-              </div>
+              {mayChange(s.owner, viewer) && (
+                <div style="display:flex;gap:0.25rem">
+                  <cf-button
+                    size="sm"
+                    variant="ghost"
+                    aria-label={`Back ten pages in ${book.title}`}
+                    onClick={() =>
+                      turn(s)({ book, by: -10 })}
+                  >
+                    −10
+                  </cf-button>
+                  <cf-button
+                    size="sm"
+                    variant="outline"
+                    aria-label={`Read ten pages of ${book.title}`}
+                    onClick={() => turn(s)({ book, by: 10 })}
+                  >
+                    +10 pages
+                  </cf-button>
+                  <cf-button
+                    size="sm"
+                    variant="ghost"
+                    aria-label={`Finish ${book.title}`}
+                    onClick={() => finish(s)({ book })}
+                  >
+                    Finish
+                  </cf-button>
+                </div>
+              )}
             </div>
           </article>
         ))}
-        <section style="display:grid;gap:0.5rem;padding-top:1rem;border-top:1px solid var(--cf-theme-color-border)">
-          <h2 style="margin:0;font-size:1.125rem">Add a book</h2>
-          <cf-message-input
-            aria-label="Title, author and pages"
-            placeholder="Piranesi, Susanna Clarke, 272"
-            buttonText="Add"
-            oncf-send={(e) => add(s)({ line: e.message })}
-          />
-        </section>
+        {mayChange(s.owner, viewer) && (
+          <section style="display:grid;gap:0.5rem;padding-top:1rem;border-top:1px solid var(--cf-theme-color-border)">
+            <h2 style="margin:0;font-size:1.125rem">Add a book</h2>
+            <cf-message-input
+              aria-label="Title, author and pages"
+              placeholder="Piranesi, Susanna Clarke, 272"
+              buttonText="Add"
+              oncf-send={(e) => add(s)({ line: e.message })}
+            />
+          </section>
+        )}
       </div>
     </cf-theme>
   ),

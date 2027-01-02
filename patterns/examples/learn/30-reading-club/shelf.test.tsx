@@ -64,3 +64,27 @@ export const add = test("adds a book that is typed in", (t) => {
     ),
   ];
 });
+
+export const own = test("only its owner can change a shelf", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const shelf = Shelf({
+    owner: ben,
+    books: [{
+      title: "Kindred",
+      author: "Octavia E. Butler",
+      pages: 264,
+      page: 0,
+    }],
+  });
+  return [
+    // Ada owns the space, but not this shelf.
+    ada.lacks(button("Read ten pages of Kindred")),
+    ada.lacks(field("Title, author and pages")),
+    ada.sends(shelf.add, { line: "Piranesi, Susanna Clarke, 272" })
+      .refused("handler"),
+    ada.sees(shelf.reading, []),
+    ben.presses(button("Read ten pages of Kindred")),
+    ada.sees(shelf.reading, [{ title: "Kindred" }]),
+  ];
+});
