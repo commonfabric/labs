@@ -16,21 +16,16 @@ import {
   type Default,
   handler,
   type InstanceRef,
-  isUnavailable,
   pattern,
   type PatternState,
   type Principal,
-  principalOf,
   TITLE,
   UI,
   type Wish,
 } from "@commonfabric/pattern-language";
-import { Coast, type Kind, KindIcon } from "./pictures.tsx";
 
-/** What a person's profile shows. */
-interface ProfileView {
-  profile?: { principal: Principal; displayName: string };
-}
+import { nameIn, type ProfileView } from "../people.ts";
+import { Coast, type Kind, KindIcon } from "./pictures.tsx";
 
 interface Idea {
   title: string;
@@ -120,14 +115,10 @@ const changePlace = handler<{ value: string }, State>(({ value }, s) => {
 
 function askerName(
   asker: Principal | undefined,
-  shown: InstanceRef<ProfileView> | undefined,
+  profile: InstanceRef<ProfileView> | undefined,
 ): string {
-  if (shown === undefined || isUnavailable(shown.profile)) return "A friend";
-  const record = shown.profile;
-  return record !== undefined &&
-      principalOf(record.principal, "represents-principal") === asker
-    ? record.displayName
-    : "A friend";
+  const name = asker === undefined ? "" : nameIn(profile, asker);
+  return name === "" ? "A friend" : name;
 }
 
 type StopClass =
