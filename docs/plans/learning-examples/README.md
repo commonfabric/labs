@@ -136,6 +136,7 @@ to compare with after an own attempt.
 | 4 | `phrase-book` | Phrases for a trip, by situation, with search |
 | 4 | `family-tree` | Who belongs to whom, drawn from a list |
 | 4 | `word-of-the-day` | A word puzzle with six tries |
+| 4 | `medicines` | What to take today and how long it lasts, with the day where the person lives |
 | 5 | `pixel-canvas` | Draw one small picture together |
 | 5 | `potluck` | Who brings what, and what is still missing |
 | 5 | `tool-library` | Neighbors lend each other tools |
