@@ -184,7 +184,7 @@ read.
 | 14 and 15 | yes | |
 | 16 to 18 | yes | yes |
 | 19 and 20 | yes | |
-| 21 and 22 | yes | |
+| 21 and 22 | yes | yes |
 | 23 to 25 | | |
 | 26 and 27 | yes | yes |
 | 28 to 30 | yes | |
