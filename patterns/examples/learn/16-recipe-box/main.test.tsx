@@ -44,6 +44,44 @@ export const scales = test("changes the amounts with the people", (t) => {
   ];
 });
 
+export const reads = test("reads the ways to write an amount", (t) => {
+  const ada = t.owner("Ada");
+  const box = RecipeBox({
+    recipes: [{
+      text:
+        "# Test\nServes 2\n\n## Ingredients\n- 1 1/2 cups flour\n- 2-3 eggs\n" +
+        "- 1/4 tsp salt\n- 1½ kg potatoes\n- 200g sugar\n- 1,5 l water\n" +
+        "- a pinch of saffron\n- 1,000 g ice\n- 1/0 nothing\n- 1 to 2 figs\n### On top\n- 11/2 tsp oil" +
+        "\n\n## Method\n1. Mix.",
+    }],
+  });
+  return [
+    ada.presses(button("Test")),
+    ada.presses(button("One person fewer")),
+    ada.sees(
+      box.ingredients,
+      "- **¾** cups flour\n- **1–1½** eggs\n- **⅛ tsp** salt\n" +
+        "- **0.75 kg** potatoes\n- **100 g** sugar\n- **0.75 l** water\n" +
+        "- a pinch of saffron\n- 1,000 g ice\n- 1/0 nothing\n- 1 to 2 figs\n### On top\n- **2¾ tsp** oil",
+    ),
+  ];
+});
+
+export const counts = test("counts each press for one more person", (t) => {
+  const ada = t.owner("Ada");
+  const box = RecipeBox({});
+  return [
+    ada.presses(button("Sunday pancakes")),
+    // The page can send several changes before it shows the first one.
+    ada.sends(box.addPeople, { by: 1 }),
+    ada.sends(box.addPeople, { by: 1 }),
+    ada.sends(box.addPeople, { by: 1 }),
+    ada.sees(box.people, 7),
+    ada.sends(box.addPeople, { by: -7 }),
+    ada.sees(box.people, 7),
+  ];
+});
+
 export const writes = test("keeps a recipe once it is complete", (t) => {
   const ada = t.owner("Ada");
   const box = RecipeBox({ recipes: [] });
@@ -58,6 +96,14 @@ export const writes = test("keeps a recipe once it is complete", (t) => {
     ),
     ada.presses(button("Keep this recipe")),
     ada.sees(box.titles, ["Porridge"]),
+    // A change replaces the open recipe and adds no second one.
+    ada.presses(button("Change the recipe")),
+    ada.fills(
+      field("Recipe"),
+      "# Rice pudding\nServes 2\n\n## Ingredients\n- 100 g rice\n\n## Method\n1. Simmer.",
+    ),
+    ada.presses(button("Keep this recipe")),
+    ada.sees(box.titles, ["Rice pudding"]),
     ada.presses(button("Change the recipe")),
     ada.presses(button("Throw it away")),
     ada.sees(box.titles, []),

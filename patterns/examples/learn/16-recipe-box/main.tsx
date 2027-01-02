@@ -63,8 +63,13 @@ const closeRecipe = handler<void, State>((_, s) => {
   s.open = undefined;
 });
 
-const setPeople = handler<{ people: number }, State>(({ people }, s) => {
-  if (people >= 1 && people <= 40) s.people = people;
+/**
+ * Adds to the number of people. The event holds the change and not the new
+ * number, so that three quick presses count three times.
+ */
+const addPeople = handler<{ by: number }, State>(({ by }, s) => {
+  const now = s.people === 0 ? servesOf(s.open?.text ?? "") : s.people;
+  if (now + by >= 1) s.people = now + by;
 });
 
 const write = handler<{ text: string }, State>(({ text }, s) => {
@@ -107,6 +112,8 @@ export default pattern((s: PatternState<State>) => {
   return {
     titles: s.recipes.map((recipe) => titleOf(recipe.text)),
     ingredients,
+    people,
+    addPeople: addPeople(s),
     save: save(s),
     [TITLE]: open === undefined ? "Recipe box" : titleOf(text),
     [UI]: (
@@ -232,7 +239,7 @@ export default pattern((s: PatternState<State>) => {
                         size="lg"
                         aria-label="One person fewer"
                         disabled={people <= 1}
-                        onClick={() => setPeople(s)({ people: people - 1 })}
+                        onClick={() => addPeople(s)({ by: -1 })}
                       >
                         −
                       </cf-button>
@@ -243,7 +250,7 @@ export default pattern((s: PatternState<State>) => {
                         variant="outline"
                         size="lg"
                         aria-label="One person more"
-                        onClick={() => setPeople(s)({ people: people + 1 })}
+                        onClick={() => addPeople(s)({ by: 1 })}
                       >
                         +
                       </cf-button>
