@@ -9,24 +9,27 @@
  * A page that only hides a name does not keep it secret, because anybody can
  * read the same data with `cf read` or with a page of their own. Here the name
  * carries a label that says who may read it, and the server checks that for
- * every person. Draw the names, then read an envelope as somebody else:
+ * every person. Draw the names, list the envelopes as the owner, and then read
+ * one of them as each person in turn:
  *
  *     cf instances <space>
  *     cf read <address of an envelope>/receiver
  *
- * Its giver gets a name. Every other person, the owner of the space included,
- * gets "not-found".
+ * Its giver gets the principal of somebody, in hexadecimal digits. Every other
+ * person, the owner of the space included, gets "not-found".
  *
  * What this does not protect:
  *
- * - The owner can cheat on purpose. An owner may change the input `giver` of an
- *   envelope, with `cf bind` or with a new version of this pattern, and then
- *   read it. Everybody sees a broken seal until the owner changes it back. Use
- *   a space whose owner you trust with the hat.
+ * - The owner can cheat on purpose, so use a space whose owner you trust with
+ *   the hat. Before the draw, an owner can install a version of this pattern
+ *   that writes the names down for them, and the page shows nothing of it.
+ *   After the draw, an owner can make themself the giver of an envelope, with
+ *   `cf bind` or with a new version, and read it. The page shows a broken seal
+ *   only until the owner puts the giver back.
  * - Whoever runs the server can read its files.
- * - All members see who takes part and what they wish for.
- * - The names go around in one circle. Three people can each work out the whole
- *   draw from their own name.
+ * - Everybody who can open the page sees who takes part and what they wish for.
+ * - The names go around in one circle, so the person whose name you drew did
+ *   not draw yours. Three people can each work out the whole draw from that.
  */
 
 import {
@@ -65,6 +68,9 @@ interface State extends People {
 
   /** Each tab starts with a closed envelope, in case somebody looks on. */
   opened: PerSession<Default<boolean, false>>;
+
+  /** Whether the page asks the owner if the draw should really go. */
+  asking: PerSession<Default<boolean, false>>;
 }
 
 /**
@@ -97,15 +103,34 @@ const draw = handler<RequiresOwner<void>, State>((_, s, { random }) => {
   }
 });
 
-/** Somebody may have bought a gift already, so only an owner may do this. */
+/**
+ * Somebody may have bought a gift already, and nobody can bring a draw back.
+ * Only an owner may do this, and the page asks first.
+ */
 const startOver = handler<RequiresOwner<void>, State>((_, s) => {
   for (const match of [...s.matches]) s.matches.remove(match);
+  s.asking = false;
+});
+
+/**
+ * `ask` and `keep` are two handlers without an event. One handler that takes
+ * `{ asking: true }` from the page would be refused here: what the page computes
+ * beside a confidential value counts as confidential too, and for now a
+ * `PerSession` field does not take it.
+ */
+const ask = handler<void, State>((_, s) => {
+  s.asking = true;
+});
+
+const keep = handler<void, State>((_, s) => {
+  s.asking = false;
 });
 
 const wish = handler<{ text: string }, State>(({ text }, s, { issuer }) => {
   if (!s.people.some((p) => p.principal === issuer)) {
     throw new Error("Take part first.");
   }
+  if (text.length > 200) throw new Error("Write a shorter wish.");
   const mine = s.wishes.find((w) => w.by === issuer);
   if (mine === undefined) s.wishes.push({ by: issuer, text: text.trim() });
   else mine.text = text.trim();
@@ -200,33 +225,47 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                 )}
               </svg>
               {drew !== undefined && s.opened && (
-                <div style="position:absolute;left:12%;right:12%;top:26%;bottom:12%;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:0.25rem;padding:0.75rem;box-sizing:border-box;text-align:center;border-radius:0.5rem;background-color:var(--cf-theme-color-surface);color:var(--cf-theme-color-text)">
+                <div style="position:absolute;left:12%;right:12%;top:26%;bottom:12%;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:0.25rem;padding:0.75rem;box-sizing:border-box;text-align:center;overflow:auto;border-radius:0.5rem;background-color:var(--cf-theme-color-surface);color:var(--cf-theme-color-text)">
                   <span style={quiet}>You have a gift for</span>
                   <strong
                     role="status"
                     aria-label="Your match"
-                    style="font-size:2rem;line-height:1.2"
+                    style="font-size:2rem;line-height:1.2;max-width:100%;overflow-wrap:anywhere"
                   >
                     {nameOf(drew)}
                   </strong>
-                  {theirWish !== "" && <span>{theirWish}</span>}
                 </div>
               )}
             </div>
+            {open && theirWish !== "" && (
+              <p style="margin:0;text-align:center;overflow-wrap:anywhere">
+                {theirWish}
+              </p>
+            )}
             {taken && (
               <p role="alert" style="margin:0">
                 An owner of this space has taken your envelope. Ask for a new
                 draw.
               </p>
             )}
-            {drew !== undefined && (
+            {drew !== undefined && !s.opened && (
               <cf-button
                 size="lg"
                 color="primary"
-                variant={s.opened ? "outline" : "solid"}
+                variant="solid"
                 onClick={turn(s)}
               >
-                {s.opened ? "Close it again" : "Open your envelope"}
+                Open your envelope
+              </cf-button>
+            )}
+            {open && (
+              <cf-button
+                size="lg"
+                color="primary"
+                variant="outline"
+                onClick={turn(s)}
+              >
+                Close it again
               </cf-button>
             )}
             {drawn && mine === undefined && (
@@ -356,9 +395,34 @@ export default pattern((s: PatternState<State>, { viewer }) => {
 
           {role === "owner" && drawn && (
             <div>
-              <cf-button variant="ghost" onClick={startOver(s)}>
-                Put all names back in the hat
-              </cf-button>
+              {s.asking
+                ? (
+                  <div style={column}>
+                    <p style="margin:0">
+                      Somebody may have bought a gift already, and nobody can
+                      bring this draw back.
+                    </p>
+                    <div style="display:flex;flex-wrap:wrap;gap:0.5rem">
+                      <cf-button onClick={startOver(s)}>
+                        Yes, take all envelopes back
+                      </cf-button>
+                      <cf-button
+                        variant="ghost"
+                        onClick={keep(s)}
+                      >
+                        Keep this draw
+                      </cf-button>
+                    </div>
+                  </div>
+                )
+                : (
+                  <cf-button
+                    variant="ghost"
+                    onClick={ask(s)}
+                  >
+                    Put all names back in the hat
+                  </cf-button>
+                )}
             </div>
           )}
         </div>

@@ -9,6 +9,7 @@
 import { button, field, test } from "@commonfabric/pattern-language/test";
 
 import Profile from "../testing/profile.tsx";
+import Envelope from "./envelope.tsx";
 import GiftExchange from "./main.tsx";
 
 export const three = test("only the owner draws, from three names", (t) => {
@@ -26,6 +27,29 @@ export const three = test("only the owner draws, from three names", (t) => {
     ben.sends(gifts.draw, undefined).refused("role"),
     ben.sends(gifts.startOver, undefined).refused("role"),
     ada.sees(button("Draw the names").textContent, "Draw the names"),
+  ];
+});
+
+export const again = test("asks before a draw goes", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const envelope = Envelope({ giver: ben, receiver: ada });
+  const gifts = GiftExchange({
+    people: [
+      { principal: ada, name: "Ada" },
+      { principal: ben, name: "Ben" },
+    ],
+    matches: [{ giver: ben, envelope }],
+  });
+  return [
+    ben.lacks(button("Put all names back in the hat", gifts)),
+    ada.presses(button("Put all names back in the hat", gifts)),
+    ada.presses(button("Keep this draw", gifts)),
+    ada.sees(gifts.matches, (m) => m.length === 1),
+    ada.presses(button("Put all names back in the hat", gifts)),
+    ada.presses(button("Yes, take all envelopes back", gifts)),
+    ada.sees(gifts.matches, (m) => m.length === 0),
+    ben.lacks(button("Open your envelope", gifts)),
   ];
 });
 
