@@ -82,20 +82,34 @@ const chooseDate = handler<{ value: string }, State>((e, s) => {
   if (e.value !== "") s.date = e.value;
 });
 
-const keep = handler<void, State>((_, s) => {
-  const name = s.name.trim();
-  if (name === "") throw new Error("What happens in this night?");
-  if (s.date === "") throw new Error("Choose the day of this night.");
-  const { year } = Temporal.PlainDate.from(s.date);
+/** Refuses a night without a name or a day. */
+function check(name: string, date: string): void {
+  if (name.trim() === "") throw new Error("What happens in this night?");
+  if (date === "") throw new Error("Choose the day of this night.");
+  const { year } = Temporal.PlainDate.from(date);
   // A date field takes "27" as the year 27.
   if (year < 1800 || year > 2200) {
     throw new Error("Choose a year from 1800 to 2200, with all four digits.");
   }
+}
+
+const keep = handler<{ name: string; date: string }, State>((e, s) => {
+  check(e.name, e.date);
   // With about 95 nights the page would be more work than a page may do.
   if (s.nights.length >= 80) {
     throw new Error("There is room for 80 nights. Remove one first.");
   }
-  s.nights.push({ name, date: s.date });
+  s.nights.push({ name: e.name.trim(), date: e.date });
+});
+
+/**
+ * Empties the form after a press on its button. `keep` runs on the server, so
+ * its answer would come so late that it meets what the person types next. This
+ * handler only changes what belongs to the tab, and runs in the browser at once.
+ */
+const clearForm = handler<void, State>((_, s) => {
+  // What `keep` refuses stays in the form.
+  check(s.name, s.date);
   s.name = "";
   s.date = "";
 });
@@ -336,23 +350,22 @@ export default pattern((s: PatternState<State>, { time }) => {
                 role="status"
                 style="display:flex;align-items:center;gap:1rem"
               >
+                {
+                  /* On the left. On the right, a second quick press would hit
+                    the "×" of the night that comes back. */
+                }
+                <cf-button color="accent" variant="outline" onClick={undo(s)}>
+                  Undo
+                </cf-button>
                 <span style="flex:1;min-width:0">
                   {s.last.name} is removed.
                 </span>
-                <cf-button
-                  color="accent"
-                  variant="ghost"
-                  aria-label="Undo"
-                  onClick={undo(s)}
-                >
-                  Undo
-                </cf-button>
               </div>
             )}
             <form
               role="form"
               aria-label="Add a night"
-              onSubmit={keep(s)}
+              onSubmit={clearForm(s)}
               style="display:flex;flex-wrap:wrap;gap:0.5rem"
             >
               <input
@@ -369,8 +382,10 @@ export default pattern((s: PatternState<State>, { time }) => {
                 onInput={chooseDate(s)}
                 style="min-height:2.75rem;box-sizing:border-box"
               />
+              {/* A press, or Enter in a field, also submits the form. */}
               <button
                 type="submit"
+                onClick={() => keep(s)({ name: s.name, date: s.date })}
                 style="min-height:2.75rem;padding:0 1.25rem;border:none;border-radius:var(--cf-theme-border-radius);font-weight:600;cursor:pointer;background-color:var(--cf-theme-color-accent);color:var(--cf-theme-color-accent-foreground)"
               >
                 See its moon

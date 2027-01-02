@@ -85,10 +85,12 @@ export const nights = test("shows the moon of other nights in order", (t) => {
   const page = MoonCalendar({});
   return [
     ada.fills(field("What happens in the night"), " Grandma was born "),
-    ada.presses(control("form", "Add a night")).refused("handler"),
+    ada.presses(button("See its moon")).refused("handler"),
     ada.fills(field("Day of the night"), "0048-10-18"),
-    ada.presses(control("form", "Add a night")).refused("handler"),
+    ada.presses(button("See its moon")).refused("handler"),
     ada.fills(field("Day of the night"), "1948-10-18"),
+    ada.presses(button("See its moon")),
+    // A browser submits the form with the same press, and that empties it.
     ada.presses(control("form", "Add a night")),
     ada.sees(page.nights, [
       {
