@@ -30,8 +30,12 @@ const write = handler<{ value: string }, State>(({ value }, s) => {
   s.editing = true;
 });
 
-const keep = handler<{ text: string }, State>(({ text }, s) => {
-  s.text = text;
+/**
+ * The button sends no text. What the page shows can lack the last letter if
+ * somebody presses right after typing it, and `draft` has it.
+ */
+const keep = handler<void, State>((_, s) => {
+  s.text = s.draft;
   s.editing = false;
 });
 
@@ -53,7 +57,7 @@ export const Sticky = pattern((s: PatternState<State>) => {
             size="sm"
             color="primary"
             variant="solid"
-            onClick={() => keep(s)({ text: shown })}
+            onClick={keep(s)}
           >
             Keep it
           </cf-button>
