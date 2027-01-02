@@ -146,12 +146,42 @@ applies `Join` itself to the exports of 21 fails with "handler and pattern disag
 about policies or scope for people", which names `people.ts` and not the reason.
 So no test covers the join controls. The tests of 36 and 37 send `join` instead.
 
-### 21 does not open for an owner with a private profile
+### One name in a computed list makes the whole record private
 
-Kind: bug. Severity: blocks. Checked: run.
+Kind: surprise. Severity: blocks. Checked: run.
 
-`cf read` of `[UI]` is refused to Ada, who owns the space, and works again when she
-publishes her profile. Ben, a writer, can open it. Only an owner gets "Change the
-chores", where a `cf-button` has `aria-pressed={s.newEvery === days}`. That this is the
-expression is read only. Its `choose({ days })` also stores a value from the page in
-a tab field. I did not change 21. The part `Join` should repair it.
+21, 22 and the tool library computed a list at the start of the page and used it in
+the view:
+
+```text
+const films = s.films.map((film) => ({
+  film,
+  mine: …,                                  // public
+  voters: s.people.filter(…).map((p) => nameOf(p)).join(", "),
+}));
+… {films.map((f) => <cf-button aria-pressed={f.mine}>…</cf-button>)}
+```
+
+If Ben voted, and then made his profile private, 22 did not open for him any more,
+and the same happened in the tool library when he had borrowed something. In 22 it
+did not help to compute `voters` as the last field, also not together with labels
+that the view computes first. What works is both of these, and the first one alone
+is not enough:
+
+- The list holds the persons and not their names (`voters: s.people.filter(…)`).
+- The view computes the labels of the buttons before it calls `nameOf`.
+
+Without an event that puts a name into the list, 22 opened. So an author has to
+act first, then make the profile private, and then open the page again.
+
+### The state of the examples
+
+Checked: run, on 2027-01-01 and 2027-01-02, with Ben as a writer and Ada as the
+owner. Both joined under typed names with private profiles, published them, took
+the names from the profiles, and made them private again.
+
+21 did not open for Ada, an owner with a private profile, because of the chores that
+only an owner can change. 21, 22 and the tool library did not open after the last
+step. 21 to 26, 28, 30, 36 to 39, potluck and the tool library use `Join` now and
+passed all steps. 27 and 29 show no names. 28 and 30 no longer keep a profile in
+their own rows, so a name appears only once the person has joined.
