@@ -259,7 +259,16 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
           )}
           {canTend && (
             <div>
-              <cf-button variant="ghost" size="sm" onClick={tidy(s)}>
+              {
+                /* For now a screen reader keeps reading the first text of a
+                  cf-button. So a button whose text changes needs an aria-label. */
+              }
+              <cf-button
+                variant="ghost"
+                size="sm"
+                aria-label={s.tidying ? "Done tidying" : "Tidy the bed"}
+                onClick={tidy(s)}
+              >
                 {s.tidying ? "Done tidying" : "Tidy the bed"}
               </cf-button>
             </div>
