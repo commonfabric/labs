@@ -43,9 +43,17 @@ export const Entry = pattern((s: PatternState<State>) => {
 }
 
 fn page_from(source: String) -> Page {
+    page_with([("main.tsx", source.as_str())].into())
+}
+
+/// Returns the page of `main.tsx` in `modules`.
+fn page_with(modules: BTreeMap<&str, &str>) -> Page {
+    let modules = modules.into_iter();
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), source)].into(),
+        modules: modules
+            .map(|(name, text)| (name.into(), text.into()))
+            .collect(),
         lock: None,
         edits: Default::default(),
         lock_mode: LockMode::Init,
@@ -136,6 +144,49 @@ fn a_picture_finishes_the_page_but_only_its_own_view_needs_that() {
         others.map(|view| view.needs.clone()).collect::<Vec<_>>(),
         [BTreeSet::from([Need::File])]
     );
+}
+
+/// A guest asks for a file by its place in the view, and the server finds the
+/// place in the finished view that it sent.
+#[test]
+fn a_guest_that_gets_a_file_finishes_its_view() {
+    let source = r#"
+import {guest, pattern, type BlobRef, type PatternState, type Default, UI} from "@commonfabric/pattern-language";
+import type {Contract} from "./contract.ts";
+interface State { title: Default<string, "">; photo?: BlobRef }
+const Board = guest<Contract>({document: "./index.html", script: "./guest.js"});
+export const Entry = pattern((s: PatternState<State>) => ({
+  [UI]: <main><Board title="Board" card={CARD} /></main>,
+}));"#;
+    let contract = r#"import type {BlobRef} from "@commonfabric/pattern-language";
+export interface Contract { inputs: {card: CARD}; verbs: {} }"#;
+    for (card, shape, needs) in [
+        ("{ title: s.title }", "{title: string}", BTreeSet::new()),
+        (
+            "{ title: s.title, photo: s.photo }",
+            "{title: string; photo?: BlobRef}",
+            [Need::File].into(),
+        ),
+    ] {
+        let page = page_with(
+            [
+                ("main.tsx", source.replace("CARD", card).as_str()),
+                ("contract.ts", &contract.replace("CARD", shape)),
+                ("index.html", "<main></main>"),
+                ("guest.js", "// guest"),
+            ]
+            .into(),
+        );
+        let local = needs.is_empty();
+        assert!(
+            page.views.values().all(|view| view.local == local),
+            "{card}"
+        );
+        assert!(
+            page.views.values().all(|view| view.needs == needs),
+            "{card}"
+        );
+    }
 }
 
 /// The server finishes the list with the pictures. The list beside it goes to the
