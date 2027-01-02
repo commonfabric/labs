@@ -114,6 +114,7 @@ fn a_window_has_the_same_rows_from_tables_as_from_an_image() {
 
                     // The next page starts after the last row of this one.
                     read.after = end.as_ref();
+                    read.offset = 0;
                     assert_eq!(
                         read.seek(Source::Sqlite(&tables, LIST), classes).unwrap(),
                         read.seek(Source::Loaded(&image), classes).unwrap(),

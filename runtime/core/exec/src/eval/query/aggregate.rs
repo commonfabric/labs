@@ -63,7 +63,6 @@ impl Read<'_, '_> {
                 } else {
                     &members
                 };
-                #[cfg(not(target_arch = "wasm32"))]
                 if let Some(counts) = &self.grouped_counts {
                     let [first] = rows else {
                         return Err(Refusal::InvalidInput);
