@@ -43,10 +43,12 @@ const hangUp = handler<{ text: string }, State>((event, s) => {
 
 /**
  * A press on the submit button, or the Enter key, sends two events: the click of
- * the button hangs up the text, and then the form empties the field. This is a
- * handler of its own, because one that changes only values of the tab runs in
- * the browser at once. The answer of the server to `hangUp` comes later, when
- * the person may be typing the next text.
+ * the button hangs up the text, and then the form empties the field. A plain
+ * `button` is needed for this, because a `cf-button` does not submit a form.
+ *
+ * This is a handler of its own, because one that changes only values of the tab
+ * runs in the browser at once. The answer of the server to `hangUp` comes later,
+ * when the person may be typing the next text.
  */
 const clearDraft = handler<void, State>((_, s) => {
   s.draft = "";
