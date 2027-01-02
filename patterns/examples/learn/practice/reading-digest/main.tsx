@@ -31,6 +31,7 @@ import {
   LONGEST,
   type Page,
   pageFrom,
+  sameText,
   summaryOf,
 } from "./pages.ts";
 import { BREAD, UMBRELLAS } from "./samples.ts";
@@ -77,7 +78,7 @@ const add = handler<
   if (text === "" && title === "") return;
   const row = pageFrom({ title, text, ask: e.ask });
   // or brings the same page again.
-  if (s.pages.at(-1)?.given === row.given) return;
+  if (sameText(s.pages.at(-1), row)) return;
   s.pages.push(row);
 });
 

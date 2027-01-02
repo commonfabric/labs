@@ -133,6 +133,14 @@ export function pageFrom(page: NewPage) {
   };
 }
 
+/** Two long pages can begin in the same way, so all of the text counts. */
+export function sameText(
+  page: Page | undefined,
+  other: { given: string; rest: string },
+): boolean {
+  return page?.given === other.given && page?.rest === other.rest;
+}
+
 /** Turns the name of a failure into something a person can use. */
 export function explain(problem: string): string {
   switch (problem) {

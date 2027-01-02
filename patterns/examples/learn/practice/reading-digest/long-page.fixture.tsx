@@ -9,16 +9,18 @@ import {
   pattern,
   type PatternState,
 } from "@commonfabric/pattern-language";
-import { type Page, pageFrom, summaryOf } from "./pages.ts";
+import { type Page, pageFrom, sameText, summaryOf } from "./pages.ts";
 
 interface State {
   pages: Default<Page[], []>;
 }
 
-const save = handler<{ word: string; times: number }, State>(
-  ({ word, times }, s) => {
-    const text = "a" + word.repeat(times);
-    s.pages.push(pageFrom({ title: "", text, ask: true }));
+const save = handler<{ word: string; times: number; end?: string }, State>(
+  ({ word, times, end }, s) => {
+    const text = "a" + word.repeat(times) + (end ?? "");
+    const row = pageFrom({ title: "", text, ask: true });
+    if (sameText(s.pages.at(-1), row)) return;
+    s.pages.push(row);
     const page = s.pages.at(-1);
     if (page !== undefined) page.summary = summaryOf(text);
   },
