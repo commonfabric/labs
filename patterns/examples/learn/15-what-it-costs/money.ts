@@ -12,11 +12,11 @@ export type Reading =
   | { kind: "problem"; message: string };
 
 /**
- * Reads "12", "12.5" or "12,99". The two parts stay whole numbers, because
- * 19.99 * 100 is 1998.9999999999998.
+ * Reads "12", "12.5", "€12,99" or "12 €". The two parts stay whole numbers,
+ * because 19.99 * 100 is 1998.9999999999998.
  */
 export function readPrice(text: string): Reading {
-  const typed = text.replace("€", "").trim();
+  const typed = text.trim().replace(/^€|€$/, "").trim();
   if (typed === "") return { kind: "nothing" };
   const parts = typed.match(/^(\d+)(?:[.,](\d\d?))?$/);
   if (parts === null) {

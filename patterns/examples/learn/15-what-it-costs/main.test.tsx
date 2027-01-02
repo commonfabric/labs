@@ -67,6 +67,8 @@ export const refuses = test("refuses a price that is no amount", (t) => {
     ada.fills(field("What you pay for"), "Comics"),
     ada.fills(field("Price in euros"), "12.999"),
     ada.presses(control("form", "Add a subscription")).refused("handler"),
+    ada.fills(field("Price in euros"), "1€2"),
+    ada.presses(control("form", "Add a subscription")).refused("handler"),
     ada.fills(field("Price in euros"), "ten"),
     ada.presses(control("form", "Add a subscription")).refused("handler"),
     ada.fills(field("Price in euros"), "10000"),
@@ -129,7 +131,7 @@ export const filters = test("lists one group", (t) => {
     // The form starts with the group that is listed.
     ada.presses(button("Add one")),
     ada.fills(field("What you pay for"), "Yoga"),
-    ada.fills(field("Price in euros"), "40"),
+    ada.fills(field("Price in euros"), "40 €"),
     ada.presses(control("form", "Add a subscription")),
     ada.sees(
       costs.subscriptions,
