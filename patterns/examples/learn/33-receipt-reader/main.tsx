@@ -148,6 +148,7 @@ export default pattern((s: PatternState<State>) => {
 
   return {
     book: s.book,
+    text: s.text,
     waiting: answer.pending,
     problem: answer.error,
     reading,

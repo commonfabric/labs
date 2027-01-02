@@ -18,6 +18,7 @@ export const approves = test("saves the lines after an approval", (t) => {
       ok:
         '{"shop":"Corner Market","day":"2026-12-31","lines":[{"item":"Milk","cents":318,"category":"food"},{"item":"Dish soap","cents":195,"category":"home"}],"totalCents":513}',
     }),
+    ada.fills(field("Text of the receipt"), "MILK 3.18 SOAP 1.95"),
     ada.presses(button("Read the receipt")),
     ada.sees(page.waiting, true),
     wait(1),
@@ -26,12 +27,14 @@ export const approves = test("saves the lines after an approval", (t) => {
     ada.sees(page.book, []),
     ben.sees(page.waiting, false),
     ben.sees(page.reading, undefined),
+    ada.sees(page.text, "MILK 3.18 SOAP 1.95"),
     ada.presses(button("Write into the book")),
     ben.sees(page.book, [
       { item: "Milk", cents: 318, category: "food", shop: "Corner Market" },
       { item: "Dish soap", cents: 195, category: "home", day: "2026-12-31" },
     ]),
     ada.sees(page.reading, undefined),
+    ada.sees(page.text, ""),
     // The same proposal cannot be saved twice.
     ada.sends(page.approve, {
       reading: {
