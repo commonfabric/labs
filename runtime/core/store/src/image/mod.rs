@@ -17,6 +17,8 @@ mod blobs;
 mod sqlite;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub use sqlite::SpaceArena;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub(crate) use sqlite::positions;
 
 /// Leaves room under the 200 MB process target for SQLite and execution.
 pub const DEFAULT_MEMORY_BUDGET: usize = 96 * 1024 * 1024;

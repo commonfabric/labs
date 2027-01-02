@@ -2,12 +2,9 @@
 //! can reuse a fallback order while it fits the retained demand budget.
 
 use super::*;
-use commonfabric_core_store::{
-    binding::{
-        Error, Result, Row as Stored, RowScope, Snapshot,
-        groups::{Entry, Groups, Occurrence, Range},
-    },
-    sequencer::change_floor,
+use commonfabric_core_store::tables::{
+    Error, Result, Row as Stored, RowScope, Tables,
+    groups::{Entry, Groups, Occurrence, Range},
 };
 use std::sync::{Arc, Mutex};
 
@@ -32,8 +29,8 @@ struct Derived {
     source: Option<(RelationKey, RowScope, Index, Index, u32)>,
     epoch: Option<u64>,
     time: i64,
-    position: u64,
-    generation: u64,
+    /// What [`Tables::position`] said. An order without one cannot be kept.
+    position: Option<(u64, u64)>,
     classes: Vec<u32>,
     expiry: Option<i64>,
     order: BTreeMap<Order, RowId>,
@@ -121,7 +118,7 @@ impl Derived {
 struct Read<'a> {
     indexes: Groups,
     classes: &'a [u32],
-    snapshot: &'a Snapshot<'a>,
+    snapshot: &'a Tables<'a>,
 }
 
 impl Read<'_> {
@@ -280,13 +277,9 @@ impl Read<'_> {
     }
 
     /// Only a departure of a witness, or an arrival, can change a group.
-    fn update(&self, state: &mut Derived) -> Result<()> {
+    fn update(&self, state: &mut Derived, changed: BTreeSet<RowId>) -> Result<()> {
         let mut dirty = BTreeSet::new();
-        let (relation, owner) = (self.indexes.relation, self.indexes.scope.owner);
-        for id in self
-            .snapshot
-            .changed_rows(relation, &owner, state.position)?
-        {
+        for id in changed {
             if let Some(group) = state.witnesses.get(&id) {
                 dirty.insert(group.clone());
             }
@@ -304,71 +297,82 @@ impl Read<'_> {
         Ok(())
     }
 
+    fn next_expiry(&self) -> Result<Option<i64>> {
+        let after = self.indexes.time.saturating_sub(1);
+        self.snapshot
+            .scoped_expiry(self.indexes.relation, self.indexes.scope, after)
+    }
+
+    /// Brings an order from an earlier read up to date, if the log still has every
+    /// change since then.
+    fn resume(&self, mut state: Derived, head: Option<(u64, u64)>) -> Result<Option<Derived>> {
+        let now = self.indexes.time;
+        let epoch = self.snapshot.stable_epoch();
+        let (Some((generation, position)), Some(head)) = (state.position, head) else {
+            return Ok(None);
+        };
+        if generation != head.0
+            || position > head.1
+            || (position == head.1 && (epoch.is_none() || state.epoch != epoch))
+            || now < state.time
+            || state.classes != self.classes
+            || state.expiry.is_some_and(|expiry| expiry < now)
+        {
+            return Ok(None);
+        }
+        if position != head.1 {
+            let (relation, owner) = (self.indexes.relation, self.indexes.scope.owner);
+            let Some(changed) = self.snapshot.changed_since(relation, &owner, position)? else {
+                return Ok(None);
+            };
+            self.update(&mut state, changed)?;
+            state.position = Some(head);
+            state.expiry = self.next_expiry()?;
+        }
+        state.epoch = epoch;
+        state.time = now;
+        Ok(Some(state))
+    }
+
     fn select(&self, demand: &Demand, order_classes: &[u32], count: usize) -> Result<Vec<RowId>> {
         let mut held = demand
             .0
             .lock()
             .map_err(|_| Error::Format("Group order unavailable"))?;
-        let snapshot = self.snapshot;
-        let now = self.indexes.time;
-        let head = snapshot.image_positions()?;
+        let position = self.snapshot.position()?;
         let source = Some((
             self.indexes.relation,
             self.indexes.scope,
             self.indexes.grouped,
             self.indexes.ordered,
-            snapshot.layout_version()?,
+            self.snapshot.layout_version()?,
         ));
-        let epoch = snapshot.stable_epoch();
-        let mut state = if let Some(mut state) = held.take()
-            && state.source == source
-            && now >= state.time
-            && (state.position < head.space_position || (epoch.is_some() && state.epoch == epoch))
-            && state.classes == self.classes
-            && state.generation == head.generation
-            && state.expiry.is_none_or(|t| t >= now)
-            && state.position <= head.space_position
-            && state.position >= change_floor(snapshot, 0)?
-        {
-            if state.position != head.space_position {
-                self.update(&mut state)?;
-                state.position = head.space_position;
-                state.expiry = snapshot.scoped_expiry(
-                    self.indexes.relation,
-                    self.indexes.scope,
-                    now.saturating_sub(1),
-                )?;
+        let kept = held.take().filter(|state| state.source == source);
+        let mut state = match kept.map(|state| self.resume(state, position)).transpose()? {
+            Some(Some(state)) => state,
+            _ => {
+                if self.indexes.grouped != self.indexes.ordered
+                    && let Some(ids) = self.walk(order_classes, count)?
+                {
+                    return Ok(ids);
+                }
+                let mut state = Derived {
+                    source,
+                    epoch: self.snapshot.stable_epoch(),
+                    time: self.indexes.time,
+                    position,
+                    classes: self.classes.to_vec(),
+                    expiry: self.next_expiry()?,
+                    ..Default::default()
+                };
+                self.snapshot.record_combined_build();
+                self.build(&mut state)?;
+                state
             }
-            state.epoch = epoch;
-            state.time = now;
-            state
-        } else {
-            if self.indexes.grouped != self.indexes.ordered
-                && let Some(ids) = self.walk(order_classes, count)?
-            {
-                return Ok(ids);
-            }
-            let mut state = Derived {
-                source,
-                epoch,
-                time: now,
-                position: head.space_position,
-                generation: head.generation,
-                classes: self.classes.to_vec(),
-                expiry: snapshot.scoped_expiry(
-                    self.indexes.relation,
-                    self.indexes.scope,
-                    now.saturating_sub(1),
-                )?,
-                ..Default::default()
-            };
-            snapshot.record_combined_build();
-            self.build(&mut state)?;
-            state
         };
         self.place(&mut state, count)?;
         let ids = state.order.values().take(count).copied().collect();
-        if state.fits(count) {
+        if state.position.is_some() && state.fits(count) {
             *held = Some(state);
         }
         Ok(ids)
@@ -378,7 +382,7 @@ impl Read<'_> {
 impl FirstRows {
     pub(super) fn rows(
         &self,
-        snapshot: &Snapshot<'_>,
+        snapshot: &Tables<'_>,
         indexes: Groups,
         order_classes: &[u32],
         count: usize,
@@ -397,7 +401,7 @@ impl FirstRows {
     /// An order class can contain a group key the viewer cannot read.
     pub fn readable(
         &self,
-        snapshot: &Snapshot<'_>,
+        snapshot: &Tables<'_>,
         indexes: Groups,
         order_classes: &[u32],
         classes: &[u32],

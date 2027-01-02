@@ -67,12 +67,13 @@ use commonfabric_core_ir::plan::{
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
+use crate::image::Positions;
 use crate::park::{lock, synced, wal};
 use crate::schema::{
     Index, LABEL_DEADLINES, METADATA, RelationKey, Schema, index_id, packed::Layout,
 };
 use crate::sequencer::SpacePositions;
-use crate::tables::{Catalog, Observer, Shared, Tables, rows, unwanted};
+use crate::tables::{Catalog, Log, Observer, Shared, Tables, rows, unwanted};
 
 use self::{
     checkpoint::{BACKPRESSURE_PAGES, CHECKPOINT_PAGES, Checkpointer},
@@ -2826,6 +2827,27 @@ impl Reader {
     }
 }
 
+impl Log for Database {
+    fn positions(&self, tables: &Tables<'_>) -> Result<Positions> {
+        crate::image::positions(self, tables)
+    }
+
+    fn changed_since(
+        &self,
+        tables: &Tables<'_>,
+        relation: RelationKey,
+        owner: &[u8; 32],
+        position: u64,
+    ) -> Result<Option<BTreeSet<[u8; 32]>>> {
+        let schema = tables.catalog.schema(relation)?;
+        match crate::sequencer::changed_rows(self, schema, relation, owner, position) {
+            Ok(changed) => Ok(Some(changed)),
+            Err(Error::BelowChangeFloor { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 /// The catalog and rows visible inside one read transaction.
 pub struct Snapshot<'a> {
     tables: Tables<'a>,
@@ -2843,7 +2865,10 @@ impl<'a> std::ops::Deref for Snapshot<'a> {
 impl<'a> Snapshot<'a> {
     fn new(db: &'a Database, catalog: &'a Catalog) -> Self {
         Self {
-            tables: Tables::new(db, catalog),
+            tables: Tables {
+                log: Some(db),
+                ..Tables::new(db, catalog)
+            },
             db,
         }
     }

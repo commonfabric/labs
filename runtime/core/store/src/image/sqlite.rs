@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use crate::{
-    binding::{self, Snapshot, Store},
+    binding::{self, Database, Snapshot, Store},
     schema::{
         RelationKey, Schema,
         packed::{Layout, Slot as Packed},
     },
+    tables::Tables,
 };
 
 use super::{
@@ -50,43 +51,47 @@ impl Snapshot<'_> {
 
     /// Reads the full durable position visible to this read transaction.
     pub fn image_positions(&self) -> binding::Result<Positions> {
-        let db = self.db();
-        // The reader clears its metadata when either SQLite's data version
-        // or the local writer epoch changes, including writes without a batch.
-        let reusable = self.reader_version().is_some() && self.stable_epoch().is_some();
-        if reusable && let Some(head) = db.positions.borrow().as_ref() {
-            binding::check_wanted()?;
-            return Ok(head.clone());
-        }
-        let sql = "SELECT (SELECT v FROM meta WHERE k='generation'),
-                          (SELECT v FROM meta WHERE k='batch'),
-                          (SELECT v FROM meta WHERE k='space_position')";
-        let (generation, batch, space_position) = db.query(sql, [], |row| {
-            Ok((
-                binding::counter(row, 0)?,
-                binding::counter(row, 1)?,
-                binding::counter(row, 2)?,
-            ))
-        })?[0];
-        let partitions = db.query("SELECT part, position FROM partitions", [], |row| {
-            Ok((row.get::<_, u32>(0)?, row.get::<_, u64>(1)?))
-        })?;
-        if partitions.iter().any(|&(part, _)| part == 0) {
-            return Err(binding::Error::Format(
-                "Space partition position belongs in metadata",
-            ));
-        }
-        let head = Positions {
-            generation,
-            batch,
-            space_position,
-            partitions: partitions.into_iter().collect(),
-        };
-        if reusable {
-            db.positions.replace(Some(head.clone()));
-        }
-        Ok(head)
+        positions(self.db(), self)
     }
+}
+
+/// As [`Snapshot::image_positions`], for the tables of a snapshot of `db`.
+pub(crate) fn positions(db: &Database, tables: &Tables<'_>) -> binding::Result<Positions> {
+    // The reader clears its metadata when either SQLite's data version
+    // or the local writer epoch changes, including writes without a batch.
+    let reusable = tables.reader_version().is_some() && tables.stable_epoch().is_some();
+    if reusable && let Some(head) = db.positions.borrow().as_ref() {
+        binding::check_wanted()?;
+        return Ok(head.clone());
+    }
+    let sql = "SELECT (SELECT v FROM meta WHERE k='generation'),
+                      (SELECT v FROM meta WHERE k='batch'),
+                      (SELECT v FROM meta WHERE k='space_position')";
+    let (generation, batch, space_position) = db.query(sql, [], |row| {
+        Ok((
+            binding::counter(row, 0)?,
+            binding::counter(row, 1)?,
+            binding::counter(row, 2)?,
+        ))
+    })?[0];
+    let partitions = db.query("SELECT part, position FROM partitions", [], |row| {
+        Ok((row.get::<_, u32>(0)?, row.get::<_, u64>(1)?))
+    })?;
+    if partitions.iter().any(|&(part, _)| part == 0) {
+        return Err(binding::Error::Format(
+            "Space partition position belongs in metadata",
+        ));
+    }
+    let head = Positions {
+        generation,
+        batch,
+        space_position,
+        partitions: partitions.into_iter().collect(),
+    };
+    if reusable {
+        db.positions.replace(Some(head.clone()));
+    }
+    Ok(head)
 }
 
 /// A space's ordinary image loader. The binding's observed bulk reader takes

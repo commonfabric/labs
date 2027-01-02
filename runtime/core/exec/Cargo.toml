@@ -20,7 +20,7 @@ commonfabric-core-store = { path = "../store" }
 commonfabric-core-oplib = { path = "../oplib", default-features = false, features = ["text", "server"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-commonfabric-core-store = { path = "../store", default-features = false }
+commonfabric-core-store = { path = "../store", default-features = false, features = ["tables"] }
 commonfabric-core-oplib = { path = "../oplib", default-features = false, features = ["text", "browser"] }
 
 [dev-dependencies]

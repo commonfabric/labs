@@ -3,8 +3,8 @@
 use crate::Refusal;
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::{
-    binding::{Snapshot, aggregate::Part},
     schema::RelationKey,
+    tables::{Tables, aggregate::Part},
 };
 use std::{
     cmp::Reverse,
@@ -44,7 +44,7 @@ impl Group {
 /// Reads a descending window over the caller's approved contribution classes.
 /// A group is scored exactly on first sight, including its other readable parts.
 pub fn top(
-    snapshot: &Snapshot<'_>,
+    snapshot: &Tables<'_>,
     target: RelationKey,
     classes: &[u32],
     limit: usize,
@@ -151,9 +151,9 @@ pub fn top(
 use super::indexed::{Source, WindowRead};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_store::{
-    binding::aggregate::integer_group,
     image::Row,
     schema::{Index, Value},
+    tables::aggregate::integer_group,
 };
 
 /// Recognizes a count with an explicit, unique group-key tiebreaker. Other
@@ -175,7 +175,7 @@ pub(super) fn count_index(
         return None;
     };
     let (&group, _) = fields.iter().find(|(id, _)| **id != count)?;
-    let field = &commonfabric_core_store::binding::aggregate::projected_field(plan, *key)?;
+    let field = &commonfabric_core_store::tables::aggregate::projected_field(plan, *key)?;
     let source = &plan.relations[&relation];
     let ty = &source.fields.get(field)?.ty;
     if aggregates.len() != 1
@@ -211,7 +211,7 @@ pub(super) struct Representatives {
 }
 
 pub(super) fn representatives(
-    snapshot: &Snapshot<'_>,
+    snapshot: &Tables<'_>,
     source: RelationKey,
     target: RelationKey,
     index: Index,

@@ -11,7 +11,10 @@ use std::{
 
 use commonfabric_core_ir::plan::ExecutablePlan;
 
-use crate::schema::{Index, RelationKey, Schema, index_id, packed::Layout};
+use crate::{
+    image::Positions,
+    schema::{Index, RelationKey, Schema, index_id, packed::Layout},
+};
 
 pub mod aggregate;
 mod connection;
@@ -161,9 +164,24 @@ impl Catalog {
 /// The tables that one reader sees, with the catalog that describes them.
 pub struct Tables<'a> {
     pub(crate) shared: Option<Shared<'a>>,
+    pub(crate) log: Option<&'a dyn Log>,
     pub(crate) observe: Option<Observer<'a>>,
     pub(crate) db: &'a Connection,
     pub(crate) catalog: &'a Catalog,
+}
+
+/// What a store says about the changes of its space. Tables in memory have no log.
+pub(crate) trait Log {
+    fn positions(&self, tables: &Tables<'_>) -> Result<Positions>;
+
+    /// As [`Tables::changed_since`].
+    fn changed_since(
+        &self,
+        tables: &Tables<'_>,
+        relation: RelationKey,
+        owner: &[u8; 32],
+        position: u64,
+    ) -> Result<Option<BTreeSet<[u8; 32]>>>;
 }
 
 /// What the readers of one open store share, as one of their snapshots sees it.
@@ -180,6 +198,7 @@ impl<'a> Tables<'a> {
     pub(crate) fn new(db: &'a Connection, catalog: &'a Catalog) -> Self {
         Self {
             shared: None,
+            log: None,
             observe: None,
             db,
             catalog,
@@ -199,6 +218,26 @@ impl<'a> Tables<'a> {
     pub fn stable_epoch(&self) -> Option<u64> {
         let Shared { reads, epoch, .. } = self.shared?;
         (epoch % 2 == 0 && reads.epoch() == epoch).then_some(epoch)
+    }
+
+    /// The generation of the store and the position of its space, if these tables
+    /// have a log.
+    pub fn position(&self) -> Result<Option<(u64, u64)>> {
+        let head = self.log.map(|log| log.positions(self)).transpose()?;
+        Ok(head.map(|head| (head.generation, head.space_position)))
+    }
+
+    /// The rows of one owner that changed after a position of the space, in any
+    /// visibility class. Returns nothing if the log no longer has all of them.
+    pub fn changed_since(
+        &self,
+        relation: RelationKey,
+        owner: &[u8; 32],
+        position: u64,
+    ) -> Result<Option<BTreeSet<[u8; 32]>>> {
+        self.log.map_or(Ok(None), |log| {
+            log.changed_since(self, relation, owner, position)
+        })
     }
 
     /// Accounts for one demand-built ordering, independently of decoded rows.

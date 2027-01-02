@@ -7,7 +7,7 @@ pub mod groups;
 
 use crate::Refusal;
 #[cfg(not(target_arch = "wasm32"))]
-use commonfabric_core_store::binding::RowScope;
+use commonfabric_core_store::tables::RowScope;
 use commonfabric_core_store::{
     image::{Cursor, RelationImage, Row},
     schema::{Index, RelationKey, Value},
@@ -21,10 +21,7 @@ use std::{
 pub enum Source<'a> {
     Loaded(&'a RelationImage),
     #[cfg(not(target_arch = "wasm32"))]
-    Sqlite(
-        &'a commonfabric_core_store::binding::Snapshot<'a>,
-        RelationKey,
-    ),
+    Sqlite(&'a commonfabric_core_store::tables::Tables<'a>, RelationKey),
 }
 
 impl Source<'_> {
@@ -90,7 +87,7 @@ impl WindowRead<'_> {
             Source::Sqlite(snapshot, relation) => snapshot
                 .scoped_window_ids(
                     relation,
-                    commonfabric_core_store::binding::Window {
+                    commonfabric_core_store::tables::Window {
                         index,
                         class: 0,
                         prefix,
@@ -139,7 +136,7 @@ impl WindowRead<'_> {
             Source::Sqlite(snapshot, relation) => snapshot
                 .ordered_page(
                     *relation,
-                    commonfabric_core_store::binding::Window {
+                    commonfabric_core_store::tables::Window {
                         index,
                         class,
                         prefix,
@@ -701,10 +698,10 @@ impl SortedWindow {
         prefix: &[Option<Value>],
         mut first: impl FnMut(
             &[Option<Value>],
-        ) -> commonfabric_core_store::binding::Result<
-            Vec<commonfabric_core_store::binding::Row>,
+        ) -> commonfabric_core_store::tables::Result<
+            Vec<commonfabric_core_store::tables::Row>,
         >,
-    ) -> commonfabric_core_store::binding::Result<Vec<commonfabric_core_store::binding::Row>> {
+    ) -> commonfabric_core_store::tables::Result<Vec<commonfabric_core_store::tables::Row>> {
         for length in (0..prefix.len()).rev() {
             let rows = first(&prefix[..length])?;
             if !rows.is_empty() {
@@ -720,16 +717,16 @@ impl SortedWindow {
     /// or an ambiguous observation requires the strict evaluation path.
     pub fn seek(
         &self,
-        snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+        snapshot: &commonfabric_core_store::tables::Tables<'_>,
         key: RelationKey,
         scope: RowScope,
         time: i64,
         prefix: &[Option<Value>],
         allows: impl Fn(u32) -> bool,
-    ) -> commonfabric_core_store::binding::Result<Option<Vec<commonfabric_core_store::binding::Row>>>
+    ) -> commonfabric_core_store::tables::Result<Option<Vec<commonfabric_core_store::tables::Row>>>
     {
         use commonfabric_core_ir::plan::Number;
-        use commonfabric_core_store::binding::Window;
+        use commonfabric_core_store::tables::Window;
         if key.relation != self.relation || prefix.len() != self.tests.len() {
             return Ok(None);
         }
@@ -738,7 +735,7 @@ impl SortedWindow {
             return Ok(None);
         }
         if let Some(first) = &self.first {
-            let indexes = commonfabric_core_store::binding::groups::Groups {
+            let indexes = commonfabric_core_store::tables::groups::Groups {
                 relation: key,
                 ordered: self.index,
                 grouped: first.grouped,
@@ -1039,7 +1036,7 @@ pub fn sorted_window_for(
 /// share the public prefix only while both read this same collection.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct InstanceIndex<'a> {
-    snapshot: &'a commonfabric_core_store::binding::Snapshot<'a>,
+    snapshot: &'a commonfabric_core_store::tables::Tables<'a>,
     relation: RelationKey,
     scope: RowScope,
     prefix: std::cell::OnceCell<PublicPrefix>,
@@ -1048,7 +1045,7 @@ pub struct InstanceIndex<'a> {
 #[cfg(not(target_arch = "wasm32"))]
 impl<'a> InstanceIndex<'a> {
     pub fn new(
-        snapshot: &'a commonfabric_core_store::binding::Snapshot<'a>,
+        snapshot: &'a commonfabric_core_store::tables::Tables<'a>,
         relation: RelationKey,
         scope: RowScope,
     ) -> Self {
@@ -1235,7 +1232,7 @@ impl Evaluator<'_> {
     pub fn with_instance_lookup<'a>(
         &'a self,
         query: QueryId,
-        snapshot: &'a commonfabric_core_store::binding::Snapshot<'a>,
+        snapshot: &'a commonfabric_core_store::tables::Tables<'a>,
         classes: &'a BTreeMap<u32, TimedLabel>,
         scope: impl Fn(RelationId) -> Option<RowScope>,
     ) -> Evaluator<'a> {

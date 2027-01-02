@@ -36,7 +36,9 @@ use self::{
 pub use change_index::{
     ChangeWindow, IndexedChange, change_floor, index_change_floor, read_change_range, read_changes,
 };
-pub(crate) use change_index::{advance_floors, forget_redefined_indexes, trim_changes};
+pub(crate) use change_index::{
+    advance_floors, changed_rows, forget_redefined_indexes, trim_changes,
+};
 pub use overlay::{BatchView, OverlayView, RowChange, RowKey};
 
 /// The runtime's fixed-width row identifier.
