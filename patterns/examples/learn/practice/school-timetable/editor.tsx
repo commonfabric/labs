@@ -12,7 +12,7 @@ import {
   UI,
   type Verb,
 } from "@commonfabric/pattern-language";
-import { dateName, schoolWeek, weekdayName } from "./clock.ts";
+import { dateName, schoolWeek, weekdayName, weekdayOf } from "./clock.ts";
 import {
   type Change,
   dayOff,
@@ -39,6 +39,7 @@ interface EditorInput {
 
   /** The lesson of that day. Without it, the fields are for the whole day. */
   period?: Period;
+  periods: Period[];
   once: boolean;
   subjects: Subject[];
   changes: Change[];
@@ -181,15 +182,31 @@ export const Editor = pattern((p: PatternState<EditorInput>) => {
             </button>
           </div>
         )}
-        {period !== undefined && (
-          <cf-message-input
-            aria-label="Another subject"
-            placeholder="Another subject"
-            buttonText="Use it"
-            oncf-send={(e) =>
-              p.setLesson({ period, day, subject: e.message, once: p.once })}
-          />
-        )}
+        {
+          /* Each lesson has a field of its own, and so has each day below. In
+            one field for all, a text that is not sent yet would stay there when
+            somebody presses another lesson, and be stored with that one. */
+        }
+        {p.periods.filter((one) => one === period).map((one) => (
+          <div>
+            {[0, 1, 2, 3, 4].map((weekday) =>
+              weekday === weekdayOf(day) && (
+                <cf-message-input
+                  aria-label="Another subject"
+                  placeholder="Another subject"
+                  buttonText="Use it"
+                  oncf-send={(e) =>
+                    p.setLesson({
+                      period: one,
+                      day,
+                      subject: e.message,
+                      once: p.once,
+                    })}
+                />
+              )
+            )}
+          </div>
+        ))}
 
         {(period === undefined || subject !== "") && (
           <strong>
@@ -212,21 +229,28 @@ export const Editor = pattern((p: PatternState<EditorInput>) => {
             )}
           </div>
         ))}
-        {(period === undefined || subject !== "") && (
+        {period === undefined && (
+          <div>
+            {[0, 1, 2, 3, 4].map((weekday) =>
+              weekday === weekdayOf(day) && (
+                <cf-message-input
+                  aria-label="Thing for the bag"
+                  placeholder="The signed letter"
+                  buttonText="Add"
+                  oncf-send={(e) => p.add({ name: e.message, day })}
+                />
+              )
+            )}
+          </div>
+        )}
+        {p.subjects.filter((one) => one.name === subject).map((one) => (
           <cf-message-input
             aria-label="Thing for the bag"
-            placeholder={period === undefined
-              ? "The signed letter"
-              : "What does it need?"}
+            placeholder="What does it need?"
             buttonText="Add"
-            oncf-send={(e) =>
-              p.add({
-                name: e.message,
-                subject,
-                day: period === undefined ? day : undefined,
-              })}
+            oncf-send={(e) => p.add({ name: e.message, subject: one.name })}
           />
-        )}
+        ))}
         {extras.length > 0 && (
           <div>
             <cf-button

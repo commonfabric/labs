@@ -265,6 +265,7 @@ export default pattern((s: PatternState<State>, { time }) => {
                 <Editor
                   day={s.openDay}
                   period={s.openPeriod}
+                  periods={s.periods}
                   once={s.once}
                   subjects={s.subjects}
                   changes={s.changes}
