@@ -13,6 +13,7 @@ const root = resolve(import.meta.dirname!, "../../..");
 const core = join(root, "runtime/core");
 const wasm = "commonfabric_core_wasm.wasm";
 const inputs = [
+  ".cargo",
   "Cargo.lock",
   "Cargo.toml",
   "rust-toolchain.toml",

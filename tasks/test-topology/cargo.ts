@@ -284,7 +284,7 @@ function cargoChecks(built: Built): Check[] {
       "cargo-clippy-wasm",
       "lint",
       clippy("--workspace", ...WASM, "--all-targets"),
-      linted,
+      [...linted, `${CORE}/.cargo/`],
     ),
     inCore(
       "cargo-clippy-abi-wasm",
@@ -296,7 +296,12 @@ function cargoChecks(built: Built): Check[] {
         ...WASM,
         "--all-targets",
       ),
-      [...built("commonfabric-core-abi"), `${CORE}/Cargo.toml`, ...pins],
+      [
+        ...built("commonfabric-core-abi"),
+        `${CORE}/Cargo.toml`,
+        `${CORE}/.cargo/`,
+        ...pins,
+      ],
     ),
     // The mutant build copies the Unicode data and the tokenizer beside it.
     inCore("abi-two-builds", "gate", ["bash", "tests/two_builds/run.sh"], [
@@ -306,6 +311,7 @@ function cargoChecks(built: Built): Check[] {
         "commonfabric-core-wasm",
       ),
       ...pins,
+      `${CORE}/.cargo/`,
       `${CORE}/tests/two_builds/`,
       UNICODE_DATA,
       "base/pattern-language/src/tokenizer.ts",
@@ -323,7 +329,11 @@ function cargoChecks(built: Built): Check[] {
         ...WASM,
         "--lib",
       ],
-      [...built("commonfabric-core-abi"), `${CORE}/run-wasm-tests.mjs`],
+      [
+        ...built("commonfabric-core-abi"),
+        `${CORE}/run-wasm-tests.mjs`,
+        `${CORE}/.cargo/`,
+      ],
     ),
     inCore(
       "wasm-library-tests",
@@ -447,6 +457,7 @@ function cargoChecks(built: Built): Check[] {
     ], [
       ...built("commonfabric-core-wasm"),
       ...pins,
+      `${CORE}/.cargo/`,
       `${CORE}/wasm/`,
       `${CORE}/check-wasm-size.sh`,
       `${CORE}/wasm-size-ceiling.txt`,

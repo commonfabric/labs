@@ -1,6 +1,18 @@
+# How C code is built for the browser.
 [env]
-AR_wasm32_unknown_unknown = { value = "wasm-ar.sh", relative = true }
-SQLITE_WASM_RS_FLAGS = "-USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_SESSION -USQLITE_ENABLE_PREUPDATE_HOOK -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_MATH_FUNCTIONS -USQLITE_ENABLE_COLUMN_METADATA -USQLITE_ENABLE_API_ARMOR -DSQLITE_OMIT_JSON"
+AR_wasm32_unknown_unknown = { value = ".cargo/wasm-ar.sh", relative = true }
+# Leaves out the parts of SQLite that no page uses. Each page downloads the rest.
+SQLITE_WASM_RS_FLAGS = """
+-USQLITE_ENABLE_API_ARMOR
+-USQLITE_ENABLE_COLUMN_METADATA
+-USQLITE_ENABLE_DBSTAT_VTAB
+-USQLITE_ENABLE_FTS5
+-USQLITE_ENABLE_MATH_FUNCTIONS
+-USQLITE_ENABLE_PREUPDATE_HOOK
+-USQLITE_ENABLE_RTREE
+-USQLITE_ENABLE_SESSION
+-DSQLITE_OMIT_JSON
+"""
 
 [target.wasm32-unknown-unknown]
 runner = "./run-wasm-tests.mjs"

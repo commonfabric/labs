@@ -1,7 +1,7 @@
 #!/bin/sh
 # Adds WebAssembly object files to a static library, as `ar cq` does. The `ar` of
 # macOS accepts such files and writes an empty library. Cargo passes this script
-# to the `cc` crate for the browser target (.cargo/config.toml).
+# to the `cc` crate for the browser target (config.toml).
 set -eu
 
 case "$1" in

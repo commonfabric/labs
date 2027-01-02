@@ -216,6 +216,7 @@ fn stale(root: &Path, assets: &Path) -> Result<bool> {
     }
     let core = root.join("runtime/core");
     for file in [
+        ".cargo",
         "Cargo.toml",
         "Cargo.lock",
         "rust-toolchain.toml",
