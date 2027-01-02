@@ -82,7 +82,7 @@ export default pattern((s: PatternState<State>) => {
           colors: { primary: look.color, primaryForeground: "#1f2933" },
         }}
       >
-        <main style="display:grid;justify-items:center;gap:1.5rem;box-sizing:border-box;width:100%;max-width:26rem;margin:0 auto;padding:2rem 1rem;border-radius:1.5rem;text-align:center;background-color:var(--cf-theme-color-primary-soft)">
+        <div style="display:grid;justify-items:center;gap:1.5rem;box-sizing:border-box;width:100%;max-width:26rem;margin:0 auto;padding:2rem 1rem;border-radius:1.5rem;text-align:center;background-color:var(--cf-theme-color-primary-soft)">
           <h1 style="margin:0;font-size:1.25rem">How does today feel?</h1>
           <div style="display:flex;border-radius:50%;background-color:var(--cf-theme-color-primary);color:var(--cf-theme-color-primary-foreground)">
             <svg
@@ -142,7 +142,7 @@ export default pattern((s: PatternState<State>) => {
               Angry
             </cf-button>
           </div>
-        </main>
+        </div>
       </cf-theme>
     ),
   };
