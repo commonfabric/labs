@@ -1,4 +1,4 @@
-import { button, field, test } from "@commonfabric/pattern-language/test";
+import { button, test } from "@commonfabric/pattern-language/test";
 import ReadingClub from "./main.tsx";
 import { Shelf } from "./shelf.tsx";
 
@@ -17,8 +17,7 @@ export const start = test("starts shelves with the book of the month", (t) => {
     ada.sees(club.places, ["Does not have it yet", "Not begun"]),
     ben.sends(club.startShelf, undefined).refused("handler"),
     ada.sees(club.names, ["Someone", "Someone"]),
-    ben.fills(field("Your name in the club"), "Benny"),
-    ben.presses(field("Your name in the club")),
+    ben.sends(club.join, { name: "Benny" }),
     ada.sees(club.names, ["Someone", "Benny"]),
   ];
 });

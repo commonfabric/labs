@@ -12,7 +12,6 @@
 import {
   type Default,
   handler,
-  type InstanceRef,
   isUnavailable,
   pattern,
   type PatternState,
@@ -23,14 +22,8 @@ import {
   type Wish,
 } from "@commonfabric/pattern-language";
 
-import {
-  join,
-  nameIn,
-  nameOf,
-  type People,
-  type Person,
-  type ProfileView,
-} from "../people.ts";
+import { Join } from "../join.tsx";
+import { join, nameOf, type People, type Person } from "../people.ts";
 import { Shelf, type ShelfRef } from "./shelf.tsx";
 
 /** A book that the club reads or could read. */
@@ -41,14 +34,16 @@ interface ClubBook {
   why: string;
 }
 
-/** A member with their shelf. The club copies nothing from it. */
+/**
+ * A member with their shelf. The club copies nothing from it. The name of the
+ * person is in `people`, once they have joined.
+ */
 interface Member {
   person: Principal;
-  profile?: InstanceRef<ProfileView>;
   shelf: ShelfRef;
 }
 
-/** `People` gives the viewer's own profile, and names that people typed. */
+/** `People` adds the people who joined, with their names. */
 interface State extends People {
   picks: Default<ClubBook[], [
     {
@@ -92,7 +87,7 @@ const startShelf = handler<void, State>((_, s, { issuer }) => {
   const shelf: ShelfRef = Shelf({
     books: [{ title: book.title, author: book.author, pages: book.pages }],
   });
-  s.members.push({ person: issuer, profile: s.profile, shelf });
+  s.members.push({ person: issuer, shelf });
 });
 
 /** Brings a shelf that exists. It can be in a space that others cannot open. */
@@ -100,7 +95,7 @@ const bringShelf = handler<{ shelf: ShelfRef }, State>(
   ({ shelf }, s, { issuer }) => {
     const me = s.members.find((member) => member.person === issuer);
     if (me === undefined) {
-      s.members.push({ person: issuer, profile: s.profile, shelf });
+      s.members.push({ person: issuer, shelf });
     } else {
       me.shelf = shelf;
     }
@@ -118,7 +113,7 @@ const comeBack = handler<void, State>((_, s, { issuer }) => {
   const shelf = s.left;
   if (shelf === undefined) return;
   if (!s.members.some((member) => member.person === issuer)) {
-    s.members.push({ person: issuer, profile: s.profile, shelf });
+    s.members.push({ person: issuer, shelf });
   }
   s.left = undefined;
 });
@@ -127,13 +122,9 @@ const choose = handler<{ pick: ClubBook }, State>(({ pick }, s) => {
   s.chosen = pick;
 });
 
-/** A profile can be private. Then the name is the one that the person typed. */
 function memberName(member: Member, people: Person[]): string {
-  const signed = people.find((person) => person.principal === member.person);
-  const name = signed === undefined
-    ? nameIn(member.profile, member.person)
-    : nameOf(signed);
-  return name === "" ? "Someone" : name;
+  const person = people.find((p) => p.principal === member.person);
+  return person === undefined ? "Someone" : nameOf(person);
 }
 
 type Place = { owned: boolean; page: number; pages: number };
@@ -223,6 +214,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
     ),
     startShelf: startShelf(s),
     bringShelf: bringShelf(s),
+    join: join(s),
     [TITLE]: "Reading club",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#8a3b3b", dark: "#f0a3a3" } }}>
@@ -307,16 +299,12 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                 </cf-button>
               )}
             </div>
-            {!s.people.some((person) => person.principal === viewer) && (
-              <div style="width:100%;max-width:28rem">
-                <cf-message-input
-                  aria-label="Your name in the club"
-                  placeholder="Name, if your profile is private"
-                  buttonText="Use it"
-                  oncf-send={(e) => join(s)({ name: e.message })}
-                />
-              </div>
-            )}
+            <Join
+              why="Join to put your name on your shelf. The others see it."
+              people={s.people}
+              profile={s.profile}
+              join={join(s)}
+            />
           </section>
 
           <section style="display:grid;gap:0.5rem">
