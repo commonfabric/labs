@@ -14,6 +14,9 @@ export interface State extends People {
   dishes: WishList;
   offers: Default<Offer[], []>;
   emptyHands: Default<EmptyHands[], []>;
+
+  /** What the host took off the table last, so that it can come back. */
+  dropped?: { title: string; icon: string };
 }
 
 /**
@@ -107,11 +110,23 @@ export const ask = handler<RequiresOwner<{ title: string }>, State>(
   },
 );
 
+/**
+ * The next dish moves up, so the second of two quick presses can take that one
+ * off too. `askAgain` is for that one.
+ */
 export const askNoMore = handler<RequiresOwner<{ dish: Dish }>, State>(
   ({ dish }, s) => {
     if (s.offers.some((o) => o.dish === dish)) {
       throw new Error("Somebody brings this.");
     }
+    s.dropped = { title: dish.title, icon: dish.icon };
     s.dishes.remove(dish);
   },
 );
+
+export const askAgain = handler<RequiresOwner<void>, State>((_, s) => {
+  if (s.dropped === undefined) return;
+  const { title, icon } = s.dropped;
+  s.dishes.push({ title, icon, wanted: true });
+  s.dropped = undefined;
+});

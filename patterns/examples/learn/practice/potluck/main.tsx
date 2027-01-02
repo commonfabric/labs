@@ -21,6 +21,7 @@ import { Join, join } from "../../join.tsx";
 import { nameOf, pictureOf } from "../../people.ts";
 import {
   ask,
+  askAgain,
   askNoMore,
   bringOther,
   comeEmpty,
@@ -92,6 +93,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
   const away = stayHome(s);
   const askFor = ask(s);
   const drop = askNoMore(s);
+  const undo = askAgain(s);
   const moveTo = setWhen(s);
 
   return {
@@ -276,6 +278,12 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     </cf-button>
                   </div>
                 ))}
+                {s.dropped !== undefined && (
+                  <div role="status" style={line}>
+                    <cf-button variant="outline" onClick={undo}>Undo</cf-button>
+                    <span style={wrap}>Removed: {s.dropped.title}</span>
+                  </div>
+                )}
                 <cf-message-input
                   aria-label="Ask for something"
                   placeholder="What else does the table need?"

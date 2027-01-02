@@ -129,11 +129,15 @@ export const host = test("the host decides what the table needs", (t) => {
     ada.fills(field("Ask for something"), "Blankets"),
     ada.presses(field("Ask for something")),
     ada.presses(button("Not needed: Ice")),
+    // The second of two quick presses hits the next dish, which can come back.
+    ada.presses(button("Not needed: Cake")),
+    ada.presses(button("Undo")),
+    ada.lacks(button("Undo")),
     ben.presses(button("Bring: Blankets")),
     ada.lacks(button("Not needed: Blankets")),
     ada.sends(
       party.askNoMore,
-      ({ read }) => ({ dish: read(party.places)[11].dish }),
+      ({ read }) => ({ dish: read(party.places)[10].dish }),
     ).refused("handler"),
     ben.lacks(button("Not needed: Cake")),
     ben.sends(party.ask, { title: "Champagne" }).refused("role"),
