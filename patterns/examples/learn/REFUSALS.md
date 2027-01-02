@@ -1579,24 +1579,34 @@ that describes the case. Each of them was seen in a second run.
 | The text in `cf-code-editor` cannot be read in dark mode                                                 | The editor is white and takes the color of its text from the page. Put it into a `cf-theme` with `colorScheme: "light"`, and set the color there. Example 17.                                                             | `b16-18.md`                           |
 | The console warns about "Pattern rendering issues"                                                       | The `d` of a `path` is an empty text. Use `M0 0` for a path that draws nothing.                                                                                                                                           | `p1.md`                               |
 
-### `projection refused: Limit`
+### `projection refused: Limit` and `query refused: Limit`
 
-A page has a limit for the work of its view. A page over the limit does not open
-for anybody, so nobody can remove a row from it. `cf test` has the message
-`projection refused: Limit`, but only if the test has that many rows and a later
-step looks at the page, such as `ada.lacks(button("nothing"))`. So test with as
-many rows as two years of use would bring, and let the handler stop before the
-page does. 23 and 38 test their limits with `full.fixture.tsx`.
+A page has a fixed amount of work and memory. `cf test` allows a sixteenth of
+the work that a server allows, so a page that a test refuses can still open. On
+a server the message is
+`The server could not load this view, because it reached
+the limit`, with `fuel`
+for work and `value-bytes` for memory. If stored rows are the cause, nobody can
+open the page any more, not even to remove a row.
 
-Three rules avoid most of these limits. The numbers are the rows that one small
-page held in `cf test`. A server gives a view 16 times as much work.
+So fill a copy of your pattern with as many rows as somebody has after two
+years, and open it in a browser. A test shows the limit of `cf test` only if a
+step after the last row looks at the page. 23 and 38 stop at a number of rows,
+and `full.fixture.tsx` tests that.
+
+Let a page do its work only for what it shows. The numbers are the rows that one
+small page held in `cf test`.
 
 - **Do not search through a list for each row of another list.** With
   `s.others.filter((o) => o.row === row).length` in each row, the page held 121
-  rows. With one loop that fills a `Map` before the view, it held 1,250. See 23.
+  rows. With one loop that fills a `Map` before the view, it held 1,250. See 18
+  and 23.
 - **Compute texts and dates in the row that shows them.** With a computed list
   of records in the body of the pattern, the page held 61 rows. With the same
-  functions called in the JSX of the row, it held 185.
+  functions called in the JSX of the row, it held 185. See 11.
 - **Show a long list in parts, and cut it before you compute or sort.** With
   `s.rows.slice(-50).map(…)` the page opened with 10,000 rows, the most that was
-  tried. See 33.
+  tried. See 12 and 33.
+- **Take a short part of a long text before you search it**, as in
+  `text.slice(0, 200).match(…)`. A search costs as much as the whole text is
+  long. See 16.
