@@ -4,9 +4,10 @@
 /**
  * Asks for the words of a language and brings each card back at the right time.
  *
- * New here: a tagged union for the progress of a card, a schedule that is
- * computed from it, `PerUser`, and keys: the space bar turns the card, and 1, 2
- * and 3 answer.
+ * New here: a tagged union for the progress of a card, `PerUser`, a `Map` and a
+ * `Set`, which find something in a long list at once, and keys: the space bar
+ * turns the card, and 1, 2 and 3 answer. `schedule.ts` decides when a card comes
+ * back.
  */
 
 import {
@@ -46,14 +47,19 @@ interface State {
 
   /** The card whose back is showing. */
   turned: PerSession<Card | undefined>;
+
+  /** The row in the list of all cards that shows its "Remove" button. */
+  selected: PerSession<Card | undefined>;
 }
 
 const turn = handler<{ card: Card }, State>(({ card }, s) => {
-  s.turned = s.turned === card ? undefined : card;
+  s.turned = card;
 });
 
 const answer = handler<{ card: Card; answer: Answer }, State>((e, s, ctx) => {
   const { card } = e;
+  // The second of two quick presses finds the card answered.
+  if (s.turned !== card) return;
   const review = s.reviews.find((one) => one.card === card);
   const progress = after(review?.progress, e.answer, ctx.time);
   if (review === undefined) {
@@ -75,6 +81,14 @@ const addCard = handler<{ text: string }, State>(({ text }, s) => {
   s.cards.push({ front, back });
 });
 
+const select = handler<{ card: Card }, State>(({ card }, s) => {
+  s.selected = card;
+});
+
+/**
+ * The next row moves up under the pointer. It has no "Remove" button, so the
+ * second press of a double click does not remove that card too.
+ */
 const removeCard = handler<{ card: Card }, State>(({ card }, s) => {
   const review = s.reviews.find((one) => one.card === card);
   if (review !== undefined) s.reviews.remove(review);
@@ -90,14 +104,15 @@ function status(progress: Progress | undefined, now: number): string {
 
 export default pattern((s: PatternState<State>, { time }) => {
   const now = time({ minutes: 1 });
-  // Somebody else can remove a card that this person has a review of.
+  // A `Set` knows at once whether it holds a card, and a `Map` finds the progress
+  // of a card at once. Looking through a list for each card, with `includes` or
+  // `find`, would be so much work that a page with 400 cards could not be opened.
   const cards = new Set(s.cards);
+  // Somebody else can remove a card that this person has a review of.
   const reviews = s.reviews.filter((one) => cards.has(one.card));
-  // A `Map` finds the progress of a card at once. Looking through the reviews for
-  // each card with `find` would be so much work for 400 cards that the page could
-  // not be opened any more. The `Set` above is there for the same reason.
   const progressOf = new Map<Card, Progress>();
   for (const one of reviews) progressOf.set(one.card, one.progress);
+
   const fresh = s.cards.filter((one) => !progressOf.has(one));
   const learning = reviews.filter((one) => one.progress.kind === "learning");
   const known = reviews.filter((one) => one.progress.kind === "known");
@@ -114,15 +129,17 @@ export default pattern((s: PatternState<State>, { time }) => {
   return {
     asks: card?.front,
     cards: s.cards.map((one) => ({
+      card: one,
       front: one.front,
       back: one.back,
       status: status(progressOf.get(one), now),
     })),
     addCard: addCard(s),
+    answer: answer(s),
     [TITLE]: "Flash cards",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#2c6a4a", dark: "#8ed1ad" } }}>
-        <main style="box-sizing:border-box;width:100%;max-width:34rem;margin:0 auto;padding:1.5rem 1rem 3rem">
+        <div style="box-sizing:border-box;width:100%;max-width:34rem;margin:0 auto;padding:1.5rem 1rem 3rem">
           <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:1rem;margin:0 0 2rem;text-align:center">
             <div>
               <strong style="font-size:1.5rem">{fresh.length}</strong>
@@ -258,25 +275,36 @@ export default pattern((s: PatternState<State>, { time }) => {
                 oncf-send={(e) => addCard(s)({ text: e.message })}
               />
             </div>
+            <p style="margin:0 0 0.5rem;color:var(--cf-theme-color-text-muted)">
+              To remove a card, press it first.
+            </p>
             {s.cards.map((one) => (
-              <div style="display:flex;gap:0.75rem;align-items:center;padding:0.5rem 0;border-top:1px solid var(--cf-theme-color-border)">
-                <span style="flex:1 1 0;min-width:0">
+              <div style="display:flex;gap:0.5rem;align-items:center;min-height:2.75rem;border-top:1px solid var(--cf-theme-color-border)">
+                <button
+                  type="button"
+                  aria-label={`Select ${one.front}: ${one.back}`}
+                  aria-pressed={s.selected === one}
+                  onClick={() => select(s)({ card: one })}
+                  style="flex:1;min-width:0;padding:0.5rem 0;border:0;background:transparent;color:inherit;font-family:inherit;font-size:inherit;text-align:left;cursor:pointer"
+                >
                   <strong lang="it">{one.front}</strong> {one.back}
-                </span>
+                </button>
                 <span style="color:var(--cf-theme-color-text-muted)">
                   {status(progressOf.get(one), now)}
                 </span>
-                <cf-button
-                  variant="ghost"
-                  aria-label={`Remove ${one.front}`}
-                  onClick={() => removeCard(s)({ card: one })}
-                >
-                  ✕
-                </cf-button>
+                {s.selected === one && (
+                  <cf-button
+                    variant="outline"
+                    aria-label={`Remove ${one.front}`}
+                    onClick={() => removeCard(s)({ card: one })}
+                  >
+                    Remove
+                  </cf-button>
+                )}
               </div>
             ))}
           </details>
-        </main>
+        </div>
       </cf-theme>
     ),
   };
