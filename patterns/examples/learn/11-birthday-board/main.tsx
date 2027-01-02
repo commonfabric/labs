@@ -6,6 +6,7 @@
  *
  * New here: calendar dates with `Temporal.PlainDate`, a list that is sorted by
  * a value the page computes, and a birthday that exists only in leap years.
+ * `dates.ts` finds the next birthday and writes dates in words.
  */
 
 import {
@@ -17,6 +18,13 @@ import {
   TITLE,
   UI,
 } from "@commonfabric/pattern-language";
+import {
+  dateOf,
+  inWords,
+  monthName,
+  nextBirthday,
+  weekdayName,
+} from "./dates.ts";
 
 /** A birthday returns every year, so the year of birth is a separate field. */
 interface Person {
@@ -47,56 +55,6 @@ interface State {
   showAge: PerSession<Default<boolean, true>>;
 }
 
-/** The runtime counts days from the start of 1970. This makes one a date. */
-function dateOf(utcDay: number): Temporal.PlainDate {
-  return new Temporal.PlainDate(1970, 1, 1).add({ days: utcDay });
-}
-
-function monthName(month: number): string {
-  const names = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-  ];
-  return names[month - 1] ?? "";
-}
-
-function weekdayName(date: Temporal.PlainDate): string {
-  const names = ["Mon", "Tues", "Wednes", "Thurs", "Fri", "Satur", "Sun"];
-  // `dayOfWeek` is 1 for Monday and 7 for Sunday.
-  return `${names[date.dayOfWeek - 1] ?? ""}day`;
-}
-
-/**
- * The day on which a birthday is celebrated in a year. `daysInMonth` knows the
- * leap years, so February 29 becomes February 28 in the other years.
- */
-function birthdayIn(year: number, month: number, day: number) {
-  const length = new Temporal.PlainDate(year, month, 1).daysInMonth;
-  return new Temporal.PlainDate(year, month, Math.min(day, length));
-}
-
-/** The birthday of this year, or of next year if this one is over. */
-function nextBirthday(month: number, day: number, today: Temporal.PlainDate) {
-  const thisYear = birthdayIn(today.year, month, day);
-  if (Temporal.PlainDate.compare(thisYear, today) >= 0) return thisYear;
-  return birthdayIn(today.year + 1, month, day);
-}
-
-/** Such as "Saturday, January 23". A page cannot show a date object itself. */
-function inWords(date: Temporal.PlainDate): string {
-  return `${weekdayName(date)}, ${monthName(date.month)} ${date.day}`;
-}
-
 function countdown(days: number): string {
   if (days === 0) return "today";
   if (days === 1) return "tomorrow";
@@ -105,7 +63,7 @@ function countdown(days: number): string {
 
 /** What the page says about one person. */
 function upcoming(person: Person, today: Temporal.PlainDate) {
-  const date = nextBirthday(person.month, person.day, today);
+  const date = nextBirthday(person, today);
   const days = today.until(date).days;
   return {
     person,
@@ -144,10 +102,14 @@ const add = handler<void, State>((_, s, { utcDay }) => {
   if (s.born === "") throw new Error("Choose the day of birth.");
   // A date field sends a text such as "1994-01-23", which `from` reads.
   const born = Temporal.PlainDate.from(s.born);
-  const today = dateOf(utcDay);
-  if (Temporal.PlainDate.compare(born, today) > 0) {
+  // `utcDay` is the day in UTC. In Sydney, the next day has already begun for
+  // half of that day, so a baby born today may seem to be born tomorrow.
+  const tomorrow = dateOf(utcDay + 1);
+  if (Temporal.PlainDate.compare(born, tomorrow) > 0) {
     throw new Error("This day is still to come.");
   }
+  // A date field takes "94" as the year 94.
+  if (born.year < 1900) throw new Error("Write all four digits of the year.");
   s.people.push({
     name,
     month: born.month,
@@ -164,6 +126,8 @@ const forget = handler<{ person: Person }, State>(({ person }, s) => {
 });
 
 export default pattern((s: PatternState<State>, { utcDay }) => {
+  // The day changes at midnight in UTC. The page shows which day it takes for
+  // today, because that can differ from the day where you are.
   const today = dateOf(utcDay);
   // Compute the days for each person first, and then sort by them.
   const board = s.people
@@ -185,7 +149,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
     [TITLE]: "Birthdays",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#b0305c", dark: "#f59dbb" } }}>
-        <main style="max-width:34rem;margin:0 auto;padding:1.5rem 1rem 3rem;display:grid;gap:2rem">
+        <main style="overflow-wrap:anywhere;grid-template-columns:minmax(0, 1fr);max-width:34rem;margin:0 auto;padding:1.5rem 1rem 3rem;display:grid;gap:2rem">
           <header style="display:flex;justify-content:space-between;align-items:baseline;gap:1rem">
             <h1 style="margin:0;font-size:1.25rem">Birthdays</h1>
             <span style="color:var(--cf-theme-color-text-muted)">

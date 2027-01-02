@@ -74,12 +74,50 @@ export const adds = test("adds a birthday and removes it again", (t) => {
   ];
 });
 
-export const future = test("refuses a day that is still to come", (t) => {
+export const yearsEnd = test("counts across the end of a year", (t) => {
+  const ada = t.owner("Ada");
+  const page = Birthdays({
+    people: [
+      { name: "Eve", month: 12, day: 31, year: 2000 },
+      { name: "Nils", month: 1, day: 1, year: 2000 },
+    ],
+  });
+  return [
+    wait({ days: 47 }),
+    ada.sees(page.board, [
+      { name: "Eve", countdown: "today", event: "turns 23" },
+      { name: "Nils", countdown: "tomorrow", event: "turns 24" },
+    ]),
+    wait({ days: 1 }),
+    ada.sees(page.board, [
+      { name: "Nils", countdown: "today", event: "turns 24" },
+      { name: "Eve", countdown: "in 365 days", event: "turns 24" },
+    ]),
+  ];
+});
+
+// In Sydney, a baby can be born on November 15 while it is November 14 in UTC.
+export const newborn = test("waits a year for a first birthday", (t) => {
   const ada = t.owner("Ada");
   const page = Birthdays({ people: [] });
   return [
     ada.fills(field("Name"), "Lea"),
     ada.fills(field("Day of birth"), "2023-11-15"),
+    ada.presses(control("form", "Add a birthday")),
+    ada.sees(page.board, [{ event: "turns 1", countdown: "in 367 days" }]),
+    wait({ days: 1 }),
+    ada.sees(page.board, [{ event: "turns 1", countdown: "in 366 days" }]),
+  ];
+});
+
+export const refuses = test("refuses a day that cannot be right", (t) => {
+  const ada = t.owner("Ada");
+  const page = Birthdays({ people: [] });
+  return [
+    ada.fills(field("Name"), "Lea"),
+    ada.fills(field("Day of birth"), "2023-11-16"),
+    ada.presses(control("form", "Add a birthday")).refused("handler"),
+    ada.fills(field("Day of birth"), "0094-01-23"),
     ada.presses(control("form", "Add a birthday")).refused("handler"),
     ada.sees(page.board, []),
   ];
