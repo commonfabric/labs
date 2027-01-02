@@ -36,7 +36,7 @@ export interface Garment {
 }
 
 /** The clothes that a new page starts with. */
-export type Wardrobe = Default<Garment[], [
+export type StartingClothes = Default<Garment[], [
   { name: "Thermal shirt"; kind: "shirt"; color: "#7d8ca3"; to: 4 },
   { name: "Flannel shirt"; kind: "shirt"; color: "#b5473c"; from: 5; to: 17 },
   { name: "Wool sweater"; kind: "shirt"; color: "#c98f3d"; to: 15 },

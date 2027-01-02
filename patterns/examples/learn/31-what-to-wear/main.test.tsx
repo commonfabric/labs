@@ -117,7 +117,11 @@ export const twoPeople =
       ben.sees(page.degrees, -4),
       ada.sees(page.degrees, 17),
       ada.presses(button("hot")),
+      ada.sees(page.degrees, 30),
       ben.sees(page.degrees, -4),
+      // Choosing a town goes back to its forecast.
+      ada.presses(button("Lisbon")),
+      ada.sees(page.degrees, 17),
     ];
   });
 
@@ -126,6 +130,10 @@ export const addsTown = test("adds a town by its coordinates", (t) => {
   const page = WhatToWear({});
   return [
     ada.sends(page.addTown, { text: "Porto" }).refused("handler"),
+    // Latitude and longitude in the wrong order, and a number with two points.
+    ada.sends(page.addTown, { text: "Seattle -122.33 47.61" })
+      .refused("handler"),
+    ada.sends(page.addTown, { text: "Porto 41.1.5 -8.61" }).refused("handler"),
     ada.sends(page.addTown, { text: "Porto 41.15 -8.61" }),
     ada.presses(button("Porto")),
     ada.sees(page.waiting, true),

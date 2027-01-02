@@ -12,6 +12,9 @@
  *         "recipient": "deployment"
  *       }
  *     }
+ *
+ * The free service is for non-commercial use, and its license asks for the
+ * credit that the page shows under the weather.
  */
 
 import type { Default } from "@commonfabric/pattern-language";
@@ -60,5 +63,5 @@ export function explain(error: string): string {
   if (error === "MissingService") {
     return "This server has no weather service.";
   }
-  return "The weather service did not answer. The page asks again in a few minutes.";
+  return "No forecast arrived. The page asks again in a few minutes.";
 }

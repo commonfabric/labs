@@ -18,7 +18,6 @@ import {
   isUnavailable,
   pattern,
   type PatternState,
-  type PerSession,
   type PerUser,
   TITLE,
   UI,
@@ -27,12 +26,10 @@ import {
   degreesOf,
   type Feel,
   type Garment,
-  type Kind,
   outfit,
   outline,
   placeOf,
-  rangeOf,
-  type Wardrobe,
+  type StartingClothes,
 } from "./clothes.ts";
 import {
   explain,
@@ -41,9 +38,10 @@ import {
   type Town,
   type Towns,
 } from "./forecast.ts";
+import { Wardrobe } from "./wardrobe.tsx";
 
 interface State {
-  clothes: Wardrobe;
+  clothes: StartingClothes;
 
   towns: Towns;
 
@@ -56,9 +54,6 @@ interface State {
   /** What the person says about the weather. It counts more than the forecast. */
   feel?: PerUser<Feel>;
   rain: PerUser<Default<boolean, false>>;
-
-  newKind: PerSession<Default<Kind, "T-shirt">>;
-  newFeel: PerSession<Default<Feel, "mild">>;
 }
 
 const chooseTown = handler<{ town: Town }, State>(({ town }, s) => {
@@ -71,6 +66,12 @@ const addTown = handler<{ text: string }, State>(({ text }, s) => {
   if (parts === null) {
     throw new Error(
       "Write the name, latitude and longitude, such as Porto 41.15 -8.61.",
+    );
+  }
+  const [latitude, longitude] = [Number(parts[2]), Number(parts[3])];
+  if (!(Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180)) {
+    throw new Error(
+      "A latitude is from -90 to 90, and a longitude from -180 to 180.",
     );
   }
   s.towns.push({
@@ -95,32 +96,6 @@ const useForecast = handler<void, State>((_, s) => {
 const wash = handler<{ garment: Garment; washing: boolean }, State>(
   ({ garment, washing }) => {
     garment.washing = washing;
-  },
-);
-
-const giveAway = handler<{ garment: Garment }, State>(({ garment }, s) => {
-  s.clothes.remove(garment);
-});
-
-const chooseKind = handler<{ kind: Kind }, State>(({ kind }, s) => {
-  s.newKind = kind;
-});
-
-const chooseFeel = handler<{ feel: Feel }, State>(({ feel }, s) => {
-  s.newFeel = feel;
-});
-
-const hang = handler<{ name: string; kind: Kind; feel: Feel }, State>(
-  ({ name, kind, feel }, s) => {
-    if (name.trim() === "") throw new Error("Give the garment a name.");
-    const range = rangeOf(feel);
-    s.clothes.push({
-      name: name.trim(),
-      kind,
-      color: "#8fa3b0",
-      from: range.from,
-      to: range.to,
-    });
   },
 );
 
@@ -168,20 +143,6 @@ export default pattern((s: PatternState<State>) => {
   const inTheWash = s.clothes.filter((garment) => garment.washing === true);
 
   const feels: Feel[] = ["freezing", "cold", "mild", "warm", "hot"];
-  const kinds: Kind[] = [
-    "T-shirt",
-    "shirt",
-    "coat",
-    "trousers",
-    "shorts",
-    "shoes",
-    "boots",
-    "sandals",
-    "hat",
-    "sun hat",
-    "scarf",
-    "umbrella",
-  ];
   return {
     waiting: answer.pending,
     problem,
@@ -194,7 +155,6 @@ export default pattern((s: PatternState<State>) => {
     setRain: setRain(s),
     useForecast: useForecast(s),
     wash: wash(s),
-    hang: hang(s),
     [TITLE]: "What to wear",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#a8503a", dark: "#f0a58c" } }}>
@@ -210,14 +170,24 @@ export default pattern((s: PatternState<State>) => {
                 ? `Asking for the weather in ${town?.name ?? "your town"}…`
                 : forecast !== undefined
                 ? `${
-                  town?.name ?? "your town"
-                } feels like ${degrees}° today, with a ${chance}% chance of rain.`
+                  town?.name ?? "Your town"
+                } feels like ${degrees}° today, and the chance of rain is ${chance}%.`
                 : "These clothes suit a mild, dry day."}
             </p>
             {s.feel === undefined && problem !== undefined && (
               <p style="margin:0;color:var(--cf-theme-color-text-muted)">
                 {explain(problem)} Say below how it feels outside.
               </p>
+            )}
+            {forecast !== undefined && (
+              <small>
+                <a
+                  href="https://open-meteo.com/"
+                  style="color:var(--cf-theme-color-text-muted)"
+                >
+                  Weather data by Open-Meteo.com
+                </a>
+              </small>
             )}
             <div style="display:flex;flex-wrap:wrap;gap:0.5rem">
               {s.towns.map((each) => (
@@ -234,7 +204,7 @@ export default pattern((s: PatternState<State>) => {
 
           <ul style={lineStyle(answer.pending)}>
             {today.map((garment) => (
-              <li style="display:grid;justify-items:center;align-items:start;gap:0.25rem;flex:1 1 7rem;border-top:3px solid var(--cf-theme-color-text-muted);padding-bottom:1rem;text-align:center">
+              <li style="display:flex;flex-direction:column;align-items:center;gap:0.25rem;flex:1 1 7rem;border-top:3px solid var(--cf-theme-color-text-muted);padding-bottom:1rem;text-align:center">
                 <svg
                   viewBox="0 0 64 70"
                   width="104"
@@ -313,81 +283,7 @@ export default pattern((s: PatternState<State>) => {
             </section>
           )}
 
-          <cf-collapsible>
-            <span slot="trigger">Change the wardrobe</span>
-            <section style="display:grid;gap:1rem;padding:1rem 0">
-              <div style="display:flex;flex-wrap:wrap;gap:0.25rem">
-                {kinds.map((kind) => (
-                  <cf-button
-                    variant={s.newKind === kind ? "solid" : "ghost"}
-                    aria-label={kind}
-                    aria-pressed={s.newKind === kind}
-                    onClick={() => chooseKind(s)({ kind })}
-                  >
-                    <svg
-                      viewBox="0 0 64 64"
-                      width="28"
-                      height="28"
-                      aria-hidden="true"
-                    >
-                      <path d={outline(kind)} fill="currentColor" />
-                    </svg>
-                  </cf-button>
-                ))}
-              </div>
-              <div style="display:flex;flex-wrap:wrap;gap:0.25rem">
-                {feels.map((feel) => (
-                  <cf-button
-                    variant={s.newFeel === feel ? "solid" : "ghost"}
-                    aria-label={`For ${feel} days`}
-                    aria-pressed={s.newFeel === feel}
-                    onClick={() => chooseFeel(s)({ feel })}
-                  >
-                    {feel}
-                  </cf-button>
-                ))}
-              </div>
-              <cf-message-input
-                aria-label="Name of the garment"
-                placeholder={`A ${s.newKind} for ${s.newFeel} days`}
-                buttonText="Hang it up"
-                oncf-send={(e) =>
-                  hang(s)({
-                    name: e.message,
-                    kind: s.newKind,
-                    feel: s.newFeel,
-                  })}
-              />
-              <ul style="display:grid;grid-template-columns:repeat(auto-fill, minmax(15rem, 1fr));gap:0 2rem;margin:0;padding:0">
-                {s.clothes.map((garment) => (
-                  <li style="display:flex;align-items:center;gap:0.5rem">
-                    <svg
-                      viewBox="0 0 64 64"
-                      width="28"
-                      height="28"
-                      aria-hidden="true"
-                    >
-                      <path
-                        d={outline(garment.kind)}
-                        fill={garment.color}
-                        stroke="currentColor"
-                        strokeWidth="2"
-                      />
-                    </svg>
-                    <span style="flex:1">{garment.name}</span>
-                    <cf-button
-                      variant="ghost"
-                      size="sm"
-                      aria-label={`Give away ${garment.name}`}
-                      onClick={() => giveAway(s)({ garment })}
-                    >
-                      Give away
-                    </cf-button>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          </cf-collapsible>
+          <Wardrobe clothes={s.clothes} />
 
           <section style="display:grid;gap:0.75rem">
             <h2 style="margin:0;font-size:1rem">Another town</h2>
