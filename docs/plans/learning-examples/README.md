@@ -33,10 +33,10 @@ policy, and have no order. They stay as they are.
 
 | Number | Pattern | Use | New |
 | --- | --- | --- | --- |
-| 01 | `water-glass` | Count today's glasses of water, with a glass that fills | State with a default, a handler, a derived value, a drawing that follows a value |
+| 01 | `water-glass` | Count today's glasses of water, with a glass that fills | State with a default, a handler, a derived value, a drawing that follows a value, showing a part only under a condition |
 | 02 | `mood-today` | Choose how today feels and see the page take its color | A union of texts, `switch`, a choice among buttons, a tint |
 | 03 | `tip-split` | Split a restaurant bill | Number fields, `PerSession` values, a function at module scope, text that is no number |
-| 04 | `door-sign` | A note for the door: back at three, baby asleep | Text entry, showing a part only under a condition, a shared value beside a draft |
+| 04 | `door-sign` | A note for the door: back at three, baby asleep | A form, sending what the page shows to a handler, a shared value beside a draft |
 | 05 | `dinner-dice` | Let chance decide what to cook | Constants, `ctx.random`, refusing an action with a message |
 
 ### Level 2: lists
@@ -140,13 +140,21 @@ read.
 
 ## Progress
 
-| Level | Built | Verified |
+| Numbers | Built | Verified |
 | --- | --- | --- |
-| 1 | | |
-| 2 | | |
-| 3 | | |
-| 4 | | |
-| 5 | | |
-| 6 | | |
-| 7 | | |
-| 8 | | |
+| 01 to 04 | yes | yes |
+| 05 to 07 | yes | yes |
+| 08 to 10 | yes | |
+| 11 to 13 | | |
+| 14 and 15 | | |
+| 16 to 18 | | |
+| 19 and 20 | | |
+| 21 and 22 | yes | |
+| 23 to 25 | | |
+| 26 and 27 | yes | |
+| 28 to 30 | | |
+| 31 to 33 | yes | |
+| 34 and 35 | yes | |
+| 36 and 37 | yes | |
+| 38 and 39 | yes | |
+| 40 | | |
