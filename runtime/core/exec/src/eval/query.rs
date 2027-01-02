@@ -2626,6 +2626,7 @@ impl Read<'_, '_> {
             self.charge(1)?;
             if skip {
                 let before = self.observation.clone();
+                let denied = self.counts.clearance_denied;
                 match self.for_row(|read| read.scan_row(key, row, references)) {
                     Ok(item)
                         if cfc::readable(
@@ -2646,6 +2647,7 @@ impl Read<'_, '_> {
                         {
                             self.counts.unavailable = None;
                             self.observation = before;
+                            self.counts.clearance_denied = denied;
                             self.evaluator.audit.ok_or(Refusal::Refused)?(key)?;
                         } else {
                             return Err(Refusal::Refused);
@@ -2653,6 +2655,8 @@ impl Read<'_, '_> {
                     }
                     Ok(_) | Err(Refusal::Refused) => {
                         self.observation = before;
+                        // A later failure must not show that a row was left out.
+                        self.counts.clearance_denied = denied;
                         self.evaluator.audit.ok_or(Refusal::Refused)?(key)?;
                     }
                     Err(error) => return Err(error),
@@ -2805,32 +2809,45 @@ impl Read<'_, '_> {
         if let Some(trace) = &mut self.counts.observations {
             trace.rows.insert(key.clone());
         }
-        if relation.is_some_and(|rel| rel != key.relation) {
-            return Err(Refusal::InvalidInput);
-        }
-        let label = cfc::row_membership(self.evaluator.world, key, self.labels)?;
+        // A row that this reader may not know of gives no match, under the label
+        // of a row that is gone (DATA-15).
+        let world = self.evaluator.world;
+        let relation = relation.unwrap_or(key.relation);
+        let label = cfc::membership_bound(world, relation, self.labels)?;
         self.observe(&label)?;
-        if !self.evaluator.in_scope(key) {
+        // A point read of one collection cannot match a row of another,
+        // even when the collections have the same row type (LABEL-80).
+        if relation != key.relation || !self.evaluator.in_scope(key) {
             return Ok(None);
         }
-        if let Some(tombstone) = self.evaluator.world.tombstones.get(key) {
+        if let Some(tombstone) = world.tombstones.get(key) {
             self.observe(tombstone)?;
+            return Ok(None);
         }
-        match self
-            .evaluator
-            .world
-            .lookup_reference(self.evaluator.session, key)
-        {
-            Ok(row) => row.map(|row| self.scan_row(key, row, false)).transpose(),
+        if world.omitted.contains_key(key) {
+            return Ok(None);
+        }
+        let row = match world.lookup_reference(self.evaluator.session, key) {
+            Ok(Some(row)) => row,
+            Ok(None) => return Ok(None),
             Err(label) => {
                 self.observe(label)?;
                 let reason = Value::Reason(UnavailableReason::Syncing);
-                Ok(Some(OutputRow {
+                return Ok(Some(OutputRow {
                     record: Datum::new(reason, self.computed_shared()),
                     ..self.no_match(key.id)
-                }))
+                }));
             }
+        };
+        let reader = self.evaluator.session.clearance();
+        if !self
+            .labels
+            .can_access_id(reader, &row.existence)
+            .map_err(|_| Refusal::Refused)?
+        {
+            return Ok(None);
         }
+        self.scan_row(key, row, false).map(Some)
     }
 
     fn argument(

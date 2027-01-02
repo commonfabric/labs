@@ -29,6 +29,16 @@ use commonfabric_core_store::{
     schema::Value,
 };
 
+/// Checks the envelope shared by all space verbs, including a revocation
+/// that a fenced space cannot yet commit.
+pub(super) fn valid_space_event(event: &EventMessage) -> bool {
+    event.plan.is_none_or(|hash| hash == super::views::plan().0)
+        && event.owning_row.is_none()
+        && event.dependencies.is_empty()
+        && event.client_event_id.len() >= 16
+        && matches!(event.session_values.as_slice(), [] | [0, 0, 0, 0])
+}
+
 pub(super) enum BranchOutcome {
     Install(Installation),
     Removal(u64, call::Outcome),
@@ -731,12 +741,7 @@ impl Live {
         verb: SpaceVerbId,
         presented: Option<Presentation>,
     ) -> HostResult<(Outcome, Option<bool>)> {
-        if m.plan.is_some_and(|hash| hash != super::views::plan().0)
-            || m.owning_row.is_some()
-            || !m.dependencies.is_empty()
-            || m.client_event_id.len() < 16
-            || !matches!(m.session_values.as_slice(), [] | [0, 0, 0, 0])
-        {
+        if !valid_space_event(m) {
             return Ok((rejected(ReasonClass::Invalid), None));
         }
         let actor = peer.session.principal;
@@ -948,15 +953,7 @@ impl Live {
                     )?)
                 } else {
                     let proof = Revocation::decode(bytes).map_err(|_| invalid)?;
-                    // The issuer can sign a revocation for another session to
-                    // deliver. A device signature needs its representing chain.
-                    let chain = if commonfabric_core_identity::did_from_public_key(&proof.key)
-                        == proof.issuer
-                    {
-                        &[][..]
-                    } else {
-                        peer.verified.chain()
-                    };
+                    let chain = peer.revocation_chain(&proof);
                     if proof.issuer.digest() != actor.0
                         || proof.verify(chain, time as u64, |_| false).is_err()
                     {

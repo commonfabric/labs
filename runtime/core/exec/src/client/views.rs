@@ -1743,7 +1743,7 @@ pub fn walk(
         None,
         &mut read,
         render::Show {
-            hole: &mut |template, hole, _, v| {
+            hole: &mut |template, hole, _, v, _| {
                 // Walking selects regions and lists only. A wrapped member is
                 // resolved separately against its provider, never as a selector.
                 if matches!(*v.value, Value::Some(_))
@@ -1756,7 +1756,7 @@ pub fn walk(
                 Ok(Some(v.clone()))
             },
             place: &mut |_| true,
-            fits: &mut |_, _, _, _| Ok(true),
+            fits: &mut |_, _, _, _, _| Ok(true),
         },
     )?;
     Ok(())

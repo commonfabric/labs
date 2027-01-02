@@ -337,10 +337,9 @@ fn with_elements_in_place(mut compiled: CompiledPlan) -> CompiledPlan {
 async fn an_element_goes_and_comes_back_with_the_label_of_its_condition() {
     let note = r#"{s.names.length > 0 && <b>{shown(s.note)}</b>}"#;
     for element in [
-        COPY,
         BOARD,
         // The element itself computes something there.
-        r#"<cf-copy-button text={"To " + s.title} />"#,
+        r#"<Team roster={["To", s.title]} />"#,
         "<p><i>{s.title}</i><Plain /></p>",
         // A list stands below the condition.
         "<div><i>{s.title}</i>{members().slice(0, 1).map((one) => <p><Plain /></p>)}</div>",
@@ -414,13 +413,14 @@ async fn a_blank_text_field_leaves_the_element_beside_it() {
 }
 
 /// The label of a value decides, not the value: a value that fails, or that its
-/// place could not take, brings no other answer.
+/// place could not take, brings no other answer. A copy button in a public place
+/// stays there without the text that it may not have.
 #[tokio::test]
 async fn an_element_does_not_show_what_the_private_value_is() {
     let copy = |text: &str| format!("<cf-copy-button text={{{text}}} />");
     for (element, there) in [
-        (copy("box.text"), 0),
-        (copy("strict(box.text)"), 0),
+        (copy("box.text"), 1),
+        (copy("strict(box.text)"), 1),
         ("<Team roster={[box.text]} />".into(), 0),
         // The place of the guest is public, and only what it gets is not.
         (
@@ -448,9 +448,12 @@ async fn an_element_does_not_show_what_the_private_value_is() {
             let default =
                 |note: &str| format!(r#"note: PerUser<Private<Default<string, "{note}">>>"#);
             *source = source.replace(&default(""), &default(note));
-            let app = Harness::install(compile_modules(modules), &[1]).await;
+            let mut app = Harness::install(compile_modules(modules), &[1]).await;
             assert_eq!(texts(app.view(0), "b"), ["open"], "{element} {note}");
             assert_eq!(handed(app.view(0)), there, "{element} {note}");
+            if element == copy("box.text") && !note.is_empty() {
+                assert!(!app.commands_hold(0, note), "{element} {note}");
+            }
             app.shutdown().await;
         }
     }
@@ -760,7 +763,7 @@ async fn a_tab_leaves_out_an_element_that_its_own_private_list_brings() {
         (rows, lists[1], true),
         (r#"s.title !== "" && <p>ELEMENT</p>"#, lists[0], true),
     ] {
-        for (element, served) in [(PLAIN, ""), (PLAIN, answer), (COPY, ""), (COPY, answer)] {
+        for (element, served) in [(PLAIN, ""), (PLAIN, answer), (BOARD, ""), (BOARD, answer)] {
             let body = format!(
                 "const box = {{ many: s.notes.length, title: s.title }};@@<b>{{s.notes.length}}</b>{{{condition}}}{served}"
             )
@@ -1026,8 +1029,8 @@ async fn an_element_is_not_left_out_for_the_text_of_a_value() {
 /// page. The other order draws the element where the condition is public.
 #[tokio::test]
 async fn a_page_with_a_missing_element_shows_the_rest() {
-    let chosen = format!("{{s.chosen === undefined && {COPY}}}");
-    let wish = format!("{{s.wished === undefined && {COPY}}}");
+    let chosen = format!("{{s.chosen === undefined && {BOARD}}}");
+    let wish = format!("{{s.wished === undefined && {BOARD}}}");
     let note = "<b>{shown(s.note)}</b>";
     for (body, there) in [
         (format!("{note}{chosen}"), 0),

@@ -5,7 +5,7 @@ use std::rc::Rc;
 use commonfabric_core_ir::{identity::Id, plan::*};
 
 use commonfabric_core_kernel::TimedLabel;
-use commonfabric_core_verify::{copies, hands_out};
+use commonfabric_core_verify::hands_out;
 
 use crate::{Datum, Refusal, Value, availability::Outcome, eval::OutputRow};
 
@@ -107,7 +107,12 @@ pub enum Change {
     Unreturned {
         event: Vec<u8>,
     },
-    /// The batch paints the new baseline of a view that the page already showed.
+    /// The server needs the values of an event that named earlier ones. The event
+    /// goes out again with them, in the place of the first message.
+    Restated {
+        event: Box<crate::client::Event>,
+    },
+    /// The batch replaces a view or changes what a control stands for.
     Baseline,
     /// The page shows a new version of its pattern, which has no place for a
     /// text that the person typed.
@@ -403,20 +408,22 @@ impl Node {
 
 type ReadView<'a> =
     dyn FnMut(ViewId, Option<&Window>) -> Result<Outcome<Vec<OutputRow>>, Refusal> + 'a;
-type ShowHole<'a> =
-    dyn FnMut(TemplateId, HoleId, Target, &Datum) -> Result<Option<Datum>, Refusal> + 'a;
+type ShowHole<'a> = dyn FnMut(TemplateId, HoleId, Target, &Datum, &[TimedLabel]) -> Result<Option<Datum>, Refusal>
+    + 'a;
 /// Whether everyone may know these labels.
 type ShowPlace<'a> = dyn FnMut(&[TimedLabel]) -> bool + 'a;
-/// Whether the labels of a value admit it to its place. What the value is, or
-/// that it failed, does not count.
-type Fits<'a> = dyn FnMut(TemplateId, HoleId, Target, &Datum) -> Result<bool, Refusal> + 'a;
+/// Whether the labels of a value admit it to its place, or leave only that place
+/// blank. What the value is, or that it failed, does not count.
+type Fits<'a> =
+    dyn FnMut(TemplateId, HoleId, Target, &Datum, &[TimedLabel]) -> Result<bool, Refusal> + 'a;
 
 /// What may be drawn.
 pub(crate) struct Show<'r, 's> {
     pub hole: &'r mut ShowHole<'s>,
     /// Asked for each template with an element that hands out what it gets. The
     /// region around it stays empty if not everyone may know why it is there,
-    /// or if the element may not take a value (CLIENT-62).
+    /// or if the element may not take a value and cannot go without it
+    /// (CLIENT-62).
     pub place: &'r mut ShowPlace<'s>,
     /// Asked for each value of such a template.
     pub fits: &'r mut Fits<'s>,
@@ -439,7 +446,8 @@ pub(crate) fn scene<'a>(
         applications: PlanTable::new(),
         read,
         show,
-        around: Vec::new(),
+        page: rows.first().map(|row| row.existence().clone()),
+        selected_by: Vec::new(),
         budget: 65_536,
     };
     let root = plan
@@ -469,9 +477,12 @@ struct Builder<'p, 'r, 's> {
     applications: PlanTable<(TemplateId, usize), Rc<PlanTable<InputId, Binding>>>,
     read: &'r mut ReadView<'s>,
     show: Show<'r, 's>,
-    /// What decided that the template being drawn is there: the labels of the
-    /// rows and of the conditions around it.
-    around: Vec<TimedLabel>,
+    /// What decided that the page has its row. A fixed template is there without
+    /// it, but what the template gets is not.
+    page: Option<TimedLabel>,
+    /// What put the current template on the page: why the list rows around it are
+    /// there, and the conditions.
+    selected_by: Vec<TimedLabel>,
     budget: usize,
 }
 
@@ -523,17 +534,14 @@ impl Builder<'_, '_, '_> {
                 },
             );
         }
-        let depths = self.around.len();
-        self.around.extend(row.map(|row| row.existence().clone()));
-        let shown = if hands_out(&definition.root) {
-            (self.show.place)(&self.around) && self.takes(id, row)?
-        } else {
-            // A button without the text that it copies is of no use.
-            !copies(&definition.root) || self.takes(id, row)?
-        };
-        let drawn = shown.then(|| self.draw(id, row, depth, previous));
-        self.around.truncate(depths);
-        Ok(drawn.transpose()?.flatten())
+        if hands_out(&definition.root)
+            && !((self.show.place)(self.page.as_slice())
+                && (self.show.place)(&self.selected_by)
+                && self.takes(id, row)?)
+        {
+            return Ok(None);
+        }
+        self.draw(id, row, depth, previous)
     }
 
     /// Whether the labels let each value of this template go where it is shown.
@@ -544,7 +552,7 @@ impl Builder<'_, '_, '_> {
             let Ok(value) = row.field(hole.field) else {
                 continue;
             };
-            if !(self.show.fits)(id, *key, target, value)? {
+            if !(self.show.fits)(id, *key, target, value, &self.selected_by)? {
                 return Ok(false);
             }
         }
@@ -592,7 +600,7 @@ impl Builder<'_, '_, '_> {
                 let checked = match row.field(hole.field) {
                     // A position without a value shows nothing (LANG-92).
                     Ok(value) if value.reason().is_none() => {
-                        (self.show.hole)(id, *key, target, value)?
+                        (self.show.hole)(id, *key, target, value, &self.selected_by)?
                     }
                     _ => None,
                 };
@@ -701,12 +709,12 @@ impl Builder<'_, '_, '_> {
                     .map_or(*default, |value| selected(value, arms, *default))
                     .filter(|_| !unavailable);
                 let condition = condition.map(|value| value.label.clone());
-                let depths = self.around.len();
-                self.around.extend(value.map(|value| value.label.clone()));
+                let outer = self.selected_by.len();
+                self.selected_by.extend(condition.clone());
                 let child = template
                     .map(|template| self.node(template, row, depth + 1, None))
                     .transpose()?;
-                self.around.truncate(depths);
+                self.selected_by.truncate(outer);
                 // The page shows the default for a selector that has no arm.
                 match child {
                     Some(None) if default.is_some() => return Ok(false),
@@ -745,7 +753,10 @@ impl Builder<'_, '_, '_> {
                         )
                         .map(|i| &items[i].1)
                     });
-                    let Some(drawn) = self.node(*item, Some(row), depth + 1, prior)? else {
+                    self.selected_by.push(row.existence().clone());
+                    let drawn = self.node(*item, Some(row), depth + 1, prior)?;
+                    self.selected_by.pop();
+                    let Some(drawn) = drawn else {
                         return Ok(false);
                     };
                     list.push((row.id, drawn));
@@ -1022,9 +1033,9 @@ mod tests {
             None,
             &mut |_, _| unreachable!(),
             Show {
-                hole: &mut |_, _, _, _| unreachable!(),
+                hole: &mut |_, _, _, _, _| unreachable!(),
                 place: &mut |_| unreachable!(),
-                fits: &mut |_, _, _, _| unreachable!(),
+                fits: &mut |_, _, _, _, _| unreachable!(),
             },
         )
         .unwrap();
@@ -1085,9 +1096,9 @@ mod tests {
                 None,
                 &mut |_, _| unreachable!(),
                 Show {
-                    hole: &mut |_, _, _, v| Ok(Some(v.clone())),
+                    hole: &mut |_, _, _, v, _| Ok(Some(v.clone())),
                     place: &mut |_| true,
-                    fits: &mut |_, _, _, _| Ok(true),
+                    fits: &mut |_, _, _, _, _| Ok(true),
                 },
             )
             .unwrap()
@@ -1157,9 +1168,9 @@ mod tests {
                 None,
                 &mut |_, _| unreachable!(),
                 Show {
-                    hole: &mut |_, _, _, v| Ok(Some(v.clone())),
+                    hole: &mut |_, _, _, v, _| Ok(Some(v.clone())),
                     place: &mut |_| true,
-                    fits: &mut |_, _, _, _| Ok(true),
+                    fits: &mut |_, _, _, _, _| Ok(true),
                 },
             )
             .unwrap()
@@ -1241,9 +1252,9 @@ mod tests {
                 previous,
                 &mut |_, _| Ok(Ok(rows.clone())),
                 Show {
-                    hole: &mut |_, _, _, v| Ok(allowed.then(|| v.clone())),
+                    hole: &mut |_, _, _, v, _| Ok(allowed.then(|| v.clone())),
                     place: &mut |_| true,
-                    fits: &mut |_, _, _, _| Ok(true),
+                    fits: &mut |_, _, _, _, _| Ok(true),
                 },
             )
             .unwrap();
@@ -1343,9 +1354,9 @@ mod tests {
                     None,
                     &mut |_, _| Err(Refusal::Missing),
                     Show {
-                        hole: &mut |_, _, _, value| Ok(Some(value.clone())),
+                        hole: &mut |_, _, _, value, _| Ok(Some(value.clone())),
                         place: &mut |around| around.iter().all(|label| *label == public),
-                        fits: &mut |_, _, _, _| Ok(true),
+                        fits: &mut |_, _, _, _, _| Ok(true),
                     },
                 );
                 let there = *existence == public;
@@ -1405,9 +1416,9 @@ mod tests {
             None,
             &mut |_, _| Err(Refusal::Missing),
             Show {
-                hole: &mut |_, _, _, value| Ok(Some(value.clone())),
+                hole: &mut |_, _, _, value, _| Ok(Some(value.clone())),
                 place: &mut |_| true,
-                fits: &mut |_, _, _, _| Ok(true),
+                fits: &mut |_, _, _, _, _| Ok(true),
             },
         );
         let scene = scene.unwrap();

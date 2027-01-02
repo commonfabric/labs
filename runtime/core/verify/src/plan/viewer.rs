@@ -117,18 +117,11 @@ pub fn component_hands_out(tag: &str) -> bool {
     HAND_OUT.contains(&tag) || !component(tag)
 }
 
-/// The component whose text other programs get when the person presses it.
-const COPIES: &str = "cf-copy-button";
-
-/// Whether the compiler gives a component a template of its own, so that a page
-/// can leave out only it: where it hands out what it gets, now or on a press.
+/// Whether the compiler gives a component a template of its own. Then a page can
+/// leave out only it, and the other values of its row do not count for it. A
+/// `cf-copy-button` hands out its text on a press.
 pub fn component_stands_alone(tag: &str) -> bool {
-    tag == COPIES || component_hands_out(tag)
-}
-
-/// Whether a template is only a button that copies its text.
-pub fn copies(node: &TemplateNode) -> bool {
-    matches!(node, TemplateNode::Component { component, .. } if component.index_key() == COPIES.as_bytes())
+    tag == "cf-copy-button" || component_hands_out(tag)
 }
 
 /// Whether the part of a template that is there without another choice has an

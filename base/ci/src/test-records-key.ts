@@ -107,6 +107,9 @@ export interface KeyToolDeps {
   /** Every GitHub token this workstation offers, in the order to try them. */
   githubTokens: () => Promise<GithubToken[]>;
 
+  /** Writes a new pending file with exclusive creation. */
+  writeTextFile?: typeof Deno.writeTextFile;
+
   /** Waits out one polling interval. */
   pause: () => Promise<void>;
 }
@@ -359,7 +362,8 @@ async function newKey(
     await replaceFile(path, text, { secret: true });
   } else {
     try {
-      await Deno.writeTextFile(path, text, { mode: 0o600, createNew: true });
+      const write = deps.writeTextFile ?? Deno.writeTextFile;
+      await write(path, text, { mode: 0o600, createNew: true });
     } catch (error) {
       if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
       throw new KeyToolError(

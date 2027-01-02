@@ -1009,6 +1009,28 @@ impl PlanSchema<'_> {
         .unwrap_or(false)
     }
 
+    /// Checks a single field offered to a wish (DATA-93). A wished instance
+    /// travels as a handle. Its members are checked against the instance at
+    /// each use (DATA-95, XSPACE-37), just as for a verb argument.
+    pub fn accepts_wished_export(
+        &self,
+        local: TypeId,
+        provider: &PlanSchema<'_>,
+        remote: TypeId,
+    ) -> bool {
+        let kind = |id: TypeId| self.types.get(id.0 as usize);
+        let requested = match kind(local) {
+            Some(TypeDef::Optional { value }) => kind(*value),
+            ty => ty,
+        };
+        match requested {
+            Some(TypeDef::Reference {
+                kind: RefKind::Instance { .. },
+            }) => self.accepts_argument(local, provider, remote),
+            _ => self.accepts_export(local, provider, remote),
+        }
+    }
+
     /// Checks that a verb which takes the type `local` can take an argument of the
     /// type `remote` from `sender`. The sender and receiver can name different
     /// interfaces for an instance. Each use checks the members it needs against

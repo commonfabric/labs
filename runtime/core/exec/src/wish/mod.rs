@@ -1,7 +1,8 @@
 //! Reads through an authenticated root snapshot without creating a binding.
 
 use crate::{
-    Datum, Refusal, Value, VerifiedPlan, World, cfc,
+    Datum, Refusal, Value, VerifiedPlan, World,
+    cfc::{self, Session},
     eval::{EvalCounters, Evaluator, QueryOutput, types},
 };
 pub use commonfabric_core_ir::identity::home_space;
@@ -29,7 +30,9 @@ pub trait Root {
         false
     }
 
-    fn materialize(&self, time: u64, labels: &mut LabelDictionary) -> Result<World, Refusal>;
+    /// The rows as this reader finds them, at the time of the session.
+    fn materialize(&self, reader: &Session, labels: &mut LabelDictionary)
+    -> Result<World, Refusal>;
 
     /// The handle by which the space `reader` names the instance that this root
     /// names `id` (DATA-95).
@@ -204,8 +207,8 @@ fn resolve(
         let field = fields.next().ok_or(Unavailable::Shape)?;
         if fields.next().is_some()
             || (!optional && field.ty.optional)
-            || !(reader.accepts_export(ty, provider, field.ty.ty)
-                || reader.accepts_export(def.ty, provider, field.ty.ty))
+            || !(reader.accepts_wished_export(ty, provider, field.ty.ty)
+                || reader.accepts_wished_export(def.ty, provider, field.ty.ty))
         {
             return Err(Unavailable::Shape);
         }
@@ -367,12 +370,10 @@ impl Evaluator<'_> {
     ) -> Result<(Match, QueryOutput), Unavailable> {
         let (root, shape) = self.matched(id)?;
         let provider = root.plan();
-        let time = self.session.event_time();
-        let time: u64 = time.try_into().map_err(|_| Unavailable::Refused)?;
         // This prepares the labels of all that the root holds. The offer depends
         // only on those that its query reads.
         let world = labels
-            .untraced(|labels| root.materialize(time, labels))
+            .untraced(|labels| root.materialize(self.session, labels))
             .map_err(|_| Unavailable::Refused)?;
         let mut counters = EvalCounters::default();
         let output = Evaluator::new(

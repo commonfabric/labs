@@ -29,7 +29,7 @@ use commonfabric_core_store::{
     instances::{ExternalInstance, Instance},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
@@ -454,6 +454,20 @@ impl Engine {
                 returned,
                 columns,
             );
+        }
+    }
+
+    /// Notes the rows that the values of the tab of `peer` name which a
+    /// committed event carried.
+    pub(super) fn carry(
+        &mut self,
+        peer: &Peer,
+        page: (SpaceId, commonfabric_core_ir::plan::PlanHash),
+        named: &BTreeMap<commonfabric_core_ir::plan::FieldUse, BTreeSet<[u8; 32]>>,
+    ) {
+        if let Some(client) = self.clients.get(&peer.id) {
+            let id = client.session.acting.id;
+            self.core.get_mut().carry(id, page, named);
         }
     }
 
@@ -1721,6 +1735,10 @@ impl Live {
         self.application.clear_page();
         self.application.call_reads.clear();
         self.application.leases.clear();
+        // Another plan may have none of the calls that read other spaces.
+        for creator in self.application.creators.values_mut() {
+            creator.forget_reads();
+        }
         self.engine = None;
         // A role or installation change may leave unaffected windows open.
         // Transfer their demands even if they need no new projection.
@@ -2807,7 +2825,7 @@ impl Engine {
                                     peer.log_refusals(&self.id, &frame);
                                     let mut ids = peer.ids.lock().unwrap();
                                     let frame = ServerMessage::Frame(frame);
-                                    ids.batch(self.id, &frame, &[]);
+                                    ids.batch(self.id, &frame, &[], peer.verified.mount_moves);
                                     for end in ended {
                                         ids.end(self.id, end.sub_id);
                                     }
@@ -2831,7 +2849,8 @@ impl Engine {
                                 ids.resume(self.id, *head);
                                 Some(sub)
                             } else {
-                                if let Some(compact) = ids.batch(self.id, message, &[])
+                                if let Some(compact) =
+                                    ids.batch(self.id, message, &[], peer.verified.mount_moves)
                                     && peer.verified.mount_reuse
                                     && let ServerMessage::Frame(frame) = message
                                 {

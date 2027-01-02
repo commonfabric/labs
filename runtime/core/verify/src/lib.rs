@@ -18,7 +18,7 @@ pub use plan::{
     BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp, Equality, Filter, InstalledPlan, Lookup,
     MemberColumn, MemberQuery, MemberResult, Operand, PlanRejection, PlanSchema, ReferenceLookup,
     StoredRow, Test, TextEditor, Translation, VerifiedPlan, component_hands_out,
-    component_stands_alone, computed_drawing_attribute, copies, declared_lookup, drawing_attribute,
+    component_stands_alone, computed_drawing_attribute, declared_lookup, drawing_attribute,
     drawing_element, drawn_properties, emptied_property, hands_out, hands_out_inside,
     member_lookup, numeric_window_sort, plain_columns, plain_type, reads_only_length,
     reference_lookup, row_field_sort, row_lookup, safe_property, safe_url, sorted_window_key,

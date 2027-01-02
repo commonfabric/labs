@@ -1937,9 +1937,8 @@ fn a_writer_policy_controls_admission_and_leaves_the_press_unconfirmed() {
     })
     .unwrap();
     let batch = core.tick(2.).unwrap();
-    if !batch.changes.is_empty() {
-        hole(&batch, 1);
-    }
+    // The new grant position ends the earlier paint without changing the value.
+    assert_eq!(batch.changes, [Change::Baseline]);
     let press = core.submit(click(instance), 3.).unwrap();
     assert!(press.event.is_some());
     assert!(press.render.changes.is_empty());
@@ -3014,8 +3013,8 @@ fn ordinary_lookup_retains_the_source_on_a_miss_and_skip_audits_withheld_rows() 
     assert_eq!(*result.rows[0].field(COUNT).unwrap().value, Value::Int(1));
     assert_eq!(skipped.into_inner(), vec![key(&identity, 3)]);
 
-    // The host left out a row. A listing and a lookup of another row still work.
-    // A total and a lookup of the row itself are refused.
+    // The host left out a row. A listing and a lookup of another row still work,
+    // and a lookup of the row itself finds nothing. A total is refused.
     world.rows.remove(&key(&identity, 3));
     let mut strict = plan.clone();
     strict.queries.get_mut(&QUERY).unwrap().row_set_mode = RowSetMode::Strict;
@@ -3029,7 +3028,7 @@ fn ordinary_lookup_retains_the_source_on_a_miss_and_skip_audits_withheld_rows() 
         (key(&identity, 3), &verified, lookup, true),
         (key(&identity, 3), &strict, QUERY, false),
         (elsewhere, &strict, QUERY, true),
-        (key(&identity, 1), &verified, lookup, false),
+        (key(&identity, 1), &verified, lookup, true),
     ] {
         world.omitted = [(withheld.clone(), ())].into();
         let result = Evaluator::new(plan, &world, &viewer, &identity, &bindings, &writers).query(
@@ -3900,7 +3899,8 @@ fn tick_composed_removes_only_the_expired_child() {
         Err(Refusal::Refused)
     ));
     let after = core.tick_composed(3000.).unwrap();
-    assert!(after.roots.changes.is_empty());
+    // Losing the child changes which controls a press can reach.
+    assert_eq!(after.roots.changes, [Change::Baseline]);
     assert!(matches!(after.children.as_slice(),
         [Command::Render(Change::Unmount { instance: InstanceRef::Explicit(id) })] if *id == expired));
     assert!(core.tick_composed(4000.).unwrap().children.is_empty());
@@ -4704,10 +4704,12 @@ fn checked_frames_require_this_recipients_prior_rows_and_event() {
             relation: RelationId(1),
             id: [3; 32],
         },
-        RowEdit::Put(Box::new(linked(2, 3))),
     ] {
         assert!(CheckedFrame::check(&delta(3, vec![edit]), &[], &state, &releases).is_err());
     }
+    // The row that a reference names can be gone (DATA-15).
+    let dangling = delta(3, vec![RowEdit::Put(Box::new(linked(2, 3)))]);
+    assert!(CheckedFrame::check(&dangling, &[], &state, &releases).is_ok());
     let remove = delta(
         3,
         vec![RowEdit::Remove {
@@ -7215,6 +7217,10 @@ mod new_rows;
 mod loops;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/filters.rs"]
+mod filters;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/generic_helpers.rs"]
 mod generic_helpers;
 
@@ -9132,6 +9138,9 @@ mod stored_evidence;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/failures.rs"]
 mod failures;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/removed_targets.rs"]
+mod removed_targets;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/repeated_calls.rs"]
 mod repeated_calls;

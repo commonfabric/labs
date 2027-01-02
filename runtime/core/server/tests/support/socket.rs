@@ -15,7 +15,7 @@ use commonfabric_core_exec::{Datum, Value, client::Event};
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::plan::{HandlerId, PlanHash};
 use commonfabric_core_kernel::LabelDictionary;
-use commonfabric_core_protocol::session::TAB_LIST_CHANGES;
+use commonfabric_core_protocol::session::{TAB_LIST_CHANGES, UNANSWERED_EVENTS};
 use commonfabric_core_server::{auth::PROTOCOL, protocol::*};
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
@@ -207,22 +207,32 @@ pub(super) async fn open_engine(url: String, signer: u8) -> (Socket, [u8; 32]) {
 pub(super) async fn open_kind(url: String, signer: u8, kind: ClientKind) -> (Socket, [u8; 32]) {
     open_with_reader(url, signer, kind, None).await
 }
+
+fn browser_features() -> Vec<String> {
+    [
+        "base",
+        "called-values",
+        "failed-parts",
+        "removed-rows",
+        "list-reason",
+        TAB_LIST_CHANGES,
+        UNANSWERED_EVENTS,
+    ]
+    .map(String::from)
+    .into()
+}
+
 pub(super) async fn open_with_reader(
     url: String,
     signer: u8,
     kind: ClientKind,
     reads_for: Option<&[u8]>,
 ) -> (Socket, [u8; 32]) {
-    let mut understands = vec!["base".into()];
-    if matches!(kind, ClientKind::Engine(_)) {
-        let named = [
-            "called-values",
-            "failed-parts",
-            "list-reason",
-            TAB_LIST_CHANGES,
-        ];
-        understands.extend(named.map(String::from));
-    }
+    let understands = if matches!(kind, ClientKind::Engine(_)) {
+        browser_features()
+    } else {
+        vec!["base".into()]
+    };
     open_with_features(url, signer, kind, reads_for, understands).await
 }
 
@@ -276,8 +286,6 @@ pub(super) async fn open_with_scope(
 /// Opens the session of a page whose signer acts through the delegations.
 #[allow(dead_code)]
 pub(super) async fn open_page(addr: SocketAddr, signer: u8, chain: &[Vec<u8>]) -> Socket {
-    let understands = ["base", "called-values", "list-reason", TAB_LIST_CHANGES];
-    let understands = understands.map(String::from);
     let url = format!("ws://{addr}/ws");
     open_session(
         url,
@@ -285,7 +293,7 @@ pub(super) async fn open_page(addr: SocketAddr, signer: u8, chain: &[Vec<u8>]) -
         browser(),
         chain,
         None,
-        understands.into(),
+        browser_features(),
         None,
     )
     .await
