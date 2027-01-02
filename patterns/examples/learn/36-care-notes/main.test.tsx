@@ -33,10 +33,10 @@ export const readers = test("a private note has few readers", (t) => {
     ]),
     // The writers read their own. Neither learns that there is another one.
     cleo.sees(control("note", "Private note").all.textContent, [
-      "She slipped on the steps.Cleo, todayRemove",
+      "She slipped on the steps.Cleo, todayMoreRemove",
     ]),
     rosa.sees(control("note", "Private note").all.textContent, [
-      "I do not want a walker.Rosa, todayRemove",
+      "I do not want a walker.Rosa, todayMoreRemove",
     ]),
     rosa.sees(page.notes, [{ text: "Soup for lunch, all of it." }]),
   ];

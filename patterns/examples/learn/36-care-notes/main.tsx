@@ -75,6 +75,11 @@ const LIST =
   "display:flex;flex-direction:column;gap:0.875rem;margin:0;padding:0";
 const QUIET =
   "margin:0;font-size:0.875rem;color:var(--cf-theme-color-text-muted)";
+/**
+ * For the buttons of a row that moves away. They are closed at first, so that the
+ * second press of a double click does not change the row that takes its place.
+ */
+const MORE = "align-self:start;padding-top:0.3rem;text-align:right";
 const LINE =
   "display:flex;align-items:center;justify-content:space-between;gap:0.5rem;min-height:2rem";
 
@@ -109,7 +114,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
           accentColor: { light: "#9a3f5d", dark: "#f0a3bb" },
         }}
       >
-        <main style="display:flex;flex-direction:column;gap:1.25rem;box-sizing:border-box;width:100%;max-width:62rem;margin:0 auto;padding:1.5rem 1rem 3rem">
+        <div style="display:flex;flex-direction:column;gap:1.25rem;box-sizing:border-box;width:100%;max-width:62rem;margin:0 auto;padding:1.5rem 1rem 3rem">
           <h1 style="margin:0;font-size:1.75rem">Care notes for {s.parent}</h1>
 
           <section
@@ -123,14 +128,18 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                   <div style={LINE}>
                     <span style="font-size:0.875rem">{fact.source}</span>
                     {me !== undefined && (
-                      <cf-button
-                        size="sm"
-                        variant="ghost"
-                        aria-label={`Out of date: ${fact.text}`}
-                        onClick={() => setCurrent(s)({ fact, current: false })}
-                      >
-                        Out of date
-                      </cf-button>
+                      <details style={MORE}>
+                        <summary style="font-size:0.875rem">More</summary>
+                        <cf-button
+                          size="sm"
+                          variant="outline"
+                          aria-label={`Out of date: ${fact.text}`}
+                          onClick={() =>
+                            setCurrent(s)({ fact, current: false })}
+                        >
+                          Out of date
+                        </cf-button>
+                      </details>
                     )}
                   </div>
                 </li>
@@ -202,35 +211,38 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                       <span style={QUIET}>
                         {note.name}, {dayWords(note.day, utcDay)}
                       </span>
-                      <span>
-                        {me !== undefined && (
-                          <cf-button
-                            size="sm"
-                            variant="ghost"
-                            onClick={() => keepAtTop(s)({ note })}
-                          >
-                            Keep at the top
-                          </cf-button>
-                        )}
-                        {note.by === viewer && (
-                          <cf-button
-                            size="sm"
-                            variant="ghost"
-                            onClick={() => removeNote(s)({ note })}
-                          >
-                            Remove
-                          </cf-button>
-                        )}
-                        {isOwner && note.by !== viewer && (
-                          <cf-button
-                            size="sm"
-                            variant="ghost"
-                            onClick={() => removeAnyNote(s)({ note })}
-                          >
-                            Remove
-                          </cf-button>
-                        )}
-                      </span>
+                      {(me !== undefined || isOwner) && (
+                        <details style={MORE}>
+                          <summary style={QUIET}>More</summary>
+                          {me !== undefined && (
+                            <cf-button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => keepAtTop(s)({ note })}
+                            >
+                              Keep at the top
+                            </cf-button>
+                          )}
+                          {note.by === viewer && (
+                            <cf-button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => removeNote(s)({ note })}
+                            >
+                              Remove
+                            </cf-button>
+                          )}
+                          {isOwner && note.by !== viewer && (
+                            <cf-button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => removeAnyNote(s)({ note })}
+                            >
+                              Remove
+                            </cf-button>
+                          )}
+                        </details>
+                      )}
                     </div>
                   </li>
                 ))}
@@ -284,13 +296,16 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                         {note.name}, {dayWords(note.day, utcDay)}
                       </span>
                       {note.by === viewer && (
-                        <cf-button
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => removePrivateNote(s)({ note })}
-                        >
-                          Remove
-                        </cf-button>
+                        <details style={MORE}>
+                          <summary style={QUIET}>More</summary>
+                          <cf-button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => removePrivateNote(s)({ note })}
+                          >
+                            Remove
+                          </cf-button>
+                        </details>
                       )}
                     </div>
                   </li>
@@ -314,19 +329,25 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                       {name}
                       {inGroup ? ", reads the private notes" : ""}
                     </span>
-                    {isOwner && !inGroup && (
+                    {
+                      /* Both stay in place. If one took the place of the other, a
+                        double click would take the change back. */
+                    }
+                    {isOwner && (
                       <cf-button
                         size="sm"
                         variant="outline"
+                        disabled={inGroup}
                         onClick={() => addChild(s)({ person })}
                       >
                         Let {name} read private notes
                       </cf-button>
                     )}
-                    {isOwner && inGroup && (
+                    {isOwner && (
                       <cf-button
                         size="sm"
-                        variant="ghost"
+                        variant="outline"
+                        disabled={!inGroup}
                         onClick={() => removeChild(s)({ person })}
                       >
                         Send {name} no new ones
@@ -343,7 +364,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
               </p>
             )}
           </section>
-        </main>
+        </div>
       </cf-theme>
     ),
   };
