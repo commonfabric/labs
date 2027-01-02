@@ -93,7 +93,7 @@ policy, and have no order. They stay as they are.
 
 | Number | Pattern | Use | New |
 | --- | --- | --- | --- |
-| 31 | `what-to-wear` | Clothes for today's weather | `fetchJson`, waiting, failure, `mock` in a test |
+| 31 | `what-to-wear` | Clothes for today's weather | `fetchText`, waiting, failure, `mock` in a test |
 | 32 | `kind-words` | Turn blunt notes into a kind letter | `generateText`, keeping a draft beside a suggestion |
 | 33 | `receipt-reader` | Turn the text of a receipt into rows | `generateObject`, approving a proposal before it is saved |
 | 34 | `cake-orders` | Tell people when their cake is ready | `once` for each row |
