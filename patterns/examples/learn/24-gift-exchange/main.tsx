@@ -91,8 +91,9 @@ interface State extends People {
  * take an envelope.
  */
 const draw = handler<RequiresOwner<void>, State>((_, s, { random }) => {
+  // The second of two quick presses must not draw again.
+  if (s.matches.length > 0) return;
   if (s.people.length < 3) throw new Error("This needs three people.");
-  if (s.matches.length > 0) throw new Error("The names are already drawn.");
 
   const slips: { principal: Principal; place: number }[] = [];
   for (const person of s.people) {

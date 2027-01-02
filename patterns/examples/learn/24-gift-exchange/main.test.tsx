@@ -47,6 +47,8 @@ export const again = test("asks before a draw goes", (t) => {
     ben.lacks(button("Put all names back in the hat", gifts)),
     ada.presses(button("Put all names back in the hat", gifts)),
     ada.presses(button("Keep this draw", gifts)),
+    // The second of two quick presses on "Draw the names" finds the draw.
+    ada.sends(gifts.draw, undefined),
     ada.sees(gifts.matches, (m) => m.length === 1),
     ada.presses(button("Put all names back in the hat", gifts)),
     ada.sees(button("Yes, take all envelopes back", gifts).count, 1),
