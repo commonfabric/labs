@@ -26,11 +26,21 @@ import {
   chooseEvery,
   finish,
   removeChore,
+  setAway,
   type State,
   undo,
 } from "./chores.ts";
-import { big, cardStyle, face, grow, heading, quiet } from "./styles.ts";
 import {
+  big,
+  cardStyle,
+  choice,
+  face,
+  grow,
+  heading,
+  quiet,
+} from "./styles.ts";
+import {
+  atHome,
   dayOf,
   daysLeft,
   inDays,
@@ -49,10 +59,12 @@ function nameOfNext(next: Person | undefined): string {
 export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   const me = s.people.find((p) => p.principal === viewer);
 
+  const takers = atHome(s.people, s.away);
+
   const list = s.chores.map((chore) => {
     const turns = s.turns.filter((t) => t.chore === chore);
     const last = latest(turns);
-    const next = whoseTurn(s.people, turns, s.chores.indexOf(chore));
+    const next = whoseTurn(takers, turns, s.chores.indexOf(chore));
     return {
       chore,
       left: daysLeft(chore, turns, utcDay),
@@ -84,9 +96,11 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   const add = addChore(s);
   const remove = removeChore(s);
   const choose = chooseEvery(s);
+  const mark = setAway(s);
 
   return {
-    people: s.people.map((p) => ({ name: nameOf(p) })),
+    people: s.people.map((p) => ({ person: p, name: nameOf(p) })),
+    turnsKept: s.turns.length,
     chores: list.map((c) => ({
       chore: c.chore,
       title: c.chore.title,
@@ -98,6 +112,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
     undo: takeBack,
     addChore: add,
     removeChore: remove,
+    setAway: mark,
     [TITLE]: "Family chores",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#a8480b", dark: "#f6b26b" } }}>
@@ -114,10 +129,13 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                     : <img alt="" src={picture} style={face} />}
                   <strong>{nameOf(person)}</strong>
                   <span style={quiet}>
-                    ⭐{" "}
-                    {s.turns.filter((t) =>
-                      t.by === person.principal && dayOf(t) > utcDay - 7
-                    ).length} this week
+                    {s.away.some((a) => a.person === person)
+                      ? "away"
+                      : `⭐ ${
+                        s.turns.filter((t) =>
+                          t.by === person.principal && dayOf(t) > utcDay - 7
+                        ).length
+                      } this week`}
                   </span>
                 </div>
               );
@@ -187,6 +205,27 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
             );
           })}
 
+          {canHelp && s.people.length > 1 && (
+            <details style="margin-top:1rem">
+              <summary>Who takes turns?</summary>
+              <div style="display:flex;flex-wrap:wrap;gap:0.5rem;padding:0.75rem 1rem">
+                {s.people.map((person) => {
+                  const here = !s.away.some((a) => a.person === person);
+                  return (
+                    <button
+                      type="button"
+                      aria-pressed={here}
+                      style={choice(here)}
+                      onClick={() => mark({ person, away: here })}
+                    >
+                      {nameOf(person)}
+                    </button>
+                  );
+                })}
+              </div>
+            </details>
+          )}
+
           {isOwner && (
             <details style="margin-top:1rem">
               <summary>Change the chores</summary>
@@ -223,7 +262,8 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                   aria-label="New chore"
                   placeholder="Another chore"
                   buttonText="Add"
-                  oncf-send={(e) => add({ title: e.message })}
+                  oncf-send={(e) =>
+                    add({ title: e.message })}
                 />
               </div>
             </details>

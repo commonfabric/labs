@@ -7,8 +7,15 @@ import {
   type RequiresOwner,
 } from "@commonfabric/pattern-language";
 
-import type { People } from "../people.ts";
-import { type Chore, daysLeft, latest, type Turn } from "./turns.ts";
+import type { People, Person } from "../people.ts";
+import {
+  type Away,
+  type Chore,
+  daysLeft,
+  latest,
+  outdated,
+  type Turn,
+} from "./turns.ts";
 
 /** `People` adds the list of people and the viewer's own profile. */
 export interface State extends People {
@@ -20,6 +27,7 @@ export interface State extends People {
     { title: "Clean the bathroom"; icon: "🛁"; every: 7 },
   ]>;
   turns: Default<Turn[], []>;
+  away: Default<Away[], []>;
   newEvery: PerSession<Default<number, 7>>;
 }
 
@@ -38,6 +46,9 @@ export const finish = handler<{ chore: Chore }, State>(
     if (daysLeft(chore, turns, utcDay) > 0) {
       throw new Error("Somebody has just done that.");
     }
+    // Without this, the list would grow and the page would get slower each year.
+    const mine = turns.filter((t) => t.by === issuer);
+    for (const turn of outdated(mine, utcDay)) s.turns.remove(turn);
     s.turns.push({ chore, by: issuer, at: time });
   },
 );
@@ -49,6 +60,18 @@ export const undo = handler<{ chore: Chore }, State>(
     if (last === undefined) return;
     if (last.by !== issuer) throw new Error("Somebody else did this one.");
     s.turns.remove(last);
+  },
+);
+
+/**
+ * Anybody in the family can say that somebody is away or back, because a person
+ * who has left may not open this page again.
+ */
+export const setAway = handler<{ person: Person; away: boolean }, State>(
+  ({ person, away }, s) => {
+    const mark = s.away.find((a) => a.person === person);
+    if (away && mark === undefined) s.away.push({ person });
+    if (!away && mark !== undefined) s.away.remove(mark);
   },
 );
 

@@ -25,6 +25,53 @@ export const takesTurns = test("passes a chore on to the next person", (t) => {
   ];
 });
 
+export const leaves = test("nobody waits for a person who is away", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const grandma = t.reader("Grandma");
+  const home = Chores({});
+  return [
+    ada.sends(home.join, { name: "Ada" }),
+    ben.sends(home.join, { name: "Ben" }),
+    ada.sees(home.chores, (c) => c[0].who === "Ada" && c[1].who === "Ben"),
+    ada.presses(button("Ben")),
+    ada.sees(home.chores, (c) => c[0].who === "Ada" && c[1].who === "Ada"),
+    // It is Ben's turn again when he is back, and he can say so himself.
+    ben.presses(button("Ben")),
+    ada.sees(home.chores, (c) => c[1].who === "Ben"),
+    grandma.lacks(button("Ben")),
+    grandma.sends(
+      home.setAway,
+      ({ read }) => ({ person: read(home.people)[0].person, away: true }),
+    ).refused("role"),
+  ];
+});
+
+export const tidies = test("keeps only the turns that still count", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const home = Chores({});
+  return [
+    ada.sends(home.join, { name: "Ada" }),
+    ben.sends(home.join, { name: "Ben" }),
+    ada.presses(button("Done: Wash the dishes")),
+    wait({ days: 1 }),
+    ada.presses(button("Done: Wash the dishes")),
+    wait({ days: 1 }),
+    ben.presses(button("Done: Wash the dishes")),
+    ada.sees(home.turnsKept, 3),
+    wait({ days: 10 }),
+    // The first turn of Ada goes, and her last one stays for the undo.
+    ada.presses(button("Done: Wash the dishes")),
+    ada.sees(home.turnsKept, 3),
+    ada.presses(button("Undo: Wash the dishes")),
+    ada.sees(home.chores, (c) => c[0].who === "Ada"),
+    ben.presses(button("Done: Wash the dishes")),
+    ben.presses(button("Undo: Wash the dishes")),
+    ada.sees(home.turnsKept, 2),
+  ];
+});
+
 export const ownTurns = test("a person acts only for themselves", (t) => {
   const ada = t.owner("Ada");
   const ben = t.writer("Ben");

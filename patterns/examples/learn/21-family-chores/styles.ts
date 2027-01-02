@@ -15,3 +15,11 @@ export function cardStyle(mine: boolean): string {
     : "background-color:var(--cf-theme-color-surface);border-color:var(--cf-theme-color-border)";
   return `display:flex;align-items:center;gap:0.75rem;padding:0.75rem 1rem;border-width:1px;border-style:solid;border-radius:1rem;${look}`;
 }
+
+/** A button for a name, filled while that person takes turns. */
+export function choice(chosen: boolean): string {
+  const look = chosen
+    ? "border-color:var(--cf-theme-color-primary);background-color:var(--cf-theme-color-primary-soft)"
+    : "border-color:var(--cf-theme-color-border);background-color:transparent";
+  return `min-height:2.5rem;padding:0.375rem 0.875rem;border-width:1px;border-style:solid;border-radius:1.25rem;font-family:inherit;font-size:1rem;text-align:left;overflow-wrap:anywhere;color:var(--cf-theme-color-text);cursor:pointer;${look}`;
+}

@@ -23,6 +23,11 @@ export interface Turn {
   at: number;
 }
 
+/** Somebody who takes no turns now, on a trip or after moving out. */
+export interface Away {
+  person: Person;
+}
+
 /**
  * The day of a turn, counted as `utcDay` counts days. These days begin at
  * midnight in Greenwich, which is in the afternoon in California.
@@ -64,6 +69,23 @@ export function whoseTurn(
   return next;
 }
 
+/**
+ * The people who take turns. The others are left out before `whoseTurn()`, or
+ * each chore would wait for them, as they did it longest ago.
+ */
+export function atHome(people: Person[], away: Away[]): Person[] {
+  return people.filter((p) => !away.some((a) => a.person === p));
+}
+
+/**
+ * The turns of one person at one chore that decide nothing any more. The latest
+ * one decides whose turn it is, and the page counts the turns of a week.
+ */
+export function outdated(turns: Turn[], today: number): Turn[] {
+  const last = latest(turns);
+  return turns.filter((t) => t !== last && dayOf(t) <= today - 7);
+}
+
 /** Days until a chore is due again, from all its turns. */
 export function daysLeft(chore: Chore, turns: Turn[], today: number): number {
   const last = latest(turns);
@@ -78,7 +100,7 @@ export function rhythm(every: number): string {
 
 export function turnText(name: string, mine: boolean): string {
   if (mine) return "Your turn";
-  return name === "" ? "Waits for the first person" : `${name}’s turn`;
+  return name === "" ? "Waits for somebody" : `${name}’s turn`;
 }
 
 export function inDays(days: number): string {
