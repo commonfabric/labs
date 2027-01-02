@@ -82,7 +82,10 @@ const setWatered = handler<{ plant: Plant; date: string }, State>(
     const day = decode<Temporal.PlainDate>(date);
     if (day.status !== "fulfilled") throw new Error("Enter a date.");
     if (day.value.year < 1000) return;
-    if (Temporal.PlainDate.compare(day.value, dayOf(ctx.time)) > 0) {
+    // The server knows the day in UTC. In Sydney, the next day has already
+    // begun for half of that day, so a date may be one day ahead.
+    const latest = dayOf(ctx.time).add({ days: 1 });
+    if (Temporal.PlainDate.compare(day.value, latest) > 0) {
       throw new Error("Enter a day that is not in the future.");
     }
     plant.watered = day.value;

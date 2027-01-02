@@ -49,3 +49,16 @@ export const addsPlant = test("adds a plant that has a name", (t) => {
     ada.sees(sill.plants, [{ name: "Monstera", when: "Water today" }]),
   ];
 });
+
+// Tests begin on November 14, 2023 in UTC. In Sydney it can be the 15th.
+export const ahead = test("takes a day that has begun only in Sydney", (t) => {
+  const ada = t.owner("Ada");
+  const sill = PlantCare({
+    plants: [{ name: "Ivy", kind: "fern", everyDays: 3 }],
+  });
+  return [
+    ada.presses(button("Change Ivy")),
+    ada.fills(field("Last watered"), "2023-11-15"),
+    ada.sees(sill.plants, [{ name: "Ivy", when: "Water in 4 days" }]),
+  ];
+});
