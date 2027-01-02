@@ -112,6 +112,40 @@ policy, and have no order. They stay as they are.
 Every level covers several parts of life. Health, food, money, home, learning,
 travel, family, play, making things and memory each appear at least twice.
 
+## Practice: more patterns at each level
+
+`patterns/examples/learn/practice/` holds patterns that introduce nothing new.
+Each one names its level and uses only ideas up to that level, in another part of
+life. They show how far the ideas of a level reach, and give a reader something
+to compare with after an own attempt.
+
+| Level | Pattern | Use |
+| --- | --- | --- |
+| 1 | `row-counter` | Keep count of rows and repeats while knitting |
+| 1 | `coffee-ratio` | Water for the coffee that is left, and the steps of a pour |
+| 1 | `score-pad` | Keep score for two sides at a table game |
+| 2 | `lent-things` | What was lent to whom, and since when |
+| 2 | `quote-jar` | Sentences worth keeping, one of them each time |
+| 2 | `home-inventory` | What is in which room, and where the receipt is |
+| 3 | `savings-goal` | Save for something, and see when it is reached |
+| 3 | `moon-calendar` | The moon tonight and the next full moon |
+| 3 | `garden-year` | When to sow, plant and harvest |
+| 3 | `car-care` | What the car or bicycle needs next, by date or distance |
+| 4 | `chord-sheet` | A song with chords that moves to another key |
+| 4 | `phrase-book` | Phrases for a trip, by situation, with search |
+| 4 | `family-tree` | Who belongs to whom, drawn from a list |
+| 4 | `word-of-the-day` | A word puzzle with six tries |
+| 5 | `pixel-canvas` | Draw one small picture together |
+| 5 | `potluck` | Who brings what, and what is still missing |
+| 5 | `tool-library` | Neighbors lend each other tools |
+| 5 | `quiz-night` | Answers stay closed until everybody has answered |
+| 6 | `seating-plan` | Tables for a party, each one a part of its own |
+| 6 | `project-rooms` | A renovation with a page for each room |
+| 7 | `bedtime-story` | A story with the child's own hero, told in turns with a model |
+| 7 | `reading-digest` | Pages to read later, each with a short summary |
+| 8 | `house-rules` | A flat share proposes rules, and a rule needs everybody's yes |
+| 8 | `message-in-a-bottle` | Letters that only the person they are for can read |
+
 ## Order of work
 
 1. Build 01 alone, with the tools for tests and browser checks that the others
@@ -124,7 +158,8 @@ travel, family, play, making things and memory each appear at least twice.
    table introduces it. The builder's claims are not evidence.
 4. Write `patterns/examples/learn/README.md`, the index for readers, and link it
    from `docs/common/README.md`.
-5. Combine the notes into one report, ordered by how much each finding would help
+5. Build and verify the practice patterns in the same way.
+6. Combine the notes into one report, ordered by how much each finding would help
    the next author.
 
 An example that the runtime cannot support is replaced or reduced, with a note
@@ -148,13 +183,15 @@ read.
 | 11 to 13 | yes | |
 | 14 and 15 | yes | |
 | 16 to 18 | yes | |
-| 19 and 20 | | |
+| 19 and 20 | yes | |
 | 21 and 22 | yes | |
 | 23 to 25 | | |
 | 26 and 27 | yes | yes |
-| 28 to 30 | | |
+| 28 to 30 | yes | |
 | 31 to 33 | yes | |
 | 34 and 35 | yes | |
-| 36 and 37 | yes | |
-| 38 and 39 | yes | |
+| 36 and 37 | yes | yes |
+| 38 and 39 | yes | yes |
 | 40 | | |
+| Practice, levels 1 to 4 | | |
+| Practice, levels 5 to 8 | | |
