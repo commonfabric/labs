@@ -3,7 +3,7 @@
 use commonfabric_core_ir::plan::ViewInput;
 use commonfabric_core_store::schema::{Index, RelationKey, Value};
 use std::collections::BTreeMap;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 use std::collections::BTreeSet;
 
 /// Each revision belongs to its own input. Batch is only for history retention.
@@ -163,17 +163,17 @@ pub enum Change<'a> {
     },
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 type Segments<K> = BTreeMap<Vec<u8>, BTreeSet<K>>;
 
 /// Disjoint segments allow one predecessor lookup per old and new key.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub(crate) struct Registry<K> {
     inputs: BTreeMap<ViewInput, BTreeSet<K>>,
     keys: BTreeMap<Stream, Segments<K>>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 impl<K> Default for Registry<K> {
     fn default() -> Self {
         Self {
@@ -183,7 +183,7 @@ impl<K> Default for Registry<K> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 impl<K: Ord + Clone> Registry<K> {
     pub fn register(&mut self, key: &K, interests: &[Interest], add: bool) {
         let edit = |set: &mut BTreeSet<K>| {

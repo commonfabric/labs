@@ -97,7 +97,6 @@ impl RangeSource<'_> {
             .ok_or(Refusal::Missing)?;
         let relation = match self.access.source {
             crate::eval::indexed::Source::Loaded(image) => image.relation_key(),
-            #[cfg(not(target_arch = "wasm32"))]
             crate::eval::indexed::Source::Sqlite(_, key) => key,
         };
         if relation.relation != self.relation
