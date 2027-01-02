@@ -38,8 +38,10 @@ including the targets of symbolic links. Only reachable modules are loaded.
 Put a `.test.ts` or `.test.tsx` file beside the pattern. Import the pattern
 from a relative path and the test functions from
 `@commonfabric/pattern-language/test`. Keep local imports under the test
-directory or select a common root with `--root`. Export one constant per
-test. Inside the callback, declare
+directory or select a common root with `--root`. In this repository, a test
+can also import from `patterns/system/cfc/trusted-surfaces`,
+`patterns/system/fabrifile` and `patterns/examples/learn` without `--root`.
+Export one constant per test. Inside the callback, declare
 principals and applied patterns with `const`, bind the pattern's inputs,
 and return the steps in order.
 

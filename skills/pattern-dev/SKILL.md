@@ -30,6 +30,11 @@ the required evidence. Trace a link or title all the way to the host.
 `patterns/examples/counter/main.tsx` shows a small entry and
 `patterns/system/fabrichat/rows.tsx` shows reviewed writes.
 
+`patterns/examples/learn/README.md` lists examples by what a pattern has to do.
+Read `patterns/examples/learn/REFUSALS.md` before the first draft: it has the
+common compiler messages, each with a source that compiles, and the forms that
+compile and then fail in a browser.
+
 ## Verify and install
 
 Use `docs/development/pattern-tests.md` for actor steps. Run `bin/cf test` with

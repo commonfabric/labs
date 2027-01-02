@@ -72,7 +72,7 @@ const PARTS: readonly {
     packageDir: ".",
     scope: "patterns",
     tests: [
-      /^patterns\/showcase\/.*\.test\.mts$/,
+      /^patterns\/(?:examples\/learn|showcase)\/.*\.test\.mts$/,
     ],
   },
 ];

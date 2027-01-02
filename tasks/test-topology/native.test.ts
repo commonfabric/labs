@@ -17,6 +17,7 @@ describe("native", () => {
     it("returns true for the tests the runtime's suites and checks run", () => {
       for (
         const file of [
+          "patterns/examples/learn/38-practice-room/beats.test.mts",
           "patterns/showcase/dice/main.test.tsx",
           "patterns/showcase/iframe-guests.test.mts",
           "runtime/client/src/protocol/codec.test.ts",

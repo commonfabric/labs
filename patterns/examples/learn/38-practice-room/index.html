@@ -1,0 +1,83 @@
+<style>
+html,
+body {
+  background: var(--cf-theme-color-surface);
+}
+body {
+  margin: 0;
+  display: flex;
+  gap: 1.25rem;
+  align-items: center;
+  justify-content: center;
+  height: 100vh;
+  overflow: hidden;
+}
+svg {
+  width: 7.5rem;
+  height: 9.5rem;
+  flex: none;
+}
+#arm {
+  transform-origin: 60px 128px;
+}
+#controls {
+  display: grid;
+  gap: 0.9rem;
+  justify-items: center;
+}
+#toggle {
+  min-width: 7.5rem;
+  min-height: 3rem;
+  font-weight: 600;
+  border-radius: var(--cf-theme-border-radius-full);
+}
+#lights {
+  display: flex;
+  gap: 0.5rem;
+  min-height: 1rem;
+}
+#lights i {
+  width: 0.8rem;
+  height: 0.8rem;
+  border-radius: 50%;
+  border: 2px solid var(--cf-theme-color-primary);
+  box-sizing: border-box;
+}
+#lights i.now {
+  background: var(--cf-theme-color-primary);
+}
+#problem:empty {
+  display: none;
+}
+</style>
+<svg viewBox="0 0 120 152" aria-hidden="true">
+  <path
+    d="M44 8 H76 L104 144 H16 Z"
+    fill="var(--cf-theme-color-surface)"
+    stroke="var(--cf-theme-color-primary)"
+    stroke-width="4"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M21 118 H99 L104 144 H16 Z"
+    fill="var(--cf-theme-color-primary)"
+  />
+  <g id="arm">
+    <path
+      d="M60 128 V22"
+      stroke="var(--cf-theme-color-text)"
+      stroke-width="3"
+      stroke-linecap="round"
+    />
+    <path
+      id="weight"
+      d="M51 0 H69 L66 14 H54 Z"
+      fill="var(--cf-theme-color-text)"
+    />
+  </g>
+</svg>
+<div id="controls">
+  <button id="toggle" type="button" class="cf-primary">Start</button>
+  <div id="lights" aria-hidden="true"></div>
+  <p id="problem" role="status" class="cf-muted" style="margin: 0"></p>
+</div>
