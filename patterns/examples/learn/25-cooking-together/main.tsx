@@ -6,15 +6,12 @@
  * at which step.
  *
  * New here: `Presence`, a value that each open page shows to the others and
- * that is never stored, `present`, which lists those values, and a handler
- * that changes a stored value and a live one together.
+ * that is never stored, and `present`, which lists those values.
  */
 
 import {
   type Default,
   handler,
-  type InstanceRef,
-  isUnavailable,
   myRole,
   pattern,
   type PatternState,
@@ -23,8 +20,9 @@ import {
   present,
   TITLE,
   UI,
-  type Wish,
 } from "@commonfabric/pattern-language";
+
+import { join, nameIn, type People } from "../people.ts";
 
 /** One step of the recipe. Whether it is done is stored for everybody. */
 interface Step {
@@ -33,21 +31,16 @@ interface Step {
   done: boolean;
 }
 
-/** What this page reads of a cook's own profile. */
-interface ProfileView {
-  profile?: { displayName: string };
-}
-
 /** What the page of one cook shows to the pages of the others. */
 interface Place {
   /** The row of the recipe, from 0. */
   row: number;
 
-  /** The name from the cook's own profile. */
+  /** The name that the cook joined with, which everybody may read. */
   name: string;
 }
 
-interface Kitchen {
+interface Kitchen extends People {
   steps: Default<Step[], [
     {
       title: "Salt the cabbage";
@@ -101,14 +94,14 @@ interface Kitchen {
 
   /** The step that this page shows in full. */
   open: PerSession<Step | undefined>;
-  profile?: Wish<InstanceRef<ProfileView>, "home", "profile">;
 }
 
 /** Writes nothing that is stored, so the page does this without the server. */
 const take = handler<{ step: Step; row: number; name: string }, Kitchen>(
   ({ step, row, name }, s) => {
     s.open = step;
-    s.place = { row, name };
+    // Somebody who has not joined can read the recipe, and has no mark.
+    if (name !== "") s.place = { row, name };
   },
 );
 
@@ -118,11 +111,13 @@ const stepAway = handler<void, Kitchen>((_, s) => {
   s.place = undefined;
 });
 
-/** The others see the finished step and the free place at the same moment. */
-const finish = handler<{ step: Step }, Kitchen>(({ step }, s) => {
+/**
+ * The cook's mark stays until they take another step or step away. A handler
+ * that also cleared `place` here would not work yet: the browser drops the live
+ * value of a handler that changes something stored.
+ */
+const finish = handler<{ step: Step }, Kitchen>(({ step }) => {
   step.done = true;
-  s.open = undefined;
-  s.place = undefined;
 });
 
 const reopen = handler<{ step: Step }, Kitchen>(({ step }) => {
@@ -132,13 +127,6 @@ const reopen = handler<{ step: Step }, Kitchen>(({ step }) => {
 const nextBatch = handler<void, Kitchen>((_, s) => {
   for (const step of s.steps) step.done = false;
 });
-
-/** The name in the cook's own profile, or a stand-in without one. */
-function cookName(profile: InstanceRef<ProfileView> | undefined): string {
-  if (isUnavailable(profile) || profile === undefined) return "Guest";
-  if (isUnavailable(profile.profile)) return "Guest";
-  return profile.profile?.displayName ?? "Guest";
-}
 
 /** Height of a row of the recipe, in rem. The marks of the cooks need it. */
 const ROW = 3.25;
@@ -157,21 +145,25 @@ function stepStyle(done: boolean): string {
     : "font-weight:600";
 }
 
-export default pattern((s: PatternState<Kitchen>) => {
+export default pattern((s: PatternState<Kitchen>, { viewer }) => {
   const role = myRole();
   const canCook = role === "owner" || role === "writer";
-  const name = cookName(s.profile);
+  const me = s.people.find((p) => p.principal === viewer);
+  const ownName = nameIn(s.profile, viewer);
+  const name = me === undefined ? "" : me.name;
   const left = s.steps.filter((step) => !step.done).length;
   const open = s.open;
 
   // One entry for each open page of each person, this page included.
   const cooks = present(s.place);
 
+  const joinHere = join(s);
   const go = take(s);
   const done = finish(s);
   const again = reopen(s);
   return {
     left,
+    join: joinHere,
     finish: done,
     reopen: again,
     nextBatch: nextBatch(s),
@@ -218,6 +210,30 @@ export default pattern((s: PatternState<Kitchen>) => {
             </p>
           </header>
 
+          {me === undefined && canCook && (
+            <div style="display:grid;gap:0.5rem">
+              {ownName !== "" && (
+                <cf-button
+                  color="primary"
+                  variant="solid"
+                  size="lg"
+                  onClick={() => joinHere({})}
+                >
+                  Cook as {ownName}
+                </cf-button>
+              )}
+              <cf-message-input
+                aria-label="Your name"
+                placeholder={ownName === ""
+                  ? "Who is cooking? Your name"
+                  : "Or under another name"}
+                buttonText="Join"
+                oncf-send={(e) =>
+                  joinHere({ name: e.message })}
+              />
+            </div>
+          )}
+
           <section
             aria-label="Your step"
             style="display:grid;gap:0.75rem;align-items:center;min-height:11rem;box-sizing:border-box;padding:1.25rem;border-radius:1rem;background-color:var(--cf-theme-color-accent-soft)"
@@ -225,7 +241,7 @@ export default pattern((s: PatternState<Kitchen>) => {
             {open === undefined
               ? (
                 <p style="margin:0;text-align:center">
-                  {canCook
+                  {me !== undefined
                     ? "Choose a step to cook. The others see where you are."
                     : "Choose a step to read it."}
                 </p>
