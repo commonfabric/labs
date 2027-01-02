@@ -363,7 +363,10 @@ struct Plan {
   source (XSPACE-39).
 - **PLAN-19.** A plan refers to another plan only by hash, in a sub-plan
   use. Installing a plan installs the plans it uses. The same sub-plan used
-  at two sites is stored once.
+  at two sites is stored once. A handler's `createSpace` site marks its
+  sub-plan use as the root of a new space (SPACE-4). The verifier requires
+  a linked plan and no supplied bindings. The site cannot stand for a
+  pattern reference or a template application.
 - **PLAN-88.** A site that applies a pattern reference names no plan. It
   states the interface it asks for: the inputs it supplies and the exports
   it reads. The plan applied is the one the reference names when the site

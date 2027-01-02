@@ -453,7 +453,7 @@ from, and what the engine does not hold for it.
   that records it. A removal that arrives after a later join therefore
   changes nothing, and a later join never leaves an earlier membership's
   identifier in the row.
-- **SHARE-24.** Making a space from a pattern's view
+- **SHARE-24.** Making a space with the `cf-space-act` control
   ([CLIENT-93](09-client-and-rendering.md#trusted-actions)) is a run
   (SHARE-18) with these steps, in this order:
 
