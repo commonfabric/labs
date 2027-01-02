@@ -99,10 +99,23 @@ const typeSound = handler<{ value: string }, State>((e, s) => {
   s.sound = e.value;
 });
 
-/** Adds the phrase that the page shows in its form. */
-const add = handler<Entry, State>((entry, s) => {
-  const meaning = entry.meaning.trim();
-  const text = entry.text.trim();
+/**
+ * Adds a phrase. The form sends only what was chosen, and the handler takes the
+ * typed fields from `s`. What the page shows can lack the last letter if
+ * somebody presses right after typing it.
+ */
+const add = handler<
+  {
+    language: Language;
+    situation: Situation;
+    meaning?: string;
+    text?: string;
+    sound?: string;
+  },
+  State
+>((entry, s) => {
+  const meaning = (entry.meaning ?? s.meaning).trim();
+  const text = (entry.text ?? s.text).trim();
   if (meaning === "" || text === "") {
     throw new Error("Write the phrase and what it means.");
   }
@@ -111,7 +124,7 @@ const add = handler<Entry, State>((entry, s) => {
     situation: entry.situation,
     meaning,
     text,
-    sound: entry.sound.trim(),
+    sound: (entry.sound ?? s.sound).trim(),
   });
   // A search could hide the new phrase.
   s.query = "";
@@ -358,9 +371,6 @@ export default pattern((s: PatternState<State>) => {
                         add(s)({
                           language: s.language,
                           situation: s.situation,
-                          meaning: s.meaning,
-                          text: s.text,
-                          sound: s.sound,
                         })}
                     >
                       Add the phrase
