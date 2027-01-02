@@ -1,6 +1,37 @@
 use super::*;
 use crate::http::PlanAssets;
 
+#[test]
+fn two_scans_agree_on_the_check_even_when_their_label_ids_differ() {
+    use commonfabric_core_exec::Refusal;
+    use commonfabric_core_kernel::{Atom, Clearance, Label, make_principal};
+
+    let scan = || {
+        let mut labels = LabelDictionary::new();
+        let private = labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User("ada".into())]],
+                integrity: vec![],
+            })
+            .unwrap();
+        let reader = Clearance::new(&make_principal(0, &[]), &[], Default::default(), None);
+        let failure = |access| ReadFailure {
+            cause: Refusal::checked(access).unwrap_err(),
+            bound: None,
+        };
+        let read = failure(labels.check_read(&reader, &private).unwrap());
+        let write = failure(labels.check_write(&private, &labels.public()).unwrap());
+        (read, write)
+    };
+    let (read, write) = scan();
+    let (mut other, _) = scan();
+    assert_ne!(read, other);
+    assert_eq!(read.comparison(), other.comparison());
+    assert_ne!(read.comparison(), write.comparison());
+    other.bound = Some((call::Limit::Fuel, 1));
+    assert_ne!(read.comparison(), other.comparison());
+}
+
 /// Compiles a page and returns how its first view is delivered.
 fn delivery(source: &str) -> DeliveryKind {
     let compiled = super::super::tests::compile(source);

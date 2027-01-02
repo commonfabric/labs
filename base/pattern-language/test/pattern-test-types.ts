@@ -63,7 +63,7 @@ export const sample = test("count votes", (t) => {
       p.vote,
       ({ read }) => ({ flavor: read(p.flavors)[0] }),
     ).returns(undefined),
-    t.sender("cam").sends(p.vote, { flavor: "fig" }).refused("policy"),
+    t.sender("cam").sends(p.vote, { flavor: "fig" }).refused("label"),
     t.reader("dan").sees(p.tally, including([{ votes: 1 }])),
     ada.sees(p.tally, [{ name: "plum" }]),
     ada.sees(p.tally, (rows) => rows.length === 1),

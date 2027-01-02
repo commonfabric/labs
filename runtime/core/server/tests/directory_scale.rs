@@ -132,7 +132,7 @@ fn query(m: &EventMessage) -> Vec<u8> {
     .unwrap()
 }
 
-async fn receipt(s: &mut Socket, m: &EventMessage) -> call::Outcome {
+async fn receipt(s: &mut Socket, m: &EventMessage) -> call::ReceivedOutcome {
     let reply = exchange(s, query(m)).await;
     let SettledState::Found(receipt) = Settled::decode(&reply).unwrap().state else {
         panic!("Missing receipt")

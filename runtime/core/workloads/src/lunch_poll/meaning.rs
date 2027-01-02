@@ -1039,7 +1039,7 @@ pub fn authorization(subject: &mut dyn LunchPollSubject) -> Check {
     outcome(
         AUTHORIZATION,
         subject.claim_host(Request::new(GUEST, 11, Action::ClaimHost)),
-        Outcome::Refused(Reason::new(ReasonClass::Policy)),
+        Outcome::Refused(Reason::plain(ReasonClass::Label)),
     )?;
     let guest = observe(AUTHORIZATION, subject.read_observations(GUEST))?.view;
     equal(
@@ -1066,7 +1066,7 @@ pub fn authorization(subject: &mut dyn LunchPollSubject) -> Check {
         outcome(
             AUTHORIZATION,
             subject.submit_batch(&[Request::new(BLAIR, 13, action)]),
-            Outcome::Refused(Reason::new(ReasonClass::Policy)),
+            Outcome::Refused(Reason::plain(ReasonClass::Label)),
         )?;
         equal(
             "refused administration leaves the visible ballot intact",
@@ -1141,7 +1141,7 @@ pub fn authorization(subject: &mut dyn LunchPollSubject) -> Check {
 pub fn acting_principal(subject: &mut dyn LunchPollSubject) -> Check {
     fn check_admission(commit: &Commit, actor: Viewer) -> Check {
         if commit.audit.is_empty()
-            && commit.receipts[0].outcome == Outcome::Refused(Reason::new(ReasonClass::Invalid))
+            && commit.receipts[0].outcome == Outcome::Refused(Reason::plain(ReasonClass::Invalid))
         {
             return Ok(());
         }
@@ -1161,7 +1161,7 @@ pub fn acting_principal(subject: &mut dyn LunchPollSubject) -> Check {
     let guest = observe(ACTING_PRINCIPAL, subject.cast_vote(request))?;
     equal(ACTING_PRINCIPAL, guest.receipts.len(), 1)?;
     match &guest.receipts[0].outcome {
-        other if *other == Outcome::Refused(Reason::new(ReasonClass::Invalid)) => (),
+        other if *other == Outcome::Refused(Reason::plain(ReasonClass::Invalid)) => (),
         other => equal(ACTING_PRINCIPAL, other, &join_required())?,
     }
     check_admission(&guest, GUEST)?;

@@ -4,7 +4,7 @@
 use super::{json::App, *};
 use commonfabric_core_exec::runtime::{Change as Edit, Run};
 use commonfabric_core_ir::identity::content_hash;
-use commonfabric_core_store::schema::outcome::{Disposition, Reason, ReasonClass};
+use commonfabric_core_store::schema::outcome::{Disposition, ReasonClass};
 use commonfabric_core_store::schema::projection::Place;
 
 const PUBLIC: &str = "Default<{ text: string }[], []>";
@@ -82,12 +82,11 @@ fn an_outcome_names_no_rows_after_a_private_condition() {
             Ok(all),
             "{body} {sent}"
         );
-        let refused = Disposition::Refused {
-            reason: Reason::new(ReasonClass::Policy),
-        };
-        assert_eq!(
-            numbers(PUBLIC, body, sent, "alice"),
-            Err(refused),
+        assert!(
+            matches!(
+                numbers(PUBLIC, body, sent, "alice"),
+                Err(Disposition::Refused { reason }) if reason.class() == ReasonClass::Label
+            ),
             "{body} {sent}"
         );
         for list in [PRIVATE, PUBLIC] {

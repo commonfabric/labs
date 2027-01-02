@@ -218,7 +218,7 @@ fn a_value_that_throws_still_fails_the_list_beside_it() {
         assert!(expected, "{list} {value:?}");
         app.set_input("limit", number(-1.));
         let refused = app.query_with_budget(app.list(), &mut EvalCounters::default(), 1_000_000);
-        assert!(matches!(refused, Err(Refusal::Refused)), "{list}");
+        assert!(matches!(refused, Err(Refusal::Handler)), "{list}");
     }
 }
 

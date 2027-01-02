@@ -2,7 +2,7 @@
 
 pub use crate::wire::{OUTCOME, SETTLED};
 use crate::{
-    outcome::{Outcome, Response},
+    outcome::{ReceivedOutcome as Outcome, Response},
     wire::{Reader, Writer},
 };
 

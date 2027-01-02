@@ -656,7 +656,8 @@ impl Transaction<'_, '_> {
         (viewer, observation): (&Clearance, &mut Option<ObservationLabel>),
         budget: u64,
         result: &mut EventOverlay,
-    ) -> HostResult<Result<Vec<Left>, Disposition>> {
+    ) -> HostResult<Delivery> {
+        let mut hidden = false;
         let host = self.host;
         let actor = self.request.session;
         let root = (self.request.target.instance, root);
@@ -669,15 +670,20 @@ impl Transaction<'_, '_> {
             let Change::SendMember(target, interface, _, _) = &entry.change else {
                 continue;
             };
-            let Value::Reference(Reference::Handle(instance)) = *target.value else {
-                return Err("Invalid member handle".into());
+            let stopped = |error: commonfabric_core_exec::Refusal| {
+                Delivery::stopped(hidden, error.disposition())
             };
-            let plan = host
+            let Value::Reference(Reference::Handle(instance)) = *target.value else {
+                return Ok(stopped(commonfabric_core_exec::Refusal::InvalidInput));
+            };
+            let Some(plan) = host
                 .routes
                 .get(&(hash.0, *interface, instance))
                 .copied()
                 .flatten()
-                .ok_or("Unknown member")?;
+            else {
+                return Ok(stopped(commonfabric_core_exec::Refusal::Missing));
+            };
             let provider = host
                 .assets
                 .installed_plan(plan)
@@ -736,7 +742,7 @@ impl Transaction<'_, '_> {
                         dictionary,
                     );
                     if brought.is_none() {
-                        return Ok(Err(refused(ReasonClass::Invalid)));
+                        return Ok(Delivery::stopped(hidden, refused(ReasonClass::Invalid)));
                     }
                     tab.expect(host.session_lists(actor.id, destination, Some(self.overlay)));
                 }
@@ -748,9 +754,12 @@ impl Transaction<'_, '_> {
                 participants.insert(destination, participant);
             }
             let source = &mut participants.get_mut(&hash).unwrap().projection.dictionary;
-            let (handler, argument) = checked(
-                Member { instance, plan }.resolve_send(&reader, &provider, &entry, source),
-            )?;
+            let (handler, argument) = match (Member { instance, plan })
+                .resolve_send(&reader, &provider, &entry, source)
+            {
+                Ok(arguments) => arguments,
+                Err(error) => return Ok(stopped(error)),
+            };
             // What chose the receiver also decides why a call fails.
             let told = observed(source, viewer, &argument.label);
             let mut learned = |more| {
@@ -762,7 +771,7 @@ impl Transaction<'_, '_> {
             {
                 let class = ReasonClass::missing_role(person, Role::Owner);
                 learned(told);
-                return Ok(Err(refused(class)));
+                return Ok(Delivery::stopped(hidden, refused(class)));
             }
             let mut target = participants.remove(&destination).unwrap();
             let projection = &mut target.projection;
@@ -770,14 +779,24 @@ impl Transaction<'_, '_> {
             let argument = if destination == hash {
                 argument
             } else {
-                checked(transfer(
+                match transfer(
                     &argument,
                     &participants[&hash].projection.dictionary,
                     dictionary,
-                ))?
+                ) {
+                    Ok(argument) => argument,
+                    Err(error) => return Ok(stopped(error)),
+                }
             };
-            let (mut session, display) =
-                checked(policy.session(&host.browser(actor), 0, dictionary))?;
+            let connection = host.browser(actor);
+            let (mut session, actor_display) = checked(policy.session(&connection, 0, dictionary))?;
+            let display = checked(super::told(
+                &policy,
+                host.roots.limit(actor),
+                &connection,
+                dictionary,
+            ))?
+            .unwrap_or(actor_display);
             if let Some(directory) = &host.installations[&policy.instance].selection.directory {
                 session.bind_owner(subject(directory.creator).as_str().into());
             }
@@ -805,21 +824,33 @@ impl Transaction<'_, '_> {
             evaluator.together = decided.as_ref();
             if !target.tab.may_name(&evaluator, dictionary) {
                 learned(told);
-                return Ok(Err(refused(ReasonClass::NotFound)));
+                return Ok(Delivery::stopped(hidden, refused(ReasonClass::NotFound)));
             }
             let handler_def = &definition.handlers[&handler];
             let mut args = vec![argument];
             for &id in handler_def.state.values() {
-                args.push(checked(evaluator.input(id, dictionary))?);
+                match evaluator.input(id, dictionary) {
+                    Ok(input) => args.push(input),
+                    Err(error) => return Ok(stopped(error)),
+                }
             }
-            let ingress = self.request.ingress();
-            let (execution, told) =
-                evaluator.invoke_labeled(handler, args, ingress, dictionary, fuel, viewer);
-            // The outcome says that each called verb committed too.
-            learned(told);
+            let (execution, outcome) = evaluator.invoke_labeled(
+                handler,
+                args,
+                self.request.ingress(),
+                dictionary,
+                fuel,
+                &display,
+            );
+            learned(outcome);
             let mut next = match execution {
-                Ok((next, _)) => next,
-                Err(disposition) => return Ok(Err(disposition)),
+                Ok((next, disposition)) => {
+                    hidden |= matches!(disposition, Disposition::Undisclosed);
+                    next
+                }
+                Err(disposition) => {
+                    return Ok(Delivery::stopped(hidden, disposition));
+                }
             };
             fuel = fuel.saturating_sub(next.fuel_used.max(1));
             // An event names each value that the tab has changed, unless the browser
@@ -829,16 +860,16 @@ impl Transaction<'_, '_> {
             let held = host.browser_holds(actor.id, destination.0, plan);
             let owner = (destination.0, policy.partition);
             if carried.is_some() && target.tab.lacks(definition, owner, &next, held, named) {
-                return Ok(Err(refused(ReasonClass::Unavailable)));
+                return Ok(Delivery::stopped(hidden, refused(ReasonClass::Unavailable)));
             }
             if client::tab_lists::leaves_row(definition, &next) {
-                return Ok(Err(refused(ReasonClass::Invalid)));
+                return Ok(Delivery::stopped(hidden, refused(ReasonClass::Invalid)));
             }
             let space = &host.roots.space;
             if let Some(disposition) =
                 next.refuse_foreign_files(space, definition, &display, dictionary)
             {
-                return Ok(Err(disposition));
+                return Ok(Delivery::stopped(hidden, disposition));
             }
             together.ran(&next, dictionary)?;
             let left = target.tab.record(definition, handler, &mut next, |_| false);
@@ -866,7 +897,9 @@ impl Transaction<'_, '_> {
             let labels = &mut projection.dictionary;
             match host.left_in_tab(actor, instance, &plan, tab, world, labels)? {
                 Ok(of_instance) => left.push(of_instance),
-                Err(class) if carried.is_some() => return Ok(Err(refused(class))),
+                Err(class) if carried.is_some() => {
+                    return Ok(Delivery::stopped(hidden, refused(class)));
+                }
                 Err(_) => {}
             }
         }
@@ -884,7 +917,7 @@ impl Transaction<'_, '_> {
         if !new.is_empty() {
             return Err(NewClasses(new).into());
         }
-        Ok(Ok(left))
+        Ok(Delivery::Applied { hidden, left })
     }
 }
 
@@ -949,6 +982,22 @@ impl BrowserBindings {
             given: tab.given(owner),
             changes: changes.filter(|changes| own || !changes.is_empty()),
         }))
+    }
+}
+
+pub(super) enum Delivery {
+    Applied { hidden: bool, left: Vec<Left> },
+    Stopped(Disposition),
+}
+
+impl Delivery {
+    /// Withholds a failure that depends on an undisclosed call.
+    fn stopped(hidden: bool, disposition: Disposition) -> Self {
+        Self::Stopped(if hidden {
+            Disposition::Undisclosed
+        } else {
+            disposition
+        })
     }
 }
 

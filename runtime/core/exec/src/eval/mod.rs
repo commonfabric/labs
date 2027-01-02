@@ -46,7 +46,7 @@ fn require_available(input: &Datum, labels: &mut LabelDictionary) -> Result<(), 
         .map_err(crate::availability::TraversalError::refusal)?
         .is_some()
     {
-        return Err(Refusal::Refused);
+        return Err(Refusal::Unavailable);
     }
     Ok(())
 }
@@ -99,7 +99,7 @@ impl EvalCounters {
         labels: &mut LabelDictionary,
     ) -> Result<crate::availability::Outcome<T>, Refusal> {
         let refused_wish = self.refused_wish.is_some();
-        if matches!(result, Err(Refusal::Refused))
+        if matches!(result, Err(Refusal::Unavailable))
             && !self.clearance_denied
             && let Some(outcome) = self.unavailable.take_if(|outcome| {
                 use crate::availability::Reason;
@@ -123,7 +123,7 @@ impl EvalCounters {
         self.clearance_denied = false;
         self.refused_wish = None;
         self.unavailable = list.as_ref().err().cloned();
-        list.as_ref().map_err(|_| Refusal::Refused)
+        list.as_ref().map_err(|_| Refusal::Unavailable)
     }
 
     /// Takes the failed value that left a view without a result.
@@ -503,8 +503,18 @@ impl<'a> Evaluator<'a> {
                             .clone()
                             .unwrap_or_else(|| labels.public()),
                         reason: match error {
-                            Refusal::Refused => Reason::Refused,
+                            Refusal::Unavailable | Refusal::Evidence | Refusal::Denied(_) => {
+                                Reason::Refused
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            Refusal::Observed(_) => Reason::Refused,
                             Refusal::Missing => Reason::Syncing,
+                            Refusal::Handler | Refusal::Unsupported | Refusal::Fault(_) => {
+                                Reason::Error {
+                                    kind: "evaluation".into(),
+                                    message: "Query evaluation failed".into(),
+                                }
+                            }
                             Refusal::InvalidInput | Refusal::Limit => Reason::Error {
                                 kind: format!("{error:?}"),
                                 message: "Query evaluation failed".into(),
@@ -551,19 +561,19 @@ impl<'a> Evaluator<'a> {
                 .policies
                 .and_then(|labels| labels.get(policy))
                 .cloned()
-                .ok_or(Refusal::Refused),
+                .ok_or(Refusal::Unavailable),
             LabelExpr::Field { field } => self
                 .world
                 .field_labels
                 .get(&(field.relation, field.field))
                 .cloned()
-                .ok_or(Refusal::Refused),
+                .ok_or(Refusal::Unavailable),
             LabelExpr::Existence { relation } => self
                 .world
                 .existence
                 .get(relation)
                 .cloned()
-                .ok_or(Refusal::Refused),
+                .ok_or(Refusal::Unavailable),
             LabelExpr::Context { value } => match value {
                 ContextValue::Principal | ContextValue::SessionKey => {
                     Ok(self.session.principal_label())
@@ -574,19 +584,23 @@ impl<'a> Evaluator<'a> {
                     .context
                     .get(value)
                     .map(|value| value.label.clone())
-                    .ok_or(Refusal::Refused),
+                    .ok_or(Refusal::Unavailable),
             },
             LabelExpr::Param { parameter } => {
-                let query = query.ok_or(Refusal::Refused)?;
-                let definition = self.plan().queries.get(&query).ok_or(Refusal::Refused)?;
+                let query = query.ok_or(Refusal::Unavailable)?;
+                let definition = self
+                    .plan()
+                    .queries
+                    .get(&query)
+                    .ok_or(Refusal::Unavailable)?;
                 let mut caller = args.iter();
                 for param in &definition.parameters {
                     let value = self.parameter_value(query, param, &mut caller, labels)?;
                     if param.id == *parameter {
-                        return value.map(|value| value.label).ok_or(Refusal::Refused);
+                        return value.map(|value| value.label).ok_or(Refusal::Unavailable);
                     }
                 }
-                Err(Refusal::Refused)
+                Err(Refusal::Unavailable)
             }
             LabelExpr::Join { terms } => {
                 let mut result = None;
@@ -611,15 +625,13 @@ impl<'a> Evaluator<'a> {
     ) -> Result<(), Refusal> {
         for guard in guards {
             if !self.in_scope(&guard.row) {
-                return Err(Refusal::Refused);
+                return Err(Refusal::Unavailable);
             }
-            let seen = versions.get(&guard.row).ok_or(Refusal::Refused)?;
-            if !labels
-                .can_access_id(self.session.clearance(), &seen.label)
-                .map_err(|_| Refusal::Refused)?
+            let seen = versions.get(&guard.row).ok_or(Refusal::Unavailable)?;
+            if !labels.can_access_id(self.session.clearance(), &seen.label)?
                 || seen.version != guard.expected
             {
-                return Err(Refusal::Refused);
+                return Err(Refusal::Unavailable);
             }
         }
         Ok(())
@@ -650,8 +662,8 @@ impl<'a> Evaluator<'a> {
     ) -> Result<Run, Refusal> {
         let reads = &mut Default::default();
         let run = self.predict_handler(handler, args, ingress, labels, budget, reads)?;
-        if run.result.is_err() {
-            return Err(Refusal::Refused);
+        if let Err(error) = run.result {
+            return Err(cfc::query_fault(error.fault));
         }
         Ok(run)
     }
@@ -707,7 +719,7 @@ impl<'a> Evaluator<'a> {
             .keys()
             .any(|param| self.world.reasons.contains_key(param))
         {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         if let Some(policy) = definition
             .exported_verb
@@ -717,13 +729,8 @@ impl<'a> Evaluator<'a> {
             let label = self
                 .policies
                 .and_then(|labels| labels.get(&policy))
-                .ok_or_else(|| cfc::Cause::Policy.refused())?;
-            if !labels
-                .can_access_id(self.session.clearance(), label)
-                .map_err(|_| Refusal::Refused)?
-            {
-                return Err(cfc::Cause::Policy.refused());
-            }
+                .ok_or(Refusal::fault("caller requirements"))?;
+            Refusal::checked(labels.check_read(self.session.clearance(), label)?)?;
         }
         // Every way to call a handler ends here.
         let mut args = args;
@@ -742,10 +749,12 @@ impl<'a> Evaluator<'a> {
             };
             for (field, policy) in floors {
                 let value = fields.get_mut(&field.0).ok_or(Refusal::InvalidInput)?;
-                let floor = self.world.policies.get(policy).ok_or(Refusal::Refused)?;
-                value.label = labels
-                    .declare(&value.label, floor)
-                    .map_err(|_| Refusal::Refused)?;
+                let floor = self
+                    .world
+                    .policies
+                    .get(policy)
+                    .ok_or(Refusal::fault("event floor"))?;
+                value.label = labels.declare(&value.label, floor)?;
             }
         }
         let mut world = self.world.clone();
@@ -806,7 +815,7 @@ impl<'a> Evaluator<'a> {
             {
                 continue;
             }
-            let label = labels.resolve(&value.label).map_err(|_| Refusal::Refused)?;
+            let label = labels.resolve(&value.label)?;
             let [
                 author @ IntegrityAtom::AuthoredBy {
                     sender,
@@ -827,8 +836,7 @@ impl<'a> Evaluator<'a> {
                 },
                 label.exchange_units().to_vec(),
             )
-            .and_then(|label| labels.intern(label))
-            .map_err(|_| Refusal::Refused)?;
+            .and_then(|label| labels.intern(label))?;
             marked.push((id, Datum::new((*value.value).clone(), label)));
         }
         if !marked.is_empty() {
@@ -888,12 +896,8 @@ impl<'a> Evaluator<'a> {
     ) -> Result<(), Refusal> {
         if let Some(source) = shared {
             self.record_reuse(source);
-            let result = run.result.as_ref().map_err(|_| Refusal::Refused)?;
-            if !crate::cfc::readable(result, self.session.clearance(), labels)
-                .map_err(|_| Refusal::Refused)?
-            {
-                return Err(Refusal::Refused);
-            }
+            let result = run.result.as_ref().map_err(|_| Refusal::Unavailable)?;
+            crate::cfc::require_read(result, self.session.clearance(), labels)?;
         } else {
             crate::cfc::event_admitted(run, self.session.clearance(), labels)?;
         }
@@ -961,7 +965,7 @@ impl<'a> Evaluator<'a> {
             .get(function.0 as usize)
             .ok_or(Refusal::Missing)?;
         if definition.kind != FunctionKind::Pure {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         let contextual;
         let world = if definition.effects.context.is_empty() {
@@ -1070,7 +1074,10 @@ impl<'a> Evaluator<'a> {
             if def.wish.is_some() {
                 return self.wish(id, labels).map_err(|error| {
                     self.waits_for(error);
-                    Refusal::Refused
+                    match error {
+                        crate::wish::Unavailable::Integrity => Refusal::Evidence,
+                        _ => Refusal::Unavailable,
+                    }
                 });
             }
             // An omitted optional input denotes absence and supplies no evidence (§8.10.3.1).
@@ -1081,7 +1088,7 @@ impl<'a> Evaluator<'a> {
             return self.constant(def.default.ok_or(Refusal::Missing)?, labels);
         };
         if !self.in_scope(row) {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         let data = self.world.rows.get(row);
         let mut binding = cfc::row_membership(self.world, row, labels)?;
@@ -1130,7 +1137,7 @@ impl<'a> Evaluator<'a> {
             .world
             .field_labels
             .get(&(row.relation, *field))
-            .ok_or(Refusal::Refused)?;
+            .ok_or(Refusal::Unavailable)?;
         let value = data.fields.get(field);
         let value = self
             .session_inputs

@@ -6,8 +6,7 @@ use commonfabric_core_ir::{
 };
 use commonfabric_core_kernel::{
     Access, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, LedBy,
-    Observed, TimedLabel, decisions::authorize_write, integrity_satisfies_floor,
-    ref_writes::Writer,
+    Observed, TimedLabel, integrity_satisfies_floor, ref_writes::Writer,
 };
 use commonfabric_core_store::schema::projection::{Creation, Place};
 
@@ -113,11 +112,11 @@ impl Machine<'_, '_, '_> {
         }
         self.operand(label)?;
         self.branch_on()?;
-        if !self
+        if let Access::Refused(denied) = self
             .labels
-            .can_access_id(self.environment.session.clearance(), label)?
+            .check_read(self.environment.session.clearance(), label)?
         {
-            return Err(Failure::read_refused());
+            return Err(Failure::denied(RunFault::ReadRefused, denied));
         }
         Ok(())
     }
@@ -125,10 +124,9 @@ impl Machine<'_, '_, '_> {
     /// Resolves the existence label shared by a present and an absent row.
     pub(super) fn row_existence(&mut self, key: &RowKey) -> Step<TimedLabel> {
         if self.environment.world.omitted.contains_key(key) {
-            return Err(Failure::read_refused());
+            return Err(RunFault::MissingRow.into());
         }
-        crate::cfc::row_membership(self.environment.world, key, self.labels)
-            .map_err(|_| Failure::policy_unavailable())
+        crate::cfc::row_membership(self.environment.world, key, self.labels).map_err(Failure::from)
     }
 
     /// Resolves the existence label of a read of the whole collection.
@@ -151,8 +149,7 @@ impl Machine<'_, '_, '_> {
         if self.environment.world.withholds_any(relation) {
             return Err(Failure::read_refused());
         }
-        crate::cfc::membership(self.environment.world, relation, self.labels)
-            .map_err(|_| Failure::policy_unavailable())
+        crate::cfc::membership(self.environment.world, relation, self.labels).map_err(Failure::from)
     }
 
     /// Records the row dependency before resolving its membership label.
@@ -161,8 +158,7 @@ impl Machine<'_, '_, '_> {
             self.overlay.reads.rows.insert(key.clone());
         }
         // A row that the host left out has the label of a row that is gone.
-        let row = crate::cfc::membership_bound(self.environment.world, key.relation, self.labels)
-            .map_err(|_| Failure::policy_unavailable())?;
+        let row = crate::cfc::membership_bound(self.environment.world, key.relation, self.labels)?;
         Self::join(self.labels, &row, &link.label)
     }
 
@@ -510,12 +506,12 @@ impl Machine<'_, '_, '_> {
                 .world
                 .reviewed_events
                 .get(&(id, policy))
-                .ok_or_else(Failure::read_refused)?;
+                .ok_or_else(Failure::evidence)?;
             if Some(reviewed) != event {
-                return Err(Failure::read_refused());
+                return Err(Failure::evidence());
             }
             #[cfg(target_arch = "wasm32")]
-            return Err(Failure::policy_unavailable());
+            return Err(Failure::evidence());
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let contract = self.plan.policies[&policy]
@@ -538,7 +534,7 @@ impl Machine<'_, '_, '_> {
                         &contract,
                     )
                 {
-                    return Err(Failure::policy_unavailable());
+                    return Err(Failure::evidence());
                 }
             }
         }
@@ -573,8 +569,8 @@ impl Machine<'_, '_, '_> {
                     .get(policy)
                     .ok_or_else(Failure::policy_unavailable)?;
                 let actual = values.get(&field.0).ok_or_else(Failure::invalid_value)?;
-                if !self.labels.can_write_ids(floor, &actual.label)? {
-                    return Err(Failure::read_refused());
+                if let Access::Refused(denied) = self.labels.check_write(floor, &actual.label)? {
+                    return Err(Failure::denied(RunFault::ReadRefused, denied));
                 }
                 self.use_label(floor)?;
             }
@@ -595,7 +591,7 @@ impl Machine<'_, '_, '_> {
                     .member_values
                     .get(&slot)
                     .filter(|member| member.reason().is_none())
-                    .ok_or_else(Failure::read_refused)?;
+                    .ok_or_else(Failure::evidence)?;
                 let plain = world.plain_members.contains(&slot);
                 self.overlay.reads.read_member(slot.0, plain);
                 self.use_label(&member.label)?;
@@ -683,7 +679,7 @@ impl Machine<'_, '_, '_> {
                 if let IntegrityAtom::RepresentsPrincipal { subject } = atom {
                     let prior = self.represented_rows.insert(key.clone(), subject.clone());
                     if prior.is_some_and(|other| other != *subject) {
-                        return Err(Failure::read_refused());
+                        return Err(Failure::evidence());
                     }
                 }
             }
@@ -710,7 +706,7 @@ impl Machine<'_, '_, '_> {
             self.operand(label)?;
             self.branch_on()?;
             if !self.meets_requirement(requirement, label)? {
-                return Err(Failure::read_refused());
+                return Err(Failure::evidence());
             }
         }
         Ok(())
@@ -755,7 +751,7 @@ impl Machine<'_, '_, '_> {
             .integrity
             .get(&id)
             .ok_or_else(Failure::policy_unavailable)?;
-        Ok(self.labels.satisfies_integrity_id(floor, label)?)
+        Ok(self.labels.check_evidence(floor, label)? == Access::Allowed)
     }
 
     fn matches_claim(&mut self, expr: &IntegrityExpr, label: &TimedLabel) -> Step<Option<bool>> {
@@ -815,7 +811,7 @@ impl Machine<'_, '_, '_> {
             if let Some(lent) = lent {
                 lent.refuse(field, Requirement::Rule);
             }
-            Failure::policy_unavailable()
+            Failure::evidence()
         };
         let mut evidence = vec![];
         if let Some(owner) = policy.condition(atom_kind::OWNER_PRINCIPAL) {
@@ -885,16 +881,15 @@ impl Machine<'_, '_, '_> {
         ceiling: Option<PolicyId>,
         creating: bool,
     ) -> Step<Option<Vec<IntegrityAtom>>> {
-        let writer = self.writer_allowed(&Destination::Field(key.relation, field));
+        let writer = self.check_writer(
+            &Destination::Field(key.relation, field),
+            &self.labels.public(),
+        );
         if creating && self.is_default(key, field) {
             // SPEC-PENDING https://github.com/commonfabric/specs/pull/176
-            let evidence = if writer {
+            let evidence = if writer == Access::Allowed {
                 match self.conditions(key, Some(field), ceiling) {
-                    Err(Failure(kind))
-                        if matches!(*kind, FailureKind::Run(RunFault::PolicyUnavailable)) =>
-                    {
-                        None
-                    }
+                    Err(Failure(kind)) if matches!(*kind, FailureKind::Evidence(_)) => None,
                     evidence => Some(evidence?),
                 }
             } else {
@@ -907,8 +902,10 @@ impl Machine<'_, '_, '_> {
             return Ok(evidence);
         }
         let evidence = self.conditions(key, Some(field), ceiling)?;
-        if !evidence.is_empty() && !writer {
-            return Err(Failure::policy_unavailable());
+        if !evidence.is_empty()
+            && let Access::Refused(denied) = writer
+        {
+            return Err(Failure::denied(RunFault::PolicyUnavailable, denied));
         }
         Ok(Some(evidence))
     }
@@ -936,9 +933,11 @@ impl Machine<'_, '_, '_> {
             && let Some(site) = site
         {
             let copied = self.copied_integrity(site, datum)?;
-            if !copied.is_empty() && !self.writer_allowed(&Destination::Field(key.relation, field))
+            if !copied.is_empty()
+                && let Access::Refused(denied) =
+                    self.check_writer(&Destination::Field(key.relation, field), &datum.label)
             {
-                return Err(Failure::policy_unavailable());
+                return Err(Failure::denied(RunFault::PolicyUnavailable, denied));
             }
             evidence.extend(copied);
         }
@@ -997,7 +996,7 @@ impl Machine<'_, '_, '_> {
         {
             // Nobody made this claim about a default that nobody wrote.
             if unwritten {
-                return Err(Failure::policy_unavailable());
+                return Err(Failure::evidence());
             }
             if atom.kind != kind
                 || !matches!(
@@ -1026,7 +1025,12 @@ impl Machine<'_, '_, '_> {
                     .values()
                     .any(|fields| fields.contains(&field))
             };
-            if !declared || !self.writer_allowed(&Destination::Field(key.relation, field)) {
+            if let Access::Refused(denied) =
+                self.check_writer(&Destination::Field(key.relation, field), &datum.label)
+            {
+                return Err(Failure::denied(RunFault::PolicyUnavailable, denied));
+            }
+            if !declared {
                 crate::cfc::Cause::Policy.refused();
                 return Err(Failure::policy_unavailable());
             }
@@ -1050,7 +1054,7 @@ impl Machine<'_, '_, '_> {
                     Value::Principal(p) if *p == Text::from(subject.as_str()) => {}
                     Value::Reference(Reference::Row(row))
                         if self.represented_rows.get(row) == Some(&subject) => {}
-                    _ => return Err(Failure::policy_unavailable()),
+                    _ => return Err(Failure::evidence()),
                 }
                 // A rule's firing composed the row, so nothing shows that the
                 // principal it runs as put these fields together.
@@ -1139,7 +1143,7 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    fn writer_allowed(&self, destination: &Destination) -> bool {
+    fn check_writer(&self, destination: &Destination, label: &TimedLabel) -> Access {
         let (lent, field, policy) = match destination {
             Destination::Field(relation, field) => {
                 let lent = self.lent(*relation);
@@ -1153,66 +1157,74 @@ impl Machine<'_, '_, '_> {
                 let policy = plan.relations[relation].policies.authorized_writers;
                 (lent, None, policy)
             }
-            _ => return true,
+            _ => return Access::Allowed,
         };
         let plan = lent.map_or(self.plan, Lent::plan);
         let Some(writers) = policy.and_then(|id| plan.policies[&id].authorized_writers.as_ref())
         else {
-            return true;
+            return Access::Allowed;
         };
         // The owner of a lent list names a handler by the plan that holds it (LABEL-103).
         let writer_plan = self.environment.plan().hash();
         let named = lent.is_none_or(|lent| lent.names(writer_plan));
-        let allowed = writers.clauses.iter().all(|clause| {
-            clause.alternatives.iter().any(|atom| {
-                // Mandatory conditions are checked against the row by conditions().
-                if matches!(
+        let artifact = writer_plan.0;
+        let handler = self.handler.map(|id| Writer {
+            artifact,
+            symbol: id.0,
+        });
+        for clause in &writers.clauses {
+            // conditions() checks mandatory conditions against the row.
+            if clause.alternatives.iter().any(|atom| {
+                matches!(
                     atom.kind,
                     atom_kind::UI_ACTION | atom_kind::ADD_INTEGRITY | atom_kind::OWNER_PRINCIPAL
-                ) {
-                    return true;
+                )
+            }) {
+                continue;
+            }
+            let candidates = clause.alternatives.iter().filter_map(|atom| {
+                let (writer, contract) = atom.writer()?;
+                if !named {
+                    return None;
                 }
-                let (Some(id), Some((writer, contract))) = (self.handler, atom.writer()) else {
-                    return false;
-                };
-                if let Some(_contract) = contract {
-                    #[cfg(target_arch = "wasm32")]
-                    return false;
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if !self.environment.session.permits_template(
-                        self.environment.plan().hash(),
-                        id,
-                        self.ingress,
-                        &_contract,
-                    ) {
-                        return false;
-                    }
-                }
-                let artifact = writer_plan.0;
-                named
-                    && authorize_write(
-                        &Writer {
-                            artifact,
-                            symbol: id.0,
-                        },
-                        &[Writer {
-                            artifact,
-                            symbol: writer.0,
-                        }],
-                    )
-            })
-        });
-        if let Some(lent) = lent
-            && !allowed
-        {
-            let writer = writers
-                .clauses
-                .iter()
-                .flat_map(|clause| &clause.alternatives)
-                .find_map(|atom| atom.writer().map(|(writer, _)| writer));
-            lent.refuse(field, Requirement::Writer(writer));
+                #[cfg(target_arch = "wasm32")]
+                let reviewed = contract.is_none();
+                #[cfg(not(target_arch = "wasm32"))]
+                let reviewed = contract.is_none_or(|contract| {
+                    self.handler.is_some_and(|id| {
+                        self.environment.session.permits_template(
+                            writer_plan,
+                            id,
+                            self.ingress,
+                            &contract,
+                        )
+                    })
+                });
+                Some((
+                    Writer {
+                        artifact,
+                        symbol: writer.0,
+                    },
+                    reviewed,
+                ))
+            });
+            let decision = self
+                .labels
+                .check_writer(handler.as_ref(), candidates, label);
+            if decision == Access::Allowed {
+                continue;
+            }
+            if let Some(lent) = lent {
+                let writer = writers
+                    .clauses
+                    .iter()
+                    .flat_map(|clause| &clause.alternatives)
+                    .find_map(|atom| atom.writer().map(|(writer, _)| writer));
+                lent.refuse(field, Requirement::Writer(writer));
+            }
+            return decision;
         }
-        allowed
+        Access::Allowed
     }
 
     // Evaluate operands and observe the branch even when the host has
@@ -1308,7 +1320,9 @@ impl Machine<'_, '_, '_> {
                 if matches!(&change, Change::Set(_, field, _) if *field == owner)
                     || *issuer.value != Value::Principal(self.principal()?)
                 {
-                    return Err(RunFault::WriteRefused(site).into());
+                    return Err(Failure(Box::new(FailureKind::Evidence(
+                        RunFault::WriteRefused(site),
+                    ))));
                 }
             }
         }
@@ -1340,7 +1354,10 @@ impl Machine<'_, '_, '_> {
             let asking = environment.session.clearance();
             return match self.labels.may_send(asking, label, recipient)? {
                 Access::Allowed => Ok(()),
-                Access::Refused(_) => Err(Failure::write_refused(site)),
+                Access::Refused(denied) => Err(Failure::denied(
+                    RunFault::WriteRefused(site.clone()),
+                    denied,
+                )),
             };
         }
         let lent = match destination {
@@ -1376,17 +1393,25 @@ impl Machine<'_, '_, '_> {
                 return Err(Failure::policy_unavailable());
             }
         }
-        let allowed = (default || self.writer_allowed(destination))
-            && (match existence_ceiling {
-                Some(ceiling) => self.labels.can_write_ids(label, ceiling)?,
-                None => true,
-            })
-            && self.labels.can_write_ids(label, &policy.ceiling)?
-            && match &policy.integrity {
-                Some(floor) => self.labels.satisfies_integrity_id(floor, label)?,
-                None => true,
-            };
-        if !allowed {
+        let mut decision = if default {
+            Access::Allowed
+        } else {
+            self.check_writer(destination, label)
+        };
+        if decision == Access::Allowed
+            && let Some(ceiling) = existence_ceiling
+        {
+            decision = self.labels.check_write(label, ceiling)?;
+        }
+        if decision == Access::Allowed {
+            decision = self.labels.check_write(label, &policy.ceiling)?;
+        }
+        if decision == Access::Allowed
+            && let Some(floor) = &policy.integrity
+        {
+            decision = self.labels.check_evidence(floor, label)?;
+        }
+        if let Access::Refused(denied) = decision {
             if let Some(lent) = lent {
                 let field = match destination {
                     Destination::Field(_, field) => Some(*field),
@@ -1394,7 +1419,10 @@ impl Machine<'_, '_, '_> {
                 };
                 lent.refuse(field, Requirement::Rule);
             }
-            return Err(Failure::write_refused(site));
+            return Err(Failure::denied(
+                RunFault::WriteRefused(site.clone()),
+                denied,
+            ));
         }
         Ok(())
     }
@@ -1507,9 +1535,13 @@ impl Machine<'_, '_, '_> {
                     .policies
                     .authorized_writers
                     .is_some_and(|id| plan.policies[&id].has_write_conditions())
-                    && !self.writer_allowed(&Destination::Membership(key.relation))
+                    && let Access::Refused(denied) =
+                        self.check_writer(&Destination::Membership(key.relation), &entry.label)
                 {
-                    return Err(Failure::write_refused(&entry.site));
+                    return Err(Failure::denied(
+                        RunFault::WriteRefused(entry.site.clone()),
+                        denied,
+                    ));
                 }
                 if matches!(entry.change, Change::Remove(_)) {
                     for (&field, column) in &relation.fields {
@@ -1518,8 +1550,14 @@ impl Machine<'_, '_, '_> {
                             .is_some_and(|id| plan.policies[&id].authorized_writers.is_some())
                         {
                             self.conditions(key, Some(field), column.write_ceiling)?;
-                            if !self.writer_allowed(&Destination::Field(key.relation, field)) {
-                                return Err(Failure::write_refused(&entry.site));
+                            if let Access::Refused(denied) = self.check_writer(
+                                &Destination::Field(key.relation, field),
+                                &entry.label,
+                            ) {
+                                return Err(Failure::denied(
+                                    RunFault::WriteRefused(entry.site.clone()),
+                                    denied,
+                                ));
                             }
                         }
                     }
@@ -1541,11 +1579,16 @@ impl Machine<'_, '_, '_> {
                 let mut existence = self.row_existence(key)?;
                 if let Some(lent) = lent {
                     existence = crate::cfc::row_membership(lent.rules(), key, self.labels)
-                        .map_err(|_| Failure::policy_unavailable())?;
+                        .map_err(Failure::from)?;
                 }
                 let readable_at = Self::join(self.labels, declared, &existence)?;
-                if !self.labels.can_write_ids(&entry.label, &readable_at)? {
-                    return Err(Failure::write_refused(&entry.site));
+                if let Access::Refused(denied) =
+                    self.labels.check_write(&entry.label, &readable_at)?
+                {
+                    return Err(Failure::denied(
+                        RunFault::WriteRefused(entry.site.clone()),
+                        denied,
+                    ));
                 }
                 let row = self
                     .snapshot

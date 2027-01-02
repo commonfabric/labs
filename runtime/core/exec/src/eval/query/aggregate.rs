@@ -250,12 +250,10 @@ impl Read<'_, '_> {
             return Ok(());
         }
         key.label = if same {
-            self.labels
-                .passed_on(
-                    &[&key.label, &other.label],
-                    LedBy::Data(&Observed::default()),
-                )
-                .map_err(|_| Refusal::Refused)?
+            self.labels.passed_on(
+                &[&key.label, &other.label],
+                LedBy::Data(&Observed::default()),
+            )?
         } else {
             cfc::join(self.labels, &key.label, &other.label)?
         };
@@ -265,8 +263,7 @@ impl Read<'_, '_> {
     fn pass_choice(&mut self, value: &mut Datum) -> Result<(), Refusal> {
         value.label = self
             .labels
-            .passed_on(&[&value.label], LedBy::Data(&self.observation))
-            .map_err(|_| Refusal::Refused)?;
+            .passed_on(&[&value.label], LedBy::Data(&self.observation))?;
         Ok(())
     }
 
@@ -300,7 +297,7 @@ fn sum(ty: &TypeDef, values: &[Datum], average: bool) -> Result<Value, Refusal> 
             _ => Err(Refusal::InvalidInput),
         });
         let first = numbers.next().ok_or(Refusal::InvalidInput)??;
-        let sum = numbers.try_fold(first, |sum, value| Ok(sum + value?))?;
+        let sum = numbers.try_fold(first, |sum, value| Ok::<_, Refusal>(sum + value?))?;
         let result = if average {
             sum / values.len() as f64
         } else {

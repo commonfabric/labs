@@ -203,6 +203,13 @@ impl Delivery {
         let result = match result {
             Err(error) => match error.downcast_ref::<AdminError>() {
                 Some(AdminError::Refused(reason)) => return Ok(Some(Delivered::refused(*reason))),
+                Some(AdminError::Denied(reason)) => {
+                    return Ok(Some(Delivered::Answered(Answer::unchanged(
+                        Disposition::Refused {
+                            reason: reason.clone(),
+                        },
+                    ))));
+                }
                 _ => return Err(error),
             },
             Ok(result) => result,
@@ -272,7 +279,7 @@ impl Execution<'_> {
         world: &mut World,
         labels: &mut LabelDictionary,
         event: &QueuedEvent,
-    ) -> Result<(), ReasonClass> {
+    ) -> Result<(), Unprepared> {
         let mut roots = BTreeMap::new();
         for &site in sites {
             let part = &plan.sub_plans[&site];
@@ -297,7 +304,7 @@ impl Execution<'_> {
             // has to fit the destination where the handler stores it.
             let ceiling = labels
                 .intern(crate::exec_core::private(&did(&owner)))
-                .map_err(|_| ReasonClass::Policy)?;
+                .map_err(Unprepared::fault)?;
             for &site in roots.keys() {
                 world
                     .destinations
