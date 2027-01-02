@@ -473,6 +473,17 @@ describe("the headline", () => {
     );
   });
 
+  it("counts every other card beside a fault that it names", () => {
+    const fault = refusalLine(A, HOUR, "host-fault", "ours", { clients: 4 });
+    const moved = refusalLine(A, HOUR, "space-moved", "ours");
+    const busy = refusalLine(A, HOUR, "host-busy", "unknown");
+    const calm = hourOf(A, HOUR, 9);
+    expect(headline(pageOf([...calm, fault, moved, busy])))
+      .toContain("2 more things need attention");
+    expect(headline(pageOf([...calm, fault]))).not.toContain("more thing");
+    expect(headline(pageOf([...calm, moved, busy]))).not.toContain("more thing");
+  });
+
   it("names every red fault, also when the routers cannot be read", () => {
     const ai = [soFarLine(NOW, 0, TODAY + DAY_MS, "loom", 9, 9, { refusing: true })];
     const rows = [

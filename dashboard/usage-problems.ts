@@ -822,7 +822,10 @@ export function verdict(
       };
     }
   }
-  const rest = found.filter((one) => !one.told && !named.includes(one));
+  // Without a lead, the first sentence tells of the cards on refusals.
+  const rest = found.filter((one) =>
+    !named.includes(one) && (untold || !one.told)
+  );
   const later = reported && refusals.met.length > reported.met.length
     ? " Since then, routers told of more refusals in an hour that is not over."
     : "";
