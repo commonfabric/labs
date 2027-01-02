@@ -24,7 +24,14 @@ import {
   type Wish,
 } from "@commonfabric/pattern-language";
 
-import { nameIn, type ProfileView } from "../people.ts";
+import {
+  join,
+  nameIn,
+  nameOf,
+  type People,
+  type Person,
+  type ProfileView,
+} from "../people.ts";
 import { Countdown } from "./countdown.tsx";
 import { Picture } from "./picture.tsx";
 import { Poem } from "./poem.tsx";
@@ -46,12 +53,10 @@ interface Frame {
   profile?: InstanceRef<ProfileView>;
 }
 
-interface State {
+/** `People` gives the viewer's own profile, and names that people typed. */
+interface State extends People {
   name: Default<string, "Our family wall">;
   frames: Default<Frame[], []>;
-
-  /** The viewer's own profile. */
-  profile?: Wish<InstanceRef<ProfileView>, "home", "profile">;
 
   /** The piece that the viewer chose under "Pieces for sharing" at home. */
   fromHome?: Wish<InstanceRef<Piece>, "home", "shareablePiece">;
@@ -66,6 +71,7 @@ interface State {
 /**
  * Hangs one piece of each kind, so that there is something to look at. The
  * type of each constant says what the wall goes on knowing about the piece.
+ * `hangUp` is inside, because only code in a handler can add a row.
  */
 const begin = handler<void, State>((_, s, { issuer, utcDay }) => {
   const hangUp = (piece: InstanceRef<Piece>) => {
@@ -166,17 +172,21 @@ const nameNext = handler<{ value: string }, State>(({ value }, s) => {
   s.title = value;
 });
 
-/** A piece in another space can be one that this viewer may not open. */
+/** A piece may be removed, or lie in a space that this viewer cannot open. */
 function titleOf(piece: InstanceRef<Piece>): string {
   return isUnavailable(piece.title) ? "A piece you cannot open" : piece.title;
 }
 
-function hungBy(frame: Frame): string {
-  const name = nameIn(frame.profile, frame.by);
-  return name === "" ? "Hung by someone without a profile" : `Hung by ${name}`;
+/** A profile can be private. Then the name is the one that the person typed. */
+function hungBy(frame: Frame, people: Person[]): string {
+  const signed = people.find((person) => person.principal === frame.by);
+  const name = signed === undefined
+    ? nameIn(frame.profile, frame.by)
+    : nameOf(signed);
+  return name === "" ? "Hung by someone" : `Hung by ${name}`;
 }
 
-export default pattern((s: PatternState<State>) => {
+export default pattern((s: PatternState<State>, { viewer }) => {
   const { fromHome, takenDown } = s;
   const kinds: { kind: Kind; label: string }[] = [
     { kind: "picture", label: "🖍️ Picture" },
@@ -185,6 +195,7 @@ export default pattern((s: PatternState<State>) => {
   ];
   return {
     titles: s.frames.map((frame) => titleOf(frame.piece)),
+    hungBy: s.frames.map((frame) => hungBy(frame, s.people)),
     hang: hang(s),
     [TITLE]: s.name,
     [UI]: (
@@ -225,16 +236,18 @@ export default pattern((s: PatternState<State>) => {
                       {titleOf(frame.piece)}
                     </a>
                     <p style="margin:0;font-size:0.875rem;color:var(--cf-theme-color-text-muted)">
-                      {hungBy(frame)}
+                      {hungBy(frame, s.people)}
                     </p>
                   </div>
-                  <cf-button
-                    size="sm"
-                    variant="ghost"
+                  {/* A `cf-button` takes no label that only some people may read. */}
+                  <button
+                    type="button"
+                    aria-label={`Take down ${titleOf(frame.piece)}`}
                     onClick={() => takeDown(s)({ frame })}
+                    style="flex:none;padding:0.375rem;border:0;background:transparent;color:var(--cf-theme-color-primary);font-family:inherit;font-size:0.875rem;cursor:pointer"
                   >
                     Take down
-                  </cf-button>
+                  </button>
                 </div>
               </article>
             ))}
@@ -281,6 +294,16 @@ export default pattern((s: PatternState<State>) => {
               >
                 Hang {titleOf(fromHome)} from your home
               </cf-button>
+            )}
+            {!s.people.some((person) => person.principal === viewer) && (
+              <div style="width:100%;max-width:28rem">
+                <cf-message-input
+                  aria-label="Your name on the wall"
+                  placeholder="Name, if your profile is private"
+                  buttonText="Sign"
+                  oncf-send={(e) => join(s)({ name: e.message })}
+                />
+              </div>
             )}
           </section>
         </main>

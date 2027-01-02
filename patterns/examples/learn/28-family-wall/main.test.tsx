@@ -34,10 +34,23 @@ export const unknown = test("hangs a piece that it does not know", (t) => {
     ben.sends(wall.hang, { piece: shells }),
     ada.sees(wall.titles, ["Shell collection"]),
     ada.sends(wall.hang, { piece: shells }).refused("handler"),
-    ada.presses(button("Take down", wall)),
+    ada.presses(button("Take down Shell collection", wall)),
     ben.sees(wall.titles, []),
     ada.presses(button("Hang it up again", wall)),
     ben.sees(wall.titles, ["Shell collection"]),
+  ];
+});
+
+export const signed = test("shows the name that somebody typed", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const wall = FamilyWall({});
+  return [
+    ben.presses(button("🧲 Poem")),
+    ada.sees(wall.hungBy, ["Hung by someone"]),
+    ben.fills(field("Your name on the wall"), "Benny"),
+    ben.presses(field("Your name on the wall")),
+    ada.sees(wall.hungBy, ["Hung by Benny"]),
   ];
 });
 
