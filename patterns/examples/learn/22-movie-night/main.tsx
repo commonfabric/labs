@@ -16,7 +16,6 @@ import {
   myRole,
   pattern,
   type PatternState,
-  type PerSession,
   type PerUser,
   type RequiresOwner,
   TITLE,
@@ -24,7 +23,14 @@ import {
 } from "@commonfabric/pattern-language";
 
 import { join, nameIn, nameOf, type People, pictureOf } from "../people.ts";
-import { type Film, type FilmList, leading, type Vote } from "./films.ts";
+import {
+  type Film,
+  type FilmList,
+  leading,
+  standing,
+  type Vote,
+} from "./films.ts";
+import { column, face, quiet, row, ticket } from "./styles.ts";
 
 interface State extends People {
   films: FilmList;
@@ -32,8 +38,8 @@ interface State extends People {
   /** Shared, because everybody needs the votes of all to see the result. */
   votes: Default<Vote[], []>;
 
-  /** The film of the evening, once the vote is closed. */
-  chosen?: Film;
+  /** The title for this evening, once the vote is closed. */
+  chosen?: string;
 
   /**
    * How long this person can stay, or 0 for as long as it takes. With `PerUser`
@@ -41,31 +47,35 @@ interface State extends People {
    * That alone does not make a value secret.
    */
   stay: PerUser<Default<number, 0>>;
-
-  newMinutes: PerSession<Default<number, 100>>;
 }
 
 /**
- * Gives the sender's vote to a film. A person has at most one row in `votes`,
- * so a second press moves the vote, and a press on the same film takes it back.
+ * Gives the sender's vote to a film, or takes it back from the film. A person
+ * has at most one row in `votes`, so a vote for another film moves it.
  */
-const vote = handler<{ film: Film }, State>(({ film }, s, { issuer }) => {
-  if (s.chosen !== undefined) throw new Error("The vote is closed.");
-  if (!s.people.some((p) => p.principal === issuer)) {
-    throw new Error("Say who you are first.");
-  }
-  if (!s.films.includes(film)) throw new Error("That film is gone.");
-  const mine = s.votes.find((v) => v.by === issuer);
-  if (mine === undefined) s.votes.push({ by: issuer, film });
-  else if (mine.film === film) s.votes.remove(mine);
-  else mine.film = film;
-});
+const vote = handler<{ film: Film; yes: boolean }, State>(
+  ({ film, yes }, s, { issuer }) => {
+    if (s.chosen !== undefined) throw new Error("The vote is closed.");
+    if (!s.people.some((p) => p.principal === issuer)) {
+      throw new Error("Say who you are first.");
+    }
+    if (!s.films.includes(film)) throw new Error("That film is gone.");
+    const mine = s.votes.find((v) => v.by === issuer);
+    if (!yes) {
+      if (mine !== undefined && mine.film === film) s.votes.remove(mine);
+    } else if (mine === undefined) {
+      s.votes.push({ by: issuer, film });
+    } else {
+      mine.film = film;
+    }
+  },
+);
 
 /** Ends the vote. After a tie, chance decides among the leading films. */
 const close = handler<RequiresOwner<void>, State>((_, s, { random }) => {
   const best = leading(s.films, s.votes);
   if (best.length === 0) throw new Error("Nobody has voted yet.");
-  s.chosen = best.at(Math.floor(random() * best.length));
+  s.chosen = best.at(Math.floor(random() * best.length))?.title;
 });
 
 const reopen = handler<RequiresOwner<void>, State>((_, s) => {
@@ -77,20 +87,10 @@ const setStay = handler<{ minutes: number }, State>(({ minutes }, s) => {
   s.stay = minutes;
 });
 
-const setNewMinutes = handler<{ value: string }, State>(({ value }, s) => {
-  const minutes = Number(value);
-  if (minutes >= 1 && minutes <= 999) s.newMinutes = Math.round(minutes);
-});
-
 const suggest = handler<{ title: string }, State>(({ title }, s) => {
   const trimmed = title.trim();
   if (trimmed === "") throw new Error("Which film?");
-  s.films.push({
-    title: trimmed,
-    about: "",
-    icon: "🎬",
-    minutes: s.newMinutes,
-  });
+  s.films.push({ title: trimmed, about: "", icon: "🎬" });
 });
 
 const removeFilm = handler<{ film: Film }, State>(({ film }, s) => {
@@ -100,21 +100,6 @@ const removeFilm = handler<{ film: Film }, State>(({ film }, s) => {
   s.films.remove(film);
 });
 
-function stayText(minutes: number): string {
-  return minutes === 0 ? "All night" : `${minutes} min`;
-}
-
-const column = "display:grid;gap:0.5rem";
-const row = "display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem";
-const quiet = "color:var(--cf-theme-color-text-muted);font-size:0.875rem";
-const face = "width:2.75rem;height:2.75rem;border-radius:50%;object-fit:cover";
-
-function ticket(mine: boolean): string {
-  return `display:flex;align-items:start;gap:1rem;padding:1rem;border-width:2px;border-style:solid;border-radius:0.75rem;background-color:var(--cf-theme-color-surface);border-color:var(--cf-theme-color-${
-    mine ? "primary" : "border"
-  })`;
-}
-
 export default pattern((s: PatternState<State>, { viewer }) => {
   const me = s.people.find((p) => p.principal === viewer);
   const ownName = nameIn(s.profile, viewer);
@@ -122,13 +107,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
   const canVote = role === "owner" || role === "writer";
   const open = s.chosen === undefined;
 
-  const best = leading(s.films, s.votes);
-  const result = s.chosen !== undefined
-    ? s.chosen.title
-    : best.length === 0
-    ? "What shall we watch?"
-    : best.map((film) => film.title).join(" or ");
-
+  const result = s.chosen ?? standing(leading(s.films, s.votes));
   const films = s.films.map((film) => {
     const votes = s.votes.filter((v) => v.film === film);
     return {
@@ -138,7 +117,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
         .filter((p) => votes.some((v) => v.by === p.principal))
         .map((p) => nameOf(p)).join(", "),
       mine: votes.some((v) => v.by === viewer),
-      tooLong: s.stay > 0 && film.minutes > s.stay,
+      tooLong: s.stay > 0 && (film.minutes ?? 0) > s.stay,
     };
   });
 
@@ -155,7 +134,6 @@ export default pattern((s: PatternState<State>, { viewer }) => {
     films: films.map((f) => ({
       film: f.film,
       title: f.film.title,
-      minutes: f.film.minutes,
       votes: f.votes,
       tooLong: f.tooLong,
     })),
@@ -190,6 +168,9 @@ export default pattern((s: PatternState<State>, { viewer }) => {
 
           <div style="display:flex;flex-wrap:wrap;justify-content:center;gap:1.25rem">
             {s.people.map((person) => {
+              const theirs = s.votes.find((v) =>
+                v.by === person.principal
+              );
               const picture = pictureOf(person);
               return (
                 <div style="display:grid;justify-items:center;gap:0.25rem">
@@ -197,33 +178,32 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     ? <cf-avatar name={nameOf(person)} size="lg" />
                     : <img alt="" src={picture} style={face} />}
                   <span>
-                    {nameOf(person)} {s.votes.find((v) =>
-                      v.by === person.principal
-                    )?.film
-                      .icon ?? "💭"}
+                    {nameOf(person)}{" "}
+                    {theirs === undefined ? "💭" : theirs.film.icon}
                   </span>
                 </div>
               );
             })}
           </div>
 
-          {canVote && me === undefined && ownName !== "" && (
-            <cf-button
-              color="primary"
-              variant="solid"
-              size="lg"
-              onClick={() => joinHere({})}
-            >
-              Vote as {ownName}
-            </cf-button>
-          )}
-          {canVote && me === undefined && ownName === "" && (
+          {canVote && me === undefined && (
             <div style={column}>
-              <span>You have no profile yet. Who is voting?</span>
+              {ownName !== "" && (
+                <cf-button
+                  color="primary"
+                  variant="solid"
+                  size="lg"
+                  onClick={() => joinHere({})}
+                >
+                  Vote as {ownName}
+                </cf-button>
+              )}
               <cf-message-input
                 aria-label="Your name"
-                placeholder="Your name"
-                buttonText="Vote"
+                placeholder={ownName === ""
+                  ? "Who is voting?"
+                  : "Or under another name"}
+                buttonText="Join"
                 oncf-send={(e) => joinHere({ name: e.message })}
               />
             </div>
@@ -240,7 +220,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                   aria-pressed={s.stay === minutes}
                   onClick={() => chooseStay({ minutes })}
                 >
-                  {stayText(minutes)}
+                  {minutes === 0 ? "All night" : `${minutes} min`}
                 </cf-button>
               ))}
             </div>
@@ -266,10 +246,15 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                   {f.film.about !== "" && (
                     <span style={quiet}>{f.film.about}</span>
                   )}
-                  <span style={quiet}>
-                    {f.film.minutes} min{f.tooLong ? ", too long for you" : ""}
+                  {f.film.minutes !== undefined && (
+                    <span style={quiet}>
+                      {f.film.minutes}{" "}
+                      min{f.tooLong ? ", too long for you" : ""}
+                    </span>
+                  )}
+                  <span>
+                    {f.votes === 0 ? "No votes" : `Votes: ${f.voters}`}
                   </span>
-                  {f.votes > 0 && <span>Votes: {f.voters}</span>}
                   {open && me !== undefined && (
                     <div>
                       <cf-button
@@ -277,7 +262,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                         aria-pressed={f.mine}
                         color="primary"
                         variant={f.mine ? "solid" : "outline"}
-                        onClick={() => voteFor({ film: f.film })}
+                        onClick={() => voteFor({ film: f.film, yes: !f.mine })}
                       >
                         {f.mine ? "Your vote" : "Vote"}
                       </cf-button>
@@ -289,25 +274,12 @@ export default pattern((s: PatternState<State>, { viewer }) => {
           </div>
 
           {open && me !== undefined && (
-            <div style={column}>
-              <label style={row}>
-                Suggest a film of
-                <input
-                  type="number"
-                  aria-label="Minutes"
-                  value={`${s.newMinutes}`}
-                  style="width:4.5rem"
-                  onChange={setNewMinutes(s)}
-                />
-                minutes
-              </label>
-              <cf-message-input
-                aria-label="Title"
-                placeholder="Title"
-                buttonText="Suggest"
-                oncf-send={(e) => add({ title: e.message })}
-              />
-            </div>
+            <cf-message-input
+              aria-label="Another film"
+              placeholder="Another film"
+              buttonText="Suggest"
+              oncf-send={(e) => add({ title: e.message })}
+            />
           )}
 
           {role === "owner" && (open

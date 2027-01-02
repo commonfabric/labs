@@ -6,7 +6,9 @@ export interface Film {
   title: string;
   about: string;
   icon: string;
-  minutes: number;
+
+  /** Absent for a film that somebody suggested. */
+  minutes?: number;
 }
 
 /** The one vote of a person. */
@@ -70,4 +72,11 @@ export function leading(films: Film[], votes: Vote[]): Film[] {
     }
   }
   return best;
+}
+
+/** Says where the vote stands. */
+export function standing(best: Film[]): string {
+  return best.length === 0
+    ? "What shall we watch?"
+    : best.map((film) => film.title).join(" or ");
 }
