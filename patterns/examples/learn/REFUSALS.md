@@ -1411,8 +1411,21 @@ that describes the case. Each of them was seen in a second run.
 
 ### `projection refused: Limit`
 
-A page has a limit for the work of its view. A view that does more work for each
-row opens at first, and is refused when there are more rows. `cf test` says
-`projection refused: Limit` only if the test has that many rows. So test with as
-many rows as two years of use would bring, and limit the number of rows that the
-view goes through.
+A page has a limit for the work of its view. A page over the limit does not open
+for anybody, so nobody can remove a row from it. `cf test` has the message
+`projection refused: Limit`, but only if the test has that many rows. So test
+with as many rows as two years of use would bring, and let the handler stop
+before the page does. 23 and 38 test their limits with `full.fixture.tsx`.
+
+Three rules avoid most of these limits. The numbers are the rows that one small
+page held in `cf test`. A server gives a view 16 times as much work.
+
+- **Do not search through a list for each row of another list.** With
+  `s.others.filter((o) => o.row === row).length` in each row, the page held 121
+  rows. With one loop that fills a `Map` before the view, it held 1,250. See 23.
+- **Compute texts and dates in the row that shows them.** With a computed list
+  of records in the body of the pattern, the page held 61 rows. With the same
+  functions called in the JSX of the row, it held 185.
+- **Show a long list in parts, and cut it before you compute or sort.** With
+  `s.rows.slice(-50).map(…)` the page opened with 10,000 rows, the most that was
+  tried. See 33.
