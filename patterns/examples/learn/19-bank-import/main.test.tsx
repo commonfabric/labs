@@ -48,7 +48,7 @@ export const skipsKnown = test("does not save a statement twice", (t) => {
     ada.sees(bank.known, 16),
     ada.sees(bank.found, []),
     ada.lacks(button("Save")),
-    ada.sends(bank.save, undefined).refused("handler"),
+    ada.sends(bank.save, undefined),
   ];
 });
 

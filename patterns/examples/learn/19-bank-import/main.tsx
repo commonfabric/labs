@@ -120,7 +120,8 @@ const clear = handler<void, State>((_, s) => {
 });
 
 const save = handler<void, State>((_, s) => {
-  if (s.found.length === 0) throw new Error("There is nothing to save.");
+  // The second of two quick presses finds nothing.
+  if (s.found.length === 0) return;
   // The preview compared the text with the payments of that moment.
   if (s.payments.length !== s.compared) {
     throw new Error("The payments have changed. Read the statement again.");
@@ -228,7 +229,7 @@ export default pattern((s: PatternState<State>) => {
     [TITLE]: "Where the money went",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#1d6b52", dark: "#86d3b2" } }}>
-        <main style="display:grid;gap:2rem;max-width:44rem;margin:0 auto;padding:1.5rem 1rem 3rem">
+        <div style="display:grid;gap:2rem;max-width:44rem;margin:0 auto;padding:1.5rem 1rem 3rem">
           {month !== "" && (
             <section style="display:grid;gap:1.25rem" aria-label="Month">
               <div style="display:flex;align-items:center;justify-content:space-between">
@@ -300,6 +301,7 @@ export default pattern((s: PatternState<State>) => {
               onInput={write(s)}
               style="box-sizing:border-box;width:100%;padding:0.75rem;white-space:pre;overflow:auto;border:1px solid var(--cf-theme-color-border);border-radius:0.5rem;background-color:var(--cf-theme-color-background);color:var(--cf-theme-color-text);font-family:var(--cf-theme-mono-font-family);font-size:0.8125rem;line-height:1.5"
             />
+            {/* `<>` holds several elements without one around them. */}
             <div style="display:flex;flex-wrap:wrap;gap:0.5rem">
               {s.text === ""
                 ? (
@@ -385,6 +387,7 @@ export default pattern((s: PatternState<State>) => {
                   <span style="text-align:right">
                     {signed(payment.spent)}
                   </span>
+                  {/* A `select` shows the option that has its value. */}
                   <select
                     aria-label={`Category of ${payment.payee} on ${
                       shortDay(payment.day)
@@ -442,7 +445,7 @@ export default pattern((s: PatternState<State>) => {
                 )}
             </div>
           )}
-        </main>
+        </div>
       </cf-theme>
     ),
   };
