@@ -1089,27 +1089,28 @@ async fn a_throw_before_the_clock_read_stays_local() {
     app.shutdown().await;
 }
 
-/// The page can show a personal row without holding it. An edit that needs
+/// The page can show a row of a long list without holding it. An edit that needs
 /// the row before the clock and the draft must still send the draft.
 #[tokio::test]
 async fn a_missing_row_before_the_clock_read_still_sends_the_draft() {
+    let marker = r#"s.lines.push({name: "marker", at: s.start - 1000});"#;
+    let more = r#"for (let i = 0; i < 50; i++) s.lines.push({name: "more", at: s.start});"#;
     let source = CLOCK
         .replace("GUARD", "")
-        .replace("type PerSession,", "type PerSession, type PerUser,")
-        .replace("lines: Default<Line[], []>", "lines: PerUser<Default<Line[], []>>")
+        .replace(marker, &[marker, more].concat())
         .replace(
             r#"handler<{line: Line}, State>(({line}) => { line.name = "edited";"#,
-            "handler<{line: Line}, State>(({line}, s) => { line.name = line.name + s.draft; line.at = Date.now();",
+            "handler<{line: Line}, State>(({line}, s) => { line.name = line.name + s.draft; line.at = Date.now() - 5000;",
         );
     let mut app = Harness::install(compile(&source), &[1]).await;
     app.fire(0, click("Start")).await;
-    let edit = app.submit(0, click("Edit"));
-    assert_eq!(texts(&edit.predicted, "p"), ["marker"]);
+    let edit = app.submit(0, click("Edit").nth(0));
+    assert_eq!(texts(&edit.predicted, "p")[0], "marker");
     assert!(matches!(
         app.settle(edit).await.outcome,
         Some(Outcome::Committed { .. })
     ));
-    assert_eq!(texts(app.view(0), "p"), ["markertyped"]);
+    assert_eq!(texts(app.view(0), "p")[0], "markertyped");
     app.shutdown().await;
 }
 
@@ -1287,6 +1288,104 @@ async fn a_page_stops_counting_when_the_list_outgrows_its_hold() {
     assert_eq!(texts(&finish.predicted, "p")[1], "rice");
     app.settle(finish).await;
     assert_eq!(texts(app.view(0), "p")[1], "rice done");
+    app.shutdown().await;
+}
+
+/// The server takes back the rows of the long list alone.
+#[tokio::test]
+async fn a_list_that_outgrows_its_hold_leaves_the_other_lists_in_the_browser() {
+    let source = TASKS
+        .replace(
+            "interface State {",
+            "interface State { notes: Default<{ text: string }[], []>;",
+        )
+        .replace(
+            "const count =",
+            r#"const note = handler<void, State>((_, s) => { s.notes.push({ text: "note" }); });
+const fill = handler<void, State>((_, s) => {
+  for (let i = 0; i < 51; i++) s.lines.push({ title: "filler", done: false });
+});
+const count ="#,
+        )
+        .replace(
+            "</main>",
+            r#"<button onClick={note(s)}>Note</button>
+  <button onClick={fill(s)}>Fill</button>
+  {s.notes.map(note => <i>{note.text}</i>)}</main>"#,
+        );
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    app.fire(0, click("Fill")).await;
+    assert_eq!(texts(app.view(0), "p").len(), 51);
+    let note = app.submit(0, click("Note"));
+    assert_eq!(texts(&note.predicted, "i"), ["note"]);
+    app.settle(note).await;
+    assert_eq!(texts(app.view(0), "i"), ["note"]);
+    app.shutdown().await;
+}
+
+/// A list and a total beside a link show each change at once, also if the link
+/// does not open.
+#[tokio::test]
+async fn a_list_beside_a_link_changes_before_the_answer() {
+    for address in ["https://example.com/", "javascript:forbidden"] {
+        let source = TASKS
+            .replace(
+                "interface State {",
+                &format!("interface State {{ address: Default<string, \"{address}\">;"),
+            )
+            .replace(
+                "<b>{s.total}</b>",
+                "<b>{s.total}</b><a href={s.address}>Open</a>",
+            );
+        let mut app = Harness::install(compile(&source), &[1]).await;
+        let links = texts(app.view(0), "a").len();
+        app.fire(0, click("Add")).await;
+        assert_eq!(texts(app.view(0), "p"), ["milk done", "rice"]);
+        let finish = app.submit(0, click("Finish"));
+        assert_eq!(texts(&finish.predicted, "p"), ["milk done", "rice done"]);
+        let count = app.submit(0, click("Count"));
+        assert_eq!(count.predicted.one("b").text, "2");
+        assert_eq!(texts(&count.predicted, "a").len(), links);
+        app.settle(finish).await;
+        app.settle(count).await;
+        assert_eq!(app.view(0).one("b").text, "2");
+        assert_eq!(texts(app.view(0), "a").len(), links);
+        app.reload(0).await;
+        assert_eq!(texts(app.view(0), "p"), ["milk done", "rice done"]);
+        app.shutdown().await;
+    }
+}
+
+/// The part of the page that a person signs shows only what the server has
+/// confirmed, also where it draws the same rows as a list beside it.
+#[tokio::test]
+async fn a_list_beside_a_reviewed_control_changes_before_the_answer() {
+    let source = TASKS
+        .replace("type Default,", "type Default, type TrustedActionWrite,")
+        .replace(
+            "interface State {",
+            r#"interface State {
+  sent: TrustedActionWrite<Default<string, "">, typeof send, "Send", "Card">;"#,
+        )
+        .replace(
+            "const clear =",
+            r#"const send = handler<void, State>((_, s) => { s.sent = "all"; });
+const clear ="#,
+        )
+        .replace(
+            "</main>",
+            r#"{s.total === 42 ? <section data-ui-pattern="Card" data-ui-event-integrity="Card">
+    {s.lines.map(line => <i>{line.title}{line.done ? " done" : ""}</i>)}
+    <button data-ui-action="Send" onClick={send(s)}>Send</button>
+  </section> : null}<em>{s.sent}</em></main>"#,
+        );
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    app.fire(0, click("Add")).await;
+    let finish = app.submit(0, click("Finish"));
+    assert_eq!(texts(&finish.predicted, "p"), ["milk done", "rice done"]);
+    assert_eq!(texts(&finish.predicted, "i"), ["milk done", "rice"]);
+    app.settle(finish).await;
+    assert_eq!(texts(app.view(0), "i"), ["milk done", "rice done"]);
     app.shutdown().await;
 }
 

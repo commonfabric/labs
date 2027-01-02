@@ -19,9 +19,11 @@ const receipt = Promise.withResolvers<{ kind: "committed" | "fault" }>();
 let outcome: ReturnType<typeof bumpSecond> | undefined;
 const events: RenderEvent[] = [];
 let review: unknown;
+let title: string | undefined;
 const renderer = new Renderer(document, root, {
   components: componentBindings,
   onEvent: (event) => events.push(event),
+  onTitleChange: (shown) => title = shown,
   onReview: ({ templateHash, node, disclosed }) => (event) => {
     review = { templateHash, node, disclosed, inputs: event.payload ?? {} };
     events.push(event);
@@ -48,9 +50,37 @@ function write(bytes: Uint8Array) {
   }
 }
 
+const numbers = new WeakMap<typeof root, number>();
+let numbered = 0;
+
+/** Returns the same number for an element as long as the page keeps it. */
+function numberOf(element: typeof root): number {
+  const known = numbers.get(element) ?? ++numbered;
+  numbers.set(element, known);
+  return known;
+}
+
 /** Keeps DOM order across nested regions and keyed list moves. */
 function elements(parent: typeof root): (typeof root)[] {
   return parent.elements().flatMap((child) => [child, ...elements(child)]);
+}
+
+/** Text of an element without that of the elements inside it. */
+function ownText(element: typeof root): string {
+  return element.childNodes.filter((node) => node.kind === "text")
+    .map((node) => node.textContent).join("");
+}
+
+/** What the renderer gave a component besides its attributes. */
+function properties(element: typeof root): Record<string, unknown> {
+  const plain = document.createElement(element.localName);
+  return Object.fromEntries(
+    Object.entries(element).filter(([name, value]) =>
+      typeof value !== "function" && !(name in plain) &&
+      (typeof value !== "object" || value === null || Array.isArray(value) ||
+        Object.getPrototypeOf(value) === Object.prototype)
+    ),
+  );
 }
 
 /** Sends a snapshot for assertions and the optional CRAB event for the socket. */
@@ -81,13 +111,18 @@ function paint(batch: SubmitResult) {
     replaced: batch.changes.some((change) => change.kind === "Baseline"),
     wait: "wait" in batch ? batch.wait : undefined,
     unreturned: batch.changes.some((change) => change.kind === "Unreturned"),
+    title,
     elements: elements(root).map((element) => ({
+      number: numberOf(element),
       tag: element.localName,
       text: element.textContent,
       attributes: Object.fromEntries(element.attributes),
       value: element.value,
       events: [...element.listeners.keys()],
       cell: Reflect.get(element, "cell"),
+      own: ownText(element),
+      properties: properties(element),
+      checked: element.checked,
     })),
   };
   write(new TextEncoder().encode(JSON.stringify(view)));
@@ -96,14 +131,26 @@ function paint(batch: SubmitResult) {
   write(event ? encodeMessage(event) : new Uint8Array());
 }
 
-/** Only a mounted listener can produce the instance, binding index and handles. */
+/**
+ * Only a mounted listener can produce the instance, binding index and handles.
+ * Of several events, the first that gives a gesture counts. The answer is empty
+ * if none does.
+ */
 function dispatch(bytes: Uint8Array) {
-  const { index, event, detail } = JSON.parse(new TextDecoder().decode(bytes));
+  const { index, event, detail, value } = JSON.parse(
+    new TextDecoder().decode(bytes),
+  );
   const target = elements(root)[index];
+  if (typeof value === "boolean") target.checked = value;
+  else if (value !== undefined) target.value = value;
   review = undefined;
-  target.dispatch(new CustomEvent(event, { detail, cancelable: true }));
-  if (events.length !== 1) throw new Error("Expected one bound gesture");
-  write(browserCoreCodec.encodeGesture(events.pop()!));
+  for (const name of [event].flat()) {
+    if (events.length > 0) break;
+    target.dispatch(new CustomEvent(name, { detail, cancelable: true }));
+  }
+  if (events.length > 1) throw new Error("Expected one bound gesture");
+  const gesture = events.pop();
+  write(gesture ? browserCoreCodec.encodeGesture(gesture) : new Uint8Array());
 }
 
 const op = new Uint8Array(1);

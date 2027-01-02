@@ -398,7 +398,7 @@ hosts with `insertBefore()` alone, the renderer rotates intervening siblings
 around a focused or composing item that needs to move. Other items can move past
 an edited item while it stays connected. An ordinary insertion can run
 disconnect and reconnect callbacks on the nodes it relocates. `Rekey` changes
-the list's key lookup.
+the list's key lookup and the row in the `path` of the parts inside the item.
 [Custom element move behavior](https://html.spec.whatwg.org/multipage/custom-elements.html#custom-element-conformance)
 
 ### Event arguments

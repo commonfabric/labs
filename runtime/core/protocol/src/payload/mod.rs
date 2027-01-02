@@ -296,26 +296,37 @@ pub const SINGLE_LABEL: u8 = 2;
 pub const TEXT: u8 = 3;
 pub const WRAPPED_TEXT: u8 = 4;
 
-pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
-    let mut classes = Vec::<Label>::new();
+/// The labels of a payload that has each of them once, where it is used first,
+/// and then only its number.
+#[derive(Default)]
+pub struct Labels {
+    read: Vec<Label>,
     #[cfg(target_arch = "wasm32")]
-    let mut seen = commonfabric_core_kernel::index::Seen::default();
+    seen: commonfabric_core_kernel::index::Seen<Label>,
     #[cfg(not(target_arch = "wasm32"))]
-    let mut seen = std::collections::BTreeSet::new();
-    let mut label = |input: &mut Reader| {
+    seen: std::collections::BTreeSet<Label>,
+}
+
+impl Labels {
+    pub fn read(&mut self, input: &mut Reader) -> Result<Label> {
         let index = input.u32()? as usize;
-        if index == classes.len() {
+        if index == self.read.len() {
             if index >= MAX_ITEMS {
                 return Err(Error::Limit);
             }
             let value: Label = evidence::decode(input)?;
-            if !seen.insert(value.clone()) {
+            if !self.seen.insert(value.clone()) {
                 return Err(Error::Encoding);
             }
-            classes.push(value);
+            self.read.push(value);
         }
-        classes.get(index).cloned().ok_or(Error::Encoding)
-    };
+        self.read.get(index).cloned().ok_or(Error::Encoding)
+    }
+}
+
+pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
+    let mut labels = Labels::default();
+    let mut label = |input: &mut Reader| labels.read(input);
     table(input, 12, |input| {
         let view = (ViewId(input.u32()?), input.u32()?);
         let mut placed = None;

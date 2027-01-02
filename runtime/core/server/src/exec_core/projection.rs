@@ -175,10 +175,7 @@ impl Read<'_> {
             links.release_checked(
                 plan,
                 self.actor,
-                Some((
-                    |handle| resolver.inside(self.store, handle),
-                    |url: &str| resolver.outside(url),
-                )),
+                Some(|handle| resolver.inside(self.store, handle)),
                 image,
                 targets,
             );
@@ -498,6 +495,7 @@ impl Read<'_> {
             controls: _,
             prediction: _,
             holds: _,
+            known: _,
             projected_editors: _,
             expiry,
             // `unchanged` or its caller compares these.
@@ -515,6 +513,7 @@ impl Read<'_> {
             carried: _,
             rights: _,
             reference_expiry: _,
+            missing: _,
             loaded: _,
             // These follow from the plan and the subscription. The basis has the
             // positions of the lists that the optional references name.
@@ -624,6 +623,30 @@ impl Read<'_> {
         })))
     }
 
+    /// Whether a value that the page looks up depends on the instance of the page.
+    /// A press can change that instance before the server knows of it.
+    fn looks_up_itself(&self, plan: &ExecutablePlan, demand: &Demand) -> bool {
+        let own = self.policy.instance;
+        let reads_own = |id: &[u8; 32]| {
+            let installation = self.host.installations.get(id);
+            let directory = installation.and_then(|i| i.selection.directory.as_ref());
+            *id == own
+                || directory.is_some_and(|d| d.borrowed.values().any(|lender| *lender == own))
+        };
+        // The targets lack the wishes of the page itself that the space supplies.
+        let mut wishes = demand
+            .wishes
+            .iter()
+            .filter_map(|id| plan.inputs[id].wish.as_ref());
+        let space = wishes.any(|wish| wish.source == WishSource::Space);
+        let root = self.roots.local_root(self.actor).filter(|_| space);
+        root.is_some_and(|root| reads_own(&root.instance()))
+            || demand.targets_read.iter().any(|target| match target {
+                Target::Handle(id) => reads_own(id),
+                Target::Wish { instance, .. } => instance.as_ref().is_some_and(reads_own),
+            })
+    }
+
     /// Whether another projection would give the page that the browser has.
     pub(super) fn unchanged(
         &self,
@@ -678,7 +701,7 @@ impl Read<'_> {
                 .selection
                 .directory
                 .is_some(),
-            (self.roots.sessions.get(&self.actor.id)).is_some_and(|s| s.parts),
+            self.roots.abilities(self.actor),
         )?;
         cold.controls.clone_from(&demand.controls);
         cold.deferred.clone_from(&demand.deferred);
@@ -849,6 +872,7 @@ impl Read<'_> {
     ) -> HostResult<world::Output> {
         let historical = mode == ProjectionMode::Historical;
         demand.read = None;
+        demand.known = Default::default();
         if demand.position != self.policy.position || demand.policies != self.policy.bindings {
             demand.cache.park();
             demand.links = Default::default();
@@ -1451,6 +1475,18 @@ impl Read<'_> {
                 &authority,
             );
             evaluator.repeated_calls = Some(&calls);
+            if let Some((wishes, members)) = demand.holds.lookups()
+                && !self.looks_up_itself(plan, demand)
+            {
+                demand.known = client::lookups::Known::new(
+                    &evaluator,
+                    dictionary,
+                    [session.clearance(), &display],
+                    &supplied,
+                    wishes.into_iter(),
+                    &members,
+                );
+            }
             let mut parts = Default::default();
             let mounts = if demand.project_children || demand.opens_parts {
                 // A mounted reader shares one authorized snapshot per projection.
@@ -1850,7 +1886,7 @@ impl ExecSpaceCore {
             subscription.clone(),
             &policy,
             installation.selection.directory.is_some(),
-            (host.roots.sessions.get(&actor.id)).is_some_and(|s| s.parts),
+            host.roots.abilities(actor),
         )?;
         // A retained position cannot distinguish an input hold from a
         // finished window after an earlier withdrawal. A diff cannot erase

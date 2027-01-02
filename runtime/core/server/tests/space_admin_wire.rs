@@ -7335,6 +7335,8 @@ mod plan_loads;
 mod prediction_rows;
 #[path = "support/private_instances.rs"]
 mod private_instances;
+#[path = "support/received.rs"]
+mod received;
 #[path = "support/recompiled_plans.rs"]
 mod recompiled_plans;
 #[path = "support/refused_plans.rs"]

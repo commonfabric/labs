@@ -133,11 +133,9 @@ impl Machine<'_, '_, '_> {
 
     /// Resolves the existence label of a read of the whole collection.
     pub(super) fn relation_existence(&mut self, relation: RelationId) -> Step<TimedLabel> {
-        // Only shared lists can change between a hold and a window.
-        // Personal scans stay confirmed-only. Their session writes can
-        // still name a row created by the same press (CLIENT-46).
+        // Only stored lists can change between a hold and a window.
         if self.handler.is_some()
-            && self.plan.relations[&relation].scope == Scope::PerSpace
+            && self.plan.relations[&relation].scope != Scope::PerSession
             && self
                 .environment
                 .world

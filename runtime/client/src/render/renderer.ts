@@ -196,7 +196,12 @@ interface List {
 
 interface Mounted {
   readonly subId: number;
-  readonly path: readonly PatternStep[];
+
+  /** The patterns around the template. They share the steps that they have in common. */
+  readonly path: readonly {
+    -readonly [K in keyof PatternStep]: PatternStep[K];
+  }[];
+
   readonly shown: Map<HoleId, string | number | bigint | boolean>;
 
   /** Tells a screen reader what each reviewed control discloses. */
@@ -1477,7 +1482,7 @@ export class Renderer {
     const around = destination.owner?.path ?? [];
     const mounted: Mounted = {
       subId,
-      path: step ? [...around, step] : around,
+      path: step ? [...around, { ...step }] : around,
       shown: new Map(),
       describe,
       instance,
@@ -1747,6 +1752,12 @@ export class Renderer {
       list.items.delete(change.from);
       item.item!.key = change.to;
       list.items.set(change.to, item);
+      for (const { subId, path } of this.#instances.values()) {
+        if (subId !== item.subId) continue;
+        for (const step of path) {
+          if (step.row === String(change.from)) step.row = String(change.to);
+        }
+      }
       return;
     }
     if (change.kind === "ListRemove") {

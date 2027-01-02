@@ -30,7 +30,8 @@ use commonfabric_core_server::{
     exec_core::Bootstrap,
     http::{PlanAssets, serve_directory},
     protocol::{
-        ClientMessage, EventMessage, FrameMessage, Outcome, ReasonClass, ServerMessage, Unsupported,
+        ClientMessage, EventMessage, FirstMessage, FrameMessage, Outcome, ReasonClass,
+        ServerMessage, Unsupported,
     },
 };
 use commonfabric_core_store::{
@@ -366,29 +367,35 @@ impl Page {
 
     async fn connect(&self, signer: u8) -> (Socket, [u8; 32], Vec<u8>) {
         let (socket, token) = socket::open_engine(format!("ws://{}/ws", self.addr), signer).await;
-        let (socket, first) = socket::subscription(
+        let (socket, first) = self.subscribe(socket).await;
+        (socket, token, first.rows)
+    }
+
+    async fn subscribe(&self, socket: Socket) -> (Socket, FirstMessage) {
+        socket::subscription(
             socket,
             installed::id(self.space).to_vec(),
             self.instance.to_vec(),
             false,
             self.view,
         )
-        .await;
-        (socket, token, first.rows)
+        .await
     }
 
-    /// Opens the page of principal 1 and waits until it has the picture that
-    /// the home of principal 1 offers.
+    /// Opens the page of principal 1 and waits until its browser shows that it has
+    /// the picture that the home of principal 1 offers.
     async fn with_picture(&self) -> Socket {
         let text = "available".encode_utf16().flat_map(u16::to_le_bytes);
         let text = text.collect::<Vec<_>>();
-        let (mut owner, _, mut shown) = self.connect(1).await;
-        while !shown.windows(text.len()).any(|part| part == text) {
-            let ServerMessage::Frame(frame) = socket::receive(&mut owner).await else {
-                panic!()
-            };
-            let deltas = frame.deltas.into_iter();
-            shown = deltas.flat_map(|delta| delta.delta).collect();
+        let shows = |render: Vec<u8>| render.windows(text.len()).any(|part| part == text);
+        let (socket, _) = socket::open_engine(format!("ws://{}/ws", self.addr), 1).await;
+        let (mut owner, first) = self.subscribe(socket).await;
+        let mut browser = commonfabric_core_abi::Core::default();
+        let first = ServerMessage::First(first).encode().unwrap();
+        let mut shown = shows(socket::paint(&mut browser, &first));
+        while !shown {
+            let message = socket::receive(&mut owner).await;
+            shown = shows(socket::paint(&mut browser, &message.encode().unwrap()));
         }
         owner
     }
