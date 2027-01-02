@@ -22,6 +22,7 @@ import {
 import {
   cardStyle,
   gapStyle,
+  lastLineStyle,
   lineStyle,
   type Loan,
   mutedStyle,
@@ -66,14 +67,20 @@ const typeTo = handler<{ value: string }, State>((e, s) => {
  * `utcDay` is the day in UTC. In the evening in America, it is the next day
  * already. The card shows the day, and the field on it changes it.
  */
-const lend = handler<void, State>((_, s, { utcDay }) => {
-  const what = s.what.trim();
-  const to = s.to.trim();
+const lend = handler<{ what: string; to: string }, State>((e, s, ctx) => {
+  const what = e.what.trim();
+  const to = e.to.trim();
   // The second of two quick presses finds the sentence empty.
   if (what === "" && to === "") return;
   if (what === "") throw new Error("Write what you lent.");
   if (to === "") throw new Error("Write who has it now.");
-  s.loans.push({ what, to, since: dateOf(utcDay).toString(), back: false });
+  const since = dateOf(ctx.utcDay).toString();
+  s.loans.push({ what, to, since, back: false });
+});
+
+/** Empties the sentence after `lend`, or keeps it if `lend` refuses it. */
+const clearSentence = handler<void, State>((_, s) => {
+  if (s.what.trim() === "" || s.to.trim() === "") return;
   s.what = "";
   s.to = "";
 });
@@ -97,8 +104,8 @@ const setBack = handler<{ loan: Loan; back: boolean }, State>((e) => {
   e.loan.back = e.back;
 });
 
-const forget = handler<{ loan: Loan }, State>(({ loan }, s) => {
-  s.loans.remove(loan);
+const throwAway = handler<void, State>((_, s) => {
+  for (const loan of s.loans.filter((loan) => loan.back)) s.loans.remove(loan);
 });
 
 export default pattern((s: PatternState<State>, { utcDay }) => {
@@ -138,11 +145,10 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
               </p>
             )}
           </header>
-          {/* With two fields, Enter needs a submit button. A cf-button is none. */}
           <form
             role="form"
             aria-label="Lend something"
-            onSubmit={lend(s)}
+            onSubmit={clearSentence(s)}
             style="display:flex;flex-wrap:wrap;align-items:baseline;gap:0.5rem 0.75rem;font-size:1.125rem"
           >
             <div style={partStyle}>
@@ -165,14 +171,21 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                 onInput={typeTo(s)}
               />
             </div>
-            <button type="submit" style={submitStyle}>Make a card</button>
+            <button
+              type="submit"
+              style={submitStyle}
+              onClick={() =>
+                lend(s)({ what: s.what, to: s.to })}
+            >
+              Make a card
+            </button>
           </form>
           <section
-            aria-label="Away"
+            aria-label="Cards"
             style="display:grid;grid-template-columns:repeat(auto-fill, minmax(15rem, 1fr));gap:1rem"
           >
-            {away.map((loan) => (
-              <div style={cardStyle}>
+            {s.loans.map((loan) => (
+              <div style={cardStyle(loan.back)}>
                 <strong style={`flex:1;font-size:1.125rem;${wrapStyle}`}>
                   {loan.what}
                 </strong>
@@ -190,50 +203,43 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                     onChange={(e) => setSince(s)({ loan, date: e.value })}
                   />
                 </label>
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem">
-                  <cf-button
-                    variant="outline"
-                    aria-label={`${loan.what} is back`}
-                    onClick={() =>
-                      setBack(s)({ loan, back: true })}
-                  >
-                    It is back
-                  </cf-button>
-                  <span style={stampStyle(daysAway(loan, today))}>
-                    {stampText(daysAway(loan, today))}
-                  </span>
-                </div>
+                {/* On two sides, so a double click never presses both. */}
+                {loan.back
+                  ? (
+                    <div style={lastLineStyle}>
+                      <span style={stampStyle(0)}>Back</span>
+                      <cf-button
+                        variant="ghost"
+                        aria-label={`${loan.what} is still away`}
+                        onClick={() => setBack(s)({ loan, back: false })}
+                      >
+                        Still away
+                      </cf-button>
+                    </div>
+                  )
+                  : (
+                    <div style={lastLineStyle}>
+                      <cf-button
+                        variant="outline"
+                        aria-label={`${loan.what} is back`}
+                        onClick={() => setBack(s)({ loan, back: true })}
+                      >
+                        It is back
+                      </cf-button>
+                      <span style={stampStyle(daysAway(loan, today))}>
+                        {stampText(daysAway(loan, today))}
+                      </span>
+                    </div>
+                  )}
               </div>
             ))}
           </section>
           {home.length > 0 && (
-            <section aria-label="Back home">
-              <h2 style="margin:0 0 0.25rem;font-size:1rem">Back home</h2>
-              {home.map((loan) => (
-                <div style="display:flex;flex-wrap:wrap;align-items:center;gap:0 0.5rem;border-top:1px solid var(--cf-theme-color-border)">
-                  <span style={`flex:1 1 12rem;${wrapStyle}`}>
-                    {loan.what} <span style={mutedStyle}>from {loan.to}</span>
-                  </span>
-                  <div style="display:flex;margin-left:auto">
-                    <cf-button
-                      variant="ghost"
-                      aria-label={`${loan.what} is still away`}
-                      onClick={() => setBack(s)({ loan, back: false })}
-                    >
-                      Still away
-                    </cf-button>
-                    <cf-button
-                      variant="ghost"
-                      color="neutral"
-                      aria-label={`Throw the card of ${loan.what} away`}
-                      onClick={() => forget(s)({ loan })}
-                    >
-                      Throw away the card
-                    </cf-button>
-                  </div>
-                </div>
-              ))}
-            </section>
+            <div>
+              <cf-button variant="ghost" color="neutral" onClick={throwAway(s)}>
+                Throw away the cards of what is back
+              </cf-button>
+            </div>
           )}
         </div>
       </cf-theme>

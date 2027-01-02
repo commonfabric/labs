@@ -14,12 +14,15 @@ export const lends = test("counts the days from the day of lending", (t) => {
   const page = LentThings({ loans: [] });
   return [
     ada.fills(field("What you lent"), " Long ladder "),
-    ada.presses(control("form", "Lend something")).refused("handler"),
+    // In a browser, each press of the button also submits the form.
+    ada.presses(button("Make a card")).refused("handler"),
+    ada.presses(control("form", "Lend something")),
     ada.fills(field("Who has it"), "Tom"),
+    ada.presses(button("Make a card")),
     ada.presses(control("form", "Lend something")),
     ada.sees(page.away, [{ what: "Long ladder", to: "Tom", days: 0 }]),
     // The sentence is empty again, so a second press adds nothing.
-    ada.presses(control("form", "Lend something")),
+    ada.presses(button("Make a card")),
     wait({ days: 3 }),
     ada.sees(page.away, [{ what: "Long ladder", to: "Tom", days: 3 }]),
   ];
@@ -78,7 +81,8 @@ export const returns = test("keeps the card of a thing that is back", (t) => {
     ada.sees(page.home, []),
     ada.sees(page.longest, "Drill"),
     ada.presses(button("Drill is back")),
-    ada.presses(button("Throw the card of Drill away")),
+    ada.lacks(button("Drill is back")),
+    ada.presses(button("Throw away the cards of what is back")),
     ada.sees(page.home, []),
     ada.sees(page.away, [{ what: "Tent" }]),
   ];

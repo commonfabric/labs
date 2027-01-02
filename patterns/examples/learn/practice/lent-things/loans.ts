@@ -13,7 +13,7 @@ export interface Loan {
    */
   since: string;
 
-  /** The card stays when the thing is back, in case that was a mistake. */
+  /** The card stays in its place when the thing is back, and turns pale. */
   back: boolean;
 }
 
@@ -57,8 +57,16 @@ export function stampStyle(days: number): string {
   return `padding:0.25rem 0.625rem;border:2px solid var(--cf-theme-color-primary);border-radius:4px;transform:rotate(-5deg);font-family:var(--cf-theme-mono-font-family);font-weight:700;text-transform:uppercase;white-space:nowrap;${ink}`;
 }
 
-export const cardStyle =
-  "display:flex;flex-direction:column;gap:0.75rem;padding:1rem;border:1px solid var(--cf-theme-color-border);border-top:6px solid var(--cf-theme-color-primary);border-radius:4px;background-color:var(--cf-theme-color-surface);box-shadow:0 2px 6px #0002";
+export function cardStyle(back: boolean): string {
+  const look = back
+    ? "opacity:0.7;border-top:6px solid var(--cf-theme-color-border)"
+    : "border-top:6px solid var(--cf-theme-color-primary);box-shadow:0 2px 6px #0002";
+  return `display:flex;flex-direction:column;gap:0.75rem;padding:1rem;border:1px solid var(--cf-theme-color-border);border-radius:4px;background-color:var(--cf-theme-color-surface);${look}`;
+}
+
+/** The stamp of the card and its button. */
+export const lastLineStyle =
+  "display:flex;align-items:center;justify-content:space-between;gap:0.5rem;min-height:2.25rem";
 
 /** The ruled lines of the card. */
 export const lineStyle =
