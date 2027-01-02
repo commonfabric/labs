@@ -309,6 +309,11 @@ export type Verb<Event> =
   & { readonly [verb]: true }
   & BoundReading<Event>;
 
+/** Creates a space owned by the caller and returns its root instance. */
+export declare function createSpace<Output extends object>(
+  root: PatternRef<Record<never, never>, Output>,
+): InstanceRef<Output>;
+
 /** Changes membership in the same commit as the handler's other writes. */
 export declare function space(): {
   /** Gives the displayed person the displayed role. */

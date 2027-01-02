@@ -382,21 +382,22 @@ transport carries unchanged.
   in ascending order, marked by the reserved u32 0xFFFFFFFB. Optional references
   in the values of the page name these rows, and this reader does not find them
   (DATA-15). Only a session that understands `removed-rows` gets the list
-  (CONN-5). A list of u32 view numbers marked by 0xFFFFFFFA names the views that
-  the page computes, for a session that understands `computed-views`. A list
-  marked by 0xFFFFFFF9 has the addresses of the links in these views, for a
-  session that understands `computed-links`. Each address is a blob with a list
-  of the rows that links name, and one that lacks its row ends with `cfrow1:`. A
-  blob marked by 0xFFFFFFF8 has the values that the server looked up for these
-  views and for the handlers of the page, for a session that understands
-  `looked-up-values`: a list with the values of wishes, then a list of instances
-  with the values of their fields. A value that says why it is missing has
-  exactly one label. Every first message of one session names the same session
-  identifier, whichever space and instance it is for. When a policy carries
-  child slots or member bindings, their tables follow the policy records in
-  subscription order. If any child has a durable event target, one more table
-  per policy follows in the same order. Each entry pairs a 32-byte child plan
-  hash with a 32-byte instance ID.
+  (CONN-5). A session that another server routes gets no such list, even if it
+  understands `removed-rows`. A list of u32 view numbers marked by 0xFFFFFFFA
+  names the views that the page computes, for a session that understands
+  `computed-views`. A list marked by 0xFFFFFFF9 has the addresses of the links
+  in these views, for a session that understands `computed-links`. Each address
+  is a blob with a list of the rows that links name, and one that lacks its row
+  ends with `cfrow1:`. A blob marked by 0xFFFFFFF8 has the values that the
+  server looked up for these views and for the handlers of the page, for a
+  session that understands `looked-up-values`: a list with the values of wishes,
+  then a list of instances with the values of their fields. A value that says
+  why it is missing has exactly one label. Every first message of one session
+  names the same session identifier, whichever space and instance it is for.
+  When a policy carries child slots or member bindings, their tables follow the
+  policy records in subscription order. If any child has a durable event target,
+  one more table per policy follows in the same order. Each entry pairs a
+  32-byte child plan hash with a 32-byte instance ID.
 - A first or correlated delta carries the subscribe or window request ID it
   answers. Zero on a delta denotes an unsolicited update. The server checks the
   requested slice and the browser applies the same window to its confirmed query
