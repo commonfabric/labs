@@ -60,7 +60,7 @@ two empty views cannot establish secrecy.
 Note on `sender` and `stranger` roles in `cf test`: `t.sender` and `t.stranger`
 have no read access to space views (`sees`/`fills` always fails with
 `read refused: not-found`, which itself enforces space-level secrecy). Test
-`sender` via `.sends(...)` on admitted verbs (and `.refused("policy")` on
+`sender` via `.sends(...)` on admitted verbs (and `.refused("label")` on
 non-admitted verbs), test `stranger` via `.sends(...).refused("not-found")`,
 and observe committed state through an owner or writer view rather than calling
 `sender.sees(...)` or `stranger.sees(...)`.

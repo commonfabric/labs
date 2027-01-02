@@ -207,7 +207,7 @@ struct Outcome {
 
 enum Disposition {
     Committed {
-        positions: Positions,          // as STORE-45 allows this caller
+        positions: Positions,          // always 2^53 - 1 (CLIENT-15)
         result: Shown<Value>,          // of the verb's result type
         minted: Vec<Minted>,           // site, ordinal, identifier
     },
@@ -230,9 +230,9 @@ enum Shown<T> { Value(T), Withheld }
   may name (CLIENT-18). A verb that is meant to hand its caller a row it
   created returns the row as its result, so a row client needs no
   knowledge of sites.
-- **CALL-13.** An outcome names no ingress identifier and no batch number.
-  Both count events of other principals (STORE-44). The positions it names
-  are the ones STORE-45 and LABEL-81 let this caller see.
+- **CALL-13.** An outcome names no ingress identifier, no batch number, and no
+  position. All of them count events of other principals (STORE-44,
+  LABEL-81).
 - **CALL-14.** A refusal and a `rejected` response each carry a _reason_:
   one class from a closed list, and a detail where the class has one and
   the caller may be shown it. The classes are static identifiers.
@@ -244,10 +244,10 @@ enum Shown<T> { Value(T), Withheld }
   | `expired` | The created time is outside the retry window (STORE-17), or further ahead of the server's clock than CALL-6 allows | The window | `rejected` |
   | `expired-burst` | A standalone `seal` or an `event` carrying `LiveBurst` names a burst whose seal deadline passed or whose live slot is no longer open on this session, leaving `burst_id` and `client_event_id` unconsumed for recovery (CLIENT-116) | The `burst_id` | `rejected` |
   | `dependency` | An event this one depends on was refused, or is not known (CLIENT-47). Or the event names an earlier one, and the server does not have what that one left in the tab. The page then sends the event again with the values (CLIENT-53) | The identifier of that event, in the first case | Refused, and `rejected` without a recorded outcome in the second case |
-  | `handler` | The handler refused with `throw` (LANG-40) | The handler's text | Refused |
-  | `policy` | A commit check refused a write or a flow | The record of LABEL-88 | Refused |
+  | `handler` | The handler refused with `throw` (LANG-40) or a computation failed | The handler's text, if any. If another instance failed to compute a member, the message names the member (VIEW-84) | Refused |
+  | `label` | The kernel refused a read, a flow or a declared writer | The record of LABEL-88 | Refused |
   | `guard` | A guard on a row version failed (STORE-22), or a home already records the delegation (IDENT-19) | The row, where a guard on it failed | Refused, and `rejected` for a delegation |
-  | `evidence` | A trusted action's evidence is absent or does not verify (CLIENT-66), or the event names a predicted row that the server's run did not create in the predicted place (CLIENT-46) | Which covered field, for a trusted action | Refused |
+  | `evidence` | A value lacks the integrity its reader or writer requires (LABEL-93), a trusted action's evidence is absent or does not verify (CLIENT-66), or the event names a predicted row that the server's run did not create in the predicted place (CLIENT-46) | Which covered field, for a trusted action | Refused |
   | `stale-render` | A reviewed action names a delivery that the server replaced by a later one more than `render_validity_ms` ago, or one that the session did not receive, so the shell must refresh and ask for a fresh gesture (CLIENT-68). A signed space act is more than one day old (SPACE-25) | None | Refused |
   | `budget` | The handler used its fuel, the event passed the hop bound (SERVER-27), a run or its commit reached another bound of the server, or the message (or `sealed_burst` pair) is larger than one event or one batch may be | The bound and its value (CALL-29) | Refused, and `rejected` for a message or pair rejected before admission |
   | `unavailable` | The commit relied on state of another space or server that could not be confirmed in time (XSPACE-34), or the server cannot run the plan of the target, of the instance to create or of the instance that made a call (LIFE-98) | None | Refused, and `rejected` for an event to an instance whose plan cannot run |
@@ -261,8 +261,8 @@ enum Shown<T> { Value(T), Withheld }
   shows a class it does not know as a refusal with no detail, and `session`
   or `unsupported` with an entry it does not know as that class. The log keeps
   the refusal class and its case. An event that is sent again gets that
-  verdict, even if the session's role has changed. A stored `policy` remains
-  `policy`.
+  verdict, even if the session's role has changed. A stored `policy` reads as
+  `label`.
 
   | Entry of `unsupported` | What the runtime cannot do yet |
   | --- | --- |
@@ -340,7 +340,7 @@ may read is not withheld because another part is confidential.
   result is not available to them.
 - **CALL-17.** Where the sender may read the disposition and not the
   result, the outcome is committed with the result `Withheld`. The
-  positions and the minted entries the sender may read are still present.
+  minted entries the sender may read are still present.
   Rows the event wrote reach the sender's subscriptions through the
   delivery check of each delta, apart from the outcome.
 - **CALL-19.** A handler that must tell every caller that its action was
@@ -498,8 +498,8 @@ sends.
 
 1. The command sends `event`. The server admits it, runs it, syncs, and
    sends a `frame` with a committed outcome whose result is the new order.
-2. The command prints the order's address and the position, removes the
-   journal entry, and exits with status 0. For `Refused` it prints the
+2. The command prints the order's address, removes the journal entry, and exits
+   with status 0. For `Refused` it prints the
    class and the detail it was given and exits with a status for that
    class. For `Undisclosed` it prints that the action was received and
    that its result is not available, and exits with a status of its own.
@@ -584,8 +584,8 @@ identifier and the step, and it keeps no journal.
   outcomes. Each disposition, each reason class of CALL-14 (including
   `expired-burst` and `stale-render`), and each budget bound of CALL-29
   (including `unsealed-chain` and `batch-pair`) is encoded and decoded.
-  Apart from the positions CALL-13 lets the caller see, no byte of any
-  outcome differs between two runs in which another principal sent a
+  No byte of any outcome differs between two runs in which another principal
+  sent a
   different number of events to the space.
   A handler calls a verb of an instance that it finds in a field, a row of a
   list, its event, or session-scope state. The event of a button that is
@@ -615,7 +615,7 @@ identifier and the step, and it keeps no journal.
   does not send the event again.
 - **T-CALL-5. A result the sender cannot read.** A verb that branches on
   nothing confidential returns a confidential value. Its caller receives a
-  committed outcome with the result withheld, with positions, and with the
+  committed outcome with the result withheld and with the
   minted entry of a row it may read. A minted entry of a row whose
   existence the caller may not read is absent in both of two worlds that
   differ in whether that row was created.

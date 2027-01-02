@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use super::outcome::{Outcome, Response};
+use super::outcome::{ReceivedOutcome as Outcome, Response};
 use super::{blob, blob_out, count, identifier, list, optional, optional_blob, server};
 use crate::administration::Options;
 use crate::{

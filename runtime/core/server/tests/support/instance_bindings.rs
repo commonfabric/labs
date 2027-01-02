@@ -587,7 +587,7 @@ async fn a_read_only_field_recovers_after_the_provider_restores_it() {
     link.server.stop().await;
 }
 
-/// What the server sends to a new session that continues a page from `positions`.
+/// What the server sends to a new session that continues a page.
 async fn resumed(
     server: &Server,
     viewer: u8,
@@ -611,13 +611,12 @@ fn drawn_by(page: &FirstMessage) -> [u8; 32] {
     page.dictionaries.plans[4..36].try_into().unwrap()
 }
 
-/// The rows of a whole page, or the changes to them.
+/// The rows of a whole page.
 fn delivered(reply: ServerMessage) -> Vec<u8> {
-    match reply {
-        ServerMessage::First(first) => first.rows,
-        ServerMessage::Frame(mut frame) => frame.deltas.remove(0).delta,
-        reply => panic!("{reply:?}"),
-    }
+    let ServerMessage::First(first) = reply else {
+        panic!("{reply:?}")
+    };
+    first.rows
 }
 
 /// SERVER-18: a page that a person creates stores no value for a field of its own
@@ -649,31 +648,24 @@ export const Page = pattern((s:PatternState<State>)=>({set:set(s), clear:clear(s
         let page = pattern(&mut owner, target, &SOURCE.replace("SCOPE", scope), 1).await;
         let app = instance(&mut owner, target, &page, 2, &[]).await;
         let first = shows(open(&server, 1, app, &page).await, cleared[0]);
-        let plan = drawn_by(&first);
-        let mut positions = first.positions;
+        let held = (first.positions, drawn_by(&first));
         let mut nonce = 3;
         for (missed, expected) in [
             (&["set"][..], &set[..]),
             (&["clear"][..], &cleared[..]),
             (&["set"][..], &set[..]),
-            // The page shows these values already.
-            (&["clear", "set"][..], &[] as &[&str]),
+            (&["clear", "set"][..], &set[..]),
         ] {
             for name in missed {
                 invoke_unit(&mut owner, app, name, nonce).await;
                 nonce += 1;
             }
-            let change = match resumed(&server, 1, app, &page, (positions, plan)).await {
-                ServerMessage::Frame(mut frame) => frame.deltas.remove(0),
-                whole => panic!("{scope} {missed:?}: {whole:?}"),
-            };
-            positions = change.positions;
-            let rows = change.delta;
+            let rows = delivered(resumed(&server, 1, app, &page, held).await);
             let absent: Vec<_> = expected
                 .iter()
                 .filter(|shown| !contains_value(&rows, text(shown)))
                 .collect();
-            if !absent.is_empty() || expected.is_empty() && !rows.is_empty() {
+            if !absent.is_empty() {
                 wrong.push(format!("{scope} {missed:?}: no {absent:?} in {rows:?}"));
             }
         }
@@ -682,8 +674,7 @@ export const Page = pattern((s:PatternState<State>)=>({set:set(s), clear:clear(s
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// SERVER-18: the history of the page's own rows does not hold the old value of
-/// a field that belongs to another instance.
+/// SERVER-18: the field belongs to another instance.
 #[tokio::test]
 async fn a_page_that_reconnects_shows_the_new_value_of_a_linked_field() {
     for label in [alice(), Label::default()] {
@@ -711,18 +702,9 @@ async fn a_page_that_reconnects_shows_the_value_that_an_input_was_bound_to() {
     let card = pattern(&mut owner, target, CARD, 11).await;
     let app = instance(&mut owner, target, &card, 12, &[("title", text("bound"))]).await;
     let page = shows(open(&server, 1, app, &card).await, "bound");
-    let plan = drawn_by(&page);
+    let held = (page.positions, drawn_by(&page));
     bind_title(&mut owner, target, app.1, &card, 13, text("updated")).await;
-    let page = shows(
-        resumed(&server, 1, app, &card, (page.positions, plan)).await,
-        "updated",
-    );
-    // Only a page from before that change gets everything again.
-    instance(&mut owner, target, &card, 14, &[("title", text("other"))]).await;
-    match resumed(&server, 1, app, &card, (page.positions, plan)).await {
-        ServerMessage::Frame(frame) => assert!(frame.deltas[0].delta.is_empty(), "{frame:?}"),
-        whole => panic!("{whole:?}"),
-    }
+    shows(resumed(&server, 1, app, &card, held).await, "updated");
     server.stop().await;
 }
 
@@ -758,8 +740,7 @@ async fn a_home_that_reconnects_shows_the_value_that_an_input_was_bound_to() {
     server.stop().await;
 }
 
-/// Changes to rows belong to the version of the pattern that drew the page. An
-/// update leaves the space at its position, so another change has to follow it.
+/// SERVER-18: the page gets the version that runs now, and not the one that drew it.
 #[tokio::test]
 async fn a_page_that_reconnects_after_an_update_gets_the_new_version() {
     let dir = tempfile::tempdir().unwrap();
@@ -774,7 +755,6 @@ async fn a_page_that_reconnects_after_an_update_gets_the_new_version() {
         matches!(updated, SaveResult::Accepted { .. }),
         "{updated:?}"
     );
-    instance(&mut owner, target, &card, 14, &[("title", text("other"))]).await;
     let held = (page.positions, drawn_by(&page));
     let reply = resumed(&server, 1, app, &card, held).await;
     shows(reply, "new bound");
@@ -2571,7 +2551,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         let event = unit_event(owner, app, name, nonce).await;
         let frame = invoke(owner, event).await;
         let class = refused(&frame.replies[0].kind);
-        assert_eq!(class, Some(ReasonClass::Policy), "{name}");
+        assert_eq!(class, Some(ReasonClass::Label), "{name}");
     };
     refuse(&mut owner, "reveal", 4).await;
     invoke_unit(&mut owner, app, "keep", 5).await;
@@ -2658,7 +2638,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         let event = unit_event(&mut owner, app, verb, nonce).await;
         let reply = invoke(&mut owner, event).await;
         let class = refused(&reply.replies[0].kind);
-        assert_eq!(class, Some(ReasonClass::Policy), "{verb}");
+        assert_eq!(class, Some(ReasonClass::Label), "{verb}");
         let shown = rows(&mut reader, app, titles, None).await;
         assert!(holds(&shown, "third title"), "{verb}");
     }
@@ -2753,7 +2733,7 @@ export const Page = pattern((s: PatternState<State>) => ({
     let event = unit_event(&mut ana, app, "rewrite", 13).await;
     let reply = invoke(&mut ana, event).await;
     let class = refused(&reply.replies[0].kind);
-    assert_eq!(class, Some(ReasonClass::Policy), "{reply:?}");
+    assert_eq!(class, Some(ReasonClass::Label), "{reply:?}");
     let title = page.views.active["entry#Page.title"];
     assert!(holds(
         &rows(&mut ben, app, title, None).await,
@@ -2838,8 +2818,8 @@ export const Page = pattern((s:PatternState<State>)=>({
         assert!(holds(&rows(&mut owner, app, hints, None).await, hint));
         let publish = unit_event(&mut owner, app, "publish", nonce + 10).await;
         let reply = invoke(&mut owner, publish).await;
-        let policy = Some(ReasonClass::Policy);
-        assert_eq!(refused(&reply.replies[0].kind), policy, "{name}");
+        let label = Some(ReasonClass::Label);
+        assert_eq!(refused(&reply.replies[0].kind), label, "{name}");
     }
     server.stop().await;
 }
@@ -5012,6 +4992,83 @@ async fn newly_granted_reader_sees_the_space_wish() {
     .await;
     shows(open(&server, 3, app, &page).await, "shared");
     server.stop().await;
+}
+
+/// T-LABEL-25. An empty update would tell a member that something was written
+/// which the member may not see.
+#[tokio::test]
+async fn a_hidden_write_of_the_root_sends_nothing_to_a_page_that_wishes_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let root = r#"
+import {pattern,handler,type PatternState,type Default,type Confidential} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type State = {title:string; marks:Confidential<Default<number,0>,Owner>};
+const mark = handler<void,State>((_,s)=>{s.marks=1;});
+export const Page = pattern((s:PatternState<State>)=>({title:s.title,mark:mark(s)}));
+"#
+    .replace("OWNER", &did(&id(1)));
+    let (frame, _, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", &root)], |lock| {
+            let title = lock.exports.active["input:entry#Page.title"];
+            [(title, text("shared"))].into()
+        })
+        .await;
+    let Value::Bytes(instance_id) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let root = (target.0, instance_id.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let page = pattern(&mut owner, target, SPACE_WISH, 12).await;
+    let app = instance(&mut owner, target, &page, 13, &[]).await;
+    let mut reader = watch(&server, 2, app, &page, "shared").await;
+
+    let mark = unit_event(&mut owner, root, "mark", 14).await;
+    let frame = invoke(&mut owner, mark).await;
+    assert_eq!(result(&frame), &Value::Unit);
+    sends_nothing(&mut reader).await;
+    server.stop().await;
+}
+
+/// T-LABEL-25. Only the owner knows of a private branch.
+#[tokio::test]
+async fn a_private_branch_sends_nothing_to_the_lists_of_a_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, target, 3, grant).await;
+    let card = pattern(&mut owner, target, CARD, 4).await;
+    instance(&mut owner, target, &card, 5, &[("title", text("shared"))]).await;
+    let mut member = server.connect(2).await;
+    for view in 1..=3 {
+        subscribe(&mut member, target, view).await;
+    }
+
+    let data = sharded_path(&dir.path().join("directory/data"), target.0);
+    let batch = installed::batch(&data.join("space.sqlite")).to_le_bytes();
+    let batch = arguments(&[(1, Value::Bytes(batch.into()))].into()).unwrap();
+    let forked = invoke(
+        &mut owner,
+        event(target, 6, SpaceVerbId::Branch, batch, None),
+    )
+    .await;
+    let Value::Bytes(branch) = result(&forked) else {
+        panic!("{forked:?}")
+    };
+    let branch = arguments(&[(1, Value::Bytes(branch.clone()))].into()).unwrap();
+    let discard = event(target, 7, SpaceVerbId::Discard, branch, None);
+    assert!(matches!(
+        invoke(&mut owner, discard).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    sends_nothing(&mut member).await;
+    server.stop().await;
+}
+
+async fn sends_nothing(socket: &mut Socket) {
+    let pushed = tokio::time::timeout(std::time::Duration::from_secs(1), socket.next()).await;
+    assert!(pushed.is_err(), "{pushed:?}");
 }
 
 #[tokio::test]
@@ -7711,7 +7768,7 @@ export const Page=pattern((s:PatternState<State>)=>{
     let last = "SELECT outcome FROM events WHERE substr(target,1,32)=?1
         ORDER BY ingress DESC LIMIT 1";
     for (instance, reason) in [
-        (writer, ReasonClass::Policy),
+        (writer, ReasonClass::Evidence),
         (contract, ReasonClass::Evidence),
     ] {
         let outcome: Vec<u8> = database
@@ -7719,7 +7776,7 @@ export const Page=pattern((s:PatternState<State>)=>{
             .unwrap();
         assert_eq!(
             EventOutcome::decode(&outcome).unwrap(),
-            EventOutcome::Refused(RefusalReason::class(reason))
+            EventOutcome::Refused(RefusalReason::from(reason))
         );
     }
 }
@@ -7817,7 +7874,7 @@ async fn a_button_does_not_write_a_field_that_needs_a_reviewed_press() {
     let mut page = signer.page(&server, 1).await;
     let pressed = signer.press(&mut page, board, 31).await;
     assert!(
-        matches!(&pressed, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+        matches!(&pressed, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence),
         "{pressed:?}"
     );
     let last = lock.views.active["entry#Page.last"];
@@ -9271,7 +9328,7 @@ export const Page = pattern((s:PatternState<State>)=>({
             let outcome = &invoke(&mut socket, event).await.outcomes[0].kind;
             let expected = match outcome {
                 Outcome::Committed { .. } => !private,
-                Outcome::Refused { reason } => private && reason.class() == ReasonClass::Policy,
+                Outcome::Refused { reason } => private && reason.class() == ReasonClass::Label,
                 _ => false,
             };
             if !expected {
@@ -9884,7 +9941,7 @@ export const Page=pattern((s:PatternState<State>)=>({read:read(s), copy:copy(s),
     }
     let copy = unit_event(&mut owner, app, "copy", 9).await;
     let reply = invoke(&mut owner, copy).await;
-    assert_eq!(refusal_reason(&reply).class(), ReasonClass::Policy);
+    assert_eq!(refusal_reason(&reply).class(), ReasonClass::Label);
     server.stop().await;
 }
 
@@ -10168,7 +10225,7 @@ export const Page=pattern((s:PatternState<State>)=>({send:send(s)}));
         let reply = invoke(&mut owner, event).await;
         assert_eq!(
             refusal_reason(&reply).class(),
-            ReasonClass::NotFound,
+            ReasonClass::Evidence,
             "{verb}"
         );
         shows(open(&server, 1, app, &page).await, "0");
@@ -10209,7 +10266,7 @@ export const Page=pattern((s:PatternState<State>)=>({copy:copy(s), [UI]:<p>{s.se
     let app = instance(&mut owner, space, &page, 4, &inputs).await;
     let copy = unit_event(&mut owner, app, "copy", 5).await;
     let reply = invoke(&mut owner, copy).await;
-    assert_eq!(refusal_reason(&reply).class(), ReasonClass::NotFound);
+    assert_eq!(refusal_reason(&reply).class(), ReasonClass::Evidence);
     shows(open(&server, 1, app, &page).await, "nothing");
     invoke_unit(&mut owner, board, "review", 6).await;
     invoke_unit(&mut owner, app, "copy", 7).await;
@@ -10249,22 +10306,28 @@ export const Page=pattern((s:PatternState<State>)=>({
     let inputs = [("board", Value::Ref(board.1))];
     let app = instance(&mut owner, space, &page, 4, &inputs).await;
     invoke_unit(&mut owner, app, "count", 5).await;
-    let mut seen = Vec::new();
-    for (n, verb) in (6..).zip(["small", "good", "bad"]) {
+    // A handler does not read a record of which a part failed.
+    for (n, verb, member) in [
+        (6, "small", "small"),
+        (7, "good", "pair"),
+        (8, "bad", "pair"),
+    ] {
         let event = unit_event(&mut owner, app, verb, n).await;
         let reply = invoke(&mut owner, event).await;
-        seen.push((verb, refusal_reason(&reply).class()));
+        let reason = refusal_reason(&reply);
+        let message = format!(r#"The value "{member}" of another instance is not available."#);
+        assert_eq!(reason.class(), ReasonClass::Handler, "{verb}");
+        assert_eq!(
+            reason.detail(),
+            Some(&call::Detail::Handler(message.encode_utf16().collect())),
+            "{verb}"
+        );
     }
-    // A handler does not read a record of which a part failed.
-    assert_eq!(
-        seen,
-        ["small", "good", "bad"].map(|verb| (verb, ReasonClass::NotFound))
-    );
     shows(open(&server, 1, app, &page).await, "count 3");
     server.stop().await;
 }
 
-fn refusal_reason(frame: &FrameMessage) -> &call::Reason {
+fn refusal_reason(frame: &FrameMessage) -> &call::ReceivedReason {
     match &frame.replies[0].kind {
         Outcome::Rejected { reason } => reason,
         Outcome::Receipt(receipt) => match &receipt.disposition {
@@ -11335,7 +11398,7 @@ export const Page=pattern((s:PatternState<State>)=>({
             assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
         } else {
             let class = super::cross_space_verbs::refused(&outcome);
-            assert_eq!(class, Some(ReasonClass::Policy), "{tab}: {outcome:?}");
+            assert_eq!(class, Some(ReasonClass::Label), "{tab}: {outcome:?}");
         }
     }
     let view = app.view(0);
@@ -11965,7 +12028,7 @@ async fn a_label_that_a_caller_may_not_use_has_one_answer() {
             shaped.create(n + 1, "title", labeled(class)),
         ] {
             let reply = invoke(&mut owner, call).await;
-            assert_eq!(refusal(&reply), ReasonClass::Policy, "{class}");
+            assert_eq!(refusal(&reply), ReasonClass::NotFound, "{class}");
         }
     }
     let reply = invoke(&mut owner, shaped.bind(24, "title", labeled(own))).await;
@@ -12033,7 +12096,7 @@ export const Page = pattern((s:PatternState<State>)=>({
     for (name, n) in [("copy", 7), ("keep", 8)] {
         let call = unit_event(&mut owner, app, name, n).await;
         let reply = invoke(&mut owner, call).await;
-        assert_eq!(refusal(&reply), ReasonClass::Policy, "{name}");
+        assert_eq!(refusal(&reply), ReasonClass::Label, "{name}");
     }
     invoke_unit(&mut owner, app, "rename", 9).await;
     shows(open(&server, 2, app, &here).await, "renamed");
@@ -14058,7 +14121,7 @@ async fn a_called_handler_reads_a_private_root_as_absent() {
     let reply = invoke(&mut owner, call).await;
     assert!(
         matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
-            if reason.class() == ReasonClass::Policy),
+            if reason.class() == ReasonClass::Label),
         "{reply:?}"
     );
     shows(open(&server, 1, app, &page).await, "nothing");
@@ -14707,7 +14770,7 @@ export const Page = pattern((s:PatternState<{shown:InstanceRef<Titled>}>)=>({sho
         let copy = unit_event(&mut owner, app, "copy", 20).await;
         let reply = invoke(&mut owner, copy).await;
         if !matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
-            if reason.class() == ReasonClass::Policy)
+            if reason.class() == ReasonClass::Label)
         {
             wrong.push((case, format!("the copy gets {:?}", reply.outcomes)));
         }
@@ -14885,7 +14948,7 @@ export const Page=pattern((s:PatternState<State>)=>({
                 let expected = match outcome {
                     Outcome::Committed { .. } => !protected,
                     Outcome::Refused { reason } => {
-                        protected && reason.class() == ReasonClass::Policy
+                        protected && reason.class() == ReasonClass::Label
                     }
                     _ => false,
                 };
@@ -15279,7 +15342,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         // place, so the whole write is refused.
         for (n, verb) in (20..).zip(public) {
             let answer = send(&mut owner, app, verb, n, named(note.1)).await;
-            if answer != protected.then_some(ReasonClass::Policy) {
+            if answer != protected.then_some(ReasonClass::Label) {
                 wrong.push((verb, 1, answer));
             }
         }
@@ -16091,7 +16154,7 @@ export const Page = pattern((s:PatternState<State>)=>({
                 let outcome = &invoke(&mut owner, event).await.outcomes[0].kind;
                 let expected = match outcome {
                     Outcome::Committed { .. } => public,
-                    Outcome::Refused { reason } => !public && reason.class() == ReasonClass::Policy,
+                    Outcome::Refused { reason } => !public && reason.class() == ReasonClass::Label,
                     _ => false,
                 };
                 if !expected {

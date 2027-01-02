@@ -246,7 +246,7 @@ pub(super) fn observation(entry: &outcome::ObservationLabel) -> Json {
 }
 
 /// A class that states a case beside its name gives it as the detail.
-fn refused(status: &str, reason: &outcome::Reason) -> Json {
+fn refused(status: &str, reason: &outcome::ReceivedReason) -> Json {
     let class = reason.class();
     let detail = match class.case() {
         Some(case) => json!(case),
@@ -255,13 +255,9 @@ fn refused(status: &str, reason: &outcome::Reason) -> Json {
     json!({"status":status,"class":class.name(),"detail":detail})
 }
 
-pub fn receipt(r: &outcome::Outcome, address: &Address) -> Result<Json> {
+pub fn receipt(r: &outcome::ReceivedOutcome, address: &Address) -> Result<Json> {
     let mut reply = match &r.disposition {
-        Disposition::Committed {
-            positions,
-            result,
-            minted,
-        } => {
+        Disposition::Committed { result, minted, .. } => {
             let rows = minted
                 .iter()
                 .map(|r| Ok(at(address, Entity::Row(r.id), vec![])?.to_string()))
@@ -270,7 +266,7 @@ pub fn receipt(r: &outcome::Outcome, address: &Address) -> Result<Json> {
                 Shown::Withheld => ("withheld", json!("withheld")),
                 Shown::Value(v) => ("committed", output(v, address)?),
             };
-            json!({"status":status,"result":value,"minted":rows,"position":positions.space,"user_position":positions.user})
+            json!({"status":status,"result":value,"minted":rows})
         }
         Disposition::Refused { reason } => refused("refused", reason),
         Disposition::Undisclosed => json!({"status":"undisclosed"}),

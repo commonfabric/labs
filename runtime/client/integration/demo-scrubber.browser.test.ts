@@ -124,8 +124,7 @@ async function exercise(owner: Page, origin: string) {
     expect(wire.subscriptions.length).toBe(count + 1);
     const branch = wire.subscriptions.at(-1);
     expect(typeof branch).toBe("bigint");
-    // A native branch starts its own clock at the empty overlay.
-    expect(wire.positions.at(-1)).toBe(0n);
+    expect(wire.positions.at(-1)).toBe(BigInt(Number.MAX_SAFE_INTEGER));
     return branch;
   }
 
@@ -251,7 +250,7 @@ async function exercise(owner: Page, origin: string) {
     await resume.selectOption(String(options));
     await text(owner, "Rice").waitFor();
     expect(wire.subscriptions.at(-1)).toBe(options);
-    expect(wire.positions.at(-1)).toBe(1n);
+    expect(wire.positions.at(-1)).toBe(BigInt(Number.MAX_SAFE_INTEGER));
     await input.fill("Soup");
     await commitGesture(restored, () => input.press("Enter"));
     await text(owner, "Soup").waitFor();

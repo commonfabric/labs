@@ -749,7 +749,7 @@ export class RowDriver {
     };
   }
 
-  /** Subscribes from a baseline or resumes using retained positions. */
+  /** Subscribes to a view. The first answer is its whole window. */
   async subscribe(
     subId: number,
     positions?: Positions,
@@ -762,11 +762,7 @@ export class RowDriver {
       : reply.kind === "frame"
       ? reply.deltas.find((d) => d.subId === subId)?.positions
       : undefined;
-    const reason = next && discontinuity(positions, next);
-    if (reason) {
-      if (reason === "regression") {
-        console.error("Server position regressed within one generation");
-      }
+    if (next && discontinuity(positions, next)) {
       return this.#view({
         ...request,
         requestId: this.#nextRequest(),

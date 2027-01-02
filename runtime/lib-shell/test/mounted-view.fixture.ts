@@ -437,7 +437,7 @@ export class ServedPage implements Disposable {
   refuse() {
     this.#answer({
       kind: "refused",
-      reason: { class: "policy" },
+      reason: { class: "label" },
       generation: 1n,
     });
   }

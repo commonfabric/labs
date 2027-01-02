@@ -239,6 +239,15 @@ function event(
   };
 }
 
+function removeRow(row: number): Bytes {
+  const writer = new FrameWriter("payload");
+  writer.u32(1);
+  writer.u8(1);
+  writer.u32(1);
+  writer.bytes(new Uint8Array(32).fill(row));
+  return writer.finish();
+}
+
 function frame(
   seq: bigint,
   outcomes: readonly EventOutcome[] = [],
@@ -1200,13 +1209,13 @@ describe("host", () => {
         kind: "refused",
         clientEventId: id("mine"),
         generation: 1n,
-        reason: { class: "policy" },
+        reason: { class: "label" },
       };
       f.answer({ kind: "busy", clientEventId: id("mine"), retryAfterMs: 5 });
       expect(f.texts.restored).toBe(0);
-      f.answer(outcome, refused("mine", { class: "policy" }));
+      f.answer(outcome, refused("mine", { class: "label" }));
       expect(f.texts.restored).toBe(1);
-      f.answer(outcome, refused("mine", { class: "policy" }));
+      f.answer(outcome, refused("mine", { class: "label" }));
       expect(f.texts.restored).toBe(1);
       expect(f.errors).toEqual([]);
       await f.host.close();
@@ -1215,7 +1224,7 @@ describe("host", () => {
     it("returns no text that the server has taken", async () => {
       const f = send({ event: event("mine"), changes: [] });
       f.answer(committed("mine"));
-      f.answer(committed("other"), refused("mine", { class: "policy" }));
+      f.answer(committed("other"), refused("mine", { class: "label" }));
       expect(f.texts.restored).toBe(0);
       expect(f.errors).toEqual([]);
       await f.host.close();
@@ -1233,7 +1242,7 @@ describe("host", () => {
       it("returns no text whose " + answer, async () => {
         const f = send({ event: event("mine"), changes: [] });
         f.answer({ ...outcome, clientEventId: id("mine") });
-        f.answer(committed("other"), refused("mine", { class: "policy" }));
+        f.answer(committed("other"), refused("mine", { class: "label" }));
         expect(f.texts.restored).toBe(0);
         await f.host.close();
       });
@@ -1243,7 +1252,7 @@ describe("host", () => {
       // The reply also has the late refusal of another message.
       const f = send({
         changes: [
-          refused("other", { class: "policy" }),
+          refused("other", { class: "label" }),
           setHole(1, 0, "local"),
         ],
       });
@@ -1568,7 +1577,7 @@ describe("host", () => {
           kind: "refused",
           clientEventId: event("press").clientEventId,
           generation: 1n,
-          reason: { class: "policy" },
+          reason: { class: "label" },
         },
       ] as EventOutcome[]
     ) {
@@ -1832,7 +1841,7 @@ describe("host", () => {
       const refusal = {
         kind: "refused" as const,
         generation: 1n,
-        reason: { class: "policy" as const },
+        reason: { class: "label" as const },
       };
       f.answer("Milk", { ...refusal, clientEventId: id("Mik") });
       f.answer("theirs", committed("Mi"));
@@ -1867,7 +1876,7 @@ describe("host", () => {
         kind: "refused",
         clientEventId: id("mine"),
         generation: 1n,
-        reason: { class: "policy" },
+        reason: { class: "label" },
       });
       expect(f.typed()).toBe("later");
       f.type("local", { changes: [setHole(1, 0, "local")] });
@@ -2004,7 +2013,7 @@ describe("host", () => {
         kind: "refused",
         generation: 1n,
         clientEventId: id("b"),
-        reason: { class: "policy" },
+        reason: { class: "label" },
       }]));
       await Promise.resolve();
       expect(result.calls).toHaveLength(0);
@@ -2612,7 +2621,7 @@ describe("host", () => {
         {
           subId: 1,
           positions: { space: 11n, user: 1n },
-          delta: Uint8Array.of(50),
+          delta: removeRow(50),
         },
       ]));
       f.transport.receive(frame(3n));
@@ -3411,7 +3420,7 @@ describe("host", () => {
       const freshA = {
         subId: 1,
         positions: { space: 13n },
-        delta: Uint8Array.of(1),
+        delta: removeRow(1),
       };
       f.onDeliver((message) => {
         if (
@@ -3595,7 +3604,7 @@ describe("host", () => {
       const replacement = first(f.transport.subscriptions().at(-1)!);
       expect(replacement.subId).toBe(2);
       const update = frame(2n, [], [
-        { subId: 2, positions: { space: 11n }, delta: Uint8Array.of(1) },
+        { subId: 2, positions: { space: 11n }, delta: removeRow(1) },
       ]);
       f.transport.receive(replacement);
       f.transport.receive(update);
@@ -3624,12 +3633,12 @@ describe("host", () => {
       const sharedWrites = {
         subId: 1,
         positions: { space: 11n },
-        delta: Uint8Array.of(1),
+        delta: removeRow(1),
       };
       const otherWrites = {
         subId: 3,
         positions: { space: 12n },
-        delta: Uint8Array.of(2),
+        delta: removeRow(2),
       };
       const sharedOutcome = committed("shared space event");
       const otherOutcome = committed("other space event");
@@ -3794,10 +3803,10 @@ describe("host", () => {
       f.transport.receive(first(recoverA!, 5n));
 
       const earlier = frame(6n, [], [
-        { subId: 1, positions: { space: 11n }, delta: Uint8Array.of(1) },
+        { subId: 1, positions: { space: 11n }, delta: removeRow(1) },
       ]);
       const commit = frame(7n, [committed("pending")], [
-        { subId: 1, positions: { space: 12n }, delta: Uint8Array.of(2) },
+        { subId: 1, positions: { space: 12n }, delta: removeRow(2) },
       ]);
       const inFlight = Promise.withResolvers<Bytes>();
       f.onDeliver((message) =>
@@ -3956,7 +3965,7 @@ describe("host", () => {
           event("d"),
         ]
       ) f.submit({ event: pending, changes: [] });
-      f.stage([refused("b", { class: "policy" })]);
+      f.stage([refused("b", { class: "label" })]);
       f.transport.receive(frame(2n, [committed("a")]));
       f.scheduler.paint();
       f.transport.setConnected(false);
@@ -4184,7 +4193,7 @@ describe("host", () => {
           changes: [setHole(1, 0, "kept")],
         });
         const reason: Reason = kind === "refused"
-          ? { class: "policy" }
+          ? { class: "label" }
           : { class: "unavailable" };
         f.onDeliver((message) => {
           if (message.kind === "frame") {
@@ -4201,7 +4210,7 @@ describe("host", () => {
               kind,
               generation: 1n,
               clientEventId: id("create"),
-              reason: { class: "policy" },
+              reason: { class: "label" },
             }
             : { kind, generation: 1n, clientEventId: id("create") },
         ]));
@@ -5074,7 +5083,7 @@ describe("host", () => {
     it("closes safely from a refusal callback during a paint", async () => {
       const f = fixture(() => f.host.close());
       f.show();
-      f.stage([refused("a", { class: "policy" })]);
+      f.stage([refused("a", { class: "label" })]);
       f.transport.receive(frame(2n));
       f.scheduler.paint();
       await f.host.close();

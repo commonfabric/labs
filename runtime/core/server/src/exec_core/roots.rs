@@ -1029,14 +1029,6 @@ impl Snapshot {
         Ok(Some(Arc::new(snapshot)))
     }
 
-    pub(super) fn lineage(&self) -> LineageId {
-        self.assets.entries[&self.hash]
-            .installed
-            .verified()
-            .header
-            .lineage
-    }
-
     #[cfg(test)]
     pub(crate) fn asset(&self) -> &Arc<crate::plans::verified::PlanAsset> {
         &self.assets.entries[&self.hash]
@@ -1208,7 +1200,7 @@ impl wish::Root for Snapshot {
         let time = session
             .event_time()
             .try_into()
-            .map_err(|_| Refusal::Refused)?;
+            .map_err(|_| Refusal::InvalidInput)?;
         self.read_for(session, time, labels, |_| true)
     }
 
@@ -1250,18 +1242,19 @@ impl Snapshot {
                     .map(|selected| (selected, reader))
             })
             .transpose()
-            .map_err(|_| Refusal::Refused)?;
+            .map_err(|_| Refusal::Unavailable)?;
         let mut classes = BTreeMap::from([(0, labels.public())]);
         let mut outside = BTreeSet::new();
         for (&id, label) in &self.classes {
-            let mut shape = FactoredLabel::try_from(label.clone()).map_err(|_| Refusal::Refused)?;
+            let mut shape =
+                FactoredLabel::try_from(label.clone()).map_err(|_| Refusal::Unavailable)?;
             if !admits(&shape) {
                 outside.insert(id);
                 shape = crate::directory::application::nobody()
                     .try_into()
-                    .map_err(|_| Refusal::Refused)?;
+                    .map_err(|_| Refusal::Unavailable)?;
             }
-            classes.insert(id, labels.intern(shape).map_err(|_| Refusal::Refused)?);
+            classes.insert(id, labels.intern(shape).map_err(Refusal::from)?);
         }
         let mut policy = self.policy.clone();
         policy.time = time;
@@ -1280,12 +1273,12 @@ impl Snapshot {
                     reader.as_ref().clone(),
                     relations.iter().copied(),
                 )
-                .map_err(|_| Refusal::Refused)?;
+                .map_err(|_| Refusal::Unavailable)?;
                 rows.extend(defaults.iter().cloned());
                 if let Some((directory, _)) = &inputs {
                     directory
                         .bind(&plan, &policy, &mut rows)
-                        .map_err(|_| Refusal::Refused)?;
+                        .map_err(|_| Refusal::Unavailable)?;
                 }
                 rows
             }
@@ -1303,7 +1296,7 @@ impl Snapshot {
         if let Some((directory, reader)) = &inputs {
             directory
                 .apply_references(&plan, *reader, &mut world, labels)
-                .map_err(|_| Refusal::Refused)?;
+                .map_err(|_| Refusal::Unavailable)?;
         }
         world.unread_states = unread.into();
         Ok(world)
@@ -1341,7 +1334,7 @@ impl wish::Root for SessionRoot {
         let time = session
             .event_time()
             .try_into()
-            .map_err(|_| Refusal::Refused)?;
+            .map_err(|_| Refusal::InvalidInput)?;
         let admits = local_admission(
             &self.auth,
             self.direct,

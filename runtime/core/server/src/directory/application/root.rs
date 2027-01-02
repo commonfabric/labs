@@ -269,7 +269,7 @@ impl Live {
             // The read runs again when the spaces that the root reads are free.
             reading.dependencies.extend(&busy);
             self.notes.busy_sources.borrow_mut().extend(busy);
-            reading.found = Found::Failed(ReasonClass::Policy);
+            reading.found = Found::Failed(ReasonClass::Unavailable);
             return reading;
         }
         if !readable {
@@ -277,7 +277,7 @@ impl Live {
             return reading;
         }
         let Some(current) = read(&views, labels) else {
-            reading.found = Found::Failed(ReasonClass::Policy);
+            reading.found = Found::Failed(ReasonClass::Unavailable);
             return reading;
         };
         *labels = current.labels;

@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, time::Instant};
 
 use commonfabric_core_exec::{
     Value,
-    cfc::Access,
+    cfc::Stored,
     client::BrowserCore,
     outbox::{OutboxResponse, State},
     render::Change,
@@ -118,14 +118,14 @@ pub async fn stream(
         instance: instance.clone(),
         hole: HoleId(0),
     };
-    let allowed = Access {
+    let allowed = Stored {
         facts: vec![team()],
         display: vec![team()],
         ..Default::default()
     };
     let position = MemoPosition::default();
     let (viewer, display) = allowed.clearances(1, position);
-    let (denied, screen) = Access::default().clearances(1, position);
+    let (denied, screen) = Stored::default().clearances(1, position);
     let mut access = BTreeMap::from([
         (1, allowed.clearances(1, position)),
         (2, (denied, display)),

@@ -958,13 +958,17 @@ impl Worker {
             }
         } else {
             Disposition::Refused {
-                reason: outcome::Reason::new(outcome::ReasonClass::Policy),
+                reason: outcome::ReceivedReason::plain(outcome::ReasonClass::Label),
             }
         };
         self.receipt(event, disposition);
     }
 
-    pub fn receipt(&mut self, event: &EventMessage, disposition: Disposition) {
+    pub fn receipt(
+        &mut self,
+        event: &EventMessage,
+        disposition: Disposition<outcome::ReceivedReason>,
+    ) {
         self.seq += 1;
         let kind = Outcome::Receipt(Box::new(outcome::Outcome {
             event: Some(event.client_event_id.clone()),

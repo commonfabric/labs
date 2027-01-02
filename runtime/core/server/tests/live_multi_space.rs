@@ -72,7 +72,7 @@ async fn exercise(root: &Path, hash: PlanHash) {
         connect(addr, 1, hash, 1, true),
         connect(addr, 2, hash, 2, true)
     );
-    assert_eq!(first.positions.space, other.positions.space);
+    assert_eq!((first.sub_id, other.sub_id), (1, 1));
     assert_ne!(a.instance, b.instance);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert_eq!(open_files(root).len(), 2);
@@ -112,7 +112,7 @@ async fn exercise(root: &Path, hash: PlanHash) {
         "ready"
     );
     let (mut again, reopened) = connect(addr, 1, hash, 1, true).await;
-    assert!(reopened.positions.space > first.positions.space);
+    assert_ne!(reopened.rows, first.rows);
     assert_eq!(submit(&mut again, 1, hash).await, receipt);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -296,7 +296,7 @@ fn private_library() -> commonfabric_core_ir::plan::ExecutablePlan {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commits_registered_library_events_once_and_refuses_other_viewers_across_reopen() {
-    timeout(LIMIT, exercise_library(private_library(), true))
+    timeout(LIMIT, exercise_library(private_library(), Library::Private))
         .await
         .unwrap();
 }
@@ -316,7 +316,7 @@ async fn library_refuses_private_writes_to_an_explicit_public_ceiling() {
         .unwrap()
         .policies
         .write_ceiling = Some(public);
-    timeout(LIMIT, exercise_library(child, false))
+    timeout(LIMIT, exercise_library(child, Library::PublicCeiling))
         .await
         .unwrap();
 }
@@ -334,12 +334,18 @@ async fn library_refuses_a_handler_that_needs_an_unbound_parent_argument() {
         .get_mut(&fixture::KEY)
         .unwrap()
         .default = None;
-    timeout(LIMIT, exercise_library(child, false))
+    timeout(LIMIT, exercise_library(child, Library::Unbound))
         .await
         .unwrap();
 }
 
-async fn exercise_library(child: commonfabric_core_ir::plan::ExecutablePlan, commits: bool) {
+enum Library {
+    Private,
+    PublicCeiling,
+    Unbound,
+}
+
+async fn exercise_library(child: commonfabric_core_ir::plan::ExecutablePlan, case: Library) {
     use commonfabric_core_ir::plan::*;
     use commonfabric_core_store::{
         labels::LabelStore,
@@ -409,18 +415,28 @@ async fn exercise_library(child: commonfabric_core_ir::plan::ExecutablePlan, com
         let (mut other, _) = connect(addr, 1, parent_hash, 2, false).await;
         owner.instance = child_id;
         other.instance = child_id;
-        assert!(matches!(
-            submit(&mut other, 1, child_hash).await,
-            Outcome::Refused { .. }
-        ));
+        let response = submit(&mut other, 1, child_hash).await;
+        if matches!(case, Library::Unbound) {
+            assert!(matches!(response, Outcome::Refused { .. }), "{response:?}");
+        } else {
+            // The other viewer cannot read the input that decided the outcome.
+            let Outcome::Receipt(hidden) = response else {
+                panic!("{response:?}");
+            };
+            assert_eq!(hidden.disposition, Disposition::Undisclosed);
+            assert!(hidden.observation.is_none());
+        }
         let result = submit(&mut owner, 1, child_hash).await;
-        if commits {
-            assert!(
+        match case {
+            Library::Private => assert!(
                 matches!(&result, Outcome::Committed { allocations } if allocations.len() == 76),
                 "{result:?}"
-            );
-        } else {
-            assert!(matches!(result, Outcome::Refused { .. }), "{result:?}");
+            ),
+            Library::PublicCeiling => assert!(
+                matches!(&result, Outcome::Refused { reason } if reason.class() == ReasonClass::Label),
+                "{result:?}"
+            ),
+            Library::Unbound => assert!(matches!(result, Outcome::Refused { .. }), "{result:?}"),
         }
         assert_eq!(receipt.get_or_insert_with(|| result.clone()), &result);
         drop((owner, other));
@@ -442,7 +458,7 @@ async fn exercise_library(child: commonfabric_core_ir::plan::ExecutablePlan, com
         };
         assert!(rows(parent.header.lineage).is_empty());
         let committed = rows(child.header.lineage);
-        if !commits {
+        if !matches!(case, Library::Private) {
             assert!(committed.is_empty());
             continue;
         }

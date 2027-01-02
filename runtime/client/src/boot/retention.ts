@@ -2,14 +2,13 @@
 
 import { sha256 } from "@commonfabric/content-hash";
 
-import { discontinuity } from "../host/transport.ts";
 import type { Bytes, Positions } from "../protocol/mod.ts";
 
-/** The confirmed rows and applied cursor of one subscription. */
+/** The confirmed rows of one subscription. */
 interface Image {
   /** Opaque confirmed row bytes, excluding predictions. */
   rows: Bytes;
-  /** The exact position those rows represent. */
+  /** What the delivery of those rows said about their position. */
   positions: Positions;
 }
 
@@ -61,10 +60,7 @@ export class SessionRetention {
     if (!views) return;
     const held = views.get(key);
     const first = views.values().next().value;
-    if (
-      first?.positions.generation !== head.generation ||
-      discontinuity(held?.positions, head)
-    ) {
+    if (first?.positions.generation !== head.generation) {
       this.#spaces.delete(space);
       return;
     }

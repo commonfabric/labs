@@ -54,12 +54,12 @@ export const untrusted = controlTest(
     const page = AuthorizedSave({});
     return [
       alice.fills(field("Draft title"), "Typed draft"),
-      alice.sends(page.save, {}).refused("policy"),
+      alice.sends(page.save, {}).refused("evidence"),
       alice.sees(page.draftTitle, "Typed draft"),
       alice.sees(page.savedTitle, ""),
       alice.sees(page.name, "Authorized Save (empty)"),
       alice.sees(control("status", "Saved title").textContent, ""),
-      alice.presses(button("Host save title")).refused("policy"),
+      alice.presses(button("Host save title")).refused("evidence"),
       alice.sees(page.draftTitle, "Typed draft"),
       alice.sees(page.savedTitle, ""),
       alice.sees(page.name, "Authorized Save (empty)"),

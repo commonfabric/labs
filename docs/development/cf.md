@@ -790,8 +790,8 @@ can be sent back unchanged. The Rust client returns such text as
   interrupted or disconnected. Both accept `--count N` (default 100 or the
   server limit if smaller), `--after HEX_ROW_ID`, `--projection ID,ID`
   for numeric field IDs and `--parameters HEX` for encoded view parameters.
-  View replies, including catalog reads and invitation previews, carry the
-  position, released row and reference addresses in `rows`, and hex ABI
+  View replies, including catalog reads and invitation previews, carry
+  released row and reference addresses in `rows`, and hex ABI
   bytes in `projection`, `identifiers` and `labels`. `more` says whether the
   view has rows after the window, which `--after` with the last row's ID
   reads. If the view no longer has that row for you, the read is refused. Then
@@ -1038,7 +1038,8 @@ would end more than 30 seconds after the write began.
 
 ## History
 
-`history SPACE` reads space history. `branches SPACE` lists branches.
+`history SPACE` lists the positions and times of the space's history to an
+owner. `branches SPACE` lists branches.
 `branch SPACE POSITION` creates one at a numeric history position and
 returns its `branch` number. `merge SPACE N` merges it and `discard SPACE N`
 drops it. `undo SPACE EVENT_ID [--sender DID]` targets an event.
@@ -1263,5 +1264,5 @@ succeeds.
 | 13 | Unknowable |
 | 14 | Fresh gesture required |
 | 15 | Incomplete: `wake-followers` left a follower that is not `current` |
-| 20–29 | Classified refusal, in order from 20 through 29, `invalid`, `not-found`, `expired`, `dependency`, `handler`, `policy`, `guard`, `evidence`, `budget`, `unavailable` |
+| 20–29 | Classified refusal, in order from 20 through 29, `invalid`, `not-found`, `expired`, `dependency`, `handler`, `label`, `guard`, `evidence`, `budget`, `unavailable` |
 | 30–32 | Classified refusal, in order from 30 through 32, `role`, `session`, `unsupported`. The `detail` states the needed role, `ended` or `scope`, or what the server cannot do yet |

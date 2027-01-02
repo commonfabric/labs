@@ -555,7 +555,7 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
     let mut elevated = connect(dir, addr, successor, 1, stricter).await;
     let private = json!({"requestId":id,"result":"private"});
     let recorded = call(&mut elevated, record.clone(), private, 39).await;
-    assert_class(recorded, "policy");
+    assert_class(recorded, "label");
     let unfinished = owner
         .read(&address(addr, instance, "requests"), Read::default())
         .await

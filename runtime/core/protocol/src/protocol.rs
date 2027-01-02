@@ -15,7 +15,7 @@ use std::{collections::HashSet, error::Error, fmt, hash::Hash};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use crate::outcome::{
-    self as call, Disposition, Minted, Reason, ReasonClass, Shown, Unsupported,
+    self as call, Disposition, Minted, Reason, ReasonClass, ReceivedReason, Shown, Unsupported,
 };
 use crate::statement::{FIELD, Provenance};
 use wire::{Reader, Result, Writer};
@@ -489,13 +489,13 @@ pub struct EventOutcome {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Outcome {
     #[cfg(not(target_arch = "wasm32"))]
-    Receipt(Box<call::Outcome>),
+    Receipt(Box<call::ReceivedOutcome>),
     /// An ephemeral browser instruction. The durable result stays a reference.
     #[cfg(not(target_arch = "wasm32"))]
-    Opened(Box<call::Outcome>, String),
+    Opened(Box<call::ReceivedOutcome>, String),
     #[cfg(not(target_arch = "wasm32"))]
     Rejected {
-        reason: Reason,
+        reason: ReceivedReason,
     },
     #[cfg(target_arch = "wasm32")]
     Payload(Vec<u8>),
@@ -504,7 +504,7 @@ pub enum Outcome {
     },
     #[cfg(not(target_arch = "wasm32"))]
     Refused {
-        reason: Reason,
+        reason: ReceivedReason,
     },
     Fault,
     Busy {
@@ -534,7 +534,7 @@ pub struct FirstMessage {
     pub changes: Option<Vec<u8>>,
 }
 
-/// A window response or a subscription's advance to new confirmed positions.
+/// A window response or a change to a subscription's rows or tab values.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubscriptionDelta {
     pub sub_id: u32,
@@ -1405,7 +1405,7 @@ impl EventOutcome {
         return self.clone();
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let denied = |reason: &Reason| Outcome::Refused {
+            let denied = |reason: &ReceivedReason| Outcome::Refused {
                 reason: reason.clone(),
             };
             let kind = match &self.kind {
@@ -1487,6 +1487,16 @@ fn write_outcome(w: &mut Writer, outcome: &EventOutcome) -> Result<()> {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Outcome {
+    pub fn receipt(receipt: call::Outcome) -> Self {
+        Self::Receipt(Box::new(receipt.into()))
+    }
+
+    pub fn rejected(reason: Reason) -> Self {
+        Self::Rejected {
+            reason: reason.into(),
+        }
+    }
+
     fn from_response(response: call::Response) -> Option<Self> {
         Some(match response {
             call::Response::Settled(receipt) => Self::Receipt(Box::new(receipt)),
@@ -1504,7 +1514,10 @@ impl Outcome {
             Self::Rejected { reason } => return call::Response::Rejected { reason },
             Self::Busy { retry_after_ms } => return call::Response::Busy { retry_after_ms },
             Self::Committed { allocations } => Disposition::Committed {
-                positions: call::Positions::default(),
+                positions: call::Positions {
+                    space: call::TOLD_POSITION,
+                    user: None,
+                },
                 result: Shown::Value(call::Value::Bytes(allocations)),
                 minted: vec![],
             },
@@ -1537,6 +1550,12 @@ impl FrameMessage {
                 let mut response = reply.kind.response();
                 if let call::Response::Settled(receipt) = &mut response {
                     receipt.event = Some(reply.client_event_id.clone());
+                    if let Disposition::Committed { positions, .. } = &mut receipt.disposition {
+                        *positions = call::Positions {
+                            space: call::TOLD_POSITION,
+                            user: None,
+                        };
+                    }
                 }
                 reply.kind = Outcome::from_response(response)?;
                 Some(reply)
@@ -1841,7 +1860,7 @@ mod tests {
         let reply = EventOutcome {
             client_event_id: vec![1],
             kind: Outcome::Rejected {
-                reason: Reason::new(ReasonClass::Policy),
+                reason: ReceivedReason::plain(ReasonClass::Label),
             },
         };
         let frame = FrameMessage {

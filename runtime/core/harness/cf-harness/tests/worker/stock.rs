@@ -809,7 +809,7 @@ const save="#)
     // other writer gets the answer for a request that does not exist (DATA-61).
     for (signer, issuer, open, class) in [
         (3, 4, true, ReasonClass::NotFound),
-        (2, 1, false, ReasonClass::Policy),
+        (2, 1, false, ReasonClass::Label),
     ] {
         let mut denied = if open {
             writes_openly(dir, addr, signer, issuer).await
@@ -1316,8 +1316,7 @@ const save="#)
         );
         let shared = owner.read(&view("shared"), Read::default()).await.unwrap();
         assert!(!shared.to_string().contains("private pepper"), "{shared}");
-        // The server reports this refused append as a policy decision.
-        world.refused(3, r#"\"class\":\"policy\""#);
+        world.refused(3, r#"\"class\":\"label\""#);
     }
     if read_note {
         assert_eq!(

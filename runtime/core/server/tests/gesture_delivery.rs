@@ -50,6 +50,8 @@ mod reviewed_arguments;
 mod shown_tab_lists;
 #[path = "gesture_delivery/tab_lists.rs"]
 mod tab_lists;
+#[path = "gesture_delivery/typed_text.rs"]
+mod typed_text;
 #[path = "gesture_delivery/updated_pattern.rs"]
 mod updated_pattern;
 #[path = "gesture_delivery/waiting_press.rs"]
@@ -64,7 +66,7 @@ use commonfabric_core_ir::plan::{
     RuleTrigger, decode_executable, encode_executable, executable_hash,
 };
 use commonfabric_core_kernel::LabelDictionary;
-use commonfabric_core_server::protocol::{Outcome, Reason, ReasonClass};
+use commonfabric_core_server::protocol::{Outcome, ReasonClass};
 use commonfabric_core_store::members::Role;
 use gesture::*;
 use serde_json::json;
@@ -456,7 +458,7 @@ export default pattern((s: PatternState<Page>) => ({[UI]: <div>
             assert_eq!(texts(app.view(0), "b"), ["Five stars"]);
         } else {
             assert!(
-                matches!(press.outcome, Some(Outcome::Refused { reason }) if reason.class() == ReasonClass::Policy)
+                matches!(press.outcome, Some(Outcome::Refused { reason }) if reason.class() == ReasonClass::Label)
             );
             assert_eq!(texts(app.view(0), "b"), [""]);
         }
@@ -1715,7 +1717,9 @@ async fn session_refuses_response_send_only_and_repair_handlers_like_unknown_tar
         assert_eq!(
             result.outcome,
             Some(Outcome::Refused {
-                reason: Reason::new(ReasonClass::NotFound)
+                reason: commonfabric_core_store::schema::outcome::ReceivedReason::plain(
+                    ReasonClass::NotFound
+                )
             })
         );
         assert_eq!(result.broadcasts, 0);
@@ -2464,9 +2468,9 @@ export const People = pattern((s: PatternState<State>) => ({{
 /// another one has no connection. Both must show `[after the save, after one
 /// more press]`.
 ///
-/// A page keeps its rows and their positions while it has no connection
-/// (CLIENT-7). The changes since then belong to the version that runs now, so a
-/// page that shows another version gets the whole view (SERVER-18).
+/// A page keeps its rows while it has no connection (CLIENT-7). After a save they
+/// belong to a version that no longer runs. The page gets the whole view when it
+/// connects again (SERVER-18), and that is the view of the new version.
 async fn pages_show_saves(first: &str, before: &str, saves: &[(&str, [&str; 2])]) -> Harness {
     let compiled = compile(first);
     let lock = compiled.updated_lock.clone();
@@ -2644,7 +2648,9 @@ export const Bakery = pattern((s: PatternState<State>) => {
         assert_eq!(
             other.outcome,
             Some(Outcome::Refused {
-                reason: Reason::new(ReasonClass::Role(Role::Owner))
+                reason: commonfabric_core_store::schema::outcome::ReceivedReason::plain(
+                    ReasonClass::Role(Role::Owner)
+                )
             })
         );
     }
@@ -3858,7 +3864,9 @@ async fn t_share_13_forwarded_verbs_require_the_actors_ownership() {
     assert_eq!(
         result.outcome,
         Some(Outcome::Refused {
-            reason: Reason::new(ReasonClass::Role(Role::Owner))
+            reason: commonfabric_core_store::schema::outcome::ReceivedReason::plain(
+                ReasonClass::Role(Role::Owner)
+            )
         })
     );
     assert_eq!(app.view(1).one("nav").text, "NoteNotePollPoll");
@@ -4296,11 +4304,7 @@ async fn reviewed_commit(case: Reception) {
             Some(&files),
         )
         .unwrap();
-    let position = store
-        .reader()
-        .unwrap()
-        .read(|s| Ok(s.image_positions()?.space_position))
-        .unwrap();
+    let position = commonfabric_core_server::protocol::Positions::TOLD;
     store.park().unwrap();
     let space = installed::id(7);
     let hash = hex(&compiled.plan_hash);
@@ -4459,7 +4463,7 @@ async fn reviewed_commit(case: Reception) {
                 denied = Some(nonce);
                 let outcome = invoke(&mut ws, 3, Some(proof)).await;
                 assert!(
-                    matches!(&outcome,Outcome::Refused{reason} if reason.class()==ReasonClass::Policy),
+                    matches!(&outcome,Outcome::Refused{reason} if reason.class()==ReasonClass::Evidence),
                     "{outcome:?}"
                 );
                 continue;
@@ -6136,20 +6140,19 @@ async fn subscribed_answer(
         assert!(has_text(&mounted.rows, "pending"));
         stream.write_all(peer_response).await.unwrap();
         drop(stream);
-        let mut position = first.positions.space;
-        while position < first.positions.space + 2 {
+        loop {
             let ServerMessage::Frame(frame) = socket::receive(&mut ws).await else {
-                panic!("expected a position update")
+                panic!("expected a change of the answer")
             };
 
             let delta = &frame.deltas[0];
             assert_eq!(delta.sub_id, 1);
-            position = delta.positions.space;
-            if position == first.positions.space + 2 {
-                assert!(has_text(&delta.delta, expected));
+            if has_text(&delta.delta, expected) {
+                break;
             }
         }
-        assert_eq!(position, first.positions.space + 2);
+        let database = installed::path(root, 7);
+        let position = installed::position(&database);
         let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
             panic!("expected the browser's response")
         };
@@ -6167,11 +6170,10 @@ async fn subscribed_answer(
         let ServerMessage::First(cached) = socket::receive(&mut reopened).await else {
             panic!("expected the cached response")
         };
-        assert_eq!(cached.positions.space, position);
         assert!(has_text(&cached.rows, expected));
         let (_browser, remounted) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
-        assert_eq!(remounted.positions.space, position);
         assert!(has_text(&remounted.rows, expected));
+        assert_eq!(installed::position(&database), position);
     }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -7593,8 +7595,7 @@ async fn a_page_shows_the_answer_of_an_agent() {
     }
 }
 
-/// A page that was away while the calls finished gets their states with the
-/// rows that it missed.
+/// A page that was away while the calls finished gets their states with the rows.
 #[tokio::test]
 async fn a_page_that_returns_shows_that_a_call_is_finished() {
     let mut app = Harness::install(compile(&page_with_call("", "", "")), &[1, 2]).await;
@@ -7602,7 +7603,7 @@ async fn a_page_that_returns_shows_that_a_call_is_finished() {
     let away = app.leave().await;
     app.fire(0, click("Add")).await;
     app.wait(0, done).await;
-    assert!(app.returns(away).await);
+    app.returns(away).await;
     assert!(done(app.view(1)), "{:?}", app.view(1));
     app.shutdown().await;
 }
@@ -7788,13 +7789,12 @@ async fn a_limited_session_keeps_the_page_and_its_lists() {
     app.shutdown().await;
 }
 
-/// The server answers a page that returns with what it missed or with a whole
-/// page. Which of the two it is must not tell a person that there is a call that
-/// they may not know of.
+/// SERVER-18. A returning viewer gets a whole page whether the label hides
+/// the call itself or just its result.
 #[tokio::test]
 async fn a_returning_page_does_not_say_that_a_call_was_sent() {
     let plan = || compile(&page_with_call("", "", ""));
-    for (hidden, continues, shown) in [(true, true, "waits"), (false, false, "")] {
+    for (hidden, shown) in [(true, "waits"), (false, "")] {
         let mut app = Harness::install(plan(), &[1, 2]).await;
         app.fire(0, click("Add")).await;
         app.wait(0, |view| view.one("p").text == "marked 1").await;
@@ -7809,7 +7809,7 @@ async fn a_returning_page_does_not_say_that_a_call_was_sent() {
         assert_eq!(app.view(1).one("p").text, shown);
         let away = app.leave().await;
         app.fire(0, click("Add")).await;
-        assert_eq!(app.returns(away).await, continues, "{hidden}");
+        app.returns(away).await;
         assert_eq!(app.view(1).one("h1").text, "2");
         assert_eq!(app.view(1).one("p").text, shown);
         app.shutdown().await;

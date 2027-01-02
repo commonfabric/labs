@@ -33,14 +33,14 @@ fn vectors() -> Vec<RowMessage> {
     let replies: Vec<_> = [
         Some(Disposition::Committed {
             positions: call::Positions {
-                space: positions.space,
-                user: positions.user,
+                space: Positions::TOLD,
+                user: None,
             },
             result: Shown::Value(call::Value::Bytes(bytes.clone())),
             minted: vec![],
         }),
         Some(Disposition::Refused {
-            reason: call::Reason::detailed(call::Detail::Handler(text.clone())),
+            reason: call::ReceivedReason::detailed(call::Detail::Handler(text.clone())),
         }),
         Some(Disposition::Fault),
         None,
@@ -453,7 +453,10 @@ fn delivery_matches_decoding_for_opened_receipts_and_predictions() {
             not_kept: vec![],
             observation: None,
             disposition: Disposition::Committed {
-                positions: Default::default(),
+                positions: call::Positions {
+                    space: 13,
+                    user: Some(11),
+                },
                 minted: vec![call::Minted {
                     site: [3; 32],
                     ordinal: 1,
@@ -471,7 +474,7 @@ fn delivery_matches_decoding_for_opened_receipts_and_predictions() {
             allocations: vec![1, 2, 3],
         },
         Outcome::Refused {
-            reason: call::Reason::new(call::ReasonClass::Invalid),
+            reason: call::ReceivedReason::plain(call::ReasonClass::Invalid),
         },
         Outcome::PlanChanged,
         Outcome::Fault,

@@ -187,7 +187,7 @@ export async function startSession(runtime: Runtime, current?: RowLocation) {
     queryOutcome: peer.queryOutcome,
     report: peer.report,
     send: (bytes) => peer.send(bytes),
-    discard: (space, reason) => peer.discard(space, reason),
+    discard: (space) => peer.discard(space),
     buildScope: "startup",
     replace(build) {
       // The new build restores this tab's actions. The person can have moved

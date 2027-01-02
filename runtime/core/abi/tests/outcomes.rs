@@ -1,7 +1,14 @@
 //! Exercises the portable receipt independently of subscriptions and server logs.
 
+use commonfabric_core_abi::outcome::ReceivedReason as Reason;
 use commonfabric_core_abi::outcome::*;
 use commonfabric_core_store::schema;
+
+/// The positions that a client gets with every receipt (CLIENT-15).
+const TOLD: Positions = Positions {
+    space: TOLD_POSITION,
+    user: None,
+};
 
 #[test]
 fn t_call_8_closed_classes_and_separate_observations() {
@@ -11,18 +18,12 @@ fn t_call_8_closed_classes_and_separate_observations() {
         Disposition::PlanChanged,
         Disposition::Undisclosed,
         Disposition::Committed {
-            positions: Positions {
-                space: 12,
-                user: Some(5),
-            },
+            positions: TOLD,
             result: Shown::Withheld,
             minted: vec![],
         },
         Disposition::Committed {
-            positions: Positions {
-                space: 13,
-                user: None,
-            },
+            positions: TOLD,
             result: Shown::Value(Value::Unit),
             minted: vec![Minted {
                 site: [1; 32],
@@ -39,8 +40,8 @@ fn t_call_8_closed_classes_and_separate_observations() {
         (Dependency, Some(Detail::Dependency(vec![2]))),
         (Handler, Some(Detail::Handler(vec![0xd800]))),
         (
-            Policy,
-            Some(Detail::Policy(PolicyDetail {
+            Label,
+            Some(Detail::Policy(LabelDetail {
                 function: 1,
                 instruction: 2,
                 source: 3,
@@ -55,7 +56,7 @@ fn t_call_8_closed_classes_and_separate_observations() {
         (Session(SessionReason::Scope), None),
         (Unsupported(schema::outcome::Unsupported::Proposal), None),
     ] {
-        let reason = Reason::new(class);
+        let reason = Reason::plain(class);
         assert_eq!(reason.detail(), None);
         decisions.push(Disposition::Refused { reason });
         if let Some(detail) = detail {
@@ -80,7 +81,7 @@ fn t_call_8_closed_classes_and_separate_observations() {
 }
 
 #[test]
-fn t_call_13_only_visible_positions_and_no_sequencer_identifiers() {
+fn t_call_13_no_position_and_no_sequencer_identifiers() {
     let reply = Response::Settled(Outcome {
         not_kept: vec![],
         observation: None,
@@ -90,17 +91,17 @@ fn t_call_13_only_visible_positions_and_no_sequencer_identifiers() {
         disposition: Disposition::Committed {
             positions: Positions {
                 space: 3,
-                user: None,
+                user: Some(4),
             },
             result: Shown::Value(Value::Unit),
             minted: vec![],
         },
     });
-    // Tag, generation, absent request, space, absent user, shown unit, empty names and extensions.
+    // Tag, generation, absent request, told position, absent user, shown unit, empty names and extensions.
     let mut expected = vec![0];
     expected.extend(2u64.to_le_bytes());
     expected.push(0);
-    expected.extend(3u64.to_le_bytes());
+    expected.extend(TOLD_POSITION.to_le_bytes());
     expected.extend([0, 1, 0]);
     expected.extend([0; 8]);
     assert_eq!(reply.encode().unwrap(), expected);
@@ -117,7 +118,7 @@ fn unknown_class_skips_the_complete_detail() {
     assert_eq!(
         Response::decode(None, &bytes),
         Some(Response::Rejected {
-            reason: Reason::new(ReasonClass::Unavailable)
+            reason: Reason::plain(ReasonClass::Unavailable)
         })
     );
     bytes[1] = ReasonClass::NotFound.code();
@@ -141,12 +142,12 @@ fn an_unknown_case_keeps_its_class() {
             ReasonClass::Unsupported(Unsupported::Other),
         ),
     ] {
-        let reason = Reason::new(class);
+        let reason = Reason::plain(class);
         let mut bytes = Response::Rejected { reason }.encode().unwrap();
         // Tag, class and the length of the case, which is one byte.
         assert_eq!(bytes[2..7], [1, 0, 0, 0, 0]);
         bytes[6] = 255;
-        let reason = Reason::new(shown);
+        let reason = Reason::plain(shown);
         assert_eq!(
             Response::decode(None, &bytes),
             Some(Response::Rejected { reason })
@@ -198,13 +199,7 @@ fn t_call_18_shared_outcome_envelopes() {
                                     result,
                                     minted,
                                 } => {
-                                    assert_eq!(
-                                        *positions,
-                                        Positions {
-                                            space: 42,
-                                            user: Some(3)
-                                        }
-                                    );
+                                    assert_eq!(*positions, TOLD);
                                     assert_eq!(
                                         minted,
                                         &[Minted {

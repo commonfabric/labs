@@ -131,9 +131,9 @@ export function refusalMessage(reason: Reason): string {
     case "handler":
       return reason.detail
         ? "The pattern says: " + reason.detail
-        : "The pattern refused this action.";
-    case "policy":
-      return "This action is not allowed by the space’s policy.";
+        : "The pattern could not finish this action.";
+    case "label":
+      return "The label on this data does not allow this action.";
     case "role":
       return reason.case
         ? holders[reason.case]
@@ -255,10 +255,10 @@ export function filesForView(
  * asked for a fresh subscription before the first screen.
  *
  * The page moves the view to another connection with `reconnect`, after a
- * renewal or a lost connection. The view subscribes from the positions it
- * holds, and keeps its drawing and the values that belong to this tab. Where
- * the server refuses that subscription, the view removes what it has drawn and
- * calls `onWithdrawn` with the reason. After `unknown` the address is not
+ * renewal or a lost connection. The view subscribes again. It keeps its drawing
+ * until its rows arrive, and the values that belong to this tab after that too.
+ * Where the server refuses that subscription, the view removes what it has drawn
+ * and calls `onWithdrawn` with the reason. After `unknown` the address is not
  * opened again in the same session (CONN-28).
  */
 export async function mountPattern(

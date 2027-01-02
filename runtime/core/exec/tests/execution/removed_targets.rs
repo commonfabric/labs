@@ -1,6 +1,6 @@
 //! What a stored reference tells about a row that is missing (DATA-15).
 use super::*;
-use commonfabric_core_exec::eval::QueryOutput;
+use commonfabric_core_exec::{availability, eval::QueryOutput};
 use commonfabric_core_kernel::TimedLabel;
 use commonfabric_core_store::{image, schema};
 
@@ -213,7 +213,12 @@ export const Links = pattern((s: PatternState<State>) => ({{
     }
 
     /// Evaluates one of the lists for a reader.
-    fn list(&mut self, name: &str, reader: &str, world: &World) -> Result<QueryOutput, Refusal> {
+    fn list(
+        &mut self,
+        name: &str,
+        reader: &str,
+        world: &World,
+    ) -> availability::Outcome<QueryOutput> {
         let verified = verify_plan(&self.plan).unwrap();
         let view = ViewId(self.lock.views.active[&format!("entry#Links.{name}")]);
         let query = self.plan.views[&view].query;
@@ -224,13 +229,16 @@ export const Links = pattern((s: PatternState<State>) => ({{
             Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
         let mut counts = EvalCounters::default();
         let labels = &mut self.labels;
-        evaluator
-            .available_query(query, &[], labels, 65536, &mut counts)
-            .map_err(|_| Refusal::Refused)
+        evaluator.available_query(query, &[], labels, 65536, &mut counts)
     }
 
     /// The fields of the only row of a list.
-    fn row(&mut self, name: &str, reader: &str, world: &World) -> Result<Vec<Value>, Refusal> {
+    fn row(
+        &mut self,
+        name: &str,
+        reader: &str,
+        world: &World,
+    ) -> availability::Outcome<Vec<Value>> {
         let output = self.list(name, reader, world)?;
         let [row] = output.rows.as_slice() else {
             panic!("{name}: {} rows", output.rows.len());
@@ -306,7 +314,7 @@ fn a_reference_to_another_persons_row_reads_as_absent_before_and_after() {
         })
     });
     assert_eq!(before, after);
-    let expected: [(_, Result<_, Refusal>); 4] = [
+    let expected: [(_, availability::Outcome<_>); 4] = [
         ("notes", Ok(vec![text("note")])),
         ("also", Ok(vec![text("note"), text("none")])),
         ("titles", Ok(vec![text("note"), failed()])),
@@ -350,7 +358,13 @@ fn a_search_reads_the_list_and_not_the_reference() {
         let world = links.world("bob", present, Reference::Bobs, Loaded::All);
         links.row("found", "bob", &world.unwrap())
     });
-    assert_eq!(before, Err(Refusal::Refused));
+    assert!(matches!(
+        before,
+        Err(availability::Unavailable {
+            reason: availability::Reason::Refused,
+            ..
+        })
+    ));
     assert_eq!(after, Ok(vec![text("note"), text("none")]));
 }
 
@@ -501,7 +515,7 @@ fn an_image_without_the_list_of_the_row_has_to_be_loaded_again() {
     let mut links = Links::new(ALICE);
     for loaded in [Loaded::Exact, Loaded::Some] {
         let world = links.world("alice", false, Reference::Private, loaded);
-        assert!(matches!(world, Err(Refusal::Refused)));
+        assert!(matches!(world, Err(Refusal::Missing)));
     }
     let world = links.world("alice", false, Reference::Private, Loaded::Unknown);
     let world = world.unwrap();

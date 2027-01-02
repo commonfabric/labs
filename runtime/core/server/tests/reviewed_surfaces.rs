@@ -733,22 +733,13 @@ async fn reconnect_after_review_receives_the_committed_value() {
     let proof = sign(&action.payload(&mut browser).await, 1);
     let frame = invoke(&mut browser, action.message(10, Some(proof))).await;
     assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
-    let prior = action.binding.positions;
     let (_, reply) = action.resume(server.addr).await;
-    let (positions, rows) = match reply {
-        ServerMessage::First(first) => (first.positions, first.rows),
-        ServerMessage::Frame(mut frame) => {
-            let change = frame.deltas.remove(0);
-            (change.positions, change.delta)
-        }
-        other => panic!("{other:?}"),
+    let ServerMessage::First(first) = reply else {
+        panic!("{reply:?}")
     };
-    assert!(
-        positions.space > prior.space,
-        "{positions:?} after {prior:?}"
-    );
     let encoded = arguments(&[(1, Value::text(&"committed".into()))].into()).unwrap();
-    assert!(rows.windows(encoded.len() - 8).any(|v| v == &encoded[8..]));
+    let mut rows = first.rows.windows(encoded.len() - 8);
+    assert!(rows.any(|v| v == &encoded[8..]));
     server.stop().await;
 }
 

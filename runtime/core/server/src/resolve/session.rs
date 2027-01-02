@@ -156,7 +156,7 @@ impl Drop for SessionIds {
 
 /// Identifier provenance for a checked subscription head. Only the writer
 /// installs it, after the reply survives outbound queue pressure.
-pub(crate) struct MountIdentity {
+struct MountIdentity {
     pub sub_id: u32,
     target: Option<(Identifier, Identifier)>,
     view: Visible,
@@ -202,26 +202,6 @@ impl MountIdentity {
             view,
             delivered,
         }
-    }
-
-    pub(crate) fn queued_bytes(&self) -> usize {
-        use std::mem::size_of;
-        size_of::<Self>()
-            + self.delivered.capacity() * size_of::<Identifier>()
-            + self.view.windows.capacity() * size_of::<Window>()
-            + (self.view.plans.0.len() + self.view.labels.0.len()) * size_of::<[u8; 32]>()
-            + self.view.mounts.len() * size_of::<Identifier>()
-            + self.view.counts.len() * size_of::<(Identifier, usize)>()
-            + self.view.rows.len() * size_of::<((Source, Identifier), References)>()
-            + self
-                .view
-                .rows
-                .values()
-                .flat_map(|fields| fields.values())
-                .map(|ids| {
-                    size_of::<(u32, BTreeSet<Identifier>)>() + ids.len() * size_of::<Identifier>()
-                })
-                .sum::<usize>()
     }
 }
 
@@ -289,7 +269,7 @@ impl SessionIds {
         self.table.lock().expect("session identifiers")
     }
 
-    pub(crate) fn mount(&mut self, space: Identifier, mut head: MountIdentity) {
+    fn mount(&mut self, space: Identifier, mut head: MountIdentity) {
         let mut table = self.table();
         if let Some((actual, instance)) = head.target
             && actual == space
@@ -303,16 +283,6 @@ impl SessionIds {
         table
             .live
             .insert((space, head.sub_id, self.connection), head.view);
-    }
-
-    /// Records identifier provenance on reconnect. Equal counters do not
-    /// establish which child windows the browser retained on another socket.
-    pub(crate) fn resume(&mut self, space: Identifier, mut head: MountIdentity) {
-        head.view.policy = None;
-        head.view.windows.clear();
-        head.view.labels = Published::default();
-        head.view.plans = Published::default();
-        self.mount(space, head);
     }
 
     /// Keeps the target needed to look up a press in the space's receipt log.
@@ -1193,35 +1163,6 @@ mod visibility_tests {
             published.update(&table(&[(1, 7), (2, 9), (3, 8)])),
             Some(table(&[(2, 9), (3, 8)]))
         );
-    }
-
-    #[test]
-    fn equal_position_reconnect_requires_a_full_policy_before_window_reuse() {
-        let space = [7; 32];
-        let mut ids = SessionIds::default();
-        let mut table = vec![0; 106];
-        let ranges = [10..56, 56..102];
-        let mut view = Visible::default();
-        view.compact(&table, &ranges, false);
-        ids.table().live.insert((space, 1, 1), view);
-        // The new checked head changes one child without advancing either cursor.
-        table[60] = 1;
-        let mut view = Visible::default();
-        view.compact(&table, &ranges, false);
-        ids.resume(
-            space,
-            MountIdentity {
-                sub_id: 1,
-                target: None,
-                view,
-                delivered: vec![],
-            },
-        );
-        let mut table_guard = ids.table();
-        let live = table_guard.live.get_mut(&(space, 1, 1)).unwrap();
-        table[10] = 2;
-        assert_eq!(live.compact(&table, &ranges, false), None);
-        assert_eq!(live.compact(&table, &ranges, false), Some(vec![]));
     }
 
     #[test]

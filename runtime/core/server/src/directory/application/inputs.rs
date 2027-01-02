@@ -585,9 +585,7 @@ impl Inputs {
                     .ok_or_else(invalid)?;
                 let mut label = floor.clone();
                 label.confidentiality.extend(shape.confidentiality);
-                let id = classes
-                    .write(store, |tx| tx.intern_class(label))
-                    .map_err(refusal(ReasonClass::Policy))?;
+                let id = classes.write(store, |tx| tx.intern_class(label))?;
                 raised.insert(class, id);
             }
         }
@@ -745,9 +743,7 @@ fn stored_class(store: &mut Store, classes: &mut LabelStore, label: &FactoredLab
     if let Some(class) = classes.find_class(label) {
         return Ok(class);
     }
-    classes
-        .write(store, |tx| tx.intern_class_shape(label))
-        .map_err(refusal(ReasonClass::Policy))
+    Ok(classes.write(store, |tx| tx.intern_class_shape(label))?)
 }
 
 /// The readers that a value keeps in a field, or a row if there is no `field`,
@@ -2175,13 +2171,32 @@ fn readable_target(live: &Live, peer: &Peer, instance: [u8; 32]) -> Result<Insta
     if !peer.direct_read(live).is_some_and(|r| r.can_read()) {
         return Err(peer.missing_role(live, Role::Reader).into());
     }
-    if live
+    if let Some(class) = live
         .core
         .store()
         .read(|s| s.instance_label(Id::from_bytes(instance)))?
-        .is_some_and(|c| c != 0)
+        && class != 0
     {
-        return Err(ReasonClass::Policy.into());
+        let classes = commonfabric_core_store::labels::LabelStore::open(live.core.store())?;
+        let source =
+            classes
+                .class_shape(class)
+                .ok_or(commonfabric_core_store::binding::Error::Format(
+                    "Missing instance label",
+                ))?;
+        let mut labels = commonfabric_core_kernel::LabelDictionary::new();
+        let bound = labels
+            .intern(source.clone())
+            .map_err(commonfabric_core_store::labels::Error::from)?;
+        let public = labels.public();
+        if let commonfabric_core_kernel::Access::Refused(denied) = labels
+            .check_write(&bound, &public)
+            .map_err(commonfabric_core_store::labels::Error::from)?
+        {
+            return Err(AdminError::Denied(crate::protocol::Reason::label(
+                denied, None,
+            )));
+        }
     }
     Ok(target)
 }

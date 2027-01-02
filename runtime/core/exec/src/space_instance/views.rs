@@ -1,7 +1,7 @@
 //! Admission and host-only projections for the membership views.
 
 use commonfabric_core_ir::plan::LineageId;
-use commonfabric_core_store::schema::outcome::ReasonClass;
+use commonfabric_core_store::schema::outcome::Reason;
 
 use super::{Member, Members, PrincipalId, ReviewSurface, Role, SpaceInstance, Subject};
 use crate::roles::SpaceRoles;
@@ -87,13 +87,9 @@ pub struct MembershipChange {
 
 impl SpaceInstance {
     /// Returns the caller's own effective role, including sender.
-    pub fn me(&self, actor: PrincipalId) -> Result<Me, ReasonClass> {
+    pub fn me(&self, actor: PrincipalId) -> Result<Me, Reason> {
         let role = self.require_role(actor)?;
-        let me = self
-            .store
-            .members()
-            .me(actor)
-            .ok_or(ReasonClass::NotFound)?;
+        let me = self.store.members().me(actor).ok_or(Reason::not_found())?;
         Ok(Me {
             role,
             from_own_entry: me.from_own_entry,
@@ -102,36 +98,36 @@ impl SpaceInstance {
     }
 
     /// Returns the fixed lineage and creation metadata to readers.
-    pub fn space(&self, actor: PrincipalId) -> Result<Space, ReasonClass> {
+    pub fn space(&self, actor: PrincipalId) -> Result<Space, Reason> {
         self.require(actor, Role::Reader)?;
         Ok(self.metadata)
     }
 
-    pub(super) fn owner(&self, actor: PrincipalId) -> Result<(), ReasonClass> {
+    pub(super) fn owner(&self, actor: PrincipalId) -> Result<(), Reason> {
         self.require(actor, Role::Owner).map(|_| ())
     }
 
     /// Returns all live entries ordered by their most recent change.
-    pub fn members(&self, actor: PrincipalId) -> Result<Vec<Member>, ReasonClass> {
+    pub fn members(&self, actor: PrincipalId) -> Result<Vec<Member>, Reason> {
         self.space(actor)?;
         Ok(self
             .store
             .members()
             .snapshot()
-            .ok_or(ReasonClass::Unavailable)?
+            .ok_or(Reason::unavailable())?
             .into_iter()
             .map(|e| e.member)
             .collect())
     }
 
     /// Returns the complete membership history in commit order.
-    pub fn changes(&self, actor: PrincipalId) -> Result<&[MembershipChange], ReasonClass> {
+    pub fn changes(&self, actor: PrincipalId) -> Result<&[MembershipChange], Reason> {
         self.owner(actor)?;
         if self.changes.get().is_none() {
             let history = self
                 .store
                 .member_changes()
-                .map_err(|_| ReasonClass::Unavailable)?;
+                .map_err(|_| Reason::unavailable())?;
             let _ = self
                 .changes
                 .set(history.into_iter().map(Into::into).collect());

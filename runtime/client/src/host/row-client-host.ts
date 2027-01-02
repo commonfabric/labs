@@ -12,7 +12,7 @@ import {
 } from "../trusted/interaction.ts";
 import type { SubmitGuest } from "../guest/compiled.ts";
 import { PresenceBridge } from "../presence/bridge.ts";
-import { reviewMounts } from "../protocol/rows.ts";
+import { hasOnlyTabValues, reviewMounts } from "../protocol/rows.ts";
 import type { Bound } from "../protocol/outcome.ts";
 import { encodeSpaceMessage, type SpaceReply } from "../protocol/space.ts";
 import {
@@ -315,6 +315,13 @@ interface Press {
   /** The control, with the values that it showed at the press. */
   readonly target: ReviewTarget;
 
+  /**
+   * Whether the server had yet to confirm those values, such as a text that the
+   * person had just typed. The press then takes the other values that it sends
+   * from the page that shows the answer (CLIENT-67).
+   */
+  readonly unconfirmed: boolean;
+
   /** Whether an answer can still confirm those values. */
   readonly waits: () => boolean;
 
@@ -340,12 +347,6 @@ interface EnteredPress {
   told?: boolean;
 }
 
-/** Whether a view at `held` contains what an event committed at `needed`. */
-function includes(held: Positions, needed: Positions): boolean {
-  return held.space >= needed.space &&
-    (held.user ?? needed.user ?? 0n) >= (needed.user ?? 0n);
-}
-
 type Request = SubscribeMessage | WindowMessage;
 type SubscriptionReply = Extract<
   KnownServerMessage,
@@ -363,6 +364,9 @@ interface Subscription {
   confirmedWindow?: ViewWindow;
   refusal?: string;
   positions?: Positions;
+
+  /** Counts the deliveries that can hold the rows of an event (CLIENT-16). */
+  rowDeliveries: number;
 
   /**
    * Plans this subscription can reuse on reconnect. A baseline that
@@ -806,7 +810,7 @@ export class RowClientHost {
             if (result && !refusal) return finish({ kind: "committed" });
             finish({
               kind: "refused",
-              class: refusal?.reason.class ?? "policy",
+              class: refusal?.reason.class ?? "invalid",
               reason: "Guest call refused",
             });
           }, signal);
@@ -860,6 +864,7 @@ export class RowClientHost {
       view: { ...view, parameters: view.parameters.slice() },
       selected: { subId: view.subId, view: view.view },
       window: copyWindow(view.window),
+      rowDeliveries: 0,
       loading: false,
       includeChanges: view.includeChanges,
     };
@@ -1145,6 +1150,7 @@ export class RowClientHost {
         (event.eventType === "submit" && !target.form));
       const time = this.#clock.now();
       const texts = this.#renderer.sentTexts;
+      const unconfirmed = activate && disclosure() === "unconfirmed";
       if (
         activate && (
           !mounted?.() || globalThis.top !== globalThis.window ||
@@ -1211,7 +1217,7 @@ export class RowClientHost {
           submitted = true;
           this.#submit(
             event,
-            { target, waits, sign },
+            { target, unconfirmed, waits, sign },
             undefined,
             undefined,
             undefined,
@@ -1588,7 +1594,7 @@ export class RowClientHost {
       try {
         bytes = codec.encodeGesture(
           { ...event, instance },
-          replaced ? 0 : this.#baselines - baselines,
+          replaced || press?.unconfirmed ? 0 : this.#baselines - baselines,
           waited?.number,
         );
       } catch (error) {
@@ -2515,7 +2521,7 @@ export class RowClientHost {
     const held = this.#pending.nameOthers(eventValues === 3);
     // The initial subscription belongs to the journal's boot sequence.
     if (this.#recoveryEpoch > 1) {
-      // A sequence gap or a position reset keeps the socket session. Only
+      // A sequence gap or a restored space keeps the socket session. Only
       // a new socket retires the session ID before any catch-up can arrive.
       if (reason !== "positionReset") {
         this.#enqueue(() => {
@@ -3045,7 +3051,10 @@ export class RowClientHost {
       sub?.opened === reply.requestId;
   }
 
-  /** Matches a subscribe reply that continues a held image (SERVER-18). */
+  /**
+   * Matches a subscribe reply with only the changes since the stated positions,
+   * which a server of an earlier version sends.
+   */
   #catchUp(delta: SubscriptionDelta): boolean {
     const request = this.#subscriptions.get(delta.subId)?.request;
     return request?.kind === "subscribe" && request.positions !== undefined &&
@@ -3480,6 +3489,7 @@ export class RowClientHost {
           for (const check of this.#drawing?.checks ?? []) check();
           this.#renderer.validateReviewPresses();
           sub.positions = message.positions;
+          sub.rowDeliveries++;
           // Only this subscription pins its executable through a reconnect.
           // Other views can disappear while a request is on the wire.
           if (message.identifiers.length) {
@@ -3502,6 +3512,7 @@ export class RowClientHost {
         break;
       }
       case "frame": {
+        const withRows = new Set<Subscription>();
         for (const delta of message.deltas) {
           const sub = this.#subscriptions.get(delta.subId);
           if (!sub) continue;
@@ -3519,6 +3530,10 @@ export class RowClientHost {
           }
           this.#renderer.validateReviewPresses();
           sub.positions = delta.positions;
+          if (!hasOnlyTabValues(delta.delta)) {
+            sub.rowDeliveries++;
+            withRows.add(sub);
+          }
           if (
             delta.requestId !== undefined &&
             epoch === this.#recoveryEpoch &&
@@ -3540,7 +3555,7 @@ export class RowClientHost {
             this.#renderer.sentTexts.forget(outcome.clientEventId);
           }
           if (outcome.kind !== "committed") continue;
-          const { clientEventId: id, positions } = outcome;
+          const id = outcome.clientEventId;
           if (outcome.notKept) this.#renderer.pendingEdits.notKept(id);
           this.#renderer.sentTexts.forget(id);
           if (this.#answers.has(outcome)) this.#askedFor.add(id);
@@ -3554,11 +3569,14 @@ export class RowClientHost {
           ) {
             restored.add(sub);
           }
+          // The rows of an event come with its outcome or after it.
+          const came = withRows.has(sub);
+          const { rowDeliveries } = sub;
           this.#renderer.pendingEdits.committed(
             id,
             () =>
-              epoch !== this.#recoveryEpoch || !sub.positions ||
-              includes(sub.positions, positions),
+              came || epoch !== this.#recoveryEpoch ||
+              sub.rowDeliveries !== rowDeliveries,
           );
         }
         const outcomes = message.outcomes.map((outcome) => {

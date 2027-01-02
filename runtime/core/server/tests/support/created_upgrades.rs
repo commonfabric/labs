@@ -1311,17 +1311,8 @@ async fn the_merge_of_a_branch_moves_created_instances() {
     ] {
         let mut board = Board::new(&board()).await;
         let first = board.make(60).await;
-        let ServerMessage::First(head) =
-            read(&mut board.owner, board.target, 9, vec![], None).await
-        else {
-            panic!("no head")
-        };
-        let base = one(head.positions.space.to_le_bytes());
-        let fork = event(board.target, 61, SpaceVerbId::Branch, base, None);
-        let Value::Bytes(bytes) = result(&invoke(&mut board.owner, fork).await).clone() else {
-            panic!("no branch")
-        };
-        let branch = u64::from_le_bytes(bytes.as_slice().try_into().unwrap());
+        let branch = fork_now(&mut board.owner, board.target, 61).await;
+        let bytes = branch.to_le_bytes().to_vec();
         let main = board.lock.clone();
         accepted(board.save_on(&edited, Some(branch)).await);
         let merge = event(board.target, 62, SpaceVerbId::Merge, one(bytes), None);

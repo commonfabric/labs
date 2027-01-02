@@ -31,7 +31,7 @@ use commonfabric_core_store::{
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     schema::{
         RelationKey, Value,
-        outcome::{Disposition, Limit, ReasonClass, Unsupported},
+        outcome::{Disposition, Limit, Reason, ReasonClass, Unsupported},
     },
     sequencer::{BatchLimits, DeriveHook, EventOverlay, QueuedEvent, RowId, Sequencer},
     signers::{self, SignedBy},
@@ -68,6 +68,7 @@ const REHEARSAL: &[u8] = b"CF/branch/save/1";
 #[derive(Debug)]
 pub enum AdminError {
     Refused(ReasonClass),
+    Denied(Reason),
     Save(SaveRefusal),
     Store(Error),
     History(history::Error),
@@ -77,6 +78,7 @@ impl std::fmt::Display for AdminError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused(class) => f.write_str(class.name()),
+            Self::Denied(reason) => f.write_str(reason.class().name()),
             Self::Save(refusal) => {
                 let reason = match refusal {
                     SaveRefusal::TooLarge => Limit::CommitPages.name(),
@@ -92,6 +94,17 @@ impl std::fmt::Display for AdminError {
 
 impl std::error::Error for AdminError {}
 
+impl From<Reason> for AdminError {
+    fn from(reason: Reason) -> Self {
+        match reason.class() {
+            class @ (ReasonClass::Role(_) | ReasonClass::NotFound) if reason.detail().is_none() => {
+                Self::Refused(class)
+            }
+            _ => Self::Denied(reason),
+        }
+    }
+}
+
 impl From<ReasonClass> for AdminError {
     fn from(reason: ReasonClass) -> Self {
         Self::Refused(reason)
@@ -101,6 +114,16 @@ impl From<ReasonClass> for AdminError {
 impl From<Error> for AdminError {
     fn from(error: Error) -> Self {
         Self::Store(error)
+    }
+}
+
+impl From<commonfabric_core_store::labels::Error> for AdminError {
+    fn from(error: commonfabric_core_store::labels::Error) -> Self {
+        if let commonfabric_core_store::labels::Error::Binding(error) = error {
+            return Self::Store(error);
+        }
+        eprintln!("Cannot store the label of a space operation: {error}");
+        Self::Store(Error::Format("space operation label"))
     }
 }
 
@@ -2082,7 +2105,7 @@ impl SpaceInstance {
                 let receipt = Self::save_entry(&self.admin, p, &[], &[], None)?;
                 Sequencer::open(&mut self.store, Default::default())?.submit_space(
                     &call.event(None),
-                    EventOverlay::new(EventOutcome::Refused(RefusalReason::class(
+                    EventOverlay::new(EventOutcome::Refused(RefusalReason::from(
                         ReasonClass::Guard,
                     ))),
                     commonfabric_core_store::sequencer::BatchOptions {
@@ -2655,10 +2678,8 @@ impl SpaceInstance {
     /// the metadata write. A failed reservation cannot publish an object.
     pub fn admin_class(&mut self, label: commonfabric_core_kernel::Label) -> Result<u32> {
         use commonfabric_core_store::labels::LabelStore;
-        let mut classes = LabelStore::open(&self.store).map_err(|_| ReasonClass::Policy)?;
-        classes
-            .write(&mut self.store, |tx| tx.intern_class(label))
-            .map_err(|_| ReasonClass::Policy.into())
+        let mut classes = LabelStore::open(&self.store)?;
+        Ok(classes.write(&mut self.store, |tx| tx.intern_class(label))?)
     }
 
     /// The source compiler identifies derived inputs that the host resolves at
@@ -2983,20 +3004,6 @@ impl SpaceInstance {
                     .map(|instance| instance.created_at_position)
             })
             .or_else(|| self.admin.removed.get(&id).map(|life| life.start))
-    }
-
-    /// The last batch that bound an input of this instance again after the
-    /// instance was created.
-    pub fn last_rebinding(&self, id: Id) -> Option<u64> {
-        let inputs = (id, InputId(0))..=(id, InputId(u32::MAX));
-        let versions = self
-            .admin
-            .binders
-            .range(inputs)
-            .map(|(_, versions)| versions);
-        // An input keeps every binding it ever had, the latest last.
-        let latest = versions.filter_map(|versions| versions.last());
-        latest.map(|&(batch, _)| batch).max()
     }
 
     /// Restores the scalar and instance bindings visible at a retained branch base.
@@ -3850,9 +3857,10 @@ impl<'a, H> ReplayGuard<'a, H> {
         let (ingress, outcome) = &mut merge.report.outcomes[merge.index];
         *outcome = match replay {
             Ok(outcome) => outcome,
-            Err(AdminError::Refused(class)) => EventOutcome::Refused(RefusalReason::class(class)),
+            Err(AdminError::Denied(reason)) => EventOutcome::Refused(RefusalReason::Denied(reason)),
+            Err(AdminError::Refused(class)) => EventOutcome::Refused(RefusalReason::from(class)),
             Err(AdminError::Save(reason)) => {
-                EventOutcome::Refused(RefusalReason::class(reason.class()))
+                EventOutcome::Refused(RefusalReason::from(reason.class()))
             }
             // Nothing of the step remains (STORE-83).
             Err(AdminError::Store(Error::WalBudgetExceeded)) => {

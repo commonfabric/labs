@@ -1574,7 +1574,7 @@ impl Subscription {
                     .run(move |worlds| Ok(draw(worlds)))
                     .ok()?
             }?
-            .inspect_err(|&error| *failure = Some(error))
+            .map_err(|error| *failure = Some(error))
             .ok()?
         } else {
             let (caller, display) = policy.session(session, 0, labels).ok()?;
@@ -1642,11 +1642,12 @@ impl Subscription {
             let image = projection
                 .mounted
                 .image(live, request, &eval, &display, labels, project, None)?
-                .inspect_err(|&error| {
-                    *failure = Some((error, error.visible(world, &display, labels)));
+                .map_err(|error| {
                     if error.cause != commonfabric_core_exec::Refusal::Limit {
                         self.unread.set(eval.world.withheld.read());
                     }
+                    let visible = error.visible(world, &display, labels);
+                    *failure = Some((error, visible));
                 })
                 .ok()?;
             windows.add_origins(policy.instance, projection.origins);
@@ -1689,15 +1690,13 @@ impl Subscription {
                     views::check
                 };
                 check(eval, request, display, &image, labels)
-                    .inspect_err(|&cause| {
-                        *failure = Some((ReadFailure { cause, bound: None }, false))
-                    })
+                    .map_err(|cause| *failure = Some((ReadFailure { cause, bound: None }, false)))
                     .ok()?;
             }
             image
         };
         if browser && !peer.verified.list_reason && views::has_reason(&image) {
-            let cause = commonfabric_core_exec::Refusal::Refused;
+            let cause = commonfabric_core_exec::Refusal::Unavailable;
             *failure = Some((ReadFailure { cause, bound: None }, false));
             return None;
         }
@@ -1910,7 +1909,7 @@ impl Browser {
         Some(
             results
                 .into_iter()
-                .filter(|result| matches!(release.may_hold(result), Ok(true)))
+                .filter(|result| release.may_hold(result).is_ok())
                 .collect(),
         )
     }
@@ -1931,7 +1930,7 @@ impl Browser {
         let mut session = self.take_results(&release)?;
         // The browser checks them by the policy that it has.
         let release = Release { policy, ..release };
-        session.retain(|result| matches!(release.may_hold(result), Ok(true)));
+        session.retain(|result| release.may_hold(result).is_ok());
         if session.is_empty() {
             return None;
         }
@@ -3295,7 +3294,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
                     cause: commonfabric_core_exec::Refusal::Limit,
                     bound: Some((crate::protocol::call::Limit::ValueBytes, 32 * 1024 * 1024)),
                 };
-                assert_eq!(full.err(), Some(expected));
+                assert_eq!(full.as_ref().err(), Some(&expected));
                 assert_eq!(narrowed.err(), Some(expected));
             }
             Page::Empty => {
@@ -3763,7 +3762,7 @@ type State = {{"#,
                     assert!(matches!(fault, RunFault::WriteRefused(_)), "{fault:?}");
                     assert_eq!(
                         eval.handler(handler, args, 1, &mut labels, 1_000_000),
-                        Err(commonfabric_core_exec::Refusal::Refused)
+                        Err(commonfabric_core_exec::Refusal::Evidence)
                     );
                     return;
                 }

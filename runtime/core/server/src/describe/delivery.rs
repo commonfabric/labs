@@ -78,12 +78,6 @@ impl Delivery {
         let count = request.window.count;
         request.view = slot.0;
         request.include_changes = false;
-        if options.once || skip || !space {
-            request.positions = None;
-        } else if !user && let Some(last) = &mut request.positions {
-            // The worker records a zero cursor for an unused user partition.
-            last.user = Some(0);
-        }
         if options.once && count < 65536 {
             request.window.count += 1;
         }
@@ -111,8 +105,8 @@ impl Delivery {
     ) -> Option<()> {
         let (rows, more) = project_rows(bytes, delta, self.slot, &self.fields, self.count)?;
         *bytes = rows;
-        // RULING-PENDING(READ-16). A shared counter cannot serve as a cursor
-        // for a listing that omits contributions to that counter.
+        // A live preview compares this position with the one of its base rows. A
+        // row that this view skips or does not read must not separate the two.
         if self.skip || !self.space {
             positions.space = 0;
         }
@@ -123,6 +117,8 @@ impl Delivery {
         tables.identifiers.extend(self.instance);
         tables.identifiers.extend(self.hash.0);
         tables.identifiers.extend(self.export.to_le_bytes());
+        // RULING-PENDING(READ-16). What the mark "more rows follow" may tell a
+        // reader has to be confirmed.
         tables.identifiers.push(more.into());
         Some(())
     }

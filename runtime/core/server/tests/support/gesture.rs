@@ -385,6 +385,23 @@ impl Viewer {
     /// Hands a message to the core with its delivery number, which counts
     /// neither a nonce nor a new session. `mode` is the tag's high nibble.
     fn deliver(&mut self, message: &ServerMessage, mode: u8) {
+        self.receive(message, mode);
+        let oldest = self
+            .queued
+            .iter()
+            .min()
+            .copied()
+            .unwrap_or(self.paint_count);
+        let mut request = timed(b"CRAB\x01".to_vec());
+        request.extend((self.paint_count - oldest).to_le_bytes());
+        let batch = self.core.tick(&request);
+        if let Some(event) = self.paint(b'T', batch) {
+            assert!(self.restated.replace(event).is_none());
+        }
+    }
+
+    /// Hands over a message as `deliver` does, before the next paint.
+    fn receive(&mut self, message: &ServerMessage, mode: u8) {
         self.delivered += 1;
         let mut bytes = message.encode().unwrap();
         self.received.extend(&bytes);
@@ -407,18 +424,6 @@ impl Viewer {
         if matches!(message, ServerMessage::First(_)) {
             let count = u32::from_le_bytes(*count) as usize;
             self.held = hashes.as_chunks::<32>().0[..count].to_vec();
-        }
-        let oldest = self
-            .queued
-            .iter()
-            .min()
-            .copied()
-            .unwrap_or(self.paint_count);
-        let mut request = timed(b"CRAB\x01".to_vec());
-        request.extend((self.paint_count - oldest).to_le_bytes());
-        let batch = self.core.tick(&request);
-        if let Some(event) = self.paint(b'T', batch) {
-            assert!(self.restated.replace(event).is_none());
         }
     }
 
@@ -1333,6 +1338,18 @@ impl Harness {
         }
     }
 
+    /// Hands the next update to the core of a viewer, which does not paint it yet.
+    #[allow(dead_code)]
+    pub async fn arrives(&mut self, index: usize) {
+        let viewer = &mut self.viewers[index];
+        let message = viewer.message().await;
+        viewer.receive(&message, 0);
+        let ServerMessage::Frame(frame) = message else {
+            panic!("Expected a frame, got {message:?}")
+        };
+        viewer.advance(&frame);
+    }
+
     /// Stage a gesture separately to model two users acting on the same baseline.
     pub fn submit(&mut self, actor: usize, gesture: Gesture<'_>) -> Submission {
         let made = self.make(actor, gesture);
@@ -1754,8 +1771,7 @@ impl Harness {
         viewer.connected = false;
     }
 
-    /// Continues the same page on a new session of its person. Returns the
-    /// answer: a frame has only what changed, and a first image the whole page.
+    /// Continues the same page on a new session of its person. Returns the answer.
     #[allow(dead_code)]
     pub async fn reconnect(&mut self, index: usize) -> ServerMessage {
         let held = self.viewers[index].held.clone();
@@ -1875,31 +1891,21 @@ impl Harness {
             .await
             .unwrap();
         let message = receive(&mut viewer.socket).await;
-        let mode = match &message {
-            ServerMessage::First(first) => {
-                viewer.positions = first.positions;
-                u8::from(fresh)
-            }
-            // A page whose rows are current gets only what changed since.
-            ServerMessage::Frame(frame) => {
-                viewer.advance(frame);
-                2
-            }
-            _ => panic!("Expected a page, got {message:?}"),
+        let ServerMessage::First(first) = &message else {
+            panic!("Expected the whole page, got {message:?}")
         };
-        viewer.deliver(&message, mode);
+        viewer.positions = first.positions;
+        viewer.deliver(&message, u8::from(fresh));
         message
     }
 
-    /// Continues the page of a viewer that has left. Returns whether the server
-    /// sent only what the page had missed.
+    /// Reconnects the viewer with the plan it held when it left.
     #[allow(dead_code)]
-    pub async fn returns(&mut self, viewer: Viewer) -> bool {
+    pub async fn returns(&mut self, viewer: Viewer) {
         self.viewers.push(viewer);
         let index = self.viewers.len() - 1;
         let plans = vec![self.hash.0];
-        let answer = self.reconnect_holding(index, plans).await;
-        matches!(answer, ServerMessage::Frame(_))
+        self.reconnect_holding(index, plans).await;
     }
 
     /// Returns whether the page sends `text` to a new session of `signer`.

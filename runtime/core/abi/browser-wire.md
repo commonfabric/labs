@@ -142,7 +142,7 @@ canonical envelopes.
   first, this list has no other version of the pattern that the view shows, and
   the host sends it when it continues that view. If the core canceled events, a
   list of their identifiers follows the hashes. A gap or repeat fails the call.
-  The host advances confirmed positions, settles events, and stops retries for
+  The host records the generation, settles events, and stops retries for
   canceled events on this acknowledgment, before the next paint.
 - Before delivering views from a new authenticated session to a retained core,
   the host calls `deliver` with a local reconnect control. Its CRAB header is
@@ -157,9 +157,9 @@ canonical envelopes.
   values can be sent. The second blob is the
   [provenance](#where-the-values-of-an-event-are-from) of these values, for
   tagged field 12 of the same `subscribe`. The host omits field 12 when the
-  first blob is empty. Each subscription must resume through a catch-up or a
-  fresh baseline before a live resync can reuse its confirmed request. The first
-  accepted baseline names the new session.
+  first blob is empty. Each subscription must get a new baseline before a live
+  resync can reuse its confirmed request. The first accepted baseline names the
+  new session.
 - The host says whether the server of a connection offers `called-values` and
   `unanswered-events` (CLIENT-53) with a local control of kind `0x48`. Its body
   is one byte and an empty list of optional fields. The byte is 0 for neither
@@ -173,24 +173,25 @@ canonical envelopes.
   page applied after the person made the gesture, and a u32 with the number of
   the press that has waited, or zero. The first of these numbers counts all
   views. The core finds out which of them concern the view of the gesture. It
-  keeps the values of a control while a gesture made on it can still arrive.
-  Each entry of a list is text then a value. Payload values use tags 0, 1, 2, 3,
-  4, 5, and 8 below. Handles use tags 10, 21, and 22. The core resolves each
-  reference against the mounted row or one of its reference fields. Missing or
-  ill-typed arguments refuse only that gesture. The reply is a render batch
-  followed by an outcome byte. Outcome 0 has no payload. After 1 come a u32
-  subscription number and a blob containing the complete CRAB `event` message,
-  then the list of identifiers of pending events that this event can run before
-  (CLIENT-139). After 2 come a u32 subscription number, the u32 number of the
-  press, a blob with the identifier that its event would have, a byte that is 1
-  if the press repeats an earlier one, and a list of blobs with the identifiers
-  of the presses that it waits for (CLIENT-141). When each of these has ended,
-  the host submits the same gesture again with the number of the press. The core
-  checks the control and its displayed arguments separately from the values the
-  handler reads. On retry the handler reads the tab as it was at the press, with
-  the changes from the earlier answers. Typing after the press does not change
-  those inputs. The optional publications extension can follow any of the three
-  outcomes.
+  keeps the values of a control while a gesture made on it can still arrive. It
+  adds the changes that came from text or a choice that the person entered
+  before the gesture (CLIENT-10). Each entry of a list is text then a value.
+  Payload values use tags 0, 1, 2, 3, 4, 5, and 8 below. Handles use tags 10,
+  21, and 22. The core resolves each reference against the mounted row or one of
+  its reference fields. Missing or ill-typed arguments refuse only that gesture.
+  The reply is a render batch followed by an outcome byte. Outcome 0 has no
+  payload. After 1 come a u32 subscription number and a blob containing the
+  complete CRAB `event` message, then the list of identifiers of pending events
+  that this event can run before (CLIENT-139). After 2 come a u32 subscription
+  number, the u32 number of the press, a blob with the identifier that its event
+  would have, a byte that is 1 if the press repeats an earlier one, and a list
+  of blobs with the identifiers of the presses that it waits for (CLIENT-141).
+  When each of these has ended, the host submits the same gesture again with the
+  number of the press. The core checks the control and its displayed arguments
+  separately from the values the handler reads. On retry the handler reads the
+  tab as it was at the press, with the changes from the earlier answers. Typing
+  after the press does not change those inputs. The optional publications
+  extension can follow any of the three outcomes.
 
   The instance identifier names the durable event target. Tagged field 1 carries
   the 32-byte hash of the plan that supplied the binding. The field may occur

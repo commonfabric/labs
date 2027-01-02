@@ -501,7 +501,7 @@ export const Work = pattern((s: PatternState<{{ tasks: Default<Task[], []> }}>) 
         };
         assert_eq!(read(&reader.as_view()).unwrap().as_deref(), view, "{test}");
         let rule = rule.map(|count| Some(count.to_string()));
-        assert_eq!(read(&reader), rule.ok_or(Refusal::Refused), "{test}");
+        assert_eq!(read(&reader), rule.ok_or(Refusal::Unavailable), "{test}");
     }
 }
 

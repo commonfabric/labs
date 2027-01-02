@@ -5626,19 +5626,6 @@ impl Shared {
                     event.plan = Some(hash.0);
                     event.arguments = arguments;
                 }
-                if let ClientMessage::Subscribe(m) = &mut message
-                    && (options.generation.is_some_and(|g| g != live.generation)
-                        || m.positions.is_some_and(|p| {
-                            p.space
-                                > live
-                                    .reader
-                                    .borrow_mut()
-                                    .read(|s| Ok(s.image_positions()?.space_position))
-                                    .unwrap_or_default()
-                        }))
-                {
-                    m.positions = None;
-                }
                 // The queue delivers the view. The directory sends the events
                 // of the calls that the view reads for this person. The queue
                 // refuses a single read that finds no place in the session.
@@ -5763,7 +5750,7 @@ impl Shared {
                 peer,
                 Some(EventOutcome {
                     client_event_id: m.client_event_id.clone(),
-                    kind: crate::protocol::Outcome::Rejected { reason },
+                    kind: crate::protocol::Outcome::rejected(reason),
                 }),
                 false,
                 branch,
@@ -6283,12 +6270,15 @@ impl Shared {
             }
             Request::View(ClientMessage::Event(m), _) if m.instance == live.instance => {
                 if (21..=27).contains(&m.handler) {
-                    if peer.verified.write_bound().is_some() {
+                    if let Some(reason) = crate::protocol::Reason::check_bound(
+                        peer.verified.write_bound().as_ref(),
+                        &Default::default(),
+                    )? {
                         return live.publish(
                             peer,
                             Some(EventOutcome {
                                 client_event_id: m.client_event_id.clone(),
-                                kind: crate::queue::rejected(ReasonClass::Policy),
+                                kind: crate::protocol::Outcome::rejected(reason),
                             }),
                             false,
                             branch,
@@ -6382,35 +6372,36 @@ impl Shared {
                 }
                 // RULING-PENDING(IDENT-26) Only issuer-private destinations
                 // can absorb a floor. Mutations also check the stored target.
-                if peer.verified.write_bound().is_some_and(|floor| {
-                    if branch.is_none()
-                        && matches!(
-                            verb,
-                            SpaceVerbId::Branch
-                                | SpaceVerbId::Discard
-                                | SpaceVerbId::Instantiate
-                                | SpaceVerbId::Bind
-                                | SpaceVerbId::Remove
-                                | SpaceVerbId::Name
-                                | SpaceVerbId::Unname
-                        )
-                    {
-                        let private_store = commonfabric_core_kernel::Label {
-                            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(
-                                peer.verified.issuer().to_string(),
-                            )]],
-                            ..Default::default()
+                if let Some(floor) = peer.verified.write_bound()
+                    && let Some(reason) = {
+                        let target = if branch.is_none()
+                            && matches!(
+                                verb,
+                                SpaceVerbId::Branch
+                                    | SpaceVerbId::Discard
+                                    | SpaceVerbId::Instantiate
+                                    | SpaceVerbId::Bind
+                                    | SpaceVerbId::Remove
+                                    | SpaceVerbId::Name
+                                    | SpaceVerbId::Unname
+                            ) {
+                            commonfabric_core_kernel::Label {
+                                confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(
+                                    peer.verified.issuer().to_string(),
+                                )]],
+                                ..Default::default()
+                            }
+                        } else {
+                            Default::default()
                         };
-                        !commonfabric_core_kernel::decisions::can_write(&floor, &private_store)
-                    } else {
-                        true
+                        crate::protocol::Reason::check_bound(Some(&floor), &target)?
                     }
-                }) {
+                {
                     return live.publish(
                         peer,
                         Some(EventOutcome {
                             client_event_id: m.client_event_id.clone(),
-                            kind: crate::queue::rejected(ReasonClass::Policy),
+                            kind: crate::protocol::Outcome::rejected(reason),
                         }),
                         false,
                         branch,
@@ -7380,17 +7371,16 @@ impl Live {
                         demand.release(self, &peer, sub, &mut tables, true)
                     };
                     if let Some(delta) = released {
-                        // Do not announce writes that changed no visible row.
-                        // Of a request, not even the sender may know them.
-                        if outcome.is_none() || demand.view == 18 || spared {
-                            let same = demand.suppress_unchanged(self, &peer, sub);
-                            assert!(
-                                same || !spared,
-                                "CF_CHECK_LOADS: rows that a page does not have changed it"
-                            );
-                            if same {
-                                return true;
-                            }
+                        // Do not announce writes that changed no visible row,
+                        // not even to the sender of the event (VIEW-50). The
+                        // sender of a request may not know that it committed.
+                        let same = demand.suppress_unchanged(self, &peer, sub);
+                        assert!(
+                            same || !spared,
+                            "CF_CHECK_LOADS: rows that a page does not have changed it"
+                        );
+                        if same {
+                            return true;
                         }
                         let deltas = if demand.application.as_ref().is_some_and(|r| r.is_browser())
                         {
@@ -7653,12 +7643,6 @@ impl Live {
             _ => false,
         };
         peer.enqueue_for(Some(space), bytes, wait);
-        if let Some(engine) = &self.engine
-            && let ServerMessage::Frame(batch) = &message
-            && !batch.deltas.is_empty()
-        {
-            engine.published(peer, batch);
-        }
         if !rebased.is_empty() {
             peer.enqueue_for(
                 Some(self.core.space_id()),
@@ -16244,6 +16228,51 @@ export const Page = pattern((s: PatternState<PageState>) => ({
         })
     }
 
+    /// T-LABEL-25. A write to another instance advances the position of the space.
+    /// Ending a preview for that would show the viewer that somebody wrote there.
+    #[test]
+    fn a_write_to_another_instance_leaves_a_preview_in_place() -> HostResult<()> {
+        with_live_previews(1, |shared, id, writer, output, opening| {
+            preview_step(shared, writer, &opening, "first", output)?;
+            let mut turn = shared.available(id).unwrap();
+            let live = turn.slot.live.as_mut().unwrap();
+            let plan = live.instance_plan(writer, opening.target.instance, None);
+            let lineage = plan.unwrap().plan.header.lineage;
+            let created = live
+                .core
+                .instantiate_event(
+                    writer.session,
+                    lineage,
+                    &Default::default(),
+                    false,
+                    crate::lifecycle::now() as i64,
+                    Some((&[34; 32], live.position + 1)),
+                )
+                .unwrap();
+            live.position += 1;
+            let mut other = opening.clone();
+            other.target.instance = *created.instance_id.as_bytes();
+            other.burst_id = [8; 16];
+            writer.ids.lock().unwrap().sent(id, other.target.instance);
+            let event = shared
+                .micro(turn, writer, &other, &preview_arguments("elsewhere"))
+                .unwrap();
+            let mut turn = shared.available(id).unwrap();
+            turn.slot.update(|live| {
+                let effects = live.application.effects.clone();
+                let (mut live, outcome, publication) =
+                    live.application_event(writer, &event, &shared.policy, &effects, None)?;
+                assert!(publication.is_some(), "{outcome:?}");
+                live.release(None, true, None, publication.unwrap())?;
+                Ok(live)
+            })?;
+            drop(turn);
+            assert!(output.try_recv().is_err());
+            preview_step(shared, writer, &opening, "second", output)?;
+            Ok(())
+        })
+    }
+
     fn preview_step(
         shared: &Shared,
         writer: &Arc<Peer>,
@@ -18054,7 +18083,7 @@ export default pattern((s: PatternState<State>) => {{
             let mut session = cfc::Session::authenticated(
                 "".into(),
                 LabelDictionary::new().public(),
-                cfc::Access::default().clearances(0, Default::default()).0,
+                cfc::Stored::default().clearances(0, Default::default()).0,
                 vec![],
                 vec![],
                 0,
@@ -19642,7 +19671,7 @@ export const Board=pattern((s:PatternState<State>)=>({count:s.lines.length,add:a
                 AuthorityCase::DelegateVerbs(all),
                 "pass",
                 by(),
-                Some(ReasonClass::Policy),
+                Some(ReasonClass::Label),
             ),
             (AuthorityCase::DelegateVerbs(own), "addTwo", None, scope),
             (AuthorityCase::Verb(sender, "addTwo"), "addTwo", None, scope),
@@ -20515,7 +20544,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         // The delegate's request is private to the person (IDENT-26). It
         // exceeds the public ceiling of the service in this case.
         let initial = match held {
-            Held::Revoked => "policy",
+            Held::Revoked => "label",
             _ => NO_AGENT,
         };
         // The error of each run that no longer waits, and how many of them the
@@ -21777,7 +21806,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
             (n, peer): (u8, &Arc<Peer>),
             name: &str,
             argument: Option<commonfabric_core_protocol::argument::Argument>,
-        ) -> HostResult<Option<call::Reason>> {
+        ) -> HostResult<Option<call::ReceivedReason>> {
             let message = self.message(n, name, argument);
             let mut refusal = None;
             turn.slot.update(|live| {
@@ -23227,11 +23256,7 @@ const create="#,
         space.submit(shared, &mut turn, 3, &first, "seed")?;
         for (n, verb) in (4..).zip(["create", "tell", "all"]) {
             let refusal = space.refusal(shared, &mut turn, (n, &first), verb, None)?;
-            assert_eq!(
-                refusal,
-                Some(crate::protocol::ReasonClass::Policy),
-                "{verb}"
-            );
+            assert_eq!(refusal, Some(crate::protocol::ReasonClass::Label), "{verb}");
         }
         Ok(())
     }
@@ -23298,11 +23323,7 @@ export const Issues=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),f
         space.submit(shared, &mut turn, 2, &first, "add")?;
         for (n, verb) in (3..).zip(["find", "scan", "miss", "scanMiss"]) {
             let refusal = space.refusal(shared, &mut turn, (n, &first), verb, None)?;
-            assert_eq!(
-                refusal,
-                Some(crate::protocol::ReasonClass::Policy),
-                "{verb}"
-            );
+            assert_eq!(refusal, Some(crate::protocol::ReasonClass::Label), "{verb}");
         }
         Ok(())
     }
@@ -28065,7 +28086,7 @@ export const Notes=pattern((s:PatternState<State>)=>{
             limit: call::Limit::DailyCalls,
             value: 2,
         };
-        assert_eq!(reason, Some(call::Reason::detailed(limit)));
+        assert_eq!(reason, Some(call::ReceivedReason::detailed(limit)));
         // The press is saved, and only what its rule would send waits.
         space.submit(shared, &mut turn, 4, &ada, "add")?;
         assert_eq!(calls(&turn)?, 1);

@@ -137,17 +137,11 @@ mod live {
         let Outcome::Receipt(receipt) = &outcome else {
             panic!("{outcome:?}")
         };
-        let Disposition::Committed {
-            positions,
-            result,
-            minted,
-        } = &receipt.disposition
-        else {
+        let Disposition::Committed { result, minted, .. } = &receipt.disposition else {
             panic!("{receipt:?}")
         };
         assert_eq!(minted.len(), 1);
         assert_eq!(*result, Shown::Value(call::Value::Ref(minted[0].id)));
-        assert!(positions.space > first.positions.space);
         let invalid = driver.event(HANDLER.0, vec![], None);
         assert!(matches!(driver.invoke(&invalid).await,
                 Outcome::Rejected { reason } if reason.class() == ReasonClass::Invalid));
@@ -170,8 +164,7 @@ mod live {
             panic!("Expected replacement")
         };
         assert_eq!(replacement.seq, 1);
-        assert_eq!(replacement.positions.space, positions.space);
-        assert!(!replacement.rows.is_empty());
+        assert_ne!(replacement.rows, first.rows);
         assert_eq!(retry.invoke(&event).await, outcome);
 
         let text = r#"import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";
@@ -207,7 +200,7 @@ mod vectors {
         LockMode, SaveResult, SourceBundle, SourceMessage, SourceResult,
     };
     use commonfabric_core_server::protocol::{
-        ClientMessage, DecodeError, Disposition, EventOutcome, Outcome, Reason, Refusal,
+        ClientMessage, DecodeError, Disposition, EventOutcome, Outcome, ReceivedReason, Refusal,
         ServerMessage, Shown, ViewWindow, call,
     };
     use hex::encode as hex;
@@ -280,7 +273,7 @@ mod vectors {
         }
     }
 
-    fn reason(r: &Reason) -> Value {
+    fn reason(r: &ReceivedReason) -> Value {
         use call::Detail::*;
         let mut value = json!({"class": r.class().name()});
         if let Some(case) = r.class().case() {
@@ -302,7 +295,7 @@ mod vectors {
         value
     }
 
-    fn receipt(item: &call::Outcome) -> Value {
+    fn receipt(item: &call::ReceivedOutcome) -> Value {
         let mut value = match &item.disposition {
             Disposition::Committed {
                 positions: p,

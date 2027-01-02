@@ -39,7 +39,7 @@ struct List {
     page: Space,
     space: Space,
     lock: commonfabric_core_compiler::PlanLock,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 fn source(page: &str, field: &str, item: &str) -> String {
@@ -74,7 +74,7 @@ impl List {
             page,
             space,
             lock,
-            _dir: dir,
+            dir,
         };
         list.add(note, 5).await;
         // The space's own position, from which `fork` starts, then includes the item.
@@ -123,15 +123,16 @@ impl List {
         self.lock = commonfabric_core_compiler::PlanLock::parse(lock).unwrap();
     }
 
-    /// The position of the space itself. An event of the page does not advance it.
-    async fn position(&self) -> u64 {
-        let mut socket = self.server.connect(1).await;
-        subscribe(&mut socket, self.space, 9).await.positions.space
+    /// Reads the durable batch for a branch, including a branch of a past image.
+    fn position(&self) -> u64 {
+        let data = self.dir.path().join("directory/data");
+        let database = sharded_path(&data, self.space.0).join("space.sqlite");
+        installed::batch(&database)
     }
 
     /// A branch of this person. Nobody else can open its pages.
     async fn fork(&self, person: u8) -> u64 {
-        self.fork_at(person, self.position().await).await
+        self.fork_at(person, self.position()).await
     }
 
     async fn fork_at(&self, person: u8, position: u64) -> u64 {
@@ -247,7 +248,7 @@ async fn a_branch_sends_a_row_only_to_a_person_who_may_read_each_field() {
 async fn a_page_on_a_branch_gets_only_the_fields_that_its_version_declares() {
     let first = source(STATE, "note?: Private<string>", "s.note = note");
     let mut list = List::start(&first, "earlier").await;
-    let position = list.position().await;
+    let position = list.position();
     list.add("later", 6).await;
     list.save(&source(STATE, "", "s.title = note")).await;
     // The second owner may read the title but never had access to the note.

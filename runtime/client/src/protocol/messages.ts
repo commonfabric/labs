@@ -11,7 +11,10 @@ import type {
 } from "./collaborative.ts";
 import type { Bound, Outcome, Response } from "./outcome.ts";
 
-/** Confirmed positions in the space and the viewer's optional user partition. */
+/**
+ * The generation of the space, and two numbers that say nothing: the server sends
+ * the same one every time (CLIENT-15).
+ */
 export interface Positions {
   readonly space: bigint;
   readonly generation?: bigint;
@@ -100,7 +103,7 @@ export interface EventMessage extends Session {
 /** One event's outcome, carried in the same frame as its confirmed effects. */
 export type EventOutcome = { readonly clientEventId: string } & Response;
 
-/** A subscription delta, or a position advance with an empty delta. */
+/** A subscription delta, which can be empty. */
 export interface SubscriptionDelta {
   readonly subId: number;
   /** Correlation for a window reply, when this delta answers one. */

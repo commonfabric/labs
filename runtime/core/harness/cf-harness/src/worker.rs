@@ -2431,8 +2431,6 @@ mod tests {
         let id = [7; 32];
         let mut page = client::TypedDelivery {
             delta: false,
-            position: 1,
-            user_position: None,
             generation: None,
             changes: [((18, 0), vec![TypedEdit::Place { id, at: 0 }])].into(),
         };

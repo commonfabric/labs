@@ -186,7 +186,7 @@ export const styles = test("shows names to staff",t=>{{
         r#"lin.sees(control("li", "").textContent, "")"#,
     );
     let failure = looks.tests[0].failure.as_ref().unwrap();
-    assert_eq!(failure.detail, "projection refused: Refused", "{looks}");
+    assert_eq!(failure.detail, "projection refused: label", "{looks}");
 
     let reads = r#"lin.sees(page.shown, "yes")"#;
     let accepted = report("color: red", reads);
@@ -500,7 +500,7 @@ export const members = test("reads the members of a board", t => {
     ada.sends(app.either, undefined), ada.sees(app.count, 7),
     ada.sends(app.either, undefined).refused("not-found"),
     ada.sends(app.check, undefined).refused("not-found"), ada.sees(app.count, 7),
-    sam.sends(app.check, undefined).refused("policy"), ada.sees(app.count, 7),
+    sam.sends(app.check, undefined).refused("label"), ada.sees(app.count, 7),
   ];
 });"#;
     let report = app_report(app, board, test);
@@ -536,9 +536,9 @@ export const members = test("reads members that failed", t => {
   const app = App({ board });
   return [
     ada.sends(app.count, undefined), ada.sees(app.seen, 3),
-    ada.sends(app.small, undefined).refused("not-found"),
-    ada.sends(app.good, undefined).refused("not-found"),
-    ada.sends(app.bad, undefined).refused("not-found"),
+    ada.sends(app.small, undefined).refused("handler"),
+    ada.sends(app.good, undefined).refused("handler"),
+    ada.sends(app.bad, undefined).refused("handler"),
     ada.sees(app.seen, 3),
   ];
 });"#;
@@ -618,8 +618,8 @@ export const members = test("requires a reviewed score", t => {
   const board = Board({});
   const app = App({ board });
   return [
-    ada.sends(app.copy, undefined).refused("not-found"),
-    ada.sends(app.help, undefined).refused("not-found"),
+    ada.sends(app.copy, undefined).refused("evidence"),
+    ada.sends(app.help, undefined).refused("evidence"),
     ada.sends(app.add, { name: "fig" }), ada.sees(app.copies, []), ada.sees(app.score, 0),
     ada.sends(board.review, undefined),
     ada.sends(app.copy, undefined), ada.sees(app.score, 5),
@@ -1260,7 +1260,7 @@ fn private_values_refuse_the_first_rows() {
         let report = bakery_test(
             |main| main,
             arguments,
-            r#"ada.sends(main.open,{text:"Good"}).refused("policy"),ada.sees(main.lines,[])"#,
+            r#"ada.sends(main.open,{text:"Good"}).refused("label"),ada.sees(main.lines,[])"#,
         );
         assert!(report.contains("PASS"), "{arguments}: {report}");
     }
@@ -1602,7 +1602,7 @@ export const posts = test("posts", t => {
   const app = App({});
   return [
     ada.fills(field("Draft"), "plum"),
-    ada.presses(button("Copy")).refused("policy"),
+    ada.presses(button("Copy")).refused("label"),
     ada.presses(button("Post")),
     ben.sees(app.note, "plum"),
   ];
@@ -2106,7 +2106,7 @@ export const roles = test("roles", t => {
         assert_eq!(report.kind, ResultKind::TestFailed, "{report}");
         let failure = report.tests[0].failure.as_ref().unwrap();
         assert!(failure.step.starts_with("lin.sees"), "{report}");
-        assert_eq!(failure.detail, "projection refused: Refused", "{report}");
+        assert_eq!(failure.detail, "projection refused: label", "{report}");
     }
 }
 
@@ -2574,7 +2574,7 @@ fn a_failed_check_refuses_the_view() {
     );
     let failure = report.tests[0].failure.as_ref().unwrap();
     assert!(failure.step.contains(r#""2""#), "{report}");
-    assert_eq!(failure.detail, "projection refused: Refused", "{report}");
+    assert_eq!(failure.detail, "projection refused: handler", "{report}");
 }
 
 #[test]
@@ -3029,7 +3029,7 @@ export const own = test("own", t => {
         let failure = report.tests[0].failure.as_ref().unwrap();
         assert!(failure.step.starts_with("ada.sees"), "{source}: {report}");
         assert_eq!(
-            failure.detail, "projection refused: Refused",
+            failure.detail, "projection refused: label",
             "{source}: {report}"
         );
     }
@@ -4797,7 +4797,10 @@ export const endless = test("endless", t => {{
     // Halving a negative number never gives 1.
     let report = list_test(app, &tests(-8, "ada.sees(app.halvings, 3)"));
     assert_ne!(report.kind, ResultKind::Passed, "{report}");
-    assert!(report.to_string().contains("Limit"), "{report}");
+    assert!(
+        report.to_string().contains("query refused: budget"),
+        "{report}"
+    );
 }
 
 /// An import stores each page as it arrives and converts it in the event of a

@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, rc::Rc};
 use crate::runtime::{Change as RowChange, HANDLER_BASE_FUEL, Limit, Staged};
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
 use commonfabric_core_kernel::{Atom, Clearance, LabelDictionary, MemoPosition, TimedLabel};
-use commonfabric_core_store::schema::outcome::{Reason, ReasonClass};
+use commonfabric_core_store::schema::outcome::{ReasonClass, ReceivedReason as Reason};
 
 use crate::{
     Datum, InstalledPlan, Refusal, Value, World,
@@ -84,7 +84,7 @@ pub struct BrowserPolicy {
     pub position: MemoPosition,
     pub time: u64,
     pub partition: u32,
-    pub access: crate::cfc::Access,
+    pub access: crate::cfc::Stored,
     pub bindings: PlanTable<PolicyId, u32>,
     pub floors: PlanTable<PolicyId, Vec<commonfabric_core_kernel::IntegrityPattern>>,
 }
@@ -486,8 +486,6 @@ struct Snapshot {
     decoded: image::Decoded,
     support: PlanSet<Id>,
     deadlines: Deadlines,
-    space_position: u64,
-    user_position: Option<u64>,
 }
 
 /// A validated replacement waiting for all subscriptions to stage successfully.
@@ -607,6 +605,10 @@ struct Earlier {
     shown: std::ops::Range<u32>,
     mounts: BrowserMounts,
     trees: slots::Trees,
+
+    /// If the person entered something, such as a letter, when this view ended:
+    /// what the next one would have shown without it.
+    without: Option<(BrowserMounts, slots::Trees)>,
 }
 
 impl Earlier {
@@ -614,12 +616,13 @@ impl Earlier {
     fn forget(&mut self) {
         self.mounts = Default::default();
         self.trees = Default::default();
+        self.without = None;
     }
 }
 
 /// What decides which values the person may read in a view.
 struct Rights {
-    access: crate::cfc::Access,
+    access: crate::cfc::Stored,
     role: Option<commonfabric_core_store::schema::Role>,
     floors: PlanTable<PolicyId, Vec<commonfabric_core_kernel::IntegrityPattern>>,
     /// The label of each audience, or nothing if the server did not send it.
@@ -781,7 +784,7 @@ impl BrowserCore {
         if id == 0 || (self.classes.len() >= MAX_ROWS && !self.classes.contains_key(&id)) {
             return Err(Refusal::Limit);
         }
-        let label = self.labels.intern(label).map_err(|_| Refusal::Refused)?;
+        let label = self.labels.intern(label)?;
         if self
             .classes
             .get(&id)
@@ -800,7 +803,7 @@ impl BrowserCore {
 
     /// Returns the digests of the plans admitted to this core. Of the pattern
     /// that the subscription `shown` shows, only the version it shows is one of
-    /// them: changes for another version would not fit its view.
+    /// them, because the values of the tab belong to that version (CLIENT-7).
     pub fn held_plan_hashes(&self, shown: Option<u32>) -> impl Iterator<Item = PlanHash> + '_ {
         let lineage = |plan: &InstalledPlan| plan.verified().executable().header.lineage;
         let shown = shown.and_then(|id| self.snapshots.get(&id)).map(|view| {
@@ -858,7 +861,7 @@ impl BrowserCore {
             return Ok(false);
         };
         if current.principal != first.session.principal {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         if current.id == first.session.id {
             if self.session_id_pending {
@@ -880,7 +883,7 @@ impl BrowserCore {
         Err(if old.is_some() {
             Refusal::InvalidInput
         } else {
-            Refusal::Refused
+            Refusal::Unavailable
         })
     }
 
@@ -1204,7 +1207,7 @@ impl BrowserCore {
             .get(&first.subscription.id)
             .is_some_and(|old| !first.policy.succeeds(&old.policy))
         {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         if self
             .snapshots
@@ -1212,8 +1215,6 @@ impl BrowserCore {
             .is_some_and(|old| {
                 old.request.space != first.subscription.space
                     || old.request.instance != first.subscription.instance
-                    || first.space_position < old.space_position
-                    || first.user_position < old.user_position
             })
         {
             return Err(Refusal::InvalidInput);
@@ -1286,8 +1287,6 @@ impl BrowserCore {
             decoded,
             support: support_ids,
             deadlines,
-            space_position: first.space_position,
-            user_position: first.user_position,
         };
         if self.watermarks.len() >= MAX_ROWS
             && !self.watermarks.contains_key(&snapshot.request.space)
@@ -1413,8 +1412,6 @@ impl BrowserCore {
             if delta
                 .request_id
                 .is_some_and(|id| id <= snapshot.latest_request_id)
-                || delta.space_position < snapshot.space_position
-                || delta.user_position < snapshot.user_position
                 || replacement.contains_key(&delta.subscription)
             {
                 return Err(Refusal::InvalidInput);
@@ -1447,7 +1444,7 @@ impl BrowserCore {
             }
             let policy = delta.policy.as_ref().unwrap_or(&snapshot.policy);
             if !policy.succeeds(&snapshot.policy) {
-                return Err(Refusal::Refused);
+                return Err(Refusal::Unavailable);
             }
             let (deadlines, classes) = self.snapshot_labels(
                 &refresh.index,
@@ -1637,10 +1634,10 @@ impl BrowserCore {
                     rejected.insert(settlement.id, reason);
                 }
                 Outcome::Fault => {
-                    rejected.insert(settlement.id, Reason::new(ReasonClass::Unavailable));
+                    rejected.insert(settlement.id, Reason::plain(ReasonClass::Unavailable));
                 }
                 Outcome::PlanChanged => {
-                    rejected.insert(settlement.id, Reason::new(ReasonClass::StaleRender));
+                    rejected.insert(settlement.id, Reason::plain(ReasonClass::StaleRender));
                 }
                 Outcome::Undisclosed => {
                     undisclosed.insert(settlement.id);
@@ -1671,7 +1668,7 @@ impl BrowserCore {
         for entry in &self.pending {
             let mut needs = entry.dependencies.iter();
             if !undisclosed.contains(&entry.id) && needs.any(|id| rejected.contains_key(id)) {
-                let reason = || Reason::new(ReasonClass::Dependency);
+                let reason = || Reason::plain(ReasonClass::Dependency);
                 rejected.entry(entry.id.clone()).or_insert_with(reason);
             }
         }
@@ -1736,7 +1733,7 @@ impl BrowserCore {
                 .iter()
                 .any(|id| rejected.contains_key(id))
             {
-                rejected.insert(entry.id, Reason::new(ReasonClass::Dependency));
+                rejected.insert(entry.id, Reason::plain(ReasonClass::Dependency));
             } else if completed.contains(&entry.id) {
                 if let Some((key, field)) = &entry.remote_reset {
                     for overlay in &mut self.session_local {
@@ -1876,8 +1873,6 @@ impl BrowserCore {
                 policy,
                 request_id,
                 window,
-                space_position,
-                user_position,
                 ..
             } = delta;
             let snapshot = self.snapshots.get_mut(&id).expect("staged subscription");
@@ -1925,8 +1920,6 @@ impl BrowserCore {
                     snapshot.awaiting_resume = false;
                 }
             }
-            snapshot.space_position = space_position;
-            snapshot.user_position = user_position;
             advance(&mut self.watermarks, snapshot);
         }
         self.pending = pending;
@@ -1952,7 +1945,10 @@ impl BrowserCore {
                 self.subscriptions
                     .rekey(subscription, old, new, &mut self.staged);
                 for earlier in self.earlier.get_mut(&subscription).into_iter().flatten() {
-                    earlier.mounts.rekey(subscription, old, new, &mut vec![]);
+                    let without = earlier.without.as_mut().map(|(mounts, _)| mounts);
+                    for mounts in [&mut earlier.mounts].into_iter().chain(without) {
+                        mounts.rekey(subscription, old, new, &mut vec![]);
+                    }
                 }
             }
         }
@@ -2056,8 +2052,17 @@ impl BrowserCore {
 
     /// Finds a painted template in what the page showed at `made` baselines.
     fn occurrence(&self, painted: &InstanceRef, made: u32) -> Option<slots::Occurrence<'_>> {
+        self.occurrence_on(painted, |id| self.page(id, made))
+    }
+
+    /// Finds a painted template in the page that `page` has for a subscription.
+    fn occurrence_on<'a>(
+        &'a self,
+        painted: &InstanceRef,
+        page: impl Fn(u32) -> Option<(&'a BrowserMounts, &'a slots::Trees)>,
+    ) -> Option<slots::Occurrence<'a>> {
         self.snapshots.iter().find_map(|(&id, snapshot)| {
-            let (mounts, trees) = self.page(id, made)?;
+            let (mounts, trees) = page(id)?;
             let Some(node) = mounts.root(id).and_then(|root| root.find(painted)) else {
                 return trees.occurrence(id, painted);
             };
@@ -2161,7 +2166,7 @@ impl BrowserCore {
         };
         if preview && (self.painted != Some((self.last_sequence, time)) || !self.staged.is_empty())
         {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         let mut waited = if waited == 0 {
             None
@@ -2234,6 +2239,7 @@ impl BrowserCore {
             )? {
                 return publish(outdated());
             }
+            let row = self.entered_row(&gesture.instance, made).or(row);
             (template, row, None)
         } else {
             let Some(mut child) = place.event(&gesture, &self.plans) else {
@@ -2242,7 +2248,7 @@ impl BrowserCore {
                     render::event_binding(&definition.root, &mut (gesture.binding as usize))
                         .ok_or(Refusal::Missing)?;
                 if *name != gesture.event_type {
-                    return Err(Refusal::Refused);
+                    return Err(Refusal::Unavailable);
                 }
                 return publish(outdated());
             };
@@ -2294,8 +2300,11 @@ impl BrowserCore {
                 match matching(trees) {
                     // The arguments come from the row that the page showed.
                     Some(current) => child.world = current.world,
-                    None if expired => return Err(Refusal::Refused),
+                    None if expired => return Err(Refusal::Unavailable),
                     None => return publish(outdated()),
+                }
+                if let Some(row) = self.entered_row(&gesture.instance, made) {
+                    child.row = Some(row);
                 }
             }
             (TemplateId(0), child.row.take(), Some(child))
@@ -2369,7 +2378,7 @@ impl BrowserCore {
                 render::event_binding(&definition.root, &mut (gesture.binding as usize))
                     .ok_or(Refusal::Missing)?;
             if event_type != &gesture.event_type {
-                return Err(Refusal::Refused);
+                return Err(Refusal::Unavailable);
             }
             (binding, None)
         };
@@ -2396,7 +2405,7 @@ impl BrowserCore {
         }
         let reviewed = matches!(binding.target, EventBindingTarget::Reviewed { .. });
         if preview && !reviewed {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         // A part that the server draws keeps its tab columns on this connection.
         // Only a locally composed part can apply its edits in the browser.
@@ -2430,6 +2439,18 @@ impl BrowserCore {
             Vec::new()
         } else {
             waiting::tab_values(&verified, &world, &self.session_local, &request)
+        };
+        let entry = matches!(
+            gesture.event_type.index_key(),
+            b"input" | b"change" | b"cf-input" | b"cf-change"
+        );
+        let without = if !entry || preview {
+            None
+        } else if self.shows_current(time) {
+            Some((self.subscriptions.clone(), self.trees.clone()))
+        } else {
+            let (mounts, trees, _) = self.prepare_tick(time, None)?;
+            Some((mounts, trees))
         };
         let authority = PlanTable::new();
         let bindings = PlanTable::new();
@@ -2474,7 +2495,7 @@ impl BrowserCore {
                 &verified.handlers[&handler],
                 &self.labels.public(),
             )
-            .map_err(|_| Refusal::Refused)?;
+            .map_err(|_| Refusal::Unavailable)?;
         }
         let mut evaluator = Evaluator::new(
             &verified, &world, &session, &identity, &bindings, &authority,
@@ -2488,7 +2509,7 @@ impl BrowserCore {
             deadlines.any(|(key, end)| key == id && (*end < 0 || (*end as u64) < policy.time))
         };
         if row.as_ref().is_some_and(|row| expired(&row.id)) {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         let source_binding = source.as_ref().map_or(binding, |child| &child.binding);
         let mut dropped = PlanTable::new();
@@ -2583,7 +2604,7 @@ impl BrowserCore {
         };
         let target = if let Some(id) = remote {
             if session_local {
-                return Err(Refusal::Refused);
+                return Err(Refusal::Unavailable);
             }
             Target::Handler(id, Vec::new())
         } else {
@@ -2622,7 +2643,7 @@ impl BrowserCore {
             binding.argument_row_type,
             &args[0],
         )
-        .map_err(|_| Refusal::Refused)?;
+        .map_err(|_| Refusal::Unavailable)?;
         let ordinal = u64::from(next_event);
         // Cores sharing a session count gestures independently. The host
         // assigns each mount a distinct subscription for the session's life.
@@ -2667,10 +2688,6 @@ impl BrowserCore {
             return publish(outdated());
         }
         // Text and other entries go out in the order in which they are made.
-        let entry = matches!(
-            gesture.event_type.index_key(),
-            b"input" | b"change" | b"cf-input" | b"cf-change"
-        );
         #[cfg(not(target_arch = "wasm32"))]
         let entry = entry || self.never_waits;
         let running = match &target {
@@ -2822,7 +2839,7 @@ impl BrowserCore {
             args.extend_from_slice(captures);
             evaluator
                 .check_arguments(def.function, &args)
-                .map_err(|_| Refusal::Refused)?;
+                .map_err(|_| Refusal::Unavailable)?;
             let writes_session = writes_session(&verified, def, &world);
             if binding.prediction != Prediction::ConfirmedOnly
                 || !session_fields.is_empty()
@@ -2950,7 +2967,7 @@ impl BrowserCore {
             });
         let event = if session_local {
             if !edits.iter().all(|entry| entry.is_session(&verified)) {
-                return Err(Refusal::Refused);
+                return Err(Refusal::Unavailable);
             }
             let same_projection = |s: &&Snapshot| {
                 s.request.plan == plan
@@ -3275,6 +3292,7 @@ impl BrowserCore {
         if preview {
             return submit(BrowserBatch::default());
         }
+        let page = self.baselines;
         let result = if unchanged {
             submit(BrowserBatch::default())
         } else {
@@ -3289,6 +3307,17 @@ impl BrowserCore {
             self.pending.pop();
         }
         let reply = result?;
+        if let Some((mut mounts, mut trees)) = without.filter(|_| self.baselines != page) {
+            for (&id, history) in self.earlier.iter_mut() {
+                // The core forgets a view that the person may no longer read.
+                let last = history
+                    .last_mut()
+                    .filter(|e| e.shown.end == self.baselines && e.mounts.root(id).is_some());
+                if let Some(last) = last {
+                    last.without = Some((mounts.take(id), trees.take(id).painted()));
+                }
+            }
+        }
         self.last_event = self.last_event.max(next_event);
         Ok(reply)
     }
@@ -3359,6 +3388,37 @@ impl BrowserCore {
             .get(&id)
             .and_then(|v| v.last())
             .is_some_and(|e| made < e.shown.end)
+    }
+
+    /// The row of a painted template at `made` baselines, with what has changed
+    /// in it since then because the person entered something (CLIENT-10).
+    /// Returns nothing if they entered nothing. The caller has checked that the
+    /// template stands for the same row since then.
+    fn entered_row(&self, painted: &InstanceRef, made: u32) -> Option<OutputRow> {
+        let shown = self.occurrence(painted, made)?;
+        let mut entered = PlanTable::new();
+        for earlier in self.earlier.get(&shown.subscription)? {
+            let Some((mounts, trees)) = &earlier.without else {
+                continue;
+            };
+            if earlier.shown.end <= made {
+                continue;
+            }
+            let before = self.occurrence_on(painted, |_| Some((mounts, trees)))?;
+            let after = self.occurrence(painted, earlier.shown.end)?;
+            let before = before.row?.fields().ok()?;
+            let changed = (after.row?.fields().ok()?.iter())
+                .filter(|(field, now)| before.get(field) != Some(now));
+            entered.extend(changed.map(|(field, now)| (*field, now.clone())));
+        }
+        if entered.is_empty() {
+            return None;
+        }
+        let mut row = shown.row?.clone();
+        let mut fields = row.fields().ok()?.clone();
+        fields.extend(entered);
+        row.record = Datum::new(Value::Record(fields), row.record.label.clone());
+        self.confirmed_row(Some(&row))
     }
 
     /// Returns the published mounts and provenance at the gesture's paint.
@@ -3615,6 +3675,7 @@ impl BrowserCore {
                 shown: start..next,
                 mounts: mounts.take(id),
                 trees: children.take(id).painted(),
+                without: None,
             });
             if withdrawn.contains(&id) {
                 // Keep only the boundaries. A queued gesture cannot fall through
@@ -3738,7 +3799,7 @@ impl BrowserCore {
             .as_ref()
             .is_some_and(|session| session.id != id)
         {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         let mut batch = RenderBatch::default();
         for sub in std::mem::take(&mut self.snapshots).into_keys() {
@@ -3767,15 +3828,13 @@ impl BrowserCore {
         snapshot.policy.mounts = mounts;
         let high = self.watermarks[&snapshot.request.space];
         if high.grants > policy.position.grants || high.policy > policy.position.policy {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         policy.position = MemoPosition {
             policy: self.last_sequence,
             grants: self.last_sequence,
         };
-        self.labels
-            .advance_positions(policy.position)
-            .map_err(|_| Refusal::Refused)?;
+        self.labels.advance_positions(policy.position)?;
         Ok(policy)
     }
 
@@ -4210,7 +4269,7 @@ impl BrowserCore {
         let authority = PlanTable::new();
         for request in requests {
             let policy = self.delivery_policy(request.id);
-            let stale = matches!(policy, Err(Refusal::Refused));
+            let stale = matches!(policy, Err(Refusal::Unavailable));
             let mut policy = if stale {
                 self.snapshots[&request.id].policy.clone()
             } else {
@@ -4607,7 +4666,7 @@ impl BrowserCore {
                 .or_else(|| self.classes.get(id))
             {
                 pinned.insert(*id, label.clone());
-                let shape = self.labels.resolve(label).map_err(|_| Refusal::Refused)?;
+                let shape = self.labels.resolve(label)?;
                 result.include(shape.confidentiality());
             }
         }
@@ -5117,6 +5176,8 @@ mod tests {
             let run = Run {
                 branch_label: branch.clone(),
                 result: Err(FaultObservation {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    reason: None,
                     fault: RunFault::FailedAssertion("Bob is away".into()),
                     label: fault.clone(),
                 }),
@@ -5131,13 +5192,15 @@ mod tests {
         let text = "Bob is away".into();
         assert_eq!(shown(&own, &own), Ok(Change::Threw { text }));
         for other in [&unshown, &unread] {
-            assert_eq!(shown(other, &own), Err(Refusal::Refused));
-            assert_eq!(shown(&own, other), Err(Refusal::Refused));
+            assert!(matches!(shown(other, &own), Err(Refusal::Denied(_))));
+            assert!(matches!(shown(&own, other), Err(Refusal::Denied(_))));
         }
         for work in [&own, &unshown, &unread] {
             let run = Run {
                 branch_label: public.clone(),
                 result: Err(FaultObservation {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    reason: None,
                     fault: RunFault::FuelExhausted,
                     label: own.clone(),
                 }),
@@ -5152,7 +5215,7 @@ mod tests {
                 let text = "The handler reached the fuel limit (5).".into();
                 assert_eq!(result, Ok(Change::Threw { text }));
             } else {
-                assert_eq!(result, Err(Refusal::Refused));
+                assert!(matches!(result, Err(Refusal::Denied(_))));
             }
         }
     }

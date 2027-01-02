@@ -117,8 +117,8 @@ pub enum Unsupported {
     /// An argument the runtime cannot carry, such as a row reference
     /// or a file in a call to another space (XSPACE-70).
     Argument = 2,
-    /// A value of a tab in an event that no page of this instance sent (change
-    /// 4b of plan 5).
+    /// A session value without a tab, or a write to a session field of a list
+    /// that another instance owns.
     TabValue = 3,
     /// A file that belongs to another space (change 5 of plan 9).
     File = 4,
@@ -189,7 +189,9 @@ pub enum ReasonClass {
     Expired,
     Dependency,
     Handler,
-    Policy,
+    // Older releases must still be able to read the space after a rollback.
+    #[cfg_attr(feature = "server", serde(rename = "Policy", alias = "Label"))]
+    Label,
     Guard,
     Evidence,
     Budget,
@@ -213,7 +215,7 @@ impl ReasonClass {
             Self::Expired => 2,
             Self::Dependency => 3,
             Self::Handler => 4,
-            Self::Policy => 5,
+            Self::Label => 5,
             Self::Guard => 6,
             Self::Evidence => 7,
             Self::Budget => 8,
@@ -256,7 +258,7 @@ impl ReasonClass {
             Self::Expired => "expired",
             Self::Dependency => "dependency",
             Self::Handler => "handler",
-            Self::Policy => "policy",
+            Self::Label => "label",
             Self::Guard => "guard",
             Self::Evidence => "evidence",
             Self::Budget => "budget",
@@ -275,7 +277,7 @@ impl ReasonClass {
     any(feature = "server", feature = "client"),
     derive(Serialize, Deserialize)
 )]
-pub struct PolicyDetail {
+pub struct LabelDetail {
     pub function: u32,
     pub instruction: u32,
     pub source: u32,
@@ -357,7 +359,7 @@ pub enum Detail {
     Window(u64),
     Dependency(Vec<u8>),
     Handler(Vec<u16>),
-    Policy(PolicyDetail),
+    Policy(LabelDetail),
     Row([u8; 32]),
     Field(u32),
     /// The bound that was reached and its value.
@@ -365,6 +367,21 @@ pub enum Detail {
         limit: Limit,
         value: u64,
     },
+}
+
+impl Detail {
+    fn class(&self) -> ReasonClass {
+        match self {
+            Detail::Position(_) => ReasonClass::Invalid,
+            Detail::Window(_) => ReasonClass::Expired,
+            Detail::Dependency(_) => ReasonClass::Dependency,
+            Detail::Handler(_) => ReasonClass::Handler,
+            Detail::Policy(_) => ReasonClass::Label,
+            Detail::Row(_) => ReasonClass::Guard,
+            Detail::Field(_) => ReasonClass::Evidence,
+            Detail::Limit { .. } => ReasonClass::Budget,
+        }
+    }
 }
 
 /// A class and its independently disclosable detail. A missing or unreadable
@@ -391,7 +408,7 @@ impl TryFrom<StoredReason> for Reason {
     fn try_from(stored: StoredReason) -> Result<Self, Self::Error> {
         let reason = stored
             .detail
-            .map_or_else(|| Self::new(stored.class), Self::detailed);
+            .map_or_else(|| Self::restored(stored.class), Self::detailed);
         if reason.class != stored.class {
             return Err("Invalid refusal detail");
         }
@@ -400,24 +417,135 @@ impl TryFrom<StoredReason> for Reason {
 }
 
 impl Reason {
-    pub fn new(class: ReasonClass) -> Self {
+    #[cfg(feature = "server")]
+    pub(crate) fn restored(class: ReasonClass) -> Self {
+        Self::bare(class)
+    }
+
+    fn bare(class: ReasonClass) -> Self {
         Self {
             class,
             detail: None,
         }
     }
 
-    pub fn detailed(detail: Detail) -> Self {
-        let class = match detail {
-            Detail::Position(_) => ReasonClass::Invalid,
-            Detail::Window(_) => ReasonClass::Expired,
-            Detail::Dependency(_) => ReasonClass::Dependency,
-            Detail::Handler(_) => ReasonClass::Handler,
-            Detail::Policy(_) => ReasonClass::Policy,
-            Detail::Row(_) => ReasonClass::Guard,
-            Detail::Field(_) => ReasonClass::Evidence,
-            Detail::Limit { .. } => ReasonClass::Budget,
-        };
+    pub fn label(denied: commonfabric_core_kernel::Denied, detail: Option<LabelDetail>) -> Self {
+        if denied.check() == commonfabric_core_kernel::Check::Integrity {
+            return Self::evidence();
+        }
+        Self {
+            class: ReasonClass::Label,
+            detail: detail.map(Detail::Policy),
+        }
+    }
+
+    pub fn without_detail(&self) -> Self {
+        Self::bare(self.class)
+    }
+
+    /// A class supplied without a kernel decision can never state a label.
+    pub fn from_class(class: ReasonClass) -> Option<Self> {
+        if class == ReasonClass::Label {
+            return None;
+        }
+        Some(Self {
+            class,
+            detail: None,
+        })
+    }
+
+    pub fn limited(limit: Limit, value: u64) -> Self {
+        Self::detailed(Detail::Limit { limit, value })
+    }
+
+    pub fn message(text: Vec<u16>) -> Self {
+        Self::detailed(Detail::Handler(text))
+    }
+
+    pub fn row(id: [u8; 32]) -> Self {
+        Self::detailed(Detail::Row(id))
+    }
+
+    pub fn field(id: u32) -> Self {
+        Self::detailed(Detail::Field(id))
+    }
+
+    pub fn invalid() -> Self {
+        Self::bare(ReasonClass::Invalid)
+    }
+
+    pub fn not_found() -> Self {
+        Self::bare(ReasonClass::NotFound)
+    }
+
+    pub fn expired() -> Self {
+        Self::bare(ReasonClass::Expired)
+    }
+
+    pub fn dependency() -> Self {
+        Self::bare(ReasonClass::Dependency)
+    }
+
+    pub fn handler() -> Self {
+        Self::bare(ReasonClass::Handler)
+    }
+
+    pub fn guard() -> Self {
+        Self::bare(ReasonClass::Guard)
+    }
+
+    pub fn budget() -> Self {
+        Self::bare(ReasonClass::Budget)
+    }
+
+    pub fn unavailable() -> Self {
+        Self::bare(ReasonClass::Unavailable)
+    }
+
+    pub fn stale_render() -> Self {
+        Self::bare(ReasonClass::StaleRender)
+    }
+
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    pub fn missing_role(role: Option<Role>, required: Role) -> Self {
+        Self::bare(ReasonClass::missing_role(role, required))
+    }
+
+    pub fn role(value: Role) -> Self {
+        Self::bare(ReasonClass::Role(value))
+    }
+
+    pub fn session(value: SessionReason) -> Self {
+        Self::bare(ReasonClass::Session(value))
+    }
+
+    pub fn unsupported(value: Unsupported) -> Self {
+        Self::bare(ReasonClass::Unsupported(value))
+    }
+
+    /// Checks a session's bound against the label of the destination before
+    /// either has an identifier in the event dictionary.
+    pub fn check_bound(
+        floor: Option<&commonfabric_core_kernel::Label>,
+        destination: &commonfabric_core_kernel::Label,
+    ) -> Result<Option<Self>, commonfabric_core_kernel::KernelFault> {
+        use commonfabric_core_kernel::{Access, LabelDictionary};
+        let Some(floor) = floor else { return Ok(None) };
+        let mut labels = LabelDictionary::new();
+        let value = labels.intern(floor.clone())?;
+        let field = labels.intern(destination.clone())?;
+        Ok(match labels.check_write(&value, &field)? {
+            Access::Allowed => None,
+            Access::Refused(denied) => Some(Self::label(denied, None)),
+        })
+    }
+
+    pub fn evidence() -> Self {
+        Self::bare(ReasonClass::Evidence)
+    }
+
+    pub(crate) fn detailed(detail: Detail) -> Self {
+        let class = detail.class();
         Self {
             class,
             detail: Some(detail),
@@ -433,17 +561,88 @@ impl Reason {
     }
 }
 
+/// A reply received from a peer. Its class is information for the client,
+/// not authority to put a new refusal in the log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceivedReason {
+    class: ReasonClass,
+    detail: Option<Detail>,
+}
+
+impl From<Reason> for ReceivedReason {
+    fn from(reason: Reason) -> Self {
+        Self {
+            class: reason.class,
+            detail: reason.detail,
+        }
+    }
+}
+
+impl ReceivedReason {
+    pub fn plain(class: ReasonClass) -> Self {
+        Self {
+            class,
+            detail: None,
+        }
+    }
+
+    pub fn without_detail(&self) -> Self {
+        Self::plain(self.class)
+    }
+
+    pub fn detailed(detail: Detail) -> Self {
+        let class = detail.class();
+        Self {
+            class,
+            detail: Some(detail),
+        }
+    }
+
+    pub fn class(&self) -> ReasonClass {
+        self.class
+    }
+
+    pub fn detail(&self) -> Option<&Detail> {
+        self.detail.as_ref()
+    }
+}
+
+/// A delivery check can hide the detail of a stored receipt or of its
+/// outgoing copy. It cannot change the class or create a refusal.
+pub trait Redact {
+    fn detail(&self) -> Option<&Detail>;
+    fn without_detail(&self) -> Self;
+}
+
+impl Redact for Reason {
+    fn detail(&self) -> Option<&Detail> {
+        self.detail()
+    }
+    fn without_detail(&self) -> Self {
+        self.without_detail()
+    }
+}
+
+impl Redact for ReceivedReason {
+    fn detail(&self) -> Option<&Detail> {
+        self.detail()
+    }
+    fn without_detail(&self) -> Self {
+        self.without_detail()
+    }
+}
+
 /// The observations released for a settled event.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
-pub enum Disposition {
+pub enum Disposition<R = Reason> {
     Committed {
         positions: Positions,
         result: Shown<Value>,
         minted: Vec<Minted>,
     },
     Refused {
-        reason: Reason,
+        reason: R,
     },
     Fault,
     PlanChanged,
@@ -520,6 +719,27 @@ impl ObservationLabel {
         })
     }
 
+    /// A forwarded call depends on the receiver's disposition. Only the
+    /// caller's result is returned, and its extra limits stay separate.
+    pub fn include_receiver(caller: &mut Option<Self>, receiver: Option<Self>) {
+        let Some(mut receiver) = receiver else {
+            return;
+        };
+        receiver.discard_result();
+        let Some(outer) = caller else {
+            *caller = Some(receiver);
+            return;
+        };
+        let result = outer.disposition_label().map(|decision| {
+            outer.id = 0;
+            std::mem::replace(&mut outer.label, decision)
+        });
+        outer.label = commonfabric_core_kernel::join_labels(&outer.label, &receiver.label);
+        if let Some(result) = result {
+            outer.with_result(&result);
+        }
+    }
+
     /// A late refusal delivers no part of the provisional result.
     pub fn discard_result(&mut self) {
         if let Some(label) = self.disposition_label() {
@@ -554,11 +774,11 @@ pub enum NotKept {
 /// correlation only and never participate in retry lookup.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
-pub struct Outcome {
+pub struct Outcome<R = Reason> {
     pub event: Option<Vec<u8>>,
     pub request: Option<u32>,
     pub generation: u64,
-    pub disposition: Disposition,
+    pub disposition: Disposition<R>,
     /// The values that the event wrote and the commit dropped, because the
     /// installed version has no field for them (LIFE-15). The log does not keep
     /// this. Its outcomes are read by position, and a new part would make them
@@ -573,7 +793,7 @@ pub struct Outcome {
     pub observation: Option<Box<ObservationLabel>>,
 }
 
-impl Outcome {
+impl<R> Outcome<R> {
     /// Tells the receiver only that the event has an outcome (CALL-16).
     pub fn withhold(&mut self) {
         self.disposition = Disposition::Undisclosed;
@@ -582,9 +802,69 @@ impl Outcome {
     }
 }
 
+pub type ReceivedOutcome = Outcome<ReceivedReason>;
+
+impl From<Outcome> for ReceivedOutcome {
+    fn from(receipt: Outcome) -> Self {
+        let disposition = match receipt.disposition {
+            Disposition::Committed {
+                positions,
+                result,
+                minted,
+            } => Disposition::Committed {
+                positions,
+                result,
+                minted,
+            },
+            Disposition::Refused { reason } => Disposition::Refused {
+                reason: reason.into(),
+            },
+            Disposition::Fault => Disposition::Fault,
+            Disposition::PlanChanged => Disposition::PlanChanged,
+            Disposition::Undisclosed => Disposition::Undisclosed,
+        };
+        Self {
+            event: receipt.event,
+            request: receipt.request,
+            generation: receipt.generation,
+            disposition,
+            not_kept: receipt.not_kept,
+            observation: receipt.observation,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forwarded_call_keeps_both_decisions_and_only_the_callers_result() {
+        use commonfabric_core_kernel::{Atom, Label, join_labels};
+        let user = |name: &str| Label {
+            confidentiality: vec![vec![Atom::User(name.into())]],
+            ..Label::default()
+        };
+        let mut caller = ObservationLabel {
+            id: 0,
+            label: user("Ada"),
+        };
+        caller.with_result(&user("Bea"));
+        let mut receiver = ObservationLabel {
+            id: 0,
+            label: user("Cal"),
+        };
+        receiver.with_result(&user("Dan"));
+
+        let mut observed = Some(caller);
+        ObservationLabel::include_receiver(&mut observed, Some(receiver));
+        let mut observed = observed.unwrap();
+        let decision = join_labels(&user("Ada"), &user("Cal"));
+        assert_eq!(observed.label, join_labels(&decision, &user("Bea")));
+        observed.discard_result();
+        assert_eq!(observed.label, decision);
+        assert_eq!(observed.id, 0);
+    }
 
     #[test]
     fn a_refusal_names_only_the_cases_the_reader_knows() {
@@ -622,7 +902,7 @@ mod tests {
             (Expired, "expired"),
             (Dependency, "dependency"),
             (Handler, "handler"),
-            (Policy, "policy"),
+            (Label, "label"),
             (Guard, "guard"),
             (Evidence, "evidence"),
             (Budget, "budget"),
@@ -635,7 +915,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let reason = Reason::new(class);
+            let reason = ReceivedReason::plain(class);
             assert_eq!(reason.class().code() as usize, code);
             assert_eq!(reason.class().name(), name);
             assert!(reason.detail().is_none());

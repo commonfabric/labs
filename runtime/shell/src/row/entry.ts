@@ -692,7 +692,7 @@ async function browserRuntime(
 
   const { connect, retire } = identityConnections(
     (did) => {
-      // Views that move ask for their own rows from the positions they hold.
+      // Views that move ask for their own rows.
       const address = movable() ? undefined : firstView(device);
       return device === rootDevice
         ? connectRoot(did, address)

@@ -267,6 +267,9 @@ async function page(
 
   /** How many pages old the oldest waiting gesture was at each paint. */
   const waited: number[] = [];
+
+  /** How many pages old each gesture was when the core got it. */
+  const overtaken: number[] = [];
   const frames = new Set<() => void>();
 
   /** What the page does 150 ms after a press, as long as it waits. */
@@ -464,7 +467,7 @@ async function page(
 
   /** The newest delivery of the view when each event was sent. */
   const heldAt = new Map<string, Held>();
-  let held: Held = { seq: 0n, positions: { space: 10n, user: 1n } };
+  let held: Held = { seq: 0n, positions: told };
 
   const tick = (_now: number, behind = 0) => {
     waited.push(behind);
@@ -553,7 +556,8 @@ async function page(
       unsubscribe: () => reply({ changes: [] }),
     },
     codec: {
-      encodeGesture({ payload }) {
+      encodeGesture({ payload }, behind = 0) {
+        overtaken.push(behind);
         taken.push(payload?.value ?? payload?.message ?? "press");
         return none;
       },
@@ -692,6 +696,7 @@ async function page(
     refusals,
     made,
     waited,
+    overtaken,
     predictions,
     confirmations,
     dialogs,
@@ -856,14 +861,14 @@ async function page(
     deliver(
       values: Values,
       outcomes: EventOutcome[] = [],
-      { label = 7, painted = true, inList = false, user = 1n } = {},
+      { label = 7, painted = true, inList = false } = {},
     ) {
       const change = Object.keys(values).length > 0;
       const delta = rows(values, label, true, inList);
       if (change) labels.apply(delta, true);
       if (!inList) show(values);
       seq++;
-      if (change) held = { seq, positions: { space: 10n + seq, user } };
+      if (change) held = { seq, positions: told };
       for (const { kind, clientEventId } of outcomes) {
         if (kind !== "committed") failed.add(clientEventId);
       }
@@ -875,6 +880,27 @@ async function page(
         ...tables,
       }));
       if (painted) paint();
+    },
+
+    /** Delivers what an event left in the tab, whose rows follow later. */
+    deliverTabValues(outcomes: EventOutcome[] = [], tag = 4) {
+      const w = new FrameWriter("payload");
+      w.u32(1);
+      w.u8(tag);
+      w.blob(none);
+      held = { seq: ++seq, positions: { ...told } };
+      listener!.receive(encodeMessage({
+        kind: "frame",
+        seq,
+        deltas: [{
+          subId: 1,
+          positions: held.positions,
+          delta: w.finish(),
+        }],
+        outcomes,
+        ...tables,
+      }));
+      paint();
     },
 
     /**
@@ -911,12 +937,15 @@ async function page(
   };
 }
 
-/** The outcome of an event that the server committed at these positions. */
-const committed = (n: number, positions = { space: 1n }): EventOutcome => ({
+/** What the server tells every client in place of a position (CLIENT-15). */
+const told = { space: 2n ** 53n - 1n, user: 2n ** 53n - 1n };
+
+/** The outcome of an event that the server committed. */
+const committed = (n: number): EventOutcome => ({
   kind: "committed",
   clientEventId: eventId(n),
   generation: 1n,
-  positions,
+  positions: told,
   minted: [],
   result: { kind: "value", value: { kind: "unit" } },
 });
@@ -925,7 +954,7 @@ const refused = (n: number): EventOutcome => ({
   kind: "refused",
   clientEventId: eventId(n),
   generation: 1n,
-  reason: { class: "policy" },
+  reason: { class: "label" },
 });
 
 describe("a press on a reviewed control", () => {
@@ -1000,6 +1029,21 @@ describe("a press on a reviewed control", () => {
     await f.settled();
     expect(f.waited).not.toContain(0);
     expect(f.sent).toHaveLength(2);
+    expect(f.refusals).toEqual([]);
+  });
+
+  it("sends the values of the page that has the typed text", async () => {
+    await using f = await page([0]);
+    f.type("Hello");
+    await f.press();
+    expect(f.sent).toHaveLength(1);
+    // The typed text also changes what the button passes to its handler.
+    f.change({ kind: "Baseline" });
+    f.deliver({ 0: "Hello" }, [committed(1)]);
+    f.paint();
+    await f.settled();
+    expect(f.sent).toHaveLength(2);
+    expect(f.overtaken).toEqual([0, 0]);
     expect(f.refusals).toEqual([]);
   });
 
@@ -1523,30 +1567,39 @@ describe("a press on a reviewed control", () => {
     f.unrelated();
     await f.press();
     expect(f.refusals).toHaveLength(1);
-    expect(f.field.value).toBe("");
   });
 
   describe("when the rows of a letter come after its answer", () => {
-    for (const late of [{ space: 13n }, { space: 1n, user: 2n }]) {
-      const where = "user" in late ? "person's own state" : "space";
-      it(`keeps the text until the ${where} arrives`, async () => {
-        await using f = await page();
-        f.type("Hello");
-        f.deliver({}, [committed(1, late)]);
-        await f.press();
-        expect(f.sent).toHaveLength(1);
-        expect(f.refusals).toHaveLength(1);
-        expect(f.field.value).toBe("Hello");
-        f.deliver({ 0: "Hello" }, [], { user: 2n });
-        await f.press();
-        f.expectSigned(f.sent[1], { 0: "Hello" });
-      });
-    }
+    it("keeps the text until they arrive", async () => {
+      await using f = await page();
+      f.type("Hello");
+      f.deliver({}, [committed(1)]);
+      await f.press();
+      expect(f.sent).toHaveLength(1);
+      expect(f.refusals).toHaveLength(1);
+      expect(f.field.value).toBe("Hello");
+      f.deliver({ 0: "Hello" });
+      await f.press();
+      f.expectSigned(f.sent[1], { 0: "Hello" });
+    });
+
+    it("does not take the values of the tab for them", async () => {
+      await using f = await page();
+      f.type("Hello");
+      f.deliverTabValues([committed(1)]);
+      f.deliverTabValues([], 5);
+      await f.press();
+      expect(f.refusals).toHaveLength(1);
+      expect(f.field.value).toBe("Hello");
+      f.deliver({ 0: "Hello" });
+      await f.press();
+      f.expectSigned(f.sent[1], { 0: "Hello" });
+    });
 
     it("gives the text up at the second refusal", async () => {
       await using f = await page();
       f.type("Hello");
-      f.deliver({}, [committed(1, { space: 13n })]);
+      f.deliver({}, [committed(1)]);
       await f.press();
       expect(f.field.value).toBe("Hello");
       await f.press();
@@ -1561,7 +1614,7 @@ describe("a press on a reviewed control", () => {
       f.type("Hello");
       f.deliver({ 0: "Hello" }, [committed(1)]);
       f.type("Hello!");
-      f.deliver({}, [committed(2, { space: 13n })]);
+      f.deliver({}, [committed(2)]);
       f.predictions.push([setHole(1, 0, "")]);
       f.unrelated();
       expect(f.field.value).toBe("");
@@ -1573,7 +1626,7 @@ describe("a press on a reviewed control", () => {
     it("gives the text up once they arrive without it", async () => {
       await using f = await page();
       f.type("Hello");
-      f.deliver({}, [committed(1, { space: 13n })]);
+      f.deliver({}, [committed(1)]);
       f.deliver({ 1: "$20" });
       await f.press();
       expect(f.refusals).toHaveLength(1);
@@ -1584,7 +1637,7 @@ describe("a press on a reviewed control", () => {
   it("gives up a text that the view of a new connection does not have", async () => {
     await using f = await page();
     f.type("Hello");
-    f.deliver({}, [committed(1, { space: 100n })]);
+    f.deliver({}, [committed(1)]);
     f.connected(false);
     await f.reconnect({ 0: "", 1: "$10" });
     await f.press();
@@ -1595,7 +1648,7 @@ describe("a press on a reviewed control", () => {
   it("gives up a text whose answer tells of another space", async () => {
     await using f = await page([0], "input", { elsewhere: true });
     f.type("Hello");
-    f.deliver({}, [committed(1, { space: 100n })]);
+    f.deliver({}, [committed(1)]);
     await f.press();
     expect(f.refusals).toHaveLength(1);
     expect(f.field.value).toBe("");
@@ -2001,7 +2054,7 @@ describe("a press on a reviewed control", () => {
     it("is refused before that when the server does not hold the text", async () => {
       await using f = await page([0], "input", { confirmed: true });
       f.type("Hello");
-      f.deliver({}, [committed(1)]);
+      f.deliver({ 1: "$20" }, [committed(1)]);
       await f.press();
       expect(f.confirmations).toEqual([]);
       expect(f.refusals).toHaveLength(1);
