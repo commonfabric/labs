@@ -1367,6 +1367,9 @@ fn application(
     };
     let mut arrays = BTreeMap::new();
     let mut withheld = BTreeMap::new();
+    // No instance is stored for one that only computes values, so no projection has
+    // its fields. The child keeps them for the parts that it passes the instance to.
+    let mut computed = Vec::new();
     // The child reads an instance through its parent's projection. Both plans
     // have one ID for the contract, because an ID comes from the program's
     // lineage and the contract's shape. A part of another program reads it through
@@ -1399,7 +1402,15 @@ fn application(
             withheld.insert(id, source);
             continue;
         }
-        let Some(mut value) = projected_member(context, *handle, interface, export) else {
+        if let Some(value) = values.get(&id) {
+            computed.push((slot, value.clone()));
+            continue;
+        }
+        let projected = projected_member(context, *handle, interface, export);
+        let received = projected.is_none();
+        let value =
+            projected.or_else(|| received_member(eval, *handle, child, (interface, export)));
+        let Some(mut value) = value else {
             continue;
         };
         let mut by = labels.observed(&instance.label).ok()?;
@@ -1409,10 +1420,13 @@ fn application(
         value.label = labels
             .passed_on(&[&value.label], commonfabric_core_kernel::LedBy::Data(&by))
             .ok()?;
+        if received {
+            computed.push((slot, value.clone()));
+        }
         if array_input(id)? && !matches!(*value.value, Value::Reason(_)) {
             arrays.insert(id, ArraySource::Passed(*handle, value.clone()));
         }
-        values.entry(id).or_insert(value);
+        values.insert(id, value);
     }
     let left_out = left_out(child, named, |id| passed(id) || values.contains_key(id))
         .map(|id| (id, row))
@@ -1467,9 +1481,11 @@ fn application(
         }
     };
     own.label_own_lists(child, &relations, &mut world, labels);
+    world.own_created_instances(child, row, &labels.public());
     world.inputs.extend(inputs);
     world.query_parameters.extend(parameters);
     world.member_arrays.extend(arrays);
+    world.member_values.extend(computed);
     world.left_out = left_out;
     for (input, source) in withheld {
         world.withheld.input(input, source);
@@ -1482,6 +1498,27 @@ fn application(
         }
     }
     Some(world)
+}
+
+/// Finds a field of an instance that the part in `eval` received and passes on to
+/// `child` under another contract. A part can ask for fewer fields than it was given,
+/// but a field keeps its name.
+fn received_member(
+    eval: &Evaluator,
+    instance: Id,
+    child: &VerifiedPlan,
+    (interface, export): (InterfaceId, ExportFieldId),
+) -> Option<Datum> {
+    use commonfabric_core_exec::space_instance::instance_interface;
+    let plan = eval.plan();
+    let contract = child.interface.requires.get(&interface)?;
+    let name = &contract.outputs.get(&export)?.name.current;
+    plan.interface.member_inputs.values().find_map(|member| {
+        let given = instance_interface(plan, plan.inputs.get(&member.instance)?)?;
+        let contract = plan.interface.requires.get(&given)?;
+        let same = contract.outputs.get(&member.export)?.name.current == *name;
+        same.then(|| projected_member(eval.world, instance, given, member.export))?
+    })
 }
 
 /// A mounted child inherits the authenticated context of `parent`, but none of
