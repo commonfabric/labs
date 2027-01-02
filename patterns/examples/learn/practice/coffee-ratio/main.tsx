@@ -176,21 +176,26 @@ export default pattern((s: PatternState<State>) => {
                 </strong>
               </div>
             </div>
-            {coffee !== undefined && s.step < LAST_STEP && (
-              <cf-button
-                color="primary"
-                variant="solid"
-                size="lg"
-                onClick={nextStep(s)}
-              >
-                Next step
-              </cf-button>
-            )}
-            {s.step > 1 && (
-              <cf-button color="neutral" onClick={startAgain(s)}>
-                Start again
-              </cf-button>
-            )}
+            {/* On two sides, so that a double click never presses both. */}
+            <div style="display:flex;justify-content:space-between;align-items:center;min-height:2.5rem">
+              {coffee !== undefined && s.step < LAST_STEP && (
+                <cf-button
+                  color="primary"
+                  variant="solid"
+                  size="lg"
+                  onClick={nextStep(s)}
+                >
+                  Next step
+                </cf-button>
+              )}
+              {s.step > 1 && (
+                <div style="margin-left:auto">
+                  <cf-button color="neutral" onClick={startAgain(s)}>
+                    Start again
+                  </cf-button>
+                </div>
+              )}
+            </div>
           </div>
           {coffee !== undefined && (
             <ol style="width:20rem;max-width:100%;margin:0;padding:0">
