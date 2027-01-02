@@ -231,9 +231,9 @@ names `rusqlite` or `libsqlite3-sys` must name the same version, and the lock
 files of `runtime/core` and `runtime/client/integration/native` move together.
 
 `runtime/core/store/src/binding/probe.c` stands between SQLite and the file
-system, and stops the build at any SQLite version but the one it names. Compare
-these parts of the new amalgamation with the old one before you change that
-number:
+system. On macOS and Linux it stops the build at any SQLite version but the one
+it names. Compare these parts of the new amalgamation with the old one before
+you change that number:
 
 - the start of `struct unixFile`, and `UNIXFILE_DIRSYNC`;
 - the writes and syncs in `sqlite3WalFrames` and `walWriteOneFrame`, and their
