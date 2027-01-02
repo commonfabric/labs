@@ -9,10 +9,10 @@ pattern. It is for the person who decides what to repair first.
 
 These five repairs would help authors most:
 
-1. Let a list inside a list compare with the row around it ([2][f2]).
-2. Ignore the second press of a double click on another control ([3][f3]).
-3. Empty a field at once when its text is sent ([4][f4]).
-4. Withhold only the value that is private, and not the whole page ([1][f1]).
+1. Send what was typed with a press, and empty a form at once ([1][f1]).
+2. Withhold only the value that is private, and not the whole page ([2][f2]).
+3. Let a list inside a list compare with the row around it ([3][f3]).
+4. Ignore the second press of a double click on another control ([4][f4]).
 5. Let `cf test` allow the server's work and draw all parts ([10][f10]).
 
 What works well: several people on one page, parts inside parts, and two
@@ -25,27 +25,28 @@ list to more people.
 Most of what was planned can be built. Four things stand in the way of authors
 and of the people who use a pattern.
 
-- **What a person types or presses quickly is stored wrongly.** The second press
-  of a double click often reaches another button, for example "Remove" of the
-  next row. 45 of the 68 patterns were changed because of it (finding 3). If one
-  handler stores a text and empties its field, the next entry can be joined to
-  the last one (finding 4).
+- **What a person types or presses quickly is stored wrongly.** A form can join
+  two entries, or lose the last letter or a whole entry, and nothing reports it.
+  21 of the 68 patterns were changed, and a form with several fields still fails
+  on a slow page (finding 1). The second press of a double click often reaches
+  another button, for example "Remove" of the next row. 45 patterns were changed
+  because of it (finding 4).
 - **The compiler refuses common forms, and its message does not name the
   cause.** A list inside a list, a list that the page computes, and starting
-  rows beside `once` are the main ones (findings 2, 5, 9 and 11). The compiler
+  rows beside `once` are the main ones (findings 3, 5, 9 and 11). The compiler
   stops at the first error, so each one costs a run. New readers needed between
   4 and 23 runs for one pattern, and nine of ten named the list inside a list.
 - **A page closes as a whole.** One value that a page may not show removes the
   whole page, and so does too much work for its rows. Nobody can then repair it
   from the page. 12 patterns had trouble with a value that only some people may
-  read (findings 1 and 7). In 10 examples a server refused the page, or a part
+  read (findings 2 and 7). In 10 examples a server refused the page, or a part
   of it, after enough rows had been added (finding 6). For a withheld value the
   person reads "This page does not exist, or you cannot open it.", which is not
   true (finding 8).
 - **`cf test` answers wrongly in both directions.** It does not draw the parts
   of a page, waits for each answer, and presses buttons that are disabled, so
   quick presses, button names, forms, date fields and live values fail only in a
-  browser (findings 3, 4, 13, 14, 15 and 17). It also refuses pages that a
+  browser (findings 1, 4, 13, 14, 15 and 17). It also refuses pages that a
   server opens, because it allows a sixteenth of the server's work. 11 patterns
   were changed after a refusal that nobody had seen on a server (finding 10).
 
@@ -83,10 +84,10 @@ Pull requests are those of `commonfabric/labs` on January 2, 2027.
 
 | | Finding | Examples | Seen in | Confirmed | Open pull request |
 | --: | --- | --- | --- | --- | --- |
-| 1 | [After a page reads a private value, its public values count as private](#1-after-a-page-reads-a-private-value-its-public-values-count-as-private) | 12 | server, browser, test | yes, repeated | 11165 in part, 11521 (draft) |
-| 2 | [A list inside a list cannot use the row around it](#2-a-list-inside-a-list-cannot-use-the-row-around-it) | 6 | test | yes, repeated | none found |
-| 3 | [The second press of a double click reaches another control](#3-the-second-press-of-a-double-click-reaches-another-control) | 45 changed | browser | yes | none found |
-| 4 | [A field is emptied late, so two entries are stored as one](#4-a-field-is-emptied-late-so-two-entries-are-stored-as-one) | 4 seen, 14 changed | browser | yes | none that says so, perhaps 11786 and 11802 |
+| 1 | [A form stores joined or cut-off text after quick typing](#1-a-form-stores-joined-or-cut-off-text-after-quick-typing) | 7 seen, 21 changed | browser | yes | 11831 for lost letters |
+| 2 | [After a page reads a private value, its public values count as private](#2-after-a-page-reads-a-private-value-its-public-values-count-as-private) | 12 | server, browser, test | yes, repeated | 11165 in part, 11521 (draft) |
+| 3 | [A list inside a list cannot use the row around it](#3-a-list-inside-a-list-cannot-use-the-row-around-it) | 6 | test | yes, repeated | none found |
+| 4 | [The second press of a double click reaches another control](#4-the-second-press-of-a-double-click-reaches-another-control) | 45 changed | browser | yes | none found |
 | 5 | [Only stored rows can become elements](#5-only-stored-rows-can-become-elements) | 10 | test | yes, repeated | none found |
 | 6 | [A page whose rows need too much work closes for everybody](#6-a-page-whose-rows-need-too-much-work-closes-for-everybody) | 10 | server, browser | yes | none found |
 | 7 | [A value for a role closes the page to everybody else](#7-a-value-for-a-role-closes-the-page-to-everybody-else) | 2 | server, test | yes, repeated | 11165 for a field |
@@ -95,19 +96,158 @@ Pull requests are those of `commonfabric/labs` on January 2, 2027.
 | 10 | [`cf test` passes what fails in a browser, and refuses what a server opens](#10-cf-test-passes-what-fails-in-a-browser-and-refuses-what-a-server-opens) | 12 and 11 | test, browser | yes, repeated in part | none found |
 | 11 | [`interface` means a stored row, and the message does not say so](#11-interface-means-a-stored-row-and-the-message-does-not-say-so) | 10 | test | yes, repeated | none found |
 | 12 | [Starting rows hold few types, and their file cannot be imported](#12-starting-rows-hold-few-types-and-their-file-cannot-be-imported) | 16 | test | yes, repeated | none found |
-| 13 | [`cf-button` has a wrong name or none for a screen reader](#13-cf-button-has-a-wrong-name-or-none-for-a-screen-reader) | 4 | browser | yes | none found |
+| 13 | [`cf-button` has a wrong name or none for a screen reader](#13-cf-button-has-a-wrong-name-or-none-for-a-screen-reader) | 4 seen, 3 more changed | browser | yes | none found |
 | 14 | [`cf-button` and `cf-input` do not take part in a form](#14-cf-button-and-cf-input-do-not-take-part-in-a-form) | 4 | browser, test | yes | none found |
 | 15 | [A date field loses what a person types](#15-a-date-field-loses-what-a-person-types) | 6 | browser | yes | none found |
 | 16 | [No page can learn the day where its reader is](#16-no-page-can-learn-the-day-where-its-reader-is) | 7 | browser, test | yes | none found |
 | 17 | [Live values are lost in four ways](#17-live-values-are-lost-in-four-ways) | 2 | browser | yes | none found |
 | 18 | [Parts that work in a test are missing or do nothing in a browser](#18-parts-that-work-in-a-test-are-missing-or-do-nothing-in-a-browser) | 3 | browser | yes, two cases no | 11594 (draft), 11817 |
 | 19 | [The editor offers attributes that the compiler refuses](#19-the-editor-offers-attributes-that-the-compiler-refuses) | 15 | test | yes, repeated | none found |
-| 20 | [Two people or two quick presses undo each other or count twice](#20-two-people-or-two-quick-presses-undo-each-other-or-count-twice) | 16 | browser | 6 of 16 | none found |
+| 20 | [Two people or two quick presses undo each other or count twice](#20-two-people-or-two-quick-presses-undo-each-other-or-count-twice) | 31 | browser | 6 of 31 | none found |
 
 "Test" means `cf test`, which also shows what the compiler refuses. "Server"
 means a local deployment, used by `cf` or by a browser.
 
-### 1. After a page reads a private value, its public values count as private
+### 1. A form stores joined or cut-off text after quick typing
+
+**What happens.** Somebody types a text, presses Enter, and types the next one.
+Three things can go wrong, and nothing reports them:
+
+- *Joined entries.* If one handler stores the text and empties the field, the
+  field keeps its old text until the answer of the server arrives. What is typed
+  before that is added to it. After "alpha", Enter and "bravo", the list holds
+  "alpha" and "alphabravo".
+- *Lost letters.* If the press sends the text of the page, as in `onClick={() =>
+  add(s)({ text: s.draft })}`, and comes right after the last key, the last
+  letter is missing. In `flat-hunt`, "0 Oak Lane x0" was stored as "0 Oak Lane
+  x".
+- *Lost entries.* If the page has no text yet at that moment, the handler that
+  stores refuses the empty text, and the one that empties the form takes the
+  whole entry away.
+
+This is the usual form, with one handler:
+
+```text
+const add = handler<{ text: string }, State>(({ text }, s) => {
+  s.lines.push({ text });   // shared
+  s.draft = "";             // PerSession
+});
+<cf-input value={s.draft} oncf-input={write} oncf-submit={() => add({ text: s.draft })} />
+```
+
+**Measured** ([f1](notes/f1.md)). The numbers are entries stored whole, of 20,
+typed with real keys, 30 ms apart. The four numbers in a cell are for 0, 10, 30
+and 60 ms between the last key and Enter. On the fast page, the next entry of
+`lent-things` began 60 ms after Enter. On the slow page, which Chrome slowed six
+times, it began after one second. In 04 it began once the sign had changed. A
+press with the mouse gave similar numbers.
+
+| Form | Enter | Enter, slow page |
+| --- | --- | --- |
+| `lent-things` (two fields), one handler stores and empties | 1, 1, 4, 1 | 2, 1, 1, 1 |
+| `lent-things`, the page sends the values, and a second handler empties | 2, 16, 20, 20 | 0, 0, 0, 1 |
+| `lent-things`, the handler reads the stored fields, and a second one empties | 20, 20, 20, 20 | 20, 20, 20, 18 |
+| 04 (one field), one handler | 9, 20, 20, 20 | 0, 0, 2, 17 |
+| 04, the page sends the text, and a second handler empties | 3, 20, 19, 20 | 0, 0, 7, 18 |
+| 04, the handler reads the stored field, and a second one empties | 20, 20, 20, 20 | 20, 20, 20, 20 |
+| `cf-message-input`, in a copy of 06 | 20, 20, 20, 20 | 20, 20, 20, 20 |
+
+The first row has joined entries. In the second row, the missing entries lack
+their last letter on the fast page, and on the slow one nearly all were lost. In
+the rows of 04, most of the missing ones lack their last letters.
+
+**Who is affected.** Everybody who types into a form, and more so on a slow
+computer. It was seen in 04, 11, 13, `flat-hunt`, `garden-year`, `lent-things`
+and `reading-digest`. In 13 one pair of words in four was joined even after a
+pause of about a second. 21 patterns were changed because of it:
+
+- 04, 11, 23, 37, 38, 39, `garden-year`, `lent-things`, `moon-calendar`,
+  `phrase-book`, `quote-jar`, `reading-digest` and `savings-goal` have a second
+  handler that empties the form, and the first one reads the stored fields.
+- 12, 16, 29, `chord-sheet`, `flat-hunt` and `quiz-night` read the stored
+  fields. They take one entry at a time.
+- 13 and 30 use `cf-message-input`.
+
+15, 20 and `car-care` still empty the fields in the handler that stores. The
+server and the browser ran on one busy computer, so the times on another one
+will differ.
+
+**Cause.**
+
+1. The server runs a handler that stores shared data, unless the browser can
+   predict it. The browser then writes the values of the tab only after the
+   event is confirmed (read for this report, not traced: `committed_session`,
+   `core/exec/src/client/mod.rs:3883-3885`). A handler that changes only the tab
+   runs in the browser at once, but not if it reads `time` or `utcDay` from its
+   third parameter (read, `core/compiler/src/lower/view.rs:422`).
+2. A field shows a letter at once, and the rest of the page gets it only after
+   the handler of the field has run. A press sends the values that the page
+   showed (read: CLIENT-141, and the description of #11831).
+3. The guide recommends the faulty form twice: "Submit a guarded draft" says
+   "save the notice and clear the draft in the same handler", and "Two presses
+   before the first answer" says "empty the field in the handler that saves its
+   value". It does not say which handlers run in the browser.
+
+**What the examples do.** The handler that stores takes no text from the page
+and reads the stored `PerSession` fields. A second handler, on `onSubmit`,
+changes only the tab, so the browser runs it at once:
+
+```text
+const lend = handler<void, State>((_, s) => {
+  const what = s.what.trim(), to = s.to.trim();
+  if (what === "" || to === "") throw new Error("Fill in both fields.");
+  s.loans.push({ what, to });
+});
+const clearForm = handler<void, State>((_, s) => {
+  if (s.what.trim() === "" || s.to.trim() === "") return;  // `lend` refuses it
+  s.what = "";
+  s.to = "";
+});
+<form role="form" onSubmit={clearForm(s)}>
+  …
+  <button type="submit" onClick={lend(s)}>Make a card</button>
+</form>
+```
+
+The form has three traps of its own. The second handler has to keep what the
+first one refuses. The button must always be there: 04 showed it only while
+there was text, and Enter without a button only emptied the field. And the
+second handler must not read `utcDay` itself, so 11 and `savings-goal` send it
+the day.
+
+**What remains.**
+
+- No form for several fields that was tried is safe on a slow page. With the
+  last form of `lent-things`, a page slowed six times and the next entry 500 ms
+  after Enter, 1 of 20 entries was stored whole. With 200 ms the page said "Row
+  client delivery backlog exceeded".
+- `cf-message-input` empties itself and stored 20 of 20 there even with 60 ms.
+  It holds one text only.
+- A `Confidential` draft cannot use the form above. In `message-in-a-bottle` the
+  server refused every press whose handler read the draft ("This action is not
+  allowed by the space's policy."), while the tests passed. This pattern still
+  sends the text of the page, so a quick press can lose its last letter. It
+  works because the argument of a press carries no label, which is entry 1 of
+  [Security and privacy](#security-and-privacy). A repair of that entry has to
+  give such a draft another way.
+
+**Confirmed** in a browser on a server with real keys, in seven patterns and a
+small source. `cf test` cannot show it: for this report a source with one
+handler stored "alpha" and "bravo" there.
+
+**Repair.** #11831 adds to a press what the person had typed before it. By its
+description it ends the lost letters. It does not mention joined entries, and it
+was not tried. For those, empty the field in the browser at once, also if the
+server has to run the handler, or keep the letters that were typed after the
+press. A component that holds several fields as `cf-message-input` holds one
+would also help. Change both sections of the guide. #11786, #11802 and #11825
+let the browser run more handlers, which can make joined entries rarer. None of
+them names the case.
+
+Notes: [f1](notes/f1.md), [vp5](notes/vp5.md), [f3](notes/f3.md),
+[f5](notes/f5.md), [vp10](notes/vp10.md), [p5b](notes/p5b.md).
+
+### 2. After a page reads a private value, its public values count as private
 
 **What happens.** A profile is private until its owner publishes it. If a page
 shows the name from such a profile, its owner can often not open the page,
@@ -185,7 +325,7 @@ Notes: [private-profiles](notes/private-profiles.md), [v21-22](notes/v21-22.md),
 [v28-30](notes/v28-30.md), [b40](notes/b40.md), [p8](notes/p8.md),
 [v23-25](notes/v23-25.md).
 
-### 2. A list inside a list cannot use the row around it
+### 3. A list inside a list cannot use the row around it
 
 **What happens.** Groups with their rows, such as comments below each post, do
 not compile in the form that every author writes first:
@@ -223,7 +363,7 @@ a part works for two levels ([vp9](notes/vp9.md)).
 message: "A list inside a list cannot use the row around it. Make a pattern for
 the row, and pass it the row and the whole list."
 
-### 3. The second press of a double click reaches another control
+### 4. The second press of a double click reaches another control
 
 **What happens.** Somebody presses "Remove" twice, as many people do. The first
 press removes the row. The page is drawn again, the next row comes up under the
@@ -282,89 +422,6 @@ place.
 
 Notes: [f1](notes/f1.md), [f3](notes/f3.md), [f4](notes/f4.md),
 [flat](notes/flat.md).
-
-### 4. A field is emptied late, so two entries are stored as one
-
-**What happens.** Somebody types "alpha", presses Enter, and types "bravo". The
-list then holds "alpha" and "alphabravo". The handler has the usual form, in
-which one event stores the text for everybody and empties the field of the tab:
-
-```text
-const add = handler<{ text: string }, State>(({ text }, s) => {
-  s.lines.push({ text });   // shared
-  s.draft = "";             // PerSession
-});
-<cf-input value={s.draft} oncf-input={write} oncf-submit={() => add({ text: s.draft })} />
-```
-
-The field keeps its old text until the answer of the server arrives, and what is
-typed before that is added to it. A native `<input>` in a `<form>` does the
-same. With a number it goes the other way: two presses within 50 ms stored the
-same marks twice, 26 and 110 in place of 20.
-
-**Who is affected.** Everybody who enters several things one after the other.
-The notes name four patterns in which it was seen:
-
-| Pattern | Joined |
-| --- | --- |
-| 13 | all six words with 200 ms between the keys, and one pair in four after a pause of about a second |
-| `garden-year` | with 60 and 120 ms, and two pairs with 200 ms |
-| `reading-digest` | 8 of 20 quick entries |
-| 11 | 28 of 30, after a repair that read `utcDay` (see the cause) |
-
-Fourteen patterns no longer empty the field in the handler that stores: 04, 11,
-13, 23, 30, 37, 38, 39, `garden-year`, `lent-things`, `moon-calendar`,
-`phrase-book`, `quote-jar` and `reading-digest`. 15, 16, 20, `car-care`,
-`quiz-night` and `savings-goal` still do. The server and the browser ran on one
-busy computer, so the times on another one will differ.
-
-**Cause.** The server runs a handler that stores shared data, unless the browser
-can predict it. The browser then writes the values of the tab only after the
-event is confirmed (read for this report, not traced: `committed_session`,
-`core/exec/src/client/mod.rs:3883-3885`). A handler that changes only the tab
-runs in the browser at once, but not if it reads `time` or `utcDay` from its
-third parameter (read, `core/compiler/src/lower/view.rs:422`). This made 11 fail
-a second time, after its repair. The guide says neither.
-
-The guide also recommends the faulty form twice: "Submit a guarded draft" says
-"save the notice and clear the draft in the same handler", and "Two presses
-before the first answer" says "empty the field in the handler that saves its
-value".
-
-**What the examples do.** The button sends the values of the page to the handler
-that stores, and the form around it calls a second handler, which changes only
-the tab:
-
-```text
-<form role="form" onSubmit={clearForm(s)}>
-  …
-  <button type="submit" onClick={() => add(s)({ title: s.title, text: s.text })}>Add</button>
-</form>
-```
-
-With that, no entry was joined in `reading-digest` (20 tried) and in 11 (30
-tried). Examples 13 and 30 use `cf-message-input` with `oncf-send`, which keeps
-its own text; it had no such case in 27 words.
-
-**Open.** This form sends the values that the page showed last. In `flat-hunt`,
-a button that did so lost the last letters if it was pressed within 30 ms after
-the last key: "0 Oak Lane x0" was stored as "0 Oak Lane x". After 300 ms it was
-right ([vp10](notes/vp10.md)). Whether the form above loses letters too is being
-measured. *Result: not yet known.*
-
-**Confirmed** in a browser on a server with real keys, in four patterns and a
-small source. `cf test` cannot show it: for this report a source of this form
-stored "alpha" and "bravo" there.
-
-**Repair.** Empty the field in the browser at once, also if the server has to
-run the handler. Otherwise keep the letters that were typed after the press when
-the field is emptied. Change both sections of the guide, and let it say which
-handlers run in the browser. #11786 and #11802 let the browser run more
-handlers, which can make the case rarer. Neither names it, and neither was
-tried.
-
-Notes: [vp5](notes/vp5.md), [f3](notes/f3.md), [f5](notes/f5.md),
-[vp10](notes/vp10.md), [p5b](notes/p5b.md).
 
 ### 5. Only stored rows can become elements
 
@@ -494,7 +551,7 @@ the envelope, and `message-in-a-bottle`. It was first seen while 36 was checked.
 Every pattern with a secret for a group needs the way around it.
 
 **Cause.** The display refuses the page for one value that it may not show, as
-in step 3 of finding 1 (read).
+in step 3 of finding 2 (read).
 
 **What the examples do.** The secret is in an instance of its own, and the page
 shows it through `isUnavailable(s.bottle.text) ? … : …`.
@@ -511,7 +568,7 @@ Notes: [v36-37](notes/v36-37.md), [p8](notes/p8.md), [b23-25](notes/b23-25.md).
 ### 8. One sentence stands for many causes, and nothing is logged
 
 **What happens.** "This page does not exist, or you cannot open it." appears for
-a private value (1), too much work in one part (6), a value for a role (7), a
+a private value (2), too much work in one part (6), a value for a role (7), a
 part that the browser cannot draw (18), a query of a closed instance, a number
 such as `1.6e-8` in a style, and a part without a required input. `cf read`
 answers `not-found` for the whole page in the same cases. The console is silent,
@@ -593,9 +650,9 @@ tests. What a test does not do:
 | `cf test` | Consequence | Confirmed |
 | --- | --- | --- |
 | does not draw the parts of a page | no test of their controls, and none of finding 18 | second run |
-| presses a control by its name and not by its place | none of finding 3 | repeated |
-| has one space | a real private profile cannot be tested. The source in finding 1 stands in for it | run |
-| waits for each answer | finding 4 and the quick presses of findings 3 and 20 do not appear | repeated for findings 3 and 4 |
+| presses a control by its name and not by its place | none of finding 4 | repeated |
+| has one space | a real private profile cannot be tested. `learn/testing/profile.tsx` stands in for one: after its `hide`, a page that closes for this reason fails with `display refused: Refused` (`house-rules`, `message-in-a-bottle`) | run |
+| waits for each answer | finding 1 and the quick presses of findings 4 and 20 do not appear | repeated for findings 1 and 4 |
 | presses a disabled button | a test proves what no page allows | repeated |
 | submits a form that no browser would | finding 14 | repeated |
 | refuses an event that creates two instances, or that stores a `PatternRef` | a server accepts both, so 24, 28 and 29 have no test for their main step | repeated |
@@ -646,7 +703,7 @@ creations.
 Notes: [size-06-20](notes/size-06-20.md), [size-21-40](notes/size-21-40.md),
 [vp34](notes/vp34.md), [b40](notes/b40.md), [p5a](notes/p5a.md),
 [vp12](notes/vp12.md), [b28-30](notes/b28-30.md), [v23-25](notes/v23-25.md),
-[b14-15](notes/b14-15.md), [b19-20](notes/b19-20.md).
+[b14-15](notes/b14-15.md), [b19-20](notes/b19-20.md), [q4](notes/q4.md).
 
 ### 11. `interface` means a stored row, and the message does not say so
 
@@ -738,14 +795,15 @@ no name.
 ```
 
 **Who is affected.** People who use a screen reader, in 12, 15, 24 and 38, and
-in every pattern with such a button.
+in every pattern with such a button. 06, 19 and 26 had the same form and were
+changed too.
 
 **Cause** (read, and traced in a browser). `_syncAriaLabel` in
 `ui/src/v2/components/cf-button/cf-button.ts:154` copies the text into
 `aria-label` in `firstUpdated` and on `slotchange` (lines 113-114). A change of
 the characters in a text node fires no `slotchange`.
 
-**What the examples do.** They set `aria-label`, which finding 1 then makes
+**What the examples do.** They set `aria-label`, which finding 2 then makes
 risky, or use two buttons under two conditions.
 
 **Confirmed** by several runs. A call of `_syncAriaLabel()` by hand repaired
@@ -846,7 +904,7 @@ Notes: [b08-10](notes/b08-10.md), [v11-13](notes/v11-13.md),
 
 | | Fault | Shown by | Cause |
 | --- | --- | --- | --- |
-| a | A handler that reads a stored value and clears the live one clears nothing, on every page with a title or a computed link | second run, 4 of 4 presses | read: such a page gets finished views (`checked_destinations`, `core/server/src/exec_core/demand.rs:139`), the browser cannot run the handler (`core/exec/src/client/mod.rs:3885`), and the server's result leaves out live fields (`core/exec/src/client/session.rs:276, 345`) |
+| a | A handler that changes or only reads a stored value, and writes a live one, writes nothing, on every page with a title or a computed link. So a mark does not go away, or never appears | second run, 4 of 4 presses, and twice for a handler that only reads | read: such a page gets finished views (`checked_destinations`, `core/server/src/exec_core/demand.rs:139`), the browser cannot run the handler (`core/exec/src/client/mod.rs:3885`), and the server's result leaves out live fields (`core/exec/src/client/session.rs:276, 345`) |
 | b | `{s.steps.length}` beside `{present(s.at).length}` makes each press that writes `s.at` fail | second run | not found |
 | c | A page that is slower than the server does not show who is already there | second run, 6 of 6 and 5 of 5 loads on a browser slowed six times | read, not traced: `client/src/presence/mod.ts:196-198` drops a message for a room that is not registered yet, and `client/src/driver/engine.ts:511-513` what comes before the view |
 | d | The first value of a page is sometimes never sent | 2 of 8 and 4 of 16 rounds | not found |
@@ -856,7 +914,9 @@ it out after strokes disappeared. Nearly every pattern has a title, so (a) is
 the normal case.
 
 **What the examples do.** 25 leaves the mark of a cook until the next step, and
-shows no number of cooks.
+shows no number of cooks. It takes the name of a cook from the event, because a
+handler that looks the name up in the stored list loses the mark. So a page that
+somebody else wrote can send any name.
 
 **Confirmed** as the table says. `cf test` passes in every case.
 
@@ -870,7 +930,7 @@ A deployment made by `cf init` relays no live values at all and does not say so
 (see [Command line](#command-line)).
 
 Notes: [v23-25](notes/v23-25.md), [b23-25](notes/b23-25.md),
-[p5b](notes/p5b.md).
+[p5b](notes/p5b.md), [q3](notes/q3.md).
 
 ### 18. Parts that work in a test are missing or do nothing in a browser
 
@@ -949,9 +1009,21 @@ button:
   double click. In 32 and 33 two quick presses made two requests to the model,
   which cost money.
 
+A fourth case looks like the second form and has another cause. In 10 a handler
+changes only fields of the tab and adds to the stored number. Three presses 70
+ms apart added too little in 16 of 20 rounds if the handler contained a call of
+a helper that writes the same fields, even though that call never ran. With the
+same lines written out, all 20 rounds were right.
+
 **Who is affected.** 06 and 07 for the first form, and 10 and 38 for the second.
-For the third, the handlers of 17, 18, 19, 21, 22, 24, 28, 29, 30, 32, 33 and 37
-now ignore the second event: 16 patterns in all. These patterns of the
+For the third, these patterns have a check in the handler that ignores the
+second event:
+
+- 11, 16, 17, 18, 19, 21, 22, 23, 24, 28, 29, 30, 32, 33, 37, 38, 39 and 40
+- `bedtime-story`, `car-care`, `chord-sheet`, `family-tree`, `lent-things`,
+  `pixel-canvas`, `potluck`, `quote-jar`, `reading-digest` and `word-of-the-day`
+
+With the first two forms, these are 31 patterns. These patterns of the
 repository have the first form on values that look shared (read only):
 `apps/project-list`, `apps/habit-tracker`, `product/primitives/check-list`,
 `examples/counter/list.tsx`, `note.tsx` and `pieces.tsx` of `system/fabrichat`,
@@ -965,13 +1037,24 @@ s.attempt) return;` (32).
 
 **Confirmed** in a browser on a server: with two browsers for 06 in two notes,
 by one run each for 10 and 38, and with a count of the requests for 32 and 33.
-For the other ten the change in the source is the only record.
+For the others the check in the source is the only record. The fourth case was
+run in a browser, with both forms in turn on one server; `cf test` shows no
+difference.
+
+**Cause of the fourth case.** Not known. CLIENT-141 would explain the loss
+without a message (read, not traced): a press waits if the page computed one of
+its arguments from a field that an unanswered press can change. If the argument
+has changed after the answer, nothing is sent, and for the same control with the
+same arguments nothing is said. This applies only if the browser does not run
+the handler by itself. So the question is whether `event_prediction`
+(`core/compiler/src/lower/view.rs:390-460`) decides differently for a handler
+with a helper.
 
 **Repair.** State the three rules in one place in the guide, and change the
-patterns above, which authors copy.
+patterns above, which authors copy. Compare the plans of the two forms of 10.
 
 Notes: [coordinator](notes/coordinator.md), [v05-07](notes/v05-07.md),
-[v08-10](notes/v08-10.md), [v38-39](notes/v38-39.md).
+[v08-10](notes/v08-10.md), [v38-39](notes/v38-39.md), [q1](notes/q1.md).
 
 ## All other findings
 
@@ -984,7 +1067,7 @@ documents only.
 | Finding | What to do instead | Checked | Note |
 | --- | --- | --- | --- |
 | The compiler stops at the first error, so each further error needs another run | `deno check` lists all errors of TypeScript | once, ten readers | [readers](notes/readers.md) |
-| Only a number, a flag or a text in quotation marks works as a constant at the top of a file. A list, a record, a theme object, a text in backticks and `24 * HOUR` are refused where they are used (01, 05, 13, 19, 35). The message is that of finding 2. "Smallest Button Retheme" in `style.md` shows such a constant and does not say where it goes | a `switch`, or a function that returns the list | twice, repeated | [pilot](notes/pilot.md), [b05-07](notes/b05-07.md), [b11-13](notes/b11-13.md), [b19-20](notes/b19-20.md), [v34-35](notes/v34-35.md) |
+| Only a number, a flag or a text in quotation marks works as a constant at the top of a file. A list, a record, a theme object, a text in backticks and `24 * HOUR` are refused where they are used (01, 05, 13, 19, 35). The message is that of finding 3. "Smallest Button Retheme" in `style.md` shows such a constant and does not say where it goes | a `switch`, or a function that returns the list | twice, repeated | [pilot](notes/pilot.md), [b05-07](notes/b05-07.md), [b11-13](notes/b11-13.md), [b19-20](notes/b19-20.md), [v34-35](notes/v34-35.md) |
 | Renaming an output, moving a handler to another file, or changing a view stops the next `cf save` (02, 06, 14, 21, 38). The message speaks of `derivedSites` and `templates`, and each answer names only one section. 38 needed 16 flags | pass each `--rename`, or use a new space | twice for 02 and 38, once for the others | [b02-04](notes/b02-04.md), [b38-39](notes/b38-39.md), [b21-22](notes/b21-22.md), [v40](notes/v40.md) |
 | A page cannot read the outputs of a pattern that it applies if that pattern has a view, although LANG-58 says so (26) | compute the value in a shared function | twice, repeated | [b26-27](notes/b26-27.md) |
 | The same part cannot stand twice in a view: `indistinguishable applications, use separate declarations` | `const a = Plant(…)` and `{a[UI]}`, or a `map` | twice, repeated | [b26-27](notes/b26-27.md) |
@@ -1007,7 +1090,7 @@ documents only.
 | A computed text in `discloses` gives `1:1 a disclosed value must fill a hole in the same template` (37) | one `const` in both places | twice | [b36-37](notes/b36-37.md) |
 | A reviewed button refuses a row from a computed list, and its message leads nowhere (`house-rules`) | map the stored list | twice | [p8](notes/p8.md) |
 | A reviewed control cannot send a counter that it does not show | show it, or leave it out | once | [v34-35](notes/v34-35.md) |
-| `throw new Error(…)` takes only a literal text, so a refusal cannot name the row or the number (05) | a fixed sentence | twice, repeated | [b05-07](notes/b05-07.md) |
+| `throw new Error(…)` takes only a literal text, so a refusal cannot name the row or the number (05), and the message cannot come from a function (15) | a fixed sentence, and the exact one on the page | twice, repeated | [b05-07](notes/b05-07.md), [q1](notes/q1.md) |
 | A union is not narrowed after `if (value === "author")`, after two kinds with `\|\|`, or after an early `return` (08, `savings-goal`, `car-care`): `String is not assignable to Enum` or `unknown field` | one test for each case, or a `switch` in a function | twice for the first and third | [b08-10](notes/b08-10.md), [p3a](notes/p3a.md), [p3b](notes/p3b.md) |
 | A rows list with an optional reference in only some records, or a condition around a press, gives `write a string enum or tagged record union` | a list for each kind, and a condition around the control | once, and twice | [p3a](notes/p3a.md), [p2](notes/p2.md) |
 | Negative numbers are refused as a default: `write a scalar type` (19, 40) | store the opposite sign | twice, repeated | [b19-20](notes/b19-20.md) |
@@ -1098,6 +1181,7 @@ documents only.
 | --- | --- | --- | --- |
 | A predicate takes comparisons of numbers and little else: no `includes`, `endsWith`, `rows[0]`, `p[0]` or comparison with a person (09, 11, 16, 24, `pixel-canvas`) | compare the whole value | twice | [b16-18](notes/b16-18.md), [b11-13](notes/b11-13.md), [b23-25](notes/b23-25.md) |
 | A test file takes no constant, no helper, no `repeat` and no `Array.from`, so a limit for a long text or for many rows is hard to test (16, 19, `savings-goal`) | write the text or the rows out, or send an event that adds many | once, and twice for a selector | [v19-20](notes/v19-20.md), [b23-25](notes/b23-25.md), [vp67](notes/vp67.md), [vp35](notes/vp35.md) |
+| A test cannot send `NaN`, or an event with a tagged union such as `{ role: { kind: "partner", of: 16 } }`: `unsupported or ill-typed pure test expression` | give a copy of the pattern a handler that writes the value | once | [q4](notes/q4.md) |
 | The message of a refusal is printed as numbers: `Handler([78, 111, …])` | decode by hand | twice | [b08-10](notes/b08-10.md) |
 | `fills(…).refused(…)` is refused (09, `home-inventory`) | export the handler and send | twice, repeated | [b08-10](notes/b08-10.md), [vp12](notes/vp12.md) |
 | `presses(…).refused(…)` works, but the types in `testing.ts` do not have it | ignore the editor | twice | [b19-20](notes/b19-20.md) |
@@ -1166,6 +1250,7 @@ section](#security-and-privacy).
 | --- | --- | --- | --- |
 | A deployment made with `cf init` refuses every upload with "Upload is not permitted." (21, 22, 39). `max_file_bytes` is 0 there, `core/server/src/directory/files.rs:152`, and 10 MiB with `cf dev`. No document for operators names it | set it in `data/creation.json` | run by two people, and read | [b38-39](notes/b38-39.md), [b21-22](notes/b21-22.md) |
 | The type of a file comes from its name, so a handler cannot keep out what is no picture (39) | none | once | [v38-39](notes/v38-39.md) |
+| A file event reads the other values of the page when the upload ends, not when the person chose the file. Somebody chooses a photo and turns to the next moment, and the photo goes there (39). If the control leaves the page meanwhile, the upload stops and nothing says so. `client/src/render/files.ts:222` | one control for each moment in a list, with all but one hidden by `display:none` | run with the upload held back, and read | [q3](notes/q3.md) |
 
 ### Command line
 
@@ -1176,6 +1261,7 @@ section](#security-and-privacy).
 | An instance without a value for its role list is refused as `invalid`, also with a default (36) | `{"children":[]}` | once | [v36-37](notes/v36-37.md) |
 | The refusal of a version that admits more readers names a number and not the field | look in the lock | twice | [b36-37](notes/b36-37.md) |
 | `position` in the receipt of `cf call` is not the number that `cf recover` and `cf branch` take. After one event it said 30, and `cf history` 33. With the first number, the space went back too far and a row was lost. The open #11164 removes the number from the receipt | take the number of `cf history` | once | [vp10](notes/vp10.md) |
+| `cf call` takes a tagged union only with the number of its member, `{"role":{"1":{"kind":"partner","of":16}}}`. The message shows the whole type and not this form | the number | once | [q4](notes/q4.md) |
 
 ### Documentation
 
@@ -1295,6 +1381,10 @@ against a server that others use.
     run on a server with 40. It could not be repeated in `cf test`: in thirteen
     small sources, and in a copy of `medicines` without its check, the page
     stayed open.
+11. **Somebody can appear under another name in 25.** The page sends the name
+    that stands beside a live value, for the reason in finding 17. Whoever calls
+    the handler from a page of their own can send another name. The handler
+    stores it beside the true account, but the page shows only the name. Read.
 
 ### What a pattern can give away without an error
 
@@ -1329,8 +1419,9 @@ against a server that others use.
 - A handler that reads a confidential value cannot change a public list or a
   public field (but see entry 1 for an argument).
 
-#11820, which is open, closes another way to read a row against the rules of its
-list. The notes did not find that one.
+Two open pull requests close gaps that the notes did not find: #11820 another
+way to read a row against the rules of its list, and #11828 a handler in which a
+private value decides that the row of somebody else changes.
 
 ## What the documentation should say
 
@@ -1345,24 +1436,25 @@ could link from its start.
 | The whole guide | A first part with what a first pattern needs. It has about 3,500 lines |
 | Write the entry | Which constants work at the top of a file |
 | Write the entry | The sources that `.map()` takes in a view, and the three ways around the limit (finding 5) |
-| Write the entry | A list inside a list, with the table of [nest](notes/nest.md) (finding 2) |
+| Write the entry | A list inside a list, with the table of [nest](notes/nest.md) (finding 3) |
 | Write the entry | `interface` for rows, `type` for records, events and inputs of helpers (finding 11) |
 | Write the entry | The message of a `throw` is a literal |
 | Write the entry | Starting rows: what the row type excludes, negative numbers, no import from the file, no `once` or `agent` |
 | Write the entry | A tick sends the new value, a counter sends the step, and a press that counts once sends a number that the page showed (finding 20) |
-| New: Buttons in a list | The four ways to keep the second press of a double click away from the next row (finding 3) |
+| New: Buttons in a list | The four ways to keep the second press of a double click away from the next row (finding 4) |
 | Write the entry | The third parameter of a handler: `time`, `utcDay`, `random`, `issuer` |
+| Write the entry | What is refused before a handler runs: an unknown name of a union, a missing or unknown argument, `NaN`, and an event of more than 65,536 bytes. What the handler has to check: a fraction, 0, a negative number, `1e300`, and a text of 60,000 characters ([q4](notes/q4.md)) |
 | Write the entry | The arrow of an event holds one call. `push` takes no spread. A function that adds rows stands in the handler |
 | Write the entry | A function that changes the state takes `PatternState<State>` |
 | Write the entry | `<main>` is already on the page of the host |
 | New: Forms | One form with two fields and `<button type="submit">`, Enter, a field for a number that can be absent, what a field shows after a refusal |
-| New: Forms | A handler of the tab empties the field, and another one stores the text (finding 4). Change "Submit a guarded draft" and "Two presses before the first answer", which recommend one handler |
+| New: Forms | The handler that stores reads the stored fields, and a second one on `onSubmit` empties them (finding 1), with its three traps. `cf-message-input` where one text is enough. Change "Submit a guarded draft" and "Two presses before the first answer", which recommend one handler |
 | New: Forms | A `select` that stores a union, with options written out, and one that works as a menu |
 | New: Dates, or "Read and compute with dates" | The date field that ignores `""` and early years. `utcDay` east and west of Greenwich. A day that begins at four. Which of two equal times counts |
 | New: How much work a page may do | The general rule of [size-06-20](notes/size-06-20.md), with its six steps, the three rules of [size-21-40](notes/size-21-40.md), the two limits of the server, the costs of common calls, `Map` and `Set`, and a copy with the rows of two years that is opened in a browser |
 | New: People | `issuer`, `viewer`, `principalOf`, a wish for a profile that works, and that a private profile is normal |
 | New: `Text` | Declare it, bind the editor, read and change it, `profiles`, and that `push` takes no text for it |
-| New: Files | `cf-file` in both forms, its event, `img` and `audio`, `file.type` comes from the name, the size limit, `mockFile()` |
+| New: Files | `cf-file` in both forms, its event, which reads the page after the upload, `img` and `audio`, `file.type` comes from the name, the size limit, `mockFile()` |
 | New: Ask a service or a model | One request with its three states, `undefined` sends nothing, the options, which types are accepted, the keys |
 | New: Ask a service or a model | One request after another with `once`, undeclared fields, text that imitates the page |
 | New: Store which pattern to show | `PatternRef` and `bind` with an example, and what cannot be bound |
@@ -1381,9 +1473,9 @@ could link from its start.
 | Choose the lifetime and the readers, `Presence` | The settings of the deployment, a reader publishes nothing, and the faults of finding 17 until they are repaired |
 | Choose the lifetime and the readers, parts | Who draws the parts, and how to find out |
 | Search text | `spans`, `score`, `prefix`, `weights`, `match`, how to mark the words that were found, and that the query is an input |
-| Review a saved copy | The three attributes under a condition, a computed text in `discloses`, `white-space` in a `cf-button`, that undo needs no press, and that an approved row stays in its place (finding 3) |
+| Review a saved copy | The three attributes under a condition, a computed text in `discloses`, `white-space` in a `cf-button`, that undo needs no press, and that an approved row stays in its place (finding 4) |
 | Let a button start an agent | `asked && run.pending`, the profile of the harness, that a run without a command can change rows, that a second press is refused |
-| Show a pending action | Which handlers run in the browser at once, and that `time` and `utcDay` from the third parameter end this (finding 4). The elements that may stand around the text |
+| Show a pending action | Which handlers run in the browser at once, and that `time` and `utcDay` from the third parameter end this (finding 1). The elements that may stand around the text |
 | Move a row by dragging it | Rows from `find`, `type` is shown, `user-select`, the order of the two events |
 | Vector graphics | No `style`, the accepted attributes, no empty `d`, turning in place of `Math.sin` |
 | Show a destination | An example with a form and a button |
@@ -1408,7 +1500,7 @@ could link from its start.
 | `docs/development/pattern-tests.md`, new section on limits | Everything in the table of finding 10, that `Limit` is a limit of `cf test` and not of the server, and the order of role and handler |
 | `docs/development/cf.md`, Start a local deployment, Configure services | `max_file_bytes` and three more limits, `CF_PRESENCE` and `CF_OFFERS` after `cf init` |
 | `docs/development/cf.md`, Connect and save a pattern | An example of `--rename` after a handler has moved |
-| `docs/development/cf.md`, Read and call | `--bindings` with the numbers of fields, and role lists |
+| `docs/development/cf.md`, Read and call | `--bindings` with the numbers of fields, role lists, and a tagged union in `cf call` |
 | `docs/development/cf.md`, History | What an undo and `cf recover` take back, that the keys of `once` stay used, and that `cf recover` and `cf branch` take the number of `cf history` |
 | `docs/development/CONFIGURATION.md` | `CF_PRESENCE` and `CF_OFFERS` |
 | `docs/development/runtime-layers.md`, statement 5 | That a release by a press is not built |
@@ -1417,13 +1509,13 @@ could link from its start.
 | `docs/specs/compiled-row-runtime/10-effects-and-agents.md` | Whether `fetchJson` allows undeclared fields |
 | `patterns/examples/cf-code-editor-cell` | Leave out `role="textbox"` |
 
-[f1]: #1-after-a-page-reads-a-private-value-its-public-values-count-as-private
+[f1]: #1-a-form-stores-joined-or-cut-off-text-after-quick-typing
 
-[f2]: #2-a-list-inside-a-list-cannot-use-the-row-around-it
+[f2]: #2-after-a-page-reads-a-private-value-its-public-values-count-as-private
 
-[f3]: #3-the-second-press-of-a-double-click-reaches-another-control
+[f3]: #3-a-list-inside-a-list-cannot-use-the-row-around-it
 
-[f4]: #4-a-field-is-emptied-late-so-two-entries-are-stored-as-one
+[f4]: #4-the-second-press-of-a-double-click-reaches-another-control
 
 [f10]:
 #10-cf-test-passes-what-fails-in-a-browser-and-refuses-what-a-server-opens
