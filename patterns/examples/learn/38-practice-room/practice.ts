@@ -99,5 +99,7 @@ export function dayName(day: number, today: number): string {
   if (day === today - 1) return "Yesterday";
   const date = new Temporal.PlainDate(1970, 1, 1).add({ days: day });
   const months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
-  return `${months[date.month - 1] ?? ""} ${date.day}`;
+  const name = `${months[date.month - 1] ?? ""} ${date.day}`;
+  const thisYear = new Temporal.PlainDate(1970, 1, 1).add({ days: today }).year;
+  return date.year === thisYear ? name : `${name}, ${date.year}`;
 }

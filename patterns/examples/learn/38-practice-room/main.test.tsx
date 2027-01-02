@@ -4,7 +4,9 @@ import {
   button,
   control,
   field,
+  including,
   test,
+  wait,
 } from "@commonfabric/pattern-language/test";
 
 import { Full } from "./full.fixture.tsx";
@@ -53,6 +55,26 @@ export const ownEntries = test("lets nobody remove another's entry", (t) => {
       .refused("handler"),
     ada.presses(button("Remove Minuet in G, Petzold")),
     ben.sees(room.log, []),
+  ];
+});
+
+export const years = test("names the year of an old entry", (t) => {
+  const ada = t.owner("Ada");
+  const room = PracticeRoom({});
+  return [
+    ada.sends(room.join, { name: "Ada" }),
+    ada.fills(field("Minutes"), "20"),
+    ada.presses(button("Save practice")),
+    wait({ days: 40 }),
+    ada.sees(
+      control("div", "", room).all.textContent,
+      including(["Nov 14, 20 min at 72"]),
+    ),
+    wait({ days: 40 }),
+    ada.sees(
+      control("div", "", room).all.textContent,
+      including(["Nov 14, 2023, 20 min at 72"]),
+    ),
   ];
 });
 
