@@ -1,0 +1,58 @@
+/** Checks that one notice follows the last step, whoever takes it. */
+
+import { button, test } from "@commonfabric/pattern-language/test";
+import CakeOrders from "./main.tsx";
+
+export const tells = test("tells once when the last step is done", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const shop = CakeOrders({});
+  return [
+    ben.presses(button("Lemon drizzle")),
+    ben.sends(shop.order, { flavor: "lemon", occasion: " Picnic " }),
+    ada.sees(shop.orders, [{ flavor: "lemon", occasion: "Picnic" }]),
+    ada.presses(button("Cake iced")),
+    ben.presses(button("Box folded")),
+    ada.sees(shop.notices, []),
+
+    // Ada happens to take the last step. Nobody presses a button for Ben.
+    ada.presses(button("Card written")),
+    ada.sees(shop.notices, [{ order: { occasion: "Picnic" } }]),
+    ada.lacks(button("Card written")),
+    ben.presses(button("Collected")),
+    ada.sees(shop.notices, []),
+    ada.sees(shop.orders, []),
+  ];
+});
+
+export const staysOne = test("tells a single time for each cake", (t) => {
+  const ada = t.owner("Ada");
+  const shop = CakeOrders({});
+  return [
+    ada.sends(shop.order, { flavor: "chocolate", occasion: "Noor turns six" }),
+    ada.presses(button("Cake iced")),
+    ada.presses(button("Card written")),
+    ada.presses(button("Box folded")),
+    ada.sees(shop.notices, (rows) => rows.length === 1),
+    // The box is unfolded and folded again. The order is ready twice.
+    ada.sends(
+      shop.toggle,
+      ({ read }) => ({ order: read(shop.orders)[0], step: "box" }),
+    ),
+    ada.sends(
+      shop.toggle,
+      ({ read }) => ({ order: read(shop.orders)[0], step: "box" }),
+    ),
+    ada.sees(shop.notices, (rows) => rows.length === 1),
+  ];
+});
+
+export const needsOccasion = test("asks what the cake is for", (t) => {
+  const ada = t.owner("Ada");
+  const shop = CakeOrders({});
+  return [
+    ada.sends(shop.order, { flavor: "lemon", occasion: "  " })
+      .refused("handler"),
+    ada.sees(shop.orders, []),
+  ];
+});
