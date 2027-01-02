@@ -26,164 +26,26 @@
  */
 
 import {
-  type AllowListingSkip,
-  type AnyOf,
-  type Confidential,
-  type CurrentPrincipal,
-  type Default,
-  handler,
   listWithSkip,
   myRole,
   pattern,
   type PatternState,
-  type Principal,
-  type RequiresOwner,
   TITLE,
   UI,
-  type UserRole,
 } from "@commonfabric/pattern-language";
 
-import { join, nameIn, nameOf, type People, type Person } from "../people.ts";
-
-/**
- * Who may read a private note: the person who stores it, or anybody in the
- * list `children`. `CurrentPrincipal` is the sender of the event. `UserRole`
- * names an input of this pattern that holds a list of principals.
- */
-type Readers = readonly [
-  AnyOf<
-    readonly [
-      {
-        type: "https://commonfabric.org/cfc/atom/User";
-        subject: CurrentPrincipal;
-      },
-      UserRole<"children">,
-    ]
-  >,
-];
-
-/** Something that whoever helps has to know on every day. */
-interface Fact {
-  text: string;
-  source: string;
-}
-
-/** A note for everybody. */
-interface Note {
-  text: string;
-  name: string;
-  by: Principal;
-  day: number;
-}
-
-/** A note for its writer and the children. */
-interface PrivateNote {
-  text: string;
-  name: string;
-  by: Principal;
-  day: number;
-}
-
-interface State extends People {
-  parent: Default<string, "Rosa">;
-
-  /**
-   * The group of readers. Everybody here has to be able to read this list: the
-   * server refuses a page whose readers are named in a private one.
-   */
-  children: Principal[];
-
-  facts: Default<Fact[], [
-    { text: "Allergic to penicillin."; source: "Hospital letter" },
-    {
-      text: "Blood pressure tablet at eight, with breakfast.";
-      source: "Pharmacy";
-    },
-    {
-      text:
-        "Walks to the bakery and back on most days. Take an arm on the steps.";
-      source: "Physiotherapist";
-    },
-  ]>;
-
-  notes: Default<Note[], []>;
-
-  /**
-   * `Confidential` gives the whole list its readers, so that the existence of a
-   * note is private too. Without `AllowListingSkip`, one note that a person may
-   * not read would refuse that person the list.
-   */
-  privateNotes: AllowListingSkip<
-    Confidential<Default<PrivateNote[], []>, Readers>
-  >;
-}
-
-function today(time: number): number {
-  return Math.floor(time / 86400);
-}
-
-const tellEverybody = handler<{ message: string }, State>(
-  ({ message }, s, { issuer, time }) => {
-    const text = message.trim();
-    const me = s.people.find((person) => person.principal === issuer);
-    if (me === undefined) throw new Error("Join the page first.");
-    if (text === "") throw new Error("Write something first.");
-    s.notes.push({ text, name: nameOf(me), by: issuer, day: today(time) });
-  },
-);
-
-const keepAtTop = handler<{ note: Note }, State>(({ note }, s) => {
-  s.facts.push({ text: note.text, source: note.name });
-  s.notes.remove(note);
-});
-
-const removeFact = handler<{ fact: Fact }, State>(({ fact }, s) => {
-  s.facts.remove(fact);
-});
-
-/** The text has the same readers on its way to the list as in the list. */
-const tellChildren = handler<{ message: Confidential<string, Readers> }, State>(
-  ({ message }, s, { issuer, time }) => {
-    const text = message.trim();
-    const me = s.people.find((person) => person.principal === issuer);
-    if (me === undefined) throw new Error("Join the page first.");
-    if (text === "") throw new Error("Write something first.");
-    s.privateNotes.push({
-      text,
-      name: nameOf(me),
-      by: issuer,
-      day: today(time),
-    });
-  },
-);
-
-const removeNote = handler<{ note: Note }, State>(
-  ({ note }, s, { issuer }) => {
-    if (note.by !== issuer) throw new Error("Only its writer removes a note.");
-    s.notes.remove(note);
-  },
-);
-
-const removePrivateNote = handler<{ note: PrivateNote }, State>(
-  ({ note }, s, { issuer }) => {
-    if (note.by !== issuer) throw new Error("Only its writer removes a note.");
-    s.privateNotes.remove(note);
-  },
-);
-
-/** `RequiresOwner` refuses the event from anybody but an owner of the space. */
-const addChild = handler<RequiresOwner<{ person: Person }>, State>(
-  ({ person }, s) => {
-    if (s.children.includes(person.principal)) return;
-    s.children = [...s.children, person.principal];
-  },
-);
-
-const removeChild = handler<RequiresOwner<{ person: Person }>, State>(
-  ({ person }, s) => {
-    s.children = s.children.filter((child) => child !== person.principal);
-  },
-);
+import { join, nameIn, nameOf } from "../people.ts";
+import {
+  addChild,
+  keepAtTop,
+  removeChild,
+  removeFact,
+  removeNote,
+  removePrivateNote,
+  type State,
+  tellChildren,
+  tellEverybody,
+} from "./notes.ts";
 
 function dayWords(day: number, now: number): string {
   if (day >= now) return "today";
@@ -239,7 +101,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
           accentColor: { light: "#9a3f5d", dark: "#f0a3bb" },
         }}
       >
-        <main style="display:flex;flex-direction:column;gap:1.25rem;max-width:62rem;margin:0 auto;padding:1.5rem 1rem 3rem">
+        <main style="display:flex;flex-direction:column;gap:1.25rem;box-sizing:border-box;width:100%;max-width:62rem;margin:0 auto;padding:1.5rem 1rem 3rem">
           <h1 style="margin:0;font-size:1.75rem">Care notes for {s.parent}</h1>
 
           <section
