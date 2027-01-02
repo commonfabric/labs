@@ -23,8 +23,7 @@ export const shops = test("adds, ticks and puts away", (t) => {
     ada.sees(list.left, 1),
     ada.presses(button("Put away 1 from the basket")),
     ada.sees(list.items, [{ name: "Oat milk", got: false }]),
-    ada.presses(button("Remove Oat milk")),
-    ada.sees(list.items, []),
+    ada.lacks(button("Put away")),
   ];
 });
 

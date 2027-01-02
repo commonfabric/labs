@@ -31,18 +31,17 @@ export default pattern((s: PatternState<State>) => {
   const inBasket = s.items.length - left;
   const addItem = add(s);
   const tickItem = tick(s);
-  const removeItem = remove(s);
   return {
     items: s.items,
     left,
     add: addItem,
     tick: tickItem,
-    remove: removeItem,
+    remove: remove(s),
     putAway: putAway(s),
     [TITLE]: "Groceries",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#2f6b3a", dark: "#9bd6a0" } }}>
-        <main style="display:grid;justify-items:center;padding:1rem">
+        <div style="display:grid;justify-items:center;padding:1rem">
           <section style="width:100%;max-width:26rem;border:1px solid var(--cf-theme-color-border);border-radius:1rem;overflow:hidden;background-color:var(--cf-theme-color-surface)">
             <header style="display:flex;justify-content:space-between;align-items:baseline;padding:1rem;color:var(--cf-theme-color-primary-foreground);background-color:var(--cf-theme-color-primary)">
               <h1 style="margin:0;font-size:1.5rem">Groceries</h1>
@@ -51,48 +50,37 @@ export default pattern((s: PatternState<State>) => {
               </span>
             </header>
             {s.items.map((item) => (
-              // `item` is a reference to this row. The buttons pass it on.
-              <div style="display:flex;align-items:center;border-bottom:1px solid var(--cf-theme-color-border)">
-                <button
-                  type="button"
-                  role="checkbox"
-                  aria-checked={item.got}
-                  style="flex:1;min-width:0;display:flex;align-items:center;gap:0.75rem;padding:0.875rem 1rem;border:0;background:transparent;color:inherit;font-family:inherit;font-size:1.0625rem;text-align:left;cursor:pointer"
-                  onClick={() =>
-                    tickItem({ item, got: !item.got })}
-                >
-                  <span style="display:flex;color:var(--cf-theme-color-primary)">
-                    <svg viewBox="0 0 24 24" width="24" height="24">
-                      <circle
-                        cx="12"
-                        cy="12"
-                        r="10"
+              // `item` is a reference to this row. The button passes it on.
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={item.got}
+                style="box-sizing:border-box;width:100%;display:flex;align-items:center;gap:0.75rem;padding:0.875rem 1rem;border:0;border-bottom:1px solid var(--cf-theme-color-border);border-radius:0;background:transparent;color:inherit;font-family:inherit;font-size:1.0625rem;text-align:left;cursor:pointer"
+                onClick={() =>
+                  tickItem({ item, got: !item.got })}
+              >
+                <span style="display:flex;color:var(--cf-theme-color-primary)">
+                  <svg viewBox="0 0 24 24" width="24" height="24">
+                    <circle
+                      cx="12"
+                      cy="12"
+                      r="10"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.5"
+                    />
+                    {item.got && (
+                      <path
+                        d="M7 12.5 L10.5 16 L17 8.5"
                         fill="none"
                         stroke="currentColor"
-                        stroke-width="1.5"
+                        stroke-width="2.5"
                       />
-                      {item.got && (
-                        <path
-                          d="M7 12.5 L10.5 16 L17 8.5"
-                          fill="none"
-                          stroke="currentColor"
-                          stroke-width="2.5"
-                        />
-                      )}
-                    </svg>
-                  </span>
-                  <span style={nameStyle(item.got)}>{item.name}</span>
-                </button>
-                <cf-button
-                  variant="ghost"
-                  color="neutral"
-                  size="lg"
-                  aria-label={`Remove ${item.name}`}
-                  onClick={() => removeItem({ item })}
-                >
-                  ×
-                </cf-button>
-              </div>
+                    )}
+                  </svg>
+                </span>
+                <span style={nameStyle(item.got)}>{item.name}</span>
+              </button>
             ))}
             <div style="display:grid;gap:0.75rem;padding:1rem">
               <cf-message-input
@@ -108,7 +96,7 @@ export default pattern((s: PatternState<State>) => {
               )}
             </div>
           </section>
-        </main>
+        </div>
       </cf-theme>
     ),
   };

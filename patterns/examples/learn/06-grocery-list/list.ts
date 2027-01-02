@@ -48,7 +48,11 @@ export const tick = handler<{ item: Item; got: boolean }, State>(
   },
 );
 
-/** `remove` takes the row out, whatever its position is by now. */
+/**
+ * `remove` takes the row out, whatever its position is by now. The page has no
+ * button for this in each row: the next row would move up under the pointer, and
+ * the second press of a double click would remove it too.
+ */
 export const remove = handler<{ item: Item }, State>(({ item }, s) => {
   s.items.remove(item);
 });
