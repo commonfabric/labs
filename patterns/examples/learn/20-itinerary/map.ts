@@ -13,8 +13,8 @@ interface Way {
   end: Point;
 }
 
-/** The line at 180 degrees, on both sides of three copies of the world. */
-export const DATE_LINE = "M-540 -90v180M-180 -90v180M180 -90v180M540 -90v180";
+/** The line at 180 degrees, where one copy of the world ends. */
+export const DATE_LINE = "M180 -90v180";
 
 /** The part of the world that the map shows. */
 export interface Frame {

@@ -220,17 +220,18 @@ export default pattern((s: PatternState<State>) => {
                   width="100%"
                 >
                   <g transform={`translate(${worldAt(frame)} 0)`}>
-                    <g fill="currentColor" fill-opacity="0.2">
-                      <path d={LAND} transform="translate(-360 0)" />
-                      <path d={LAND} />
-                      <path d={LAND} transform="translate(360 0)" />
-                    </g>
-                    <path
-                      d={DATE_LINE}
-                      stroke="currentColor"
-                      stroke-opacity="0.5"
-                      stroke-width={frame.width / 500}
-                    />
+                    {/* Enough for a trip that goes around the world twice. */}
+                    {[-720, -360, 0, 360, 720].map((x) => (
+                      <g transform={`translate(${x} 0)`}>
+                        <path d={LAND} fill="currentColor" fill-opacity="0.2" />
+                        <path
+                          d={DATE_LINE}
+                          stroke="currentColor"
+                          stroke-opacity="0.5"
+                          stroke-width={frame.width / 500}
+                        />
+                      </g>
+                    ))}
                   </g>
                   <path
                     d={linesOf(ways)}
