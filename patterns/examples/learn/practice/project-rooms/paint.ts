@@ -1,4 +1,4 @@
-/** The paints, the prices, and the strip that fills with paint. */
+/** What a job and a paint are, how prices read, and the styles. */
 
 export type Paint = "sage" | "lagoon" | "clay" | "ochre" | "plum" | "chalk";
 
@@ -47,13 +47,34 @@ export function readJob(line: string): { what: string; price: number } {
     : { what: found[1].trim(), price };
 }
 
-/** What a room costs and how far it is. */
+export interface Job {
+  what: string;
+  price: number;
+
+  /** A job that is done is also paid. */
+  done: boolean;
+}
+
+/** What some jobs cost and how far they are. */
 export type Sums = {
   cost: number;
   paid: number;
   jobs: number;
   done: number;
 };
+
+export function sumsOf(jobs: readonly Job[]): Sums {
+  let cost = 0;
+  let paid = 0;
+  let done = 0;
+  for (const job of jobs) {
+    cost += job.price;
+    if (!job.done) continue;
+    paid += job.price;
+    done++;
+  }
+  return { cost, paid, jobs: jobs.length, done };
+}
 
 /** The part that is done, from 0 to 100. */
 export function percent(part: number, all: number): number {
@@ -67,6 +88,9 @@ export function paintStyle(paint: Paint, done: number): string {
   }`;
 }
 
+/** A heading that can be changed in place. */
+export const headingStyle =
+  "box-sizing:border-box;width:100%;padding:0;border:none;background-color:transparent;color:inherit;font-family:inherit;font-size:inherit;font-weight:inherit";
 export const quiet = "margin:0;color:var(--cf-theme-color-text-muted)";
 export const wrap = "flex:1;min-width:0;overflow-wrap:anywhere";
 export const line =

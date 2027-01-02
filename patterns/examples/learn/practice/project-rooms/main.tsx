@@ -5,7 +5,7 @@
  * A renovation as a card of paint strips, one for each room. A strip fills with
  * paint as the work gets done, and the top adds up what all rooms cost.
  *
- * Practice for level 6. Uses what 15, 21, 27, 28 and 30 show. Each room is an
+ * Practice for level 6. Uses what 15, 21, 27 and 30 show. Each room is an
  * instance with its own page, in `room.tsx`. `actions.ts` has the handlers and
  * reads the rooms, and `paint.ts` has the colors and the prices.
  */
@@ -21,10 +21,10 @@ import {
 
 import {
   addRoom,
-  bringRoom,
   leaveOut,
   type Look,
   lookOf,
+  nameProject,
   setBudget,
   startPage,
   type State,
@@ -33,6 +33,7 @@ import {
 import {
   euros,
   fieldStyle,
+  headingStyle,
   paintStyle,
   percent,
   quiet,
@@ -46,11 +47,11 @@ function addUp(looks: readonly Look[]): Sums {
   let paid = 0;
   let jobs = 0;
   let done = 0;
-  for (const look of looks) {
-    cost += look.cost;
-    paid += look.paid;
-    jobs += look.jobCount;
-    done += look.doneCount;
+  for (const { sums } of looks) {
+    cost += sums.cost;
+    paid += sums.paid;
+    jobs += sums.jobs;
+    done += sums.done;
   }
   return { cost, paid, jobs, done };
 }
@@ -61,16 +62,10 @@ function left(cost: number, budget: number): string {
     : `${euros(budget - cost)} to spare`;
 }
 
-function closedText(count: number): string {
-  return count === 1
-    ? "One closed room is not in these sums."
-    : `${count} closed rooms are not in these sums.`;
-}
-
-function progress(look: Look): string {
-  if (look.closed) return "Closed";
-  if (look.jobCount === 0) return "No jobs yet";
-  return `${look.doneCount} of ${look.jobCount} done`;
+function progress({ sums, gone }: Look): string {
+  if (gone) return "Page removed";
+  if (sums.jobs === 0) return "No jobs yet";
+  return `${sums.done} of ${sums.jobs} done`;
 }
 
 /** The strip that is open stands a little higher than the others. */
@@ -85,7 +80,6 @@ function stripStyle(open: boolean): string {
 export default pattern((s: PatternState<State>) => {
   const role = myRole();
   const canEdit = role === "owner" || role === "writer";
-  const { fromHome } = s;
   const rooms = s.strips.filter((strip) => !strip.out);
   const looks = rooms.map((strip) =>
     lookOf(
@@ -95,21 +89,16 @@ export default pattern((s: PatternState<State>) => {
     )
   );
   const sums = addUp(looks);
-  const closed = looks.filter((look) => look.closed).length;
   const shown = rooms.find((strip) => strip === s.open) ?? rooms.at(0);
   const room = s.pages.find((page) => page.strip === shown)?.room;
-  const turn = turnTo(s);
-  const start = startPage(s);
   const out = leaveOut(s);
-  const bring = bringRoom(s);
   return {
+    title: s.title,
     strips: s.strips,
     pages: s.pages,
     sums,
-    closed,
-    startPage: start,
+    startPage: startPage(s),
     addRoom: addRoom(s),
-    bringRoom: bring,
     leaveOut: out,
     setBudget: setBudget(s),
     [TITLE]: s.title,
@@ -119,7 +108,16 @@ export default pattern((s: PatternState<State>) => {
           <header style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:1rem 2rem">
             <div style="flex:1 1 16rem;min-width:0">
               <h1 style="margin:0;font-size:1.25rem;font-weight:600">
-                {s.title}
+                {canEdit
+                  ? (
+                    <input
+                      aria-label="Name of the project"
+                      value={s.title}
+                      style={headingStyle}
+                      onChange={(e) => nameProject(s)({ name: e.value })}
+                    />
+                  )
+                  : s.title}
               </h1>
               <p
                 role="status"
@@ -165,7 +163,6 @@ export default pattern((s: PatternState<State>) => {
                   )
                   : <span>of {euros(s.budget)}</span>}
               </div>
-              {closed > 0 && <p style={quiet}>{closedText(closed)}</p>}
             </div>
           </header>
 
@@ -184,13 +181,13 @@ export default pattern((s: PatternState<State>) => {
                   aria-label={`${look.name}: ${progress(look)}`}
                   aria-pressed={strip === shown}
                   style={stripStyle(strip === shown)}
-                  onClick={() => turn({ strip })}
+                  onClick={() => turnTo(s)({ strip })}
                 >
                   <span style="display:block;position:relative;width:100%;height:7rem;background-color:var(--cf-theme-color-surface)">
                     <span
                       style={paintStyle(
                         look.paint,
-                        percent(look.doneCount, look.jobCount),
+                        percent(look.sums.done, look.sums.jobs),
                       )}
                     />
                   </span>
@@ -198,7 +195,7 @@ export default pattern((s: PatternState<State>) => {
                     <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
                       {look.name}
                     </strong>
-                    <span>{look.closed ? "–" : euros(look.cost)}</span>
+                    <span>{euros(look.sums.cost)}</span>
                     <span style={quiet}>{progress(look)}</span>
                   </span>
                 </button>
@@ -226,24 +223,24 @@ export default pattern((s: PatternState<State>) => {
                   <cf-button
                     color="primary"
                     variant="solid"
-                    onClick={() => start({ strip: shown })}
+                    onClick={() => startPage(s)({ strip: shown })}
                   >
                     Start the page of this room
                   </cf-button>
                 )}
               </section>
             )
-            : isUnavailable(room.cost)
+            : isUnavailable(room.sums)
             ? (
               <p style={`${quiet};text-align:center`}>
-                You cannot open this room, or somebody has removed its page.
+                Somebody has removed the page of this room.
               </p>
             )
             : <div style="contain:paint">{room}</div>}
 
           {shown !== undefined && (
             <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:1rem">
-              {room !== undefined && !isUnavailable(room.cost) && (
+              {room !== undefined && !isUnavailable(room.sums) && (
                 <a href={room}>Open this room on its own</a>
               )}
               {canEdit && (
@@ -267,16 +264,6 @@ export default pattern((s: PatternState<State>) => {
                 oncf-send={(e) =>
                   addRoom(s)({ name: e.message })}
               />
-              {/* What was chosen at home may be no room. Then it has no cost. */}
-              {fromHome !== undefined && !isUnavailable(fromHome.cost) &&
-                !s.pages.some((page) => page.room === fromHome) && (
-                <cf-button
-                  variant="outline"
-                  onClick={() => bring({ room: fromHome })}
-                >
-                  Add the room I chose at home
-                </cf-button>
-              )}
             </div>
           )}
 

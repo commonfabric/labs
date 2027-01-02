@@ -5,17 +5,15 @@ import {
   handler,
   isUnavailable,
   type PerSession,
-  type Wish,
 } from "@commonfabric/pattern-language";
 
-import { type Paint, readEuros } from "./paint.ts";
+import { type Job, type Paint, readEuros, type Sums, sumsOf } from "./paint.ts";
 import { Room, type RoomRef } from "./room.tsx";
 
 /** A strip on the paint card. */
 export interface Strip {
-  /** "" for a room that somebody brought. Its page knows the name. */
+  /** The name and the paint count until the room has a page. */
   name: string;
-
   paint: Paint;
 
   /** Whether the project leaves this room out at the moment. */
@@ -33,11 +31,8 @@ export interface Page {
  * instances, so its first jobs are rows here. The page gets copies, and from
  * then on only those count.
  */
-export interface Idea {
+export interface Idea extends Job {
   room: string;
-  what: string;
-  price: number;
-  done: boolean;
 }
 
 export interface State {
@@ -75,28 +70,26 @@ export interface State {
 
   /** The strip that this tab has open. */
   open: PerSession<Strip | undefined>;
-
-  /** The piece that the viewer chose under "Pieces for sharing" at home. */
-  fromHome?: Wish<RoomRef, "home", "shareablePiece">;
 }
 
 export const turnTo = handler<{ strip: Strip }, State>(({ strip }, s) => {
   s.open = strip;
 });
 
+/** The jobs of a room that has no page yet. */
+function jobsFor(strip: Strip, ideas: readonly Idea[]): Job[] {
+  return ideas.filter((idea) => idea.room === strip.name)
+    .map(({ what, price, done }) => ({ what, price, done }));
+}
+
 /** Makes the page of a room, with its first jobs on it. */
 export const startPage = handler<{ strip: Strip }, State>(({ strip }, s) => {
   // Two people may press at once. The second then finds the page of the first.
   if (s.pages.some((page) => page.strip === strip)) return;
-  const ideas = s.ideas.filter((idea) => idea.room === strip.name);
   const room: RoomRef = Room({
     name: strip.name,
     paint: strip.paint,
-    jobs: ideas.map((idea) => ({
-      what: idea.what,
-      price: idea.price,
-      state: idea.done ? "done" : "open",
-    })),
+    jobs: jobsFor(strip, s.ideas),
   });
   s.pages.push({ strip, room });
 });
@@ -114,25 +107,18 @@ export const addRoom = handler<{ name: string }, State>(({ name }, s) => {
   s.open = strip;
 });
 
-/** Adds a room that exists. It can be in a space that others cannot open. */
-export const bringRoom = handler<{ room: RoomRef }, State>(({ room }, s) => {
-  const known = s.pages.find((page) => page.room === room);
-  if (known !== undefined) {
-    known.strip.out = false;
-    return;
-  }
-  if (s.strips.length >= 20) throw new Error("The card has 20 strips.");
-  s.strips.push({ name: "", paint: "chalk", out: false });
-  const strip = s.strips.at(-1);
-  if (strip !== undefined) s.pages.push({ strip, room });
-});
-
 /** The room keeps its page, its jobs and its place, so it can come back. */
 export const leaveOut = handler<{ strip: Strip; out: boolean }, State>(
   ({ strip, out }) => {
     strip.out = out;
   },
 );
+
+export const nameProject = handler<{ name: string }, State>(({ name }, s) => {
+  const text = name.trim().slice(0, 40);
+  if (text === "") throw new Error("What do you renovate?");
+  s.title = text;
+});
 
 export const setBudget = handler<{ text: string }, State>(({ text }, s) => {
   const budget = readEuros(text);
@@ -142,21 +128,12 @@ export const setBudget = handler<{ text: string }, State>(({ text }, s) => {
   s.budget = budget;
 });
 
-/** What a strip shows. `closed` is a room that this viewer cannot read. */
-export type Look = {
-  name: string;
-  paint: Paint;
-  cost: number;
-  paid: number;
-  jobCount: number;
-  doneCount: number;
-  closed: boolean;
-};
+/** What a strip shows. */
+export type Look = { name: string; paint: Paint; sums: Sums; gone: boolean };
 
 /**
  * Reads a strip from its page, or from the ideas while it has none. Ask
- * `isUnavailable` first: somebody may have removed the page, or it may be in a
- * space that the viewer cannot open.
+ * `isUnavailable` first, because the owner may have removed the page.
  */
 export function lookOf(
   strip: Strip,
@@ -165,39 +142,10 @@ export function lookOf(
 ): Look {
   const { name, paint } = strip;
   if (room === undefined) {
-    let cost = 0;
-    let paid = 0;
-    let jobCount = 0;
-    let doneCount = 0;
-    for (const idea of ideas) {
-      if (idea.room !== name) continue;
-      cost += idea.price;
-      jobCount++;
-      if (idea.done) {
-        paid += idea.price;
-        doneCount++;
-      }
-    }
-    return { name, paint, cost, paid, jobCount, doneCount, closed: false };
+    return { name, paint, sums: sumsOf(jobsFor(strip, ideas)), gone: false };
   }
-  if (isUnavailable(room.cost)) {
-    return {
-      name: name === "" ? "Closed room" : name,
-      paint,
-      cost: 0,
-      paid: 0,
-      jobCount: 0,
-      doneCount: 0,
-      closed: true,
-    };
+  if (isUnavailable(room.sums)) {
+    return { name, paint, sums: sumsOf([]), gone: true };
   }
-  return {
-    name: room.name,
-    paint: room.paint,
-    cost: room.cost,
-    paid: room.paid,
-    jobCount: room.jobCount,
-    doneCount: room.doneCount,
-    closed: false,
-  };
+  return { name: room.name, paint: room.paint, sums: room.sums, gone: false };
 }

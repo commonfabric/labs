@@ -26,7 +26,7 @@ export const prices = test("reads the price at the end of a line", (t) => {
       { what: "Coats, hooks", price: 0 },
     ]),
     ada.fills(field("Price: Move plug 2"), "85"),
-    ada.sees(room.cost, 1585),
+    ada.sees(room.sums, { cost: 1585, paid: 0, jobs: 4, done: 0 }),
     ada.sends(
       room.setPrice,
       ({ read }) => ({ job: read(room.jobs)[1], text: "a lot" }),
@@ -39,45 +39,40 @@ export const together = test("two people tick the same job", (t) => {
   const ben = t.writer("Ben");
   const room = Room({
     name: "Hall",
-    jobs: [{ what: "Lamp", price: 140, state: "open" }],
+    jobs: [{ what: "Lamp", price: 140, done: false }],
   });
   return [
     // Both pages showed an empty box when Ada and Ben pressed it.
     ada.sends(
-      room.setState,
-      ({ read }) => ({ job: read(room.jobs)[0], state: "done" }),
+      room.setDone,
+      ({ read }) => ({ job: read(room.jobs)[0], done: true }),
     ),
     ben.sends(
-      room.setState,
-      ({ read }) => ({ job: read(room.jobs)[0], state: "done" }),
+      room.setDone,
+      ({ read }) => ({ job: read(room.jobs)[0], done: true }),
     ),
-    ada.sees(room.paid, 140),
+    ada.sees(room.sums, { paid: 140 }),
     ben.presses(control("checkbox", "Done: Lamp")),
-    ada.sees(room.paid, 0),
+    ada.sees(room.sums, { paid: 0 }),
   ];
 });
 
-export const putsOff = test("a job that is put off costs nothing", (t) => {
+export const removes = test("only a job that is not paid can go", (t) => {
   const ada = t.owner("Ada");
   const cleo = t.reader("Cleo");
   const room = Room({
     name: "Hall",
-    jobs: [{ what: "Lamp", price: 140, state: "done" }],
+    jobs: [{ what: "Lamp", price: 140, done: true }],
   });
   return [
-    ada.sends(
-      room.forget,
-      ({ read }) => ({ job: read(room.jobs)[0] }),
-    ).refused("handler"),
-    ada.presses(button("Not now: Lamp")),
-    ada.sees(room.cost, 0),
-    ada.sees(room.jobCount, 0),
-    ada.presses(button("Do it after all: Lamp")),
-    ada.sees(room.cost, 140),
-    ada.sees(room.paid, 0),
-    ada.presses(button("Not now: Lamp")),
-    ada.presses(button("Forget it: Lamp")),
+    // Ada's page still showed the job as open when Ben ticked it.
+    ada.sends(room.remove, ({ read }) => ({ job: read(room.jobs)[0] }))
+      .refused("handler"),
+    ada.presses(control("checkbox", "Done: Lamp")),
+    ada.presses(button("Remove: Lamp")),
     ada.sees(room.jobs, []),
+    ada.fills(field("Name of the room"), " Entrance "),
+    ada.sees(room.name, "Entrance"),
     ada.presses(button("Paint it clay")),
     ada.sees(room.paint, "clay"),
     cleo.lacks(button("Paint it sage")),

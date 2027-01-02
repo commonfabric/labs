@@ -23,22 +23,18 @@ import {
   colorOf,
   euros,
   fieldStyle,
+  headingStyle,
+  type Job,
   line,
   type Paint,
   quiet,
   readEuros,
   readJob,
   section,
+  type Sums,
+  sumsOf,
   wrap,
 } from "./paint.ts";
-
-interface Job {
-  what: string;
-  price: number;
-
-  /** A job that is put off for later counts nowhere. A done one is paid. */
-  state: "open" | "done" | "later";
-}
 
 interface RoomState {
   name: string;
@@ -47,27 +43,20 @@ interface RoomState {
 }
 
 /** What a project reads of a room. */
-export type RoomRef = InstanceRef<{
-  name: string;
-  paint: Paint;
-  cost: number;
-  paid: number;
-  jobCount: number;
-  doneCount: number;
-}>;
+export type RoomRef = InstanceRef<{ name: string; paint: Paint; sums: Sums }>;
 
 const addJob = handler<{ line: string }, RoomState>(({ line }, s) => {
   const { what, price } = readJob(line);
   if (what === "") throw new Error("Write what there is to do.");
   if (what.length > 120) throw new Error("Use at most 120 letters.");
   if (s.jobs.length >= 80) throw new Error("A room has space for 80 jobs.");
-  s.jobs.push({ what, price, state: "open" });
+  s.jobs.push({ what, price, done: false });
 });
 
 /** The event has the new state, so two people who tick at once agree. */
-const setState = handler<{ job: Job; state: Job["state"] }, RoomState>(
-  ({ job, state }) => {
-    job.state = state;
+const setDone = handler<{ job: Job; done: boolean }, RoomState>(
+  ({ job, done }) => {
+    job.done = done;
   },
 );
 
@@ -81,9 +70,9 @@ const setPrice = handler<{ job: Job; text: string }, RoomState>(
   },
 );
 
-/** Only a job that was put off can go, so one press never loses a job. */
-const forget = handler<{ job: Job }, RoomState>(({ job }, s) => {
-  if (job.state !== "later") throw new Error("This job is on the list again.");
+/** A job that is done stays, because its price has been paid. */
+const remove = handler<{ job: Job }, RoomState>(({ job }, s) => {
+  if (job.done) throw new Error("This job is done and paid.");
   s.jobs.remove(job);
 });
 
@@ -96,12 +85,6 @@ const rename = handler<{ name: string }, RoomState>(({ name }, s) => {
 const choosePaint = handler<{ paint: Paint }, RoomState>(({ paint }, s) => {
   s.paint = paint;
 });
-
-function sum(jobs: readonly Job[]): number {
-  let price = 0;
-  for (const job of jobs) price += job.price;
-  return price;
-}
 
 function jobStyle(done: boolean): string {
   return done ? `${wrap};text-decoration:line-through` : wrap;
@@ -127,26 +110,16 @@ export const Room = pattern((s: PatternState<RoomState>) => {
     "plum",
     "chalk",
   ];
-  const planned = s.jobs.filter((job) => job.state !== "later");
-  const done = s.jobs.filter((job) => job.state === "done");
-  const later = s.jobs.filter((job) => job.state === "later");
-  const cost = sum(planned);
-  const paid = sum(done);
-  const change = setState(s);
-  const price = setPrice(s);
-  const drop = forget(s);
+  const sums = sumsOf(s.jobs);
   return {
     name: s.name,
     paint: s.paint,
-    cost,
-    paid,
-    jobCount: planned.length,
-    doneCount: done.length,
+    sums,
     jobs: s.jobs,
     addJob: addJob(s),
-    setState: change,
-    setPrice: price,
-    forget: drop,
+    setDone: setDone(s),
+    setPrice: setPrice(s),
+    remove: remove(s),
     rename: rename(s),
     [TITLE]: s.name,
     [UI]: (
@@ -157,7 +130,18 @@ export const Room = pattern((s: PatternState<RoomState>) => {
           };background-color:var(--cf-theme-color-background);color:var(--cf-theme-color-text)`}
         >
           <header style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.5rem 1rem">
-            <h2 style={`margin:0;font-size:1.5rem;${wrap}`}>{s.name}</h2>
+            <h2 style={`margin:0;font-size:1.5rem;${wrap}`}>
+              {canEdit
+                ? (
+                  <input
+                    aria-label="Name of the room"
+                    value={s.name}
+                    style={headingStyle}
+                    onChange={(e) => rename(s)({ name: e.value })}
+                  />
+                )
+                : s.name}
+            </h2>
             {canEdit && (
               <div role="group" aria-label="Paint" style="display:flex">
                 {paints.map((paint) => (
@@ -173,33 +157,29 @@ export const Room = pattern((s: PatternState<RoomState>) => {
             )}
           </header>
           <p role="status" style={quiet}>
-            {euros(cost)} in all, {euros(paid)} paid
+            {euros(sums.cost)} in all, {euros(sums.paid)} paid
           </p>
           <div>
-            {planned.length === 0 && (
+            {s.jobs.length === 0 && (
               <p style={quiet}>Nothing to do here. Enjoy the room.</p>
             )}
-            {planned.map((job) => (
+            {s.jobs.map((job) => (
               <div style={line}>
                 <cf-checkbox
                   role="checkbox"
                   aria-label={`Done: ${job.what}`}
-                  checked={job.state === "done"}
+                  checked={job.done}
                   disabled={!canEdit}
-                  onClick={() =>
-                    change({
-                      job,
-                      state: job.state === "done" ? "open" : "done",
-                    })}
+                  onClick={() => setDone(s)({ job, done: !job.done })}
                 />
-                <span style={jobStyle(job.state === "done")}>{job.what}</span>
+                <span style={jobStyle(job.done)}>{job.what}</span>
                 {canEdit
                   ? (
                     <input
                       aria-label={`Price: ${job.what}`}
                       value={euros(job.price)}
                       style={`${fieldStyle};width:5.5rem;text-align:right`}
-                      onChange={(e) => price({ job, text: e.value })}
+                      onChange={(e) => setPrice(s)({ job, text: e.value })}
                     />
                   )
                   : <span>{euros(job.price)}</span>}
@@ -207,10 +187,11 @@ export const Room = pattern((s: PatternState<RoomState>) => {
                   <cf-button
                     variant="ghost"
                     size="sm"
-                    aria-label={`Not now: ${job.what}`}
-                    onClick={() => change({ job, state: "later" })}
+                    aria-label={`Remove: ${job.what}`}
+                    disabled={job.done}
+                    onClick={() => remove(s)({ job })}
                   >
-                    Not now
+                    Remove
                   </cf-button>
                 )}
               </div>
@@ -223,47 +204,6 @@ export const Room = pattern((s: PatternState<RoomState>) => {
               buttonText="Add"
               oncf-send={(e) => addJob(s)({ line: e.message })}
             />
-          )}
-          {later.length > 0 && (
-            <details>
-              <summary>Put off until later: {later.length}</summary>
-              {later.map((job) => (
-                <div style={`${line};flex-wrap:wrap`}>
-                  <span style={wrap}>{job.what}, {euros(job.price)}</span>
-                  {canEdit && (
-                    <cf-button
-                      variant="outline"
-                      size="sm"
-                      aria-label={`Do it after all: ${job.what}`}
-                      onClick={() => change({ job, state: "open" })}
-                    >
-                      Do it after all
-                    </cf-button>
-                  )}
-                  {canEdit && (
-                    <cf-button
-                      variant="ghost"
-                      size="sm"
-                      aria-label={`Forget it: ${job.what}`}
-                      onClick={() => drop({ job })}
-                    >
-                      Forget it
-                    </cf-button>
-                  )}
-                </div>
-              ))}
-            </details>
-          )}
-          {canEdit && (
-            <details>
-              <summary>Give the room another name</summary>
-              <input
-                aria-label="Name of the room"
-                value={s.name}
-                style={`${fieldStyle};width:100%`}
-                onChange={(e) => rename(s)({ name: e.value })}
-              />
-            </details>
           )}
         </article>
       </cf-theme>

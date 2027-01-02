@@ -1,13 +1,8 @@
-/**
- * Starts rooms, adds them up and leaves them out. room.test.tsx uses the
- * controls of a room, and a room that is closed needs a second space, which a
- * test does not have.
- */
+/** Starts rooms, adds them up and leaves them out. */
 
 import { button, field, test } from "@commonfabric/pattern-language/test";
 
 import ProjectRooms from "./main.tsx";
-import { Room } from "./room.tsx";
 
 export const starts = test("the page of a room takes its jobs along", (t) => {
   const ada = t.owner("Ada");
@@ -29,32 +24,6 @@ export const starts = test("the page of a room takes its jobs along", (t) => {
     ),
     ada.sees(house.pages, (pages) => pages.length === 2),
     ada.sees(house.sums, { cost: 22300, paid: 2850, jobs: 14, done: 6 }),
-  ];
-});
-
-export const addsUp = test("the sums follow a room", (t) => {
-  const ada = t.owner("Ada");
-  const house = ProjectRooms({ strips: [], ideas: [] });
-  const shed = Room({
-    name: "Shed",
-    paint: "sage",
-    jobs: [{ what: "New roof", price: 900, state: "open" }],
-  });
-  return [
-    ada.sees(house.sums, { cost: 0, paid: 0, jobs: 0, done: 0 }),
-    ada.sends(house.bringRoom, { room: shed }),
-    ada.sees(house.sums, { cost: 900, paid: 0, jobs: 1, done: 0 }),
-    ada.sends(shed.addJob, { line: "A lock, 45" }),
-    ada.sends(shed.setState, ({ read }) => ({
-      job: read(shed.jobs)[0],
-      state: "done",
-    })),
-    ada.sees(house.sums, { cost: 945, paid: 900, jobs: 2, done: 1 }),
-    ada.sends(shed.rename, { name: " Garden shed " }),
-    ada.presses(button("Garden shed: 1 of 2 done", house)),
-    // The same room twice would count twice.
-    ada.sends(house.bringRoom, { room: shed }),
-    ada.sees(house.strips, (strips) => strips.length === 1),
   ];
 });
 
@@ -85,12 +54,27 @@ export const adds = test("adds a room with an empty page", (t) => {
   return [
     ada.fills(field("Another room"), " Cellar "),
     ada.presses(field("Another room")),
+    // The new room is open, and it has its page already.
+    ada.lacks(button("Start the page of this room")),
     ada.presses(button("Cellar: No jobs yet")),
     ada.sends(house.addRoom, { name: "  " }).refused("handler"),
     ada.fills(field("Budget"), "20,000"),
+    ada.fills(field("Name of the project"), " Our house "),
+    ada.sees(house.title, "Our house"),
     ada.sends(house.setBudget, { text: "-5" }).refused("handler"),
     cleo.sends(house.addRoom, { name: "Pool" }).refused("role"),
     cleo.lacks(button("Start the page of this room")),
     cleo.lacks(button("Leave this room out")),
+  ];
+});
+
+export const readsPages = test("a room with a page counts by its page", (t) => {
+  const ada = t.owner("Ada");
+  const house = ProjectRooms({ strips: [] });
+  return [
+    // The page is empty, and the first jobs of a kitchen do not count for it.
+    ada.sends(house.addRoom, { name: "Kitchen" }),
+    ada.sees(house.sums, { cost: 0, paid: 0, jobs: 0, done: 0 }),
+    ada.presses(button("Kitchen: No jobs yet")),
   ];
 });
