@@ -461,6 +461,7 @@ impl PartialEq for Basis {
             instance,
             targets,
             inputs,
+            computed,
             children,
             members,
             position,
@@ -484,6 +485,7 @@ impl PartialEq for Basis {
             && *targets == new.targets
             && *removed == new.removed
             && *inputs == new.inputs
+            && *computed == new.computed
             && *children == new.children
             && *members == new.members
     }

@@ -49,6 +49,13 @@ impl Core {
         self.browser.never_waits = true;
     }
 
+    /// Why this core did not compute the last press.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn unpredicted(&self) -> Option<commonfabric_core_exec::client::Unpredicted> {
+        self.browser.unpredicted
+    }
+
     /// Applies a server message using the row-client CRAB envelope.
     pub fn deliver(&mut self, bytes: &[u8]) -> Vec<u8> {
         let result = self.deliver_message(bytes);
@@ -827,6 +834,12 @@ fn read_policy(
     } else {
         vec![]
     };
+    let computed = if read.remaining().starts_with(&(u32::MAX - 5).to_le_bytes()) {
+        read.u32()?;
+        list(read, |r| Ok(ViewId(r.u32()?)))?.into_iter().collect()
+    } else {
+        Default::default()
+    };
     let mounts = if read.remaining().starts_with(&u32::MAX.to_le_bytes()) {
         read.u32()?;
         record(read.remaining().len());
@@ -868,6 +881,7 @@ fn read_policy(
         mounts,
         undrawn,
         removed,
+        computed,
         space_members,
         viewer_role,
         inputs,

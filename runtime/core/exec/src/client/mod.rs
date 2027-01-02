@@ -16,6 +16,7 @@ use crate::{
     subs::{BrowserMounts, Subscription, ViewWindow},
 };
 
+mod arms;
 mod image;
 #[cfg(test)]
 mod local_model;
@@ -35,6 +36,8 @@ pub mod tab_lists;
 pub mod views;
 mod waiting;
 use commonfabric_core_ir::identity::Id;
+#[cfg(not(target_arch = "wasm32"))]
+pub use prediction::Unpredicted;
 pub use prediction::{AllocationCause, Creation, Target};
 pub mod release;
 mod session;
@@ -77,6 +80,9 @@ pub struct BrowserPolicy {
     pub targets: PlanTable<PlanHash, Id>,
     /// Instance inputs bound to singleton state columns.
     pub inputs: PlanTable<InputId, FieldUse>,
+    /// The views that the page computes. The server left their windows out, and
+    /// draws them again if the page may no longer have the rows that they read.
+    pub computed: PlanKeys<ViewId>,
     /// Verified library hashes and their instance state columns.
     pub children: PlanTable<PlanHash, PlanTable<InputId, FieldUse>>,
     /// The installed provider for each member handle.
@@ -490,6 +496,14 @@ struct Snapshot {
     user_position: Option<u64>,
 }
 
+impl Snapshot {
+    /// The views that the server evaluates, or will if the page loses its rows.
+    fn evaluated_views(&self) -> impl Iterator<Item = ViewId> {
+        let windows = self.views.keys().map(|key| key.0);
+        windows.chain(self.policy.computed.iter().copied())
+    }
+}
+
 /// A validated replacement waiting for all subscriptions to stage successfully.
 struct Replacement {
     decoded: image::Decoded,
@@ -695,6 +709,10 @@ pub struct BrowserCore {
     /// server use it.
     #[cfg(not(target_arch = "wasm32"))]
     pub never_waits: bool,
+    /// Why the last press was not computed here. A program that compares pages
+    /// reports it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub unpredicted: Option<Unpredicted>,
     pending: Vec<Pending>,
     /// The values per tab of every instance, whether or not a page shows it.
     session_local: Vec<SessionOverlay>,
@@ -924,7 +942,7 @@ impl BrowserCore {
             verified.executable(),
             &policy,
             request.view,
-            snapshot.views.keys().map(|key| key.0),
+            snapshot.evaluated_views(),
         );
         if ended {
             self.forget_removed(&request, &policy, verified.header.lineage)?;
@@ -2147,6 +2165,10 @@ impl BrowserCore {
         mode: GestureMode,
         publish: impl FnOnce(Submission) -> Result<R, Refusal>,
     ) -> Result<R, Refusal> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.unpredicted = None;
+        }
         let time = seconds(now_ms)?;
         let (preview, behind, waited) = match mode {
             GestureMode::Preview => (true, 0, 0),
@@ -2562,6 +2584,12 @@ impl BrowserCore {
         }
         // A checked directory view can omit durable state from the browser.
         // As with unbound wishes, only the server can resolve that state.
+        let lacks_input = |handler: &HandlerId| {
+            verified.handlers[handler].state.values().any(|id| {
+                !world.inputs.contains_key(id)
+                    && (verified.inputs[id].wish.is_some() || verified.inputs[id].default.is_none())
+            })
+        };
         let remote = match binding.target {
             EventBindingTarget::Handler { handler }
             | EventBindingTarget::Reviewed { handler, .. }
@@ -2571,11 +2599,7 @@ impl BrowserCore {
                         .values()
                         .any(|v| matches!(v, GesturePayload::Files(_)))
                     || matches!(binding.target, EventBindingTarget::Reviewed { .. })
-                    || verified.handlers[&handler].state.values().any(|id| {
-                        !world.inputs.contains_key(id)
-                            && (verified.inputs[id].wish.is_some()
-                                || verified.inputs[id].default.is_none())
-                    }) =>
+                    || lacks_input(&handler) =>
             {
                 Some(handler)
             }
@@ -2924,6 +2948,29 @@ impl BrowserCore {
                 }
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let handler = remote.or(match &target {
+                Target::Handler(id, _) => Some(*id),
+                _ => None,
+            });
+            self.unpredicted = if projected {
+                Some(Unpredicted::Part)
+            } else if let Target::Verb(_) = target {
+                Some(Unpredicted::Verb)
+            } else if binding.prediction == Prediction::ConfirmedOnly {
+                Some(Unpredicted::Server)
+            } else if handler.as_ref().is_some_and(lacks_input) {
+                Some(Unpredicted::Inputs)
+            } else if remote.is_some() {
+                Some(Unpredicted::Server)
+            } else if capture_declared {
+                Some(Unpredicted::Rows)
+            } else {
+                // The handler can take another branch at the server's time.
+                (observed.time && edits.is_empty()).then_some(Unpredicted::Server)
+            };
+        }
         let independent_of;
         let mut lists = TabLists::new();
         if !session_local {
@@ -2968,7 +3015,7 @@ impl BrowserCore {
                             verified.executable(),
                             &policy,
                             s.request.view,
-                            s.views.keys().map(|key| key.0),
+                            s.evaluated_views(),
                         )
                     }),
             );
@@ -4246,17 +4293,24 @@ impl BrowserCore {
             let views = &snapshot.views;
             let mut delivered = snapshot.delivered.clone();
             let empty_rooms = views::projected_rooms(&verified, &policy, &mut delivered);
-            let own = Evaluator::new(
-                &verified, &world, &session, &identity, &bindings, &authority,
-            );
-            views::overlay(
-                &own,
-                &policy,
+            let edits = prediction::visible_edits(
+                &verified,
                 &request,
+                &self.pending,
+                &replayed,
                 &self.session_local,
-                &mut delivered,
                 &mut self.labels,
             )?;
+            // The values of the tab stand in the finished views too.
+            let keep_drafts = |world: &World,
+                               predicted: &[Staged],
+                               delivered: &mut views::Delivered,
+                               labels: &mut LabelDictionary| {
+                let own =
+                    Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
+                let local = &self.session_local;
+                views::overlay(&own, &policy, &request, local, predicted, delivered, labels)
+            };
             let mut sub = sub;
             if views.contains_key(&(request.view, 0)) {
                 sub.window = ViewWindow::default();
@@ -4297,26 +4351,22 @@ impl BrowserCore {
                 .ok()
             };
             self.counters.limit = None;
-            let edits = prediction::visible_edits(
-                &verified,
-                &request,
-                &self.pending,
-                &replayed,
-                &self.session_local,
-                &mut self.labels,
-            )?;
             // Ordinary pages need one drawing. Only a protected place needs a
             // second drawing to supply its confirmed values and captures.
-            let protected = !edits.is_empty() && render::protected(&verified, request.view);
-            let confirmed = protected.then(|| {
-                compose(
+            let confirmed = if !edits.is_empty() && render::protected(&verified, request.view) {
+                let mut delivered = delivered.clone();
+                keep_drafts(&world, &[], &mut delivered, &mut self.labels)?;
+                Some(compose(
                     &world,
-                    &mut delivered.clone(),
+                    &mut delivered,
                     &mut self.labels,
                     &mut self.counters,
-                )
-            });
+                ))
+            } else {
+                None
+            };
             crate::runtime::apply_rows(&mut world, &edits, session.partition());
+            keep_drafts(&world, &edits, &mut delivered, &mut self.labels)?;
             let mut scene = compose(&world, &mut delivered, &mut self.labels, &mut self.counters);
             if let Some(confirmed) = confirmed {
                 scene = match (scene, confirmed) {

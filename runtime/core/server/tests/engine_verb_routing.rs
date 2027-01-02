@@ -77,6 +77,7 @@ const close = handler<void, Pick<Board, "title">>((_, s) => {
 export const Topics = pattern((s: PatternState<Board>) => ({
   file: file(s),
   [UI]: <div>
+    <a href="https://example.com">Site</a>
     <span>{s.title}</span><span>{s.draft}</span>
     <button onClick={close(s)}>Close</button>
     {s.topics.map(topic => <a href={topic}>{topic.name}</a>)}

@@ -171,6 +171,13 @@ fn policy(
             write.bytes(row.as_bytes())?;
         }
     }
+    if !p.computed.is_empty() {
+        write.u32(u32::MAX - 5)?;
+        count(write, p.computed.len())?;
+        for view in &p.computed {
+            write.u32(view.0)?;
+        }
+    }
     if let Some(mounts) = &p.mounts {
         write.u32(u32::MAX)?;
         count(write, mounts.len())?;
@@ -801,6 +808,7 @@ mod tests {
                 slot: 6,
             }],
             removed: vec![id_from_bytes(&[6; 32]), id_from_bytes(&[7; 32])],
+            computed: [ViewId(7), ViewId(8)].into(),
             viewer_role: Some(commonfabric_core_store::schema::Role::Reader),
             ..Default::default()
         };

@@ -678,7 +678,7 @@ impl Read<'_> {
                 .selection
                 .directory
                 .is_some(),
-            (self.roots.sessions.get(&self.actor.id)).is_some_and(|s| s.parts),
+            self.roots.abilities(self.actor),
         )?;
         cold.controls.clone_from(&demand.controls);
         cold.deferred.clone_from(&demand.deferred);
@@ -1850,7 +1850,7 @@ impl ExecSpaceCore {
             subscription.clone(),
             &policy,
             installation.selection.directory.is_some(),
-            (host.roots.sessions.get(&actor.id)).is_some_and(|s| s.parts),
+            host.roots.abilities(actor),
         )?;
         // A retained position cannot distinguish an input hold from a
         // finished window after an earlier withdrawal. A diff cannot erase
