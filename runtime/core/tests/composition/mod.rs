@@ -611,10 +611,11 @@ fn t_data_4_21_handler_and_view_recheck_access_and_admit_only_fitting_copies() {
     };
     labels.advance_positions(changed).unwrap();
     let revoked = session(&public, false, changed);
-    assert!(matches!(
+    // The handler cannot distinguish the hidden target from a removed row.
+    assert_eq!(
         handler(&plan, &world, &revoked, &mut labels, &link, value),
-        Err(Refusal::Denied(_))
-    ));
+        Err(Refusal::Missing)
+    );
     let mut access = Access {
         world: &world,
         session: &revoked,
