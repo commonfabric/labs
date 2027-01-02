@@ -143,7 +143,7 @@ impl Machine<'_, '_, '_> {
                 .as_ref()
                 .is_some_and(|held| !held.contains(&relation))
         {
-            self.overlay.reads.missing_list = true;
+            self.overlay.reads.missing_input = true;
             return Err(RunFault::MissingRow.into());
         }
         if self.environment.world.withholds_any(relation) {

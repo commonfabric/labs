@@ -566,7 +566,7 @@ pub(super) fn missing(
 ) -> bool {
     let changes = run.changes.iter().map(|edit| &edit.change);
     lookups::lacks_field(changes, plan, computed, world)
-        || run.observations.missing_list
+        || run.observations.missing_input
         || run.observations.rows.iter().any(|key| {
             !world.rows.contains_key(key)
                 && !world.tombstones.contains_key(key)

@@ -3151,6 +3151,11 @@ times 1,000). The page uses the time of the press on its clock. The server
 uses its own clock, so the confirmed time may move a row in a sorted list.
 A handler that uses `ctx.random()` waits for the server.
 
+A handler can read a wish or a field of another instance. The press shows at once
+if the page has the value. The page has what a wish of the handler finds, and the
+fields of other instances that it shows. Otherwise, and if the person may not read
+the value, the press waits for the server.
+
 Counting a list, finding an item by a field and removing completed items can
 show at once when the page holds the complete list. For a list that each person
 has (`PerUser`), these are the items of this person. A complete empty list
@@ -3159,8 +3164,8 @@ the server. It also waits for writes to shared rows that depend on a list of
 this tab.
 
 `cf check` and `cf save` give a `CLIENT-50` notice for a binding that cannot
-run on the page. A binding that can run may still wait for a missing row or
-list. The notice is for information. It remains when the control shows a
+run on the page. A binding that can run may still wait for a missing row, list
+or value of another instance. The notice is for information. It remains when the control shows a
 pending action.
 
 A pressed control that still waits for the server's answer after 150 ms, and

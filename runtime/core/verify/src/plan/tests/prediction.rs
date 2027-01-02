@@ -431,17 +431,20 @@ fn a_field_of_another_instance_is_no_view_or_query_of_it() {
     ] {
         let op = LibraryOpId::member(kind, TypeId(1), field).unwrap();
         let mut needs = Needs::default();
-        needs.add(
-            &plan,
-            &Operation::Library {
-                op,
-                arguments: vec![ValueId(0)],
-                regex: None,
-            },
-        );
+        let operation = Operation::Library {
+            op,
+            arguments: vec![ValueId(0)],
+            regex: None,
+        };
+        needs.add(&plan, &operation);
         assert_eq!((needs.members, needs.elsewhere), (members, !members));
         let found = members.then_some((InterfaceId(7), field));
         assert_eq!(crate::prediction::member_field(&plan, op), found);
+        let mut plan = plan.clone();
+        plan.functions[0].calls.insert(FunctionId(2));
+        let body = &mut plan.functions[2].body;
+        body.instructions.push(instruction(None, operation));
+        assert_eq!(admits(&plan), members);
     }
 }
 

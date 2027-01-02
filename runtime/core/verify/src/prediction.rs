@@ -1,4 +1,5 @@
-//! Decides which stored handlers a browser can replay from the rows on a page.
+//! Decides which stored handlers a browser can replay from the rows and the
+//! looked-up values on a page.
 
 use commonfabric_core_ir::plan::*;
 
@@ -24,7 +25,7 @@ pub fn predictable(
         || handler.state.values().any(|input| {
             plan.inputs
                 .get(input)
-                .is_none_or(|def| def.wish.is_some() || def.requires_integrity.is_some())
+                .is_none_or(|def| def.requires_integrity.is_some())
         })
         || !effects.effects.is_empty()
         || !effects.sends.is_empty()
@@ -156,7 +157,6 @@ pub fn predictable(
         if !available
             || needs.server
             || needs.elsewhere
-            || needs.members
             || needs.lookup
             || needs.whole_list
         {

@@ -185,7 +185,8 @@ that is kept, caught up, and evicted.
 - **REPLICA-60.** A _looked-up value_ is the result of a lookup that the
   server did for the reader: a wish, a read of another space, a search, or a
   computation that only the server runs. The server may send it as one more
-  input of a view. The reader needs the authority to read the value itself.
+  input of a view, or of a handler that the client predicts (CLIENT-50). The
+  reader needs the authority to read the value itself.
   The value carries its own label joined with the label of the reference that
   was chosen and the labels of the inputs of the lookup. The client never
   does the lookup or repeats it. While the lookup has no result, is refused,

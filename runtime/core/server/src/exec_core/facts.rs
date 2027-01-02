@@ -555,10 +555,8 @@ impl Facts<'_> {
             || plan.interface.trusted_actions.contains_key(&id)
             || plan.interface.event_floors.contains_key(&id)
             || plan.interface.member_requirements.contains_key(&id)
-            || handler.state.values().any(|input| {
-                let input = &plan.inputs[input];
-                input.wish.is_some() || input.requires_integrity.is_some()
-            })
+            || (handler.state.values())
+                .any(|input| plan.inputs[input].requires_integrity.is_some())
             || !effects.sends.is_empty()
             || !effects.effects.is_empty()
             || !effects.creates_instances.is_empty()
@@ -572,7 +570,7 @@ impl Facts<'_> {
             || read
                 .chain(written.relations())
                 .any(|relation| !self.is_own(relation));
-        if server || needs.server || needs.elsewhere || needs.members {
+        if server || needs.server || needs.elsewhere {
             Step::Server
         } else if needs.whole_list {
             Step::WholeList

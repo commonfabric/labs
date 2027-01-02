@@ -394,11 +394,7 @@ impl<'a> Lower<'a, '_> {
             || self.plan.interface.trusted_actions.contains_key(&id)
             || self.plan.interface.event_floors.contains_key(&id)
             || self.plan.interface.member_requirements.contains_key(&id)
-            || h.state.values().any(|id| {
-                self.plan.inputs[id].wish.is_some()
-                    || self.plan.inputs[id].requires_integrity.is_some()
-            })
-            || self.uses(h.function, |op| op.member_parts().is_some())
+            || (h.state.values()).any(|id| self.plan.inputs[id].requires_integrity.is_some())
         {
             return Prediction::ConfirmedOnly;
         }
@@ -417,7 +413,10 @@ impl<'a> Lower<'a, '_> {
                 .find(|slot| slot.writable == Some(*input))
         };
         let writes = &effects.writes_through_parameters;
+        // The page can lack a field of another instance, and then only the server can
+        // run the handler.
         let local = !external
+            && !self.uses(h.function, |op| op.member_parts().is_some())
             && !effects.context.contains(&ContextValue::SessionKey)
             && !effects.context.contains(&ContextValue::Time)
             && !effects.context.contains(&ContextValue::Random)

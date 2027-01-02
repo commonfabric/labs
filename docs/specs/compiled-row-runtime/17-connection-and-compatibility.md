@@ -213,8 +213,9 @@ named features.
   ([CLIENT-49](09-client-and-rendering.md)). A page that does not list it gets
   the views with such links or a title finished. A server that does not offer
   it does the same for every page.
-  With `looked-up-values`, these views can read wishes and the fields of other
-  instances. The policy then has the results of these lookups
+  With `looked-up-values`, these views and the handlers on the page can read
+  wishes and the fields of other instances. The policy then has the results of
+  these lookups
   ([CLIENT-49](09-client-and-rendering.md)). A page that does not list it gets
   such views finished. A server that does not offer it does the same for every
   page. A page that lists it also drops a finished window once the policy names

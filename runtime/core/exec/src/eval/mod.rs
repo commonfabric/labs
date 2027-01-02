@@ -848,7 +848,7 @@ impl<'a> Evaluator<'a> {
         if let Err(fault) = &run.result
             && match fault.fault {
                 RunFault::MissingRow => {
-                    run.observations.missing_list
+                    run.observations.missing_input
                         || run.observations.rows.iter().any(|key| {
                             !self.world.rows.contains_key(key)
                                 && !run.observations.allocations.contains_key(&key.id)

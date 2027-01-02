@@ -42,8 +42,13 @@ async fn pages(title: &str, line: &str) -> [Harness; 2] {
 
 /// As [`pages`], with `patterns` that the page can show.
 async fn pages_with(patterns: &str, title: &str, line: &str) -> [Harness; 2] {
+    pages_of(PAGE, patterns, title, line).await
+}
+
+/// As [`pages_with`], for another `page`.
+async fn pages_of(page: &str, patterns: &str, title: &str, line: &str) -> [Harness; 2] {
     let owner = format!("{:?}", socket::key(1).did().to_string());
-    let source = PAGE.replace("PATTERNS", patterns).replace("TITLE", title);
+    let source = page.replace("PATTERNS", patterns).replace("TITLE", title);
     let source = source.replace("LINE", line);
     let source = source.replace("OWNER", &owner);
     let plan = compile(&source);
@@ -157,6 +162,31 @@ async fn a_new_line_waits_for_a_field_that_the_page_lacks() {
     }
 }
 
+/// The page with a button that copies the title of an instance.
+fn copying() -> String {
+    let card = "picked: Default<{ card: InstanceRef<Card> }[], []>";
+    let shown = r#"isUnavailable(one.card.title) ? "" : one.card.title"#;
+    PAGE.replace(card, "picked: Default<{ text: string }[], []>")
+        .replace("{ card: line.card }", "{ text: line.card.title }")
+        .replace(shown, "one.text")
+}
+
+#[tokio::test]
+async fn a_press_copies_at_once_a_field_that_the_page_has() {
+    for (line, early) in [("{line.card.title}", vec!["First"]), ("A line", vec![])] {
+        for mut app in pages_of(&copying(), "", "string", line).await {
+            press(&mut app, "Make").await;
+            let copied = app.submit(0, click("Pick"));
+            assert_eq!(shown(&app, 0, "i"), early);
+            app.settle(copied).await;
+            for person in [0, 1] {
+                assert_eq!(shown(&app, person, "i"), ["First"]);
+            }
+            app.shutdown().await;
+        }
+    }
+}
+
 /// Only the first person may read the title. The others see that they may not.
 #[tokio::test]
 async fn a_page_gets_no_field_that_its_reader_may_not_read() {
@@ -251,6 +281,46 @@ async fn a_press_changes_a_text_with_a_name_from_home_at_once() {
     }
 }
 
+/// Adds a line with the name of the person, which no view shows.
+const SIGNING: &str = r#"
+import {
+  type Default, handler, pattern, type PatternState, UI, type Wish,
+} from "@commonfabric/pattern-language";
+interface State { name?: Wish<string, "home", "title">; lines: Default<{ text: string }[], []> }
+const sign = handler<void, State>((_, s) => { s.lines.push({ text: s.name ?? "nobody" }); });
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={sign(s)}>Sign</button>{s.lines.map((line) => <p>{line.text}</p>)}
+</main> }));"#;
+
+#[tokio::test]
+async fn a_press_writes_at_once_a_name_from_home() {
+    for (mut app, _) in greetings(SIGNING, HOME).await {
+        for (person, lines) in [(0, vec!["Ada"]), (1, vec!["Ada", "nobody"])] {
+            let signed = app.submit(person, click("Sign"));
+            assert_eq!(shown(&app, person, "p"), lines);
+            app.settle(signed).await;
+            for person in [0, 1] {
+                assert_eq!(shown(&app, person, "p"), lines);
+            }
+        }
+        app.shutdown().await;
+    }
+}
+
+/// An older page does not know the looked-up values.
+#[tokio::test]
+async fn an_older_page_waits_for_a_name_from_home() {
+    for (mut app, _) in greetings(SIGNING, HOME).await {
+        app.reopen_with(&["base", "computed-views", "computed-links"])
+            .await;
+        let signed = app.submit(0, click("Sign"));
+        assert!(shown(&app, 0, "p").is_empty());
+        app.settle(signed).await;
+        assert_eq!(shown(&app, 0, "p"), ["Ada"]);
+        app.shutdown().await;
+    }
+}
+
 /// A Home whose name only the person in `ONLY` may read. It can offer another
 /// name instead, which everybody may read.
 const PRIVATE_HOME: &str = r#"
@@ -269,18 +339,23 @@ export default pattern((s: PatternState<State>) => ({
 /// The page with a private Home, and the Home, each opened by its two people or
 /// by its owner.
 async fn private_greetings() -> Vec<(Harness, Harness)> {
-    let second = format!("{:?}", socket::key(2).did().to_string());
-    let home = PRIVATE_HOME.replace("ONLY", &second);
     let source = GREETING
         .replace("handler,", "handler, isUnavailable,")
         .replace(
             r#"s.name ?? "nobody""#,
             r#"isUnavailable(s.name) ? "hidden" : s.name ?? "nobody""#,
         );
+    beside_private_home(&source).await
+}
+
+/// The pages of `source`, each with the private Home of the first person.
+async fn beside_private_home(source: &str) -> Vec<(Harness, Harness)> {
+    let second = format!("{:?}", socket::key(2).did().to_string());
+    let home = PRIVATE_HOME.replace("ONLY", &second);
     let view = compile(&home);
     let view = view.updated_lock.views.active[&format!("{}.[UI]", view.root)];
     let mut pages = vec![];
-    for (app, root) in greetings(&source, &home).await {
+    for (app, root) in greetings(source, &home).await {
         let owner = Harness::visit(app.addr, &[((installed::id(1), root), view, 1)]).await;
         pages.push((app, owner));
     }
@@ -328,6 +403,29 @@ async fn a_name_that_the_person_may_not_read_does_not_look_missing() {
             press(&mut app, "More").await;
             let count = format!("{name} {}", person + 1);
             app.wait(person, |view| view.one("p").text == count).await;
+        }
+        assert!(!app.received(0, "Ada"));
+        app.shutdown().await;
+    }
+}
+
+/// A handler cannot tell a name that the person may not read from no name. The page
+/// does not get such a name, and the press waits.
+#[tokio::test]
+async fn a_press_waits_for_a_name_that_the_person_may_not_read() {
+    for (mut app, mut owner) in beside_private_home(SIGNING).await {
+        press(&mut owner, "Name").await;
+        let mut lines = vec![];
+        for name in ["nobody", "Bea", "nobody"] {
+            let signed = app.submit(0, click("Sign"));
+            let early = shown(&app, 0, "p");
+            if name == "nobody" {
+                assert_eq!(early, lines);
+            }
+            app.settle(signed).await;
+            lines.push(name);
+            assert_eq!(shown(&app, 0, "p"), lines);
+            press(&mut owner, "Turn").await;
         }
         assert!(!app.received(0, "Ada"));
         app.shutdown().await;

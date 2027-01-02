@@ -2610,11 +2610,14 @@ impl BrowserCore {
                 fields.clone_from(shown);
             }
         }
-        // A checked directory view can omit durable state from the browser.
-        // As with unbound wishes, only the server can resolve that state.
+        // A checked directory view can omit durable state from the browser. The
+        // server then resolves that state, as it does for a wish whose value the
+        // page lacks or that has a reason in place of a value.
         let lacks_input = |handler: &HandlerId| {
             verified.handlers[handler].state.values().any(|id| {
+                let found = world.looked_up.get(id);
                 !world.inputs.contains_key(id)
+                    && found.is_none_or(|found| found.reason().is_some())
                     && (verified.inputs[id].wish.is_some() || verified.inputs[id].default.is_none())
             })
         };
@@ -2809,7 +2812,10 @@ impl BrowserCore {
                     &mut Default::default(),
                 )
             });
-            calls = Some(self.calls(&policy, run.and_then(Result::ok)));
+            let plan = verified.executable();
+            let run = run.and_then(Result::ok);
+            let run = run.filter(|run| !tab_lists::reads_elsewhere(plan, handler, run, &world));
+            calls = Some(self.calls(&policy, run));
         }
         if let Some(press) = press.as_ref().filter(|_| earlier.is_empty()) {
             let own = running.filter(|_| route.is_none());

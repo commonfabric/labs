@@ -577,9 +577,9 @@ impl Calls {
 
 impl BrowserCore {
     /// The instances that a handler calls. `run` is this browser's run of it, if
-    /// it could make one. This browser cannot know the instances without a run,
-    /// after one that read stored values, or if a called instance can pass the
-    /// call on.
+    /// it could make one without a value of another instance. This browser cannot
+    /// know the instances without a run, after one that read stored values, or if a
+    /// called instance can pass the call on.
     pub(super) fn calls(&self, policy: &BrowserPolicy, run: Option<Run>) -> Calls {
         let mut calls = Calls {
             instances: vec![],

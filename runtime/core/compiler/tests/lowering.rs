@@ -9245,9 +9245,10 @@ fn session_local_needs_only_session_state_and_no_server_authority() {
     assert_eq!(prediction(&trusted), Prediction::ConfirmedOnly);
 }
 
-/// CLIENT-50. The browser does not hold the members of another instance.
+/// CLIENT-50. The page can have a member of another instance, but it need not. So
+/// the server always runs such a handler too.
 #[test]
-fn a_handler_that_uses_a_member_of_an_instance_waits_for_the_server() {
+fn a_handler_that_uses_a_member_of_an_instance_is_predicted() {
     use commonfabric_core_ir::plan::{Prediction, TemplateNode};
     let source = r#"
     import {handler,isUnavailable,pattern,UI,type Default,type InstanceRef,type PatternState,type PerSession} from '@commonfabric/pattern-language';
@@ -9257,14 +9258,15 @@ fn a_handler_that_uses_a_member_of_an_instance_waits_for_the_server() {
     const set=handler<void,S>((_,s)=>{BODY});
     export const App=pattern((s:PatternState<S>)=>({[UI]:<button onClick={set(s)}>Set</button>}));
     "#;
-    for (body, confirmed) in [
+    for (body, local) in [
         ("s.total=1;", false),
-        ("s.draft=1;", false),
-        ("s.total=s.board.count;", true),
-        ("s.total=s.board.count; s.draft=0;", true),
-        ("s.total=size(s.board);", true),
-        ("s.total=size(s.board); s.draft=0;", true),
-        ("if(isUnavailable(s.board.count)) s.total=1;", true),
+        ("s.draft=1;", true),
+        ("s.draft=s.board.count;", false),
+        ("s.draft=size(s.board);", false),
+        ("s.total=s.board.count;", false),
+        ("s.total=s.board.count; s.draft=0;", false),
+        ("s.total=size(s.board);", false),
+        ("if(isUnavailable(s.board.count)) s.total=1;", false),
     ] {
         let (_, plan) = accepted(&request(&source.replace("BODY", body)));
         let TemplateNode::Element { events, .. } = &plan.templates.values().next().unwrap().root
@@ -9272,11 +9274,11 @@ fn a_handler_that_uses_a_member_of_an_instance_waits_for_the_server() {
             panic!()
         };
         let prediction = &events.values().next().unwrap().prediction;
-        assert_eq!(
-            *prediction == Prediction::ConfirmedOnly,
-            confirmed,
-            "{body}: {prediction:?}"
-        );
+        let expected = match local {
+            true => matches!(prediction, Prediction::SessionLocal),
+            false => matches!(prediction, Prediction::Predict { .. }),
+        };
+        assert!(expected, "{body}: {prediction:?}");
     }
 }
 

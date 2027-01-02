@@ -943,6 +943,8 @@ the only source of confirmed state.
     the page depends on the instance that the page shows, because a press can
     change that instance before the server looks up again. A press waits for the
     server if it puts an instance into a row whose fields the page lacks.
+    The page also gets what the server found for the wishes of the handlers of
+    its controls, under the same conditions and after the values for the views.
   - To a session that also names the feature `computed-files`, a view with files
     can go as rows, unless a guest gets one of the files. The page then names
     the file when it asks for the bytes (EFFECT-59).
@@ -980,14 +982,20 @@ the only source of confirmed state.
     key, or a call whose result holds a reference.
   - Where neither applies, the hole keeps its confirmed value until the frame
     arrives.
-- **CLIENT-50.** A handler that needs a row the client does not hold is not
-  predicted. Its event is sent, and its outcome arrives in a frame. The
-  compiler reports whether a handler can run from the rows on the page.
+- **CLIENT-50.** A handler that needs a row or a looked-up value that the client
+  does not hold is not predicted. Its event is sent, and its outcome arrives in
+  a frame. The compiler reports whether a handler can run from the rows and the
+  looked-up values on the page.
   A verb input also needs a binding to such a handler in the parent.
   A scan or lookup by field also needs the complete list. The client
   can use the rows that replace a finished view (CLIENT-49), including
   a complete empty list. A window or support rows alone do not suffice.
   If any list is missing, the client shows none of the handler's writes.
+  A handler can read a wish or a field of another instance if the page has the
+  value (CLIENT-49). It waits if the lookup failed or still runs, and if the
+  person may not read what a wish offers: only the server can treat that as no
+  offer. Such a value can be out of date, so the client does not take its own
+  run for the result of the event (CLIENT-144).
   A prediction uses the browser time at the press in whole seconds,
   including on replay. The server uses its own clock (SERVER-16).
   Its confirmed row can have a different time and change places in a

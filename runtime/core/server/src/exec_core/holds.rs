@@ -25,6 +25,9 @@ pub(crate) struct Holds {
     /// those that its rows refer to.
     handlers: BTreeSet<BTreeSet<RelationId>>,
 
+    /// The inputs of these handlers whose values a wish finds.
+    handler_wishes: BTreeSet<InputId>,
+
     /// The relations of the last delivery.
     complete: BTreeSet<RelationId>,
 
@@ -100,6 +103,11 @@ impl Holds {
         } else {
             BTreeSet::new()
         };
+        let handler_wishes = if lookups {
+            handler_wishes(plan, &browser.handlers)
+        } else {
+            BTreeSet::new()
+        };
         if !told {
             keep_controls(plan, policy, demand, &mut holds);
         }
@@ -107,6 +115,7 @@ impl Holds {
             computed: holds.keys().copied().collect(),
             views: holds,
             handlers,
+            handler_wishes,
             told,
             names_removed: abilities.removed_rows,
             returns: lookups,
@@ -115,7 +124,7 @@ impl Holds {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.views.is_empty() && self.handlers.is_empty()
+        self.views.is_empty() && self.handlers.is_empty() && self.handler_wishes.is_empty()
     }
 
     pub fn contains(&self, view: ViewId) -> bool {
@@ -399,9 +408,9 @@ impl Holds {
         }
     }
 
-    /// Chooses the `known` values that the views read besides their `rows`. The
-    /// page computes only the views for which it gets them all. `left` is the size
-    /// that is left for them, and the number of items in their lists.
+    /// Chooses the `known` values that the views and handlers read besides their
+    /// `rows`. The page computes only the views for which it gets them all. `left`
+    /// is the size that is left for them, and the number of items in their lists.
     fn look_up(
         &mut self,
         plan: &ExecutablePlan,
@@ -453,12 +462,28 @@ impl Holds {
             looked_up.extend(own);
             true
         });
+        // A press whose handler lacks one of these waits for the server.
+        for lookup in self.handler_wishes.iter().copied().map(Lookup::Wish) {
+            let Some((found, _)) = known.get(lookup) else {
+                continue;
+            };
+            if looked_up.contains_key(&lookup) {
+                continue;
+            }
+            let (size, length) = found.size();
+            let rest = left.0.checked_sub(size).zip(left.1.checked_sub(length));
+            if let Some(rest) = rest {
+                left = rest;
+                looked_up.insert(lookup, Some(found.clone()));
+            }
+        }
         looked_up
     }
 
-    /// What the views look up, or nothing if no view looks up a value.
+    /// What the views and handlers look up, or nothing if none looks up a value.
     pub fn lookups(&self) -> Option<Lookups> {
         let wishes = self.views.values().flat_map(|inputs| &inputs.wishes);
+        let wishes = wishes.chain(&self.handler_wishes);
         let members = self.views.values().flat_map(|inputs| &inputs.members);
         let (wishes, members): (BTreeSet<_>, PlanKeys<_>) =
             (wishes.copied().collect(), members.copied().collect());
@@ -717,6 +742,16 @@ fn handler_inputs(
         .filter_map(|input| Some(policy.inputs.get(input)?.relation))
         .filter(|id| plan.relations[id].scope != Scope::PerSession)
         .filter_map(|id| with_targets(plan, policy, demand, id, lookups))
+        .collect()
+}
+
+/// The inputs of `handlers` whose values a wish finds.
+fn handler_wishes(plan: &ExecutablePlan, handlers: &BTreeSet<HandlerId>) -> BTreeSet<InputId> {
+    let inputs = handlers.iter();
+    let inputs = inputs.flat_map(|id| plan.handlers[id].state.values());
+    inputs
+        .copied()
+        .filter(|id| plan.inputs[id].wish.is_some())
         .collect()
 }
 

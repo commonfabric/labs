@@ -1,7 +1,7 @@
-//! Values that the server looked up for the views which a page computes
-//! (REPLICA-60): what a wish found, and fields of other instances. The page
-//! cannot look them up again, so it gets each with the labels of everything that
-//! decided it.
+//! Values that the server looked up for the views which a page computes and for
+//! the handlers that it predicts (REPLICA-60): what a wish found, and fields of
+//! other instances. The page cannot look them up again, so it gets each with the
+//! labels of everything that decided it.
 
 use std::sync::Arc;
 

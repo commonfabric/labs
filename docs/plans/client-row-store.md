@@ -358,7 +358,7 @@ These changes work on the present code, need no SQLite, and stay in use after R3
 | R2.9 | Writes to fields that limit their readers. Built | `verify/src/prediction.rs` | A note that only its owner may read shows at once when the owner writes it |
 | R2.12 | Views that show a pattern with values of their own. Built | `server/src/exec_core/holds.rs`, `server/src/directory/application/bindings.rs`, `exec/src/render/composition.rs`, `client/src/render/renderer.ts` | A list whose items are drawn by another pattern shows a press at once |
 | R2.13 | Lists that each person has for themselves. Built | `verify/src/prediction.rs`, `server/src/exec_core/{holds,world}.rs`, `exec/src/client/views.rs` | A person's own list of favorites shows a press at once |
-| R2.11 | Looked-up values as inputs of handlers | `verify/src/prediction.rs`, `server/src/exec_core/holds.rs`, `exec/src/client/{mod,lookups}.rs` | A comment that the press adds under the person's own profile shows at once |
+| R2.11 | Looked-up values as inputs of handlers. Built | `verify/src/prediction.rs`, `server/src/exec_core/holds.rs`, `exec/src/client/{mod,tab_lists}.rs` | A comment that the press adds under the person's own profile shows at once |
 | R2.10 | Files in the browser. Built | `server/src/exec_core/holds.rs`, `server/src/directory/{files,application/subscription}.rs`, `client/src/render/files.ts` | A list with pictures of people shows a press at once |
 
 **R2.1.** A page starts from finished views if `finished` in `demand.rs` finds a
@@ -516,11 +516,11 @@ paired run this shows 15 more presses at once. 72 other presses no longer wait f
 the work of the server but for a row that refers to another row or to an instance,
 which R2.3 and R3.2 change.
 
-**R2.11.** A handler that reads a wish or a field of another instance is not
-predicted, even if the page has the value. After the change the browser runs such
-a handler if the page has all the values that this run reads. Otherwise the press
-waits as it does today. The server also sends the values that only the handlers of
-the page read.
+**R2.11.** The browser runs a handler that reads a wish or a field of another
+instance if the page has all the values that this run reads. Otherwise the press
+waits. The server also sends what it found for a wish that only the handlers of
+the page read. It does not send a field of an instance for a handler alone: the
+page has such a field if one of its views shows it.
 
 **R2.10.** The page asks for the bytes of a file by the place where it shows the
 file (EFFECT-59). The server cannot find this place in a view that the page
@@ -922,6 +922,7 @@ needs another one names it in its pull request.
 | Refusal | None beside the last line. A file that cannot be used turns saving off and refuses nothing | R4, R9 |
 | Label | None. `Expires` is set where an author wrote a lifetime | R1.2 |
 | State | A page learns which views it computes (`computed-views`), the addresses of the links in them (`computed-links`), and the values that the server looked up for them (`looked-up-values`) | R2.7, R2.2, R2.3 |
+| State | A page also gets the values that the server found for the wishes of its handlers. When one changes, the server sends it | R2.11 |
 | State | A page names the file that it asks for, if the server offers that (`computed-files`) | R2.10 |
 | State | The browser keeps for each row that it made the identifier under which it first showed the row | R2.12 |
 | State | A view is `stored` or `current` (REPLICA-14). The shell reads it, a pattern cannot | R4.3 |

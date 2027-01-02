@@ -710,6 +710,25 @@ pub(super) fn knows_result(
         && !effects.context.contains(&ContextValue::Random)
         && !effects.context.contains(&ContextValue::SessionKey)
         && !reads_space(plan, run, world)
+        && !gets_looked_up(plan, handler, world)
+}
+
+/// Whether a run in the browser read a value of another instance. That value can
+/// be out of date.
+pub(super) fn reads_elsewhere(
+    plan: &ExecutablePlan,
+    handler: HandlerId,
+    run: &Run,
+    world: &World,
+) -> bool {
+    !run.observations.members.is_empty() || gets_looked_up(plan, handler, world)
+}
+
+/// Whether an input of the handler is a value that the page looked up. Such a
+/// value leaves no read behind.
+fn gets_looked_up(plan: &ExecutablePlan, handler: HandlerId, world: &World) -> bool {
+    let mut inputs = plan.handlers[&handler].state.values();
+    inputs.any(|id| !world.inputs.contains_key(id) && world.looked_up.contains_key(id))
 }
 
 /// Whether a run in the browser read something that the space stores. `world`
