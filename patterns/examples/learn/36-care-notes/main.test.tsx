@@ -123,6 +123,24 @@ export const removes = test("its writer or an owner removes a note", (t) => {
   ];
 });
 
+export const grown = test("a new reader blocks older removals", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const page = CareNotes({ children: [] });
+  return [
+    ada.sends(page.join, { name: "Ada" }),
+    ben.sends(page.join, { name: "Ben" }),
+    ben.sends(page.tellChildren, { message: "Private" }),
+    ada.presses(button("Let Ada read private notes")),
+    ben.presses(button("Remove")).refused("policy"),
+    ben.sees(control("note", "Private note").count, 1),
+    ada.sees(control("note", "Private note").count, 0),
+    ada.presses(button("Send Ada no new ones")),
+    ben.presses(button("Remove")),
+    ben.sees(control("note", "Private note").count, 0),
+  ];
+});
+
 export const writers = test("nobody removes a note of another writer", (t) => {
   const ada = t.owner("Ada");
   const ben = t.writer("Ben");

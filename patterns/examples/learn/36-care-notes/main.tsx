@@ -31,6 +31,9 @@
  * - An owner can install a version that also sends the next note somewhere else.
  *   Whoever writes here has to trust the owners with what they type.
  * - Somebody who leaves the group gets no new notes and keeps the earlier ones.
+ * - While somebody is in the group who came after a note was written, the writer
+ *   cannot remove that note. The removal changes the list, which the new person
+ *   may read, so the server refuses it.
  * - Whoever runs the server can read what it stores.
  */
 
@@ -386,6 +389,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
             {isOwner && (
               <p style={QUIET}>
                 Somebody you add reads the private notes written from then on.
+                While they are in the group, nobody can remove the earlier ones.
                 Somebody you take out keeps the ones they could read.
               </p>
             )}
