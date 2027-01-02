@@ -20,23 +20,21 @@ import {
 
 import {
   addTable,
-  arrange,
+  cancel,
   changeChairs,
   choose,
   hold,
   invite,
-  joinTable,
   keepApart,
   makePeace,
   nameParty,
   pressChair,
   removeTable,
   rename,
-  setComing,
   standUp,
   type State,
 } from "./actions.ts";
-import { placeOf, summarize } from "./plan.ts";
+import { summarize } from "./plan.ts";
 import { RoundTable } from "./table.tsx";
 
 const quiet = "margin:0;color:var(--cf-theme-color-text-muted)";
@@ -57,32 +55,21 @@ export default pattern((s: PatternState<State>) => {
   const role = myRole();
   const canEdit = role === "owner" || role === "writer";
   const held = s.guests.find((guest) => guest.card === s.held);
-  const waiting = s.guests.filter((guest) => guest.coming && guest.table === 0);
-  const away = s.guests.filter((guest) => !guest.coming);
+  const waiting = s.guests.filter((guest) => guest.table === 0);
   const summary = summarize(s.tables, s.guests, s.apart);
 
   const press = pressChair(s);
-  const joinOne = joinTable(s);
-  const pick = hold(s);
-  const stand = standUp(s);
-  const come = setComing(s);
-  const change = changeChairs(s);
-  const takeAway = removeTable(s);
-  const separate = keepApart(s);
-  const peace = makePeace(s);
   return {
     summary,
     guests: s.guests,
     tables: s.tables,
     apart: s.apart,
     pressChair: press,
-    joinTable: joinOne,
-    setComing: come,
-    keepApart: separate,
+    keepApart: keepApart(s),
     invite: invite(s),
     addTable: addTable(s),
-    changeChairs: change,
-    removeTable: takeAway,
+    changeChairs: changeChairs(s),
+    removeTable: removeTable(s),
     [TITLE]: s.party,
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#566020", dark: "#cdd78a" } }}>
@@ -102,16 +89,18 @@ export default pattern((s: PatternState<State>) => {
                 apart={s.apart}
                 held={s.held}
                 canEdit={canEdit}
-                arranging={s.arranging}
                 pressChair={press}
-                join={joinOne}
-                changeChairs={change}
-                remove={takeAway}
               />
             ))}
           </div>
 
           <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(17rem, 1fr));align-items:start;gap:1.5rem 2.5rem;box-sizing:border-box;width:100%;max-width:60rem;margin:0 auto;padding:0 1rem">
+            {canEdit && held === undefined && (
+              <p style={quiet}>
+                Press a card to change the name, to keep the guest away from
+                somebody, or to take a guest without a chair off the list.
+              </p>
+            )}
             {canEdit && held !== undefined && (
               <section style={section} aria-label="The card you hold">
                 <input
@@ -135,18 +124,20 @@ export default pattern((s: PatternState<State>) => {
                 <div style="display:flex;gap:0.5rem">
                   {s.other !== "" && (
                     <cf-button
-                      onClick={() => separate({ guest: held, other: s.other })}
+                      onClick={() =>
+                        keepApart(s)({ guest: held, other: s.other })}
                     >
                       Keep them apart
                     </cf-button>
                   )}
-                  <cf-button
-                    variant="outline"
-                    onClick={() =>
-                      come({ guest: held, coming: false })}
-                  >
-                    Cannot come
-                  </cf-button>
+                  {held.table === 0 && (
+                    <cf-button
+                      variant="outline"
+                      onClick={() => cancel(s)({ guest: held })}
+                    >
+                      Cannot come
+                    </cf-button>
+                  )}
                 </div>
               </section>
             )}
@@ -169,7 +160,7 @@ export default pattern((s: PatternState<State>) => {
                         variant="ghost"
                         size="sm"
                         aria-label={`They get along: ${names}`}
-                        onClick={() => peace({ pair })}
+                        onClick={() => makePeace(s)({ pair })}
                       >
                         They get along
                       </cf-button>
@@ -178,28 +169,6 @@ export default pattern((s: PatternState<State>) => {
                 );
               })}
             </section>
-            {away.length > 0 && (
-              <section style={section} aria-label="Cannot come">
-                <h2 style="margin:0;font-size:1.125rem">Cannot come</h2>
-                {away.map((guest) => (
-                  <div style="display:flex;align-items:center;gap:0.5rem">
-                    <span style="flex:1;min-width:0;overflow-wrap:anywhere">
-                      {guest.name}
-                    </span>
-                    {canEdit && (
-                      <cf-button
-                        variant="ghost"
-                        size="sm"
-                        aria-label={`Comes after all: ${guest.name}`}
-                        onClick={() => come({ guest, coming: true })}
-                      >
-                        Comes after all
-                      </cf-button>
-                    )}
-                  </div>
-                ))}
-              </section>
-            )}
             {canEdit && (
               <section style={section} aria-label="Guests and tables">
                 <cf-message-input
@@ -208,31 +177,62 @@ export default pattern((s: PatternState<State>) => {
                   buttonText="Invite"
                   oncf-send={(e) => invite(s)({ names: e.message })}
                 />
-                {s.arranging && (
-                  <cf-message-input
-                    aria-label="Another table"
-                    placeholder="On the terrace"
-                    buttonText="Set it up"
-                    oncf-send={(e) => addTable(s)({ name: e.message })}
-                  />
-                )}
-                {s.arranging && (
-                  <input
-                    aria-label="What you celebrate"
-                    value={s.party}
-                    style={inputStyle}
-                    onChange={(e) => nameParty(s)({ name: e.value })}
-                  />
-                )}
-                <div>
-                  <cf-button
-                    variant={s.arranging ? "solid" : "outline"}
-                    aria-pressed={s.arranging}
-                    onClick={() => arrange(s)({ arranging: !s.arranging })}
-                  >
-                    Arrange the tables
-                  </cf-button>
-                </div>
+                <details>
+                  <summary>Arrange the tables</summary>
+                  <div style={`${section};padding-top:0.75rem`}>
+                    {s.tables.map((table) => (
+                      <div style="display:flex;align-items:center;gap:0.5rem">
+                        <span style="flex:1;min-width:0;overflow-wrap:anywhere">
+                          {table.name}
+                        </span>
+                        {!s.guests.some((guest) =>
+                          guest.table === table.number
+                        ) && (
+                          <cf-button
+                            variant="ghost"
+                            size="sm"
+                            aria-label={`Take away: ${table.name}`}
+                            onClick={() => removeTable(s)({ table })}
+                          >
+                            Take away
+                          </cf-button>
+                        )}
+                        <cf-button
+                          variant="outline"
+                          aria-label={`One chair less: ${table.name}`}
+                          style="min-width:2.75rem"
+                          onClick={() => changeChairs(s)({ table, by: -1 })}
+                        >
+                          −
+                        </cf-button>
+                        <span>{table.chairs}</span>
+                        <cf-button
+                          variant="outline"
+                          aria-label={`One chair more: ${table.name}`}
+                          style="min-width:2.75rem"
+                          onClick={() => changeChairs(s)({ table, by: 1 })}
+                        >
+                          +
+                        </cf-button>
+                      </div>
+                    ))}
+                    <cf-message-input
+                      aria-label="Another table"
+                      placeholder="On the terrace"
+                      buttonText="Set it up"
+                      oncf-send={(e) => addTable(s)({ name: e.message })}
+                    />
+                    <label>
+                      What you celebrate
+                      <input
+                        aria-label="What you celebrate"
+                        value={s.party}
+                        style={inputStyle}
+                        onChange={(e) => nameParty(s)({ name: e.value })}
+                      />
+                    </label>
+                  </div>
+                </details>
               </section>
             )}
           </div>
@@ -248,7 +248,7 @@ export default pattern((s: PatternState<State>) => {
                 style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
               >
                 {held !== undefined
-                  ? `${held.name}: ${placeOf(held, s.tables)}`
+                  ? `Where does ${held.name} sit?`
                   : waiting.length === 0
                   ? "Nobody waits for a chair."
                   : canEdit
@@ -259,7 +259,7 @@ export default pattern((s: PatternState<State>) => {
                 <cf-button
                   size="sm"
                   variant="outline"
-                  onClick={() => stand({ guest: held })}
+                  onClick={() => standUp(s)({ guest: held })}
                 >
                   Off the table
                 </cf-button>
@@ -267,7 +267,7 @@ export default pattern((s: PatternState<State>) => {
               {held !== undefined && (
                 <cf-button
                   size="sm"
-                  onClick={() => pick({ card: 0 })}
+                  onClick={() => hold(s)({ card: 0 })}
                 >
                   Let go
                 </cf-button>
@@ -282,7 +282,7 @@ export default pattern((s: PatternState<State>) => {
                   disabled={!canEdit}
                   style={trayCardStyle(guest.card === s.held)}
                   onClick={() =>
-                    pick({ card: guest.card === s.held ? 0 : guest.card })}
+                    hold(s)({ card: guest.card === s.held ? 0 : guest.card })}
                 >
                   {guest.name}
                 </button>

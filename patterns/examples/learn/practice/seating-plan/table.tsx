@@ -16,13 +16,7 @@ import {
 } from "@commonfabric/pattern-language";
 
 import type { ChairPress } from "./actions.ts";
-import {
-  type Apart,
-  freeChairs,
-  type Guest,
-  type Table,
-  tooClose,
-} from "./plan.ts";
+import { type Apart, type Guest, type Table, tooClose } from "./plan.ts";
 
 interface RoundTableInput {
   table: Table;
@@ -35,13 +29,7 @@ interface RoundTableInput {
   /** Whether that person may change the plan. */
   canEdit: boolean;
 
-  /** Whether the middle shows the controls for the table itself. */
-  arranging: boolean;
-
   pressChair: Verb<ChairPress>;
-  join: Verb<{ table: number; held: number }>;
-  changeChairs: Verb<{ table: Table; by: number }>;
-  remove: Verb<{ table: Table }>;
 }
 
 /**
@@ -87,8 +75,6 @@ function closeText(close: readonly { a: Guest; b: Guest }[]): string {
 export const RoundTable = pattern((p: PatternState<RoundTableInput>) => {
   const seated = p.guests.filter((guest) => guest.table === p.table.number);
   const close = tooClose(p.table, p.guests, p.apart);
-  const isHere = seated.some((guest) => guest.card === p.held);
-  const full = freeChairs(p.table, p.guests).length === 0;
   return {
     [UI]: (
       <section
@@ -139,56 +125,9 @@ export const RoundTable = pattern((p: PatternState<RoundTableInput>) => {
           <span style="font-size:0.875rem">
             {seated.length} of {p.table.chairs}
           </span>
-          {p.arranging
-            ? (
-              <div style="display:flex;gap:0.375rem">
-                <cf-button
-                  color="neutral"
-                  aria-label={`One chair less, ${p.table.name}`}
-                  onClick={() => p.changeChairs({ table: p.table, by: -1 })}
-                >
-                  −
-                </cf-button>
-                <cf-button
-                  color="neutral"
-                  aria-label={`One chair more, ${p.table.name}`}
-                  onClick={() => p.changeChairs({ table: p.table, by: 1 })}
-                >
-                  +
-                </cf-button>
-              </div>
-            )
-            : p.held !== 0 && !isHere && full
-            ? (
-              <span style="font-size:0.875rem">
-                Full. Press a card to swap.
-              </span>
-            )
-            : p.held !== 0 && !isHere
-            ? (
-              <cf-button
-                color="neutral"
-                aria-label={`Any chair, ${p.table.name}`}
-                onClick={() => p.join({ table: p.table.number, held: p.held })}
-              >
-                Any chair
-              </cf-button>
-            )
-            : (
-              <strong style="font-size:0.8125rem;overflow-wrap:anywhere">
-                {closeText(close)}
-              </strong>
-            )}
-          {p.arranging && seated.length === 0 && (
-            <cf-button
-              size="sm"
-              color="neutral"
-              aria-label={`Take away the table ${p.table.name}`}
-              onClick={() => p.remove({ table: p.table })}
-            >
-              Take away
-            </cf-button>
-          )}
+          <strong style="font-size:0.8125rem;overflow-wrap:anywhere">
+            {closeText(close)}
+          </strong>
         </div>
       </section>
     ),

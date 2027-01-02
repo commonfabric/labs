@@ -23,9 +23,6 @@ export interface Guest {
    */
   table: number;
   chair: number;
-
-  /** Whether the guest comes to the party. */
-  coming: boolean;
 }
 
 /** Two guests, by their cards, who should not sit beside each other. */
@@ -33,13 +30,6 @@ export interface Apart {
   a: number;
   b: number;
 }
-
-/** The smallest and the largest table, and how much fits on the page. */
-export const MIN_CHAIRS = 2;
-export const MAX_CHAIRS = 10;
-export const MAX_GUESTS = 100;
-export const MAX_TABLES = 12;
-export const MAX_PAIRS = 60;
 
 /** Whether two chairs of a round table are next to each other. */
 function nextTo(a: number, b: number, chairs: number): boolean {
@@ -70,40 +60,14 @@ export function summarize(
   guests: readonly Guest[],
   apart: readonly Apart[],
 ): string {
-  const coming = guests.filter((guest) => guest.coming);
-  const seated = coming.filter((guest) => guest.table !== 0);
+  const seated = guests.filter((guest) => guest.table !== 0).length;
   let close = 0;
   for (const table of tables) close += tooClose(table, guests, apart).length;
-  const first = coming.length > 0 && seated.length === coming.length
-    ? `All ${coming.length} guests have a chair.`
-    : `${seated.length} of ${coming.length} guests have a chair.`;
+  const first = `${seated} of ${guests.length} guests have a chair.`;
   if (close === 0) return first;
   return close === 1
     ? `${first} One pair sits too close.`
     : `${first} ${close} pairs sit too close.`;
-}
-
-/** Such as "Beside the piano, chair 3". */
-export function placeOf(guest: Guest, tables: readonly Table[]): string {
-  const table = tables.find((one) => one.number === guest.table);
-  return table === undefined
-    ? "has no chair yet"
-    : `${table.name}, chair ${guest.chair}`;
-}
-
-/** The chairs at which nobody sits, in the order around the table. */
-export function freeChairs(
-  table: Table,
-  guests: readonly Guest[],
-): number[] {
-  const taken = guests
-    .filter((guest) => guest.table === table.number)
-    .map((guest) => guest.chair);
-  const free: number[] = [];
-  for (let chair = 1; chair <= table.chairs; chair++) {
-    if (!taken.includes(chair)) free.push(chair);
-  }
-  return free;
 }
 
 /** An invented party. */
@@ -114,26 +78,26 @@ export type StartingTables = [
 ];
 
 export type StartingGuests = [
-  { card: 1; name: "Rosa"; table: 1; chair: 1; coming: true },
-  { card: 2; name: "Anton"; table: 1; chair: 2; coming: true },
-  { card: 3; name: "Aunt Hilde"; table: 1; chair: 3; coming: true },
-  { card: 4; name: "Uncle Bert"; table: 1; chair: 4; coming: true },
-  { card: 5; name: "Marta"; table: 1; chair: 5; coming: true },
-  { card: 6; name: "Teodor"; table: 1; chair: 8; coming: true },
-  { card: 7; name: "Lena"; table: 2; chair: 1; coming: true },
-  { card: 8; name: "Jonas"; table: 2; chair: 2; coming: true },
-  { card: 9; name: "Ida"; table: 2; chair: 3; coming: true },
-  { card: 10; name: "Paul"; table: 2; chair: 4; coming: true },
-  { card: 11; name: "Nina"; table: 2; chair: 6; coming: true },
-  { card: 12; name: "Omar"; table: 2; chair: 7; coming: true },
-  { card: 13; name: "Mia"; table: 3; chair: 1; coming: true },
-  { card: 14; name: "Finn"; table: 3; chair: 2; coming: true },
-  { card: 15; name: "Clara"; table: 3; chair: 3; coming: true },
-  { card: 16; name: "Emil"; table: 3; chair: 5; coming: true },
-  { card: 17; name: "Aunt Sofie"; table: 0; chair: 0; coming: true },
-  { card: 18; name: "Mr. Novak"; table: 0; chair: 0; coming: true },
-  { card: 19; name: "Priya"; table: 0; chair: 0; coming: true },
-  { card: 20; name: "Gustav"; table: 0; chair: 0; coming: true },
+  { card: 1; name: "Rosa"; table: 1; chair: 1 },
+  { card: 2; name: "Anton"; table: 1; chair: 2 },
+  { card: 3; name: "Aunt Hilde"; table: 1; chair: 3 },
+  { card: 4; name: "Uncle Bert"; table: 1; chair: 4 },
+  { card: 5; name: "Marta"; table: 1; chair: 5 },
+  { card: 6; name: "Teodor"; table: 1; chair: 8 },
+  { card: 7; name: "Lena"; table: 2; chair: 1 },
+  { card: 8; name: "Jonas"; table: 2; chair: 2 },
+  { card: 9; name: "Ida"; table: 2; chair: 3 },
+  { card: 10; name: "Paul"; table: 2; chair: 4 },
+  { card: 11; name: "Nina"; table: 2; chair: 6 },
+  { card: 12; name: "Omar"; table: 2; chair: 7 },
+  { card: 13; name: "Mia"; table: 3; chair: 1 },
+  { card: 14; name: "Finn"; table: 3; chair: 2 },
+  { card: 15; name: "Clara"; table: 3; chair: 3 },
+  { card: 16; name: "Emil"; table: 3; chair: 5 },
+  { card: 17; name: "Aunt Sofie"; table: 0; chair: 0 },
+  { card: 18; name: "Mr. Novak"; table: 0; chair: 0 },
+  { card: 19; name: "Priya"; table: 0; chair: 0 },
+  { card: 20; name: "Gustav"; table: 0; chair: 0 },
 ];
 
 /** Hilde and Bert do not speak, and Mr. Novak sold Paul the car. */

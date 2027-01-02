@@ -69,60 +69,27 @@ export const atOnce = test("two people move the same guest", (t) => {
   ];
 });
 
-export const full = test("a full table takes nobody", (t) => {
+export const chairs = test("takes chairs and tables away", (t) => {
   const ada = t.owner("Ada");
   const plan = SeatingPlan({});
   return [
-    ada.sends(plan.joinTable, { table: 3, held: 17 }),
-    ada.sees(plan.guests, (g) => g[16].table === 3 && g[16].chair === 4),
-    // Joining again does not take a second chair.
-    ada.sends(plan.joinTable, { table: 3, held: 17 }),
-    ada.sees(plan.guests, (g) => g[16].chair === 4),
-    ada.sends(plan.joinTable, { table: 3, held: 18 }),
-    ada.sends(plan.joinTable, { table: 3, held: 19 }).refused("handler"),
-    ada.sends(plan.pressChair, { table: 3, chair: 7, guest: 0, held: 19 })
-      .refused("handler"),
-    ada.sends(
-      plan.changeChairs,
-      ({ read }) => ({ table: read(plan.tables)[2], by: -1 }),
-    ).refused("handler"),
-    ada.sends(
-      plan.changeChairs,
-      ({ read }) => ({ table: read(plan.tables)[2], by: 1 }),
-    ),
-    ada.sends(plan.joinTable, { table: 3, held: 19 }),
-    ada.sees(plan.guests, (g) => g[18].table === 3 && g[18].chair === 7),
-  ];
-});
-
-export const chairs = test("the others close the gap of a chair", (t) => {
-  const ada = t.owner("Ada");
-  const plan = SeatingPlan({});
-  return [
-    // Chair 8 is free and goes first.
-    ada.sends(
-      plan.changeChairs,
-      ({ read }) => ({ table: read(plan.tables)[1], by: -1 }),
-    ),
-    ada.sees(plan.guests, (g) => g[10].chair === 6 && g[11].chair === 7),
-    // Then it is chair 5, and the guests on 6 and 7 move up.
-    ada.sends(
-      plan.changeChairs,
-      ({ read }) => ({ table: read(plan.tables)[1], by: -1 }),
-    ),
+    ada.presses(button("One chair less: Beside the piano")),
+    ada.sees(plan.guests, (g) => g[11].table === 2 && g[11].chair === 7),
+    // Omar sat on chair 7 and waits in the tray now.
+    ada.presses(button("One chair less: Beside the piano")),
     ada.sees(plan.tables, (all) => all[1].chairs === 6),
-    ada.sees(plan.guests, (g) => g[9].chair === 4 && g[10].chair === 5),
-    ada.sees(plan.guests, (g) => g[11].chair === 6),
+    ada.presses(button("Seat Omar")),
+    ada.sends(plan.pressChair, { table: 2, chair: 7, guest: 0, held: 12 })
+      .refused("handler"),
     ada.sends(
       plan.removeTable,
       ({ read }) => ({ table: read(plan.tables)[1] }),
     ).refused("handler"),
     ada.sends(plan.addTable, { name: " On the terrace " }),
     ada.sees(plan.tables, (all) => all[3].number === 4),
-    ada.sends(
-      plan.removeTable,
-      ({ read }) => ({ table: read(plan.tables)[3] }),
-    ),
+    ada.presses(button("One chair more: On the terrace")),
+    ada.sees(plan.tables, (all) => all[3].chairs === 9),
+    ada.presses(button("Take away: On the terrace")),
     ada.sees(plan.tables, (all) => all.length === 3),
   ];
 });
@@ -161,34 +128,36 @@ export const apart = test("warns about a pair around the circle", (t) => {
   ];
 });
 
-export const cancels = test("a guest who cannot come frees the chair", (t) => {
+export const cancels = test("a guest who cannot come leaves the plan", (t) => {
   const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
   const plan = SeatingPlan({});
   return [
-    ada.sends(
-      plan.pressChair,
-      { table: 1, chair: 1, guest: 1, held: 0 },
-    ),
+    ada.sends(plan.pressChair, { table: 1, chair: 3, guest: 3, held: 0 }),
+    // A guest with a chair first has to leave it, so one press loses nobody.
+    ada.lacks(button("Cannot come")),
+    ada.presses(button("Off the table")),
+    ada.fills(field("Name on the card"), " Hilde "),
+    ben.presses(button("Seat Hilde")),
     ada.presses(button("Cannot come")),
-    ada.sees(
-      plan.summary,
-      "15 of 19 guests have a chair. One pair sits too close.",
-    ),
-    ada.sends(plan.pressChair, { table: 1, chair: 1, guest: 0, held: 1 })
+    ada.sees(plan.summary, "15 of 19 guests have a chair."),
+    // The pair with Uncle Bert is gone too.
+    ada.sees(plan.apart, (pairs) => pairs.length === 1),
+    // Ben still holds the card.
+    ben.sends(plan.pressChair, { table: 1, chair: 3, guest: 0, held: 3 })
       .refused("handler"),
-    ada.presses(button("Comes after all: Rosa")),
-    ada.presses(button("Seat Rosa")),
-    ada.fills(field("Name on the card"), " Grandma Rosa "),
-    // A second press on the card puts it back into the tray.
-    ada.presses(button("Seat Grandma Rosa")),
-    ada.lacks(button("Let go")),
+    ada.presses(button("Seat Gustav")),
+    ada.presses(button("Cannot come")),
+    ada.sends(plan.invite, { names: "Gustava" }),
+    // A new guest never gets the number of an old card.
+    ada.sees(plan.guests, (g) => g[18].card === 21),
   ];
 });
 
 export const invites = test("invites several guests at once", (t) => {
   const ada = t.owner("Ada");
   const cleo = t.reader("Cleo");
-  const plan = SeatingPlan({ guests: [], apart: [] });
+  const plan = SeatingPlan({ guests: [], apart: [], nextCard: 1 });
   return [
     ada.sees(plan.summary, "0 of 0 guests have a chair."),
     ada.fills(field("New guests"), "Rosa, , Anton "),

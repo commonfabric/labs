@@ -6,19 +6,13 @@ import {
   type PerSession,
 } from "@commonfabric/pattern-language";
 
-import {
-  type Apart,
-  freeChairs,
-  type Guest,
-  MAX_CHAIRS,
-  MAX_GUESTS,
-  MAX_PAIRS,
-  MAX_TABLES,
-  MIN_CHAIRS,
-  type StartingGuests,
-  type StartingPairs,
-  type StartingTables,
-  type Table,
+import type {
+  Apart,
+  Guest,
+  StartingGuests,
+  StartingPairs,
+  StartingTables,
+  Table,
 } from "./plan.ts";
 
 export interface State {
@@ -27,14 +21,14 @@ export interface State {
   guests: Default<Guest[], StartingGuests>;
   apart: Default<Apart[], StartingPairs>;
 
+  /** The number for the next card. It only grows, so no number comes back. */
+  nextCard: Default<number, 21>;
+
   /** The card that this tab has picked up, or 0. */
   held: PerSession<Default<number, 0>>;
 
   /** The card that this tab has chosen under "Should not sit beside". */
   other: PerSession<Default<string, "">>;
-
-  /** Whether this tab shows the controls for the tables. */
-  arranging: PerSession<Default<boolean, false>>;
 }
 
 /** A press on a chair, with what the page showed at that moment. */
@@ -64,7 +58,7 @@ export const pressChair = handler<ChairPress, State>((e, s) => {
   }
   const mover = s.guests.find((guest) => guest.card === e.held);
   const table = s.tables.find((one) => one.number === e.table);
-  if (mover === undefined || !mover.coming) {
+  if (mover === undefined) {
     throw new Error("This guest does not come any more.");
   }
   if (table === undefined || e.chair < 1 || e.chair > table.chairs) {
@@ -87,24 +81,6 @@ export const pressChair = handler<ChairPress, State>((e, s) => {
   s.held = 0;
 });
 
-/** Puts a guest on the first free chair of a table. */
-export const joinTable = handler<{ table: number; held: number }, State>(
-  (e, s) => {
-    const guest = s.guests.find((one) => one.card === e.held);
-    const table = s.tables.find((one) => one.number === e.table);
-    if (guest === undefined || !guest.coming) {
-      throw new Error("This guest does not come any more.");
-    }
-    if (table === undefined) throw new Error("This table is gone.");
-    if (guest.table === e.table) return;
-    const chair = freeChairs(table, s.guests).at(0);
-    if (chair === undefined) throw new Error("This table is full.");
-    guest.table = e.table;
-    guest.chair = chair;
-    s.held = 0;
-  },
-);
-
 /** Picks up a card in the tray, or with 0 lets go of it. */
 export const hold = handler<{ card: number }, State>(({ card }, s) => {
   s.held = card;
@@ -116,18 +92,6 @@ export const standUp = handler<{ guest: Guest }, State>(({ guest }) => {
   guest.chair = 0;
 });
 
-/** A guest who cannot come keeps the card, in case that changes. */
-export const setComing = handler<{ guest: Guest; coming: boolean }, State>(
-  ({ guest, coming }, s) => {
-    guest.coming = coming;
-    if (!coming) {
-      guest.table = 0;
-      guest.chair = 0;
-      s.held = 0;
-    }
-  },
-);
-
 /** Adds one guest, or several with commas between them. */
 export const invite = handler<{ names: string }, State>(({ names }, s) => {
   const typed = names.split(",").map((name) => name.trim())
@@ -136,15 +100,22 @@ export const invite = handler<{ names: string }, State>(({ names }, s) => {
   if (typed.some((name) => name.length > 60)) {
     throw new Error("A place card has room for 60 letters.");
   }
-  if (s.guests.length + typed.length > MAX_GUESTS) {
+  if (s.guests.length + typed.length > 100) {
     throw new Error("The plan has room for 100 guests.");
   }
-  let card = 0;
-  for (const guest of s.guests) card = Math.max(card, guest.card);
   for (const name of typed) {
-    card++;
-    s.guests.push({ card, name, table: 0, chair: 0, coming: true });
+    s.guests.push({ card: s.nextCard, name, table: 0, chair: 0 });
+    s.nextCard += 1;
   }
+});
+
+/** Takes a guest off the list, together with the pairs that name them. */
+export const cancel = handler<{ guest: Guest }, State>(({ guest }, s) => {
+  const { card } = guest;
+  const pairs = s.apart.filter((pair) => pair.a === card || pair.b === card);
+  for (const pair of pairs) s.apart.remove(pair);
+  s.guests.remove(guest);
+  s.held = 0;
 });
 
 export const rename = handler<{ guest: Guest; name: string }, State>((e) => {
@@ -167,25 +138,20 @@ export const keepApart = handler<{ guest: Guest; other: string }, State>(
     if (a === b || !s.guests.some((guest) => guest.card === b)) {
       throw new Error("Choose another guest.");
     }
+    s.other = "";
     const known = s.apart.some((pair) =>
       (pair.a === a && pair.b === b) || (pair.a === b && pair.b === a)
     );
-    if (!known) {
-      if (s.apart.length >= MAX_PAIRS) {
-        throw new Error("The plan has room for 60 pairs.");
-      }
-      s.apart.push({ a, b });
+    if (known) return;
+    if (s.apart.length >= 60) {
+      throw new Error("The plan has room for 60 pairs.");
     }
-    s.other = "";
+    s.apart.push({ a, b });
   },
 );
 
 export const makePeace = handler<{ pair: Apart }, State>(({ pair }, s) => {
   s.apart.remove(pair);
-});
-
-export const arrange = handler<{ arranging: boolean }, State>((e, s) => {
-  s.arranging = e.arranging;
 });
 
 export const nameParty = handler<{ name: string }, State>(({ name }, s) => {
@@ -197,7 +163,7 @@ export const nameParty = handler<{ name: string }, State>(({ name }, s) => {
 export const addTable = handler<{ name: string }, State>(({ name }, s) => {
   const text = name.trim().slice(0, 40);
   if (text === "") throw new Error("Where does the table stand?");
-  if (s.tables.length >= MAX_TABLES) {
+  if (s.tables.length >= 12) {
     throw new Error("The plan has room for 12 tables.");
   }
   let number = 1;
@@ -209,18 +175,17 @@ export const addTable = handler<{ name: string }, State>(({ name }, s) => {
 export const changeChairs = handler<{ table: Table; by: number }, State>(
   ({ table, by }, s) => {
     if (by > 0) {
-      table.chairs = Math.min(MAX_CHAIRS, table.chairs + 1);
+      table.chairs = Math.min(10, table.chairs + 1);
       return;
     }
-    if (table.chairs <= MIN_CHAIRS) return;
-    // The last one, so that + and − after each other change nothing.
-    const chair = freeChairs(table, s.guests).at(-1);
-    if (chair === undefined) throw new Error("Somebody sits on every chair.");
-    // The others close the gap and stay in their order.
-    for (const guest of s.guests) {
-      if (guest.table === table.number && guest.chair > chair) {
-        guest.chair -= 1;
-      }
+    if (table.chairs <= 2) return;
+    // Whoever sits on the last chair waits for another one in the tray.
+    const last = s.guests.find((guest) =>
+      guest.table === table.number && guest.chair === table.chairs
+    );
+    if (last !== undefined) {
+      last.table = 0;
+      last.chair = 0;
     }
     table.chairs -= 1;
   },
