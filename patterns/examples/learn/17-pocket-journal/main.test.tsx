@@ -62,6 +62,24 @@ export const continues = test("writes more on the day of an entry", (t) => {
   ];
 });
 
+export const sorts = test("shows the latest day first", (t) => {
+  const ada = t.owner("Ada");
+  const journal = PocketJournal({
+    entries: [
+      { day: "2026-05-02", text: "Rain." },
+      { day: "2026-05-03", text: "Sun." },
+      { day: "2026-05-01", text: "Planted beans." },
+    ],
+  });
+  return [
+    ada.sees(journal.entries, [
+      { day: "2026-05-03" },
+      { day: "2026-05-02" },
+      { day: "2026-05-01" },
+    ]),
+  ];
+});
+
 export const finds = test("marks the words that a search found", (t) => {
   const ada = t.owner("Ada");
   const journal = PocketJournal({});

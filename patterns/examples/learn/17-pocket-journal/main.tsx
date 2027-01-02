@@ -130,9 +130,13 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
     fields: (entry) => [entry.text],
     prefix: true,
   }).slice(0, MOST);
+  // The latest day first. The list is stored in the order of writing.
+  const entries = s.entries.toSorted((a, b) =>
+    a.day > b.day ? -1 : a.day < b.day ? 1 : 0
+  );
   return {
     page: s.page.slice(0),
-    entries: s.entries.map((entry) => ({ day: entry.day, text: entry.text })),
+    entries: entries.map((entry) => ({ day: entry.day, text: entry.text })),
     found: hits.map((hit) => highlight(hit.row.text, hit.spans)),
     write: write(s),
     setDay: setDay(s),
@@ -196,9 +200,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
             {s.words === ""
               ? (
                 <div>
-                  {s.entries.toSorted((a, b) => a.day < b.day ? 1 : -1).map((
-                    entry,
-                  ) => (
+                  {entries.map((entry) => (
                     <article style="display:flex;gap:1.25rem;padding:1.25rem 0;border-top:1px solid var(--cf-theme-color-border)">
                       <header style="flex:0 0 4.5rem;color:var(--cf-theme-color-text-muted);font-size:0.875rem;line-height:1.4">
                         <div style="font-size:2rem;line-height:1;color:var(--cf-theme-color-primary)">
