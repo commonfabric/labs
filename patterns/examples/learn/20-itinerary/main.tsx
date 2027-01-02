@@ -103,6 +103,11 @@ const add = handler<{ from: string }, State>(({ from }, s) => {
   if (departs === "" || arrives === "") {
     throw new Error("Enter both times, as they are on the ticket.");
   }
+  // A date field takes "27" as the year 27. Both texts begin with the year, so
+  // they can be compared as texts.
+  if (departs < "1900" || arrives < "1900") {
+    throw new Error("Write all four digits of the year.");
+  }
   // Each time is on the clock of its own city. Only as points in time can the
   // two be compared.
   const leaves = pointInTime(departs, from);

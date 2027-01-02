@@ -199,6 +199,11 @@ export const addsALeg = test("adds a leg and finds a gap", (t) => {
     // Tokyo is an hour ahead of Singapore, so this is the moment of departure.
     ada.fills(field("Arrives"), "2027-03-20T16:00"),
     ada.presses(control("form", "Next leg")).refused("handler"),
+    // Two digits of a year, in both fields.
+    ada.fills(field("Departs"), "0027-03-20T17:00"),
+    ada.fills(field("Arrives"), "0027-03-20T23:20"),
+    ada.presses(control("form", "Next leg")).refused("handler"),
+    ada.fills(field("Departs"), "2027-03-20T17:00"),
     // A wrong year.
     ada.fills(field("Arrives"), "2028-03-20T23:20"),
     ada.presses(control("form", "Next leg")).refused("handler"),
