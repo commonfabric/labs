@@ -91,6 +91,10 @@ const keep = handler<void, State>((_, s) => {
   if (year < 1800 || year > 2200) {
     throw new Error("Choose a year from 1800 to 2200, with all four digits.");
   }
+  // With about 95 nights the page would be more work than a page may do.
+  if (s.nights.length >= 80) {
+    throw new Error("There is room for 80 nights. Remove one first.");
+  }
   s.nights.push({ name, date: s.date });
   s.name = "";
   s.date = "";
@@ -275,9 +279,10 @@ export default pattern((s: PatternState<State>, { time }) => {
               })}
               <p style="margin:0.75rem 0 0;padding:0 0.25rem;font-size:0.8125rem;color:#b9c1e0">
                 Full moons are yellow, with their days beside them, and a ring
-                marks today. From 1901 to 2100, the times behind them are at
-                most 23 minutes off, so a day can be wrong only for a moon that
-                is full around midnight in UTC.
+                marks today. Days are days in UTC, so in New York the next one
+                begins at 7 or 8 in the evening. From 1901 to 2100, the times
+                behind them are at most 23 minutes off, so a day can be wrong
+                only for a moon that is full around midnight in UTC.
               </p>
             </div>
           </section>
