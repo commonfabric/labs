@@ -23,6 +23,12 @@ export const finds = test("shows what the agent found", (t) => {
       why: "The cloister is covered.",
       kind: "see",
     }),
+    // An agent can repeat itself.
+    ada.sends(trip.suggest, {
+      title: " National Tile Museum ",
+      why: "Blue tiles.",
+      kind: "see",
+    }),
     ben.sees(trip.ideas, [{ title: "National Tile Museum", kind: "see" }]),
     wait(1),
     ada.sees(trip.looking, false),
@@ -49,6 +55,21 @@ export const fails = test("offers another run after a failure", (t) => {
   ];
 });
 
+export const malformed =
+  test("offers another run after an answer that does not fit", (t) => {
+    const ada = t.owner("Ada");
+    const trip = TripScout({});
+    return [
+      mock("harness", { ok: '{"places":["Alfama"]}' }),
+      ada.presses(button("Find two places for lunch in Lisbon")),
+      wait(1),
+      ada.sees(trip.looking, false),
+      ada.sees(trip.run, { result: undefined, stopClass: "other" }),
+      ada.presses(button("Try again")),
+      ada.sees(trip.looking, true),
+    ];
+  });
+
 export const stops = test("takes nothing from a run after Stop", (t) => {
   const ada = t.owner("Ada");
   const ben = t.writer("Ben");
@@ -71,12 +92,15 @@ export const stops = test("takes nothing from a run after Stop", (t) => {
   ];
 });
 
-export const byHand = test("needs no agent for an idea of one's own", (t) => {
+export const byHand = test("needs no agent to keep an idea", (t) => {
   const ada = t.owner("Ada");
   const trip = TripScout({});
   return [
-    ada.sends(trip.addOwn, { title: " Tram 28 " }),
-    ada.sees(trip.ideas, [{ title: "Tram 28" }]),
+    ada.presses(button("Keep Tram 28")),
+    ada.lacks(button("Keep Tram 28")),
+    ada.sends(trip.add, { title: " A swim ", why: "", kind: "do" }),
+    ada.sees(trip.ideas, [{ title: "Tram 28" }, { title: "A swim" }]),
+    ada.presses(button("Remove A swim")),
     ada.presses(button("Remove Tram 28")),
     ada.sees(trip.ideas, []),
   ];

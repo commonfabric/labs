@@ -38,6 +38,13 @@ interface Idea {
   kind: Kind;
 }
 
+/** An idea of the page itself, and no row of the list. */
+interface Tip {
+  title: string;
+  why: string;
+  kind: Kind;
+}
+
 interface State {
   place: Default<string, "Lisbon">;
   ideas: Default<Idea[], []>;
@@ -80,20 +87,26 @@ const stop = handler<void, State>((_, s) => {
  * profile names as `target`, so that has to be this page.
  */
 const suggest = handler<{ title: string; why: string; kind: Kind }, State>(
-  ({ title, why, kind }, s) => {
+  (e, s) => {
     // Stop ends the wait of this page. The run itself can go on for a while,
     // and nothing that it still finds is wanted.
     if (s.wish === "" || s.stopped) throw new Error("Nobody is asking now.");
+    const title = e.title.trim();
+    if (title === "") throw new Error("Give the idea a name.");
     if (s.ideas.some((idea) => idea.title === title)) return;
-    s.ideas.push({ title, why, kind });
+    s.ideas.push({ title, why: e.why, kind: e.kind });
   },
 );
 
-const addOwn = handler<{ title: string }, State>((e, s) => {
-  const title = e.title.trim();
-  if (title === "") throw new Error("Give the idea a name.");
-  s.ideas.push({ title, why: "", kind: "do" });
-});
+/** Adds an idea that a person typed or kept from the guidebook. */
+const addIdea = handler<{ title: string; why: string; kind: Kind }, State>(
+  (e, s) => {
+    const title = e.title.trim();
+    if (title === "") throw new Error("Give the idea a name.");
+    if (s.ideas.some((idea) => idea.title === title)) return;
+    s.ideas.push({ title, why: e.why, kind: e.kind });
+  },
+);
 
 const remove = handler<{ idea: Idea }, State>(({ idea }, s) => {
   s.ideas.remove(idea);
@@ -101,7 +114,8 @@ const remove = handler<{ idea: Idea }, State>(({ idea }, s) => {
 
 const changePlace = handler<{ value: string }, State>(({ value }, s) => {
   const place = value.trim();
-  if (place !== "") s.place = place;
+  if (place === "") throw new Error("Say where the trip goes.");
+  s.place = place;
 });
 
 function askerName(
@@ -130,7 +144,7 @@ function advice(stopClass: StopClass | undefined): string {
     case "gateway":
       return "This often passes. Try again in a moment.";
     case "limit":
-      return "It has used up what it may spend on one run.";
+      return "It has used up what it may spend on one run. Another run starts from the beginning.";
     case "configuration":
     case "refused":
       return "The same request ends in the same way until the settings of the agent change.";
@@ -141,7 +155,7 @@ function advice(stopClass: StopClass | undefined): string {
 
 export default pattern((s: PatternState<State>, { viewer }) => {
   const send = ask(s);
-  const add = addOwn(s);
+  const add = addIdea(s);
   const drop = remove(s);
 
   // While the request is undefined, nobody is asked. A new `key` starts a new
@@ -162,7 +176,9 @@ export default pattern((s: PatternState<State>, { viewer }) => {
       }
       : undefined,
   );
-  // `pending` is also true while there is no request.
+  // `pending` is also true while there is no request. The page hides the
+  // buttons that ask while `looking` holds, and the server refuses a press on a
+  // control that is no longer shown. Two people who press at once start one run.
   const looking = asked && run.pending;
 
   const wishes = [
@@ -170,6 +186,28 @@ export default pattern((s: PatternState<State>, { viewer }) => {
     `Find something for a rainy morning in ${s.place}`,
     `Find a view over ${s.place} without a queue`,
   ];
+  // Something to begin with. A pattern that asks an agent cannot have starting
+  // rows, so these are written here and become rows when somebody keeps them.
+  const guidebook: Tip[] = [
+    {
+      title: "Tram 28",
+      why: "It climbs through the old town. Go early, because it fills up.",
+      kind: "do",
+    },
+    {
+      title: "Miradouro da Senhora do Monte",
+      why: "A wide view over the castle and the river.",
+      kind: "see",
+    },
+    {
+      title: "Custard tarts in Belém",
+      why: "Best while they are still warm.",
+      kind: "eat",
+    },
+  ];
+  const isNew = guidebook.some((tip) =>
+    !s.ideas.some((idea) => idea.title === tip.title)
+  );
   return {
     place: s.place,
     ideas: s.ideas,
@@ -178,7 +216,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
     ask: send,
     stop: stop(s),
     suggest: suggest(s),
-    addOwn: add,
+    add,
     [TITLE]: `A trip to ${s.place}`,
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#a34a1e", dark: "#f3a77c" } }}>
@@ -256,7 +294,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                   onClick={() =>
                     send({ wish: s.wish })}
                 >
-                  {run.stopClass === "limit" ? "Let it go on" : "Try again"}
+                  Try again
                 </cf-button>
               </div>
             )}
@@ -294,7 +332,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
             <h2 style="margin:0;font-size:1.125rem">Things to do</h2>
             {s.ideas.length === 0 && (
               <p style="margin:0;color:var(--cf-theme-color-text-muted)">
-                Nothing yet. Add what you already know about {s.place}.
+                Nothing on your list yet.
               </p>
             )}
             {s.ideas.map((idea) => (
@@ -319,9 +357,38 @@ export default pattern((s: PatternState<State>, { viewer }) => {
               aria-label="An idea of your own"
               placeholder="An idea of your own"
               buttonText="Add"
-              oncf-send={(e) => add({ title: e.message })}
+              oncf-send={(e) => add({ title: e.message, why: "", kind: "do" })}
             />
           </section>
+
+          {s.place === "Lisbon" && isNew && (
+            <section style="display:grid;gap:1.25rem">
+              <h2 style="margin:0;font-size:1.125rem">
+                What Lisbon is known for
+              </h2>
+              {guidebook.map((tip) =>
+                !s.ideas.some((idea) => idea.title === tip.title) && (
+                  <article style="display:grid;grid-template-columns:40px 1fr auto;gap:0.25rem 1rem;align-items:center">
+                    <KindIcon kind={tip.kind} />
+                    <div>
+                      <strong>{tip.title}</strong>
+                      <div style="color:var(--cf-theme-color-text-muted)">
+                        {tip.why}
+                      </div>
+                    </div>
+                    <cf-button
+                      variant="outline"
+                      aria-label={`Keep ${tip.title}`}
+                      onClick={() =>
+                        add({ title: tip.title, why: tip.why, kind: tip.kind })}
+                    >
+                      Keep
+                    </cf-button>
+                  </article>
+                )
+              )}
+            </section>
+          )}
         </main>
       </cf-theme>
     ),
