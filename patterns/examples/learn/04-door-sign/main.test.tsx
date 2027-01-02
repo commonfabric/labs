@@ -17,7 +17,20 @@ export const hangs = test("hangs up what was written", (t) => {
     ada.sees(door.sign, "Baby asleep. Please knock softly."),
     ada.presses(button("Hang it up")),
     ada.sees(door.sign, "Gone to the bakery"),
+    // In a browser, the same press also submits the form.
+    ada.presses(control("form", "New sign")),
     ada.lacks(button("Hang it up")),
+  ];
+});
+
+export const pressedTwice = test("hangs up once after two presses", (t) => {
+  const ada = t.owner("Ada");
+  const door = DoorSign({});
+  return [
+    ada.fills(field("Next sign"), "In the garden"),
+    ada.presses(button("Hang it up")),
+    ada.presses(button("Hang it up")),
+    ada.sees(door.sign, "In the garden"),
   ];
 });
 
@@ -26,7 +39,6 @@ export const suggests = test("starts from a suggestion", (t) => {
   const door = DoorSign({});
   return [
     ada.presses(button("Back at three")),
-    ada.lacks(button("Come in, it is open")),
     ada.presses(button("Hang it up")),
     ada.sees(door.sign, "Back at three"),
   ];
@@ -75,15 +87,5 @@ export const ignoresBlank = test("ignores a blank text", (t) => {
   return [
     ada.sends(door.hangUp, { text: "   " }),
     ada.sees(door.sign, "Baby asleep. Please knock softly."),
-  ];
-});
-
-export const submits = test("hangs up the text on Enter", (t) => {
-  const ada = t.owner("Ada");
-  const door = DoorSign({});
-  return [
-    ada.fills(field("Next sign"), "In the garden"),
-    ada.presses(control("form", "New sign")),
-    ada.sees(door.sign, "In the garden"),
   ];
 });

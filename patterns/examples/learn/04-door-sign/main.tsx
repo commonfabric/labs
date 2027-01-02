@@ -39,6 +39,16 @@ const hangUp = handler<{ text: string }, State>((event, s) => {
   const text = event.text.trim();
   if (text === "") return;
   s.sign = text;
+});
+
+/**
+ * A press on the submit button, or the Enter key, sends two events: the click of
+ * the button hangs up the text, and then the form empties the field. This is a
+ * handler of its own, because one that changes only values of the tab runs in
+ * the browser at once. The answer of the server to `hangUp` comes later, when
+ * the person may be typing the next text.
+ */
+const clearDraft = handler<void, State>((_, s) => {
   s.draft = "";
 });
 
@@ -56,7 +66,7 @@ export default pattern((s: PatternState<State>) => {
     [TITLE]: "Door sign",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#1f6f54", dark: "#8ad8b8" } }}>
-        <main style="display:grid;gap:2rem;box-sizing:border-box;width:100%;max-width:28rem;margin:0 auto;padding:1rem">
+        <div style="display:grid;gap:2rem;box-sizing:border-box;width:100%;max-width:28rem;margin:0 auto;padding:1rem">
           {s.sign === ""
             ? (
               <p
@@ -90,12 +100,10 @@ export default pattern((s: PatternState<State>) => {
                 </div>
               </section>
             )}
-          {/* Enter submits the form. A cf-button does not, so it calls hang(). */}
           <form
             role="form"
             aria-label="New sign"
-            onSubmit={() =>
-              hang({ text: s.draft })}
+            onSubmit={clearDraft(s)}
             style="display:grid;gap:0.75rem"
           >
             <label style="display:grid;gap:0.25rem">
@@ -107,32 +115,34 @@ export default pattern((s: PatternState<State>) => {
                 style="padding:0.625rem;border:1px solid var(--cf-theme-color-border);border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-surface);color:inherit;font-size:1rem"
               />
             </label>
-            {s.draft === "" && (
-              <div style="display:flex;flex-wrap:wrap;gap:0.5rem">
-                <cf-button
-                  color="neutral"
-                  onClick={() => writeDraft({ value: "Back at three" })}
-                >
-                  Back at three
-                </cf-button>
-                <cf-button
-                  color="neutral"
-                  onClick={() => writeDraft({ value: "Come in, it is open" })}
-                >
-                  Come in, it is open
-                </cf-button>
+            <div style="display:flex;flex-wrap:wrap;gap:0.5rem">
+              <cf-button
+                color="neutral"
+                onClick={() =>
+                  writeDraft({ value: "Back at three" })}
+              >
+                Back at three
+              </cf-button>
+              <cf-button
+                color="neutral"
+                onClick={() => writeDraft({ value: "Come in, it is open" })}
+              >
+                Come in, it is open
+              </cf-button>
+            </div>
+            {/* On two sides, so that a double click never presses both. */}
+            <div style="display:flex;justify-content:space-between;min-height:2.5rem">
+              <div>
+                {s.draft.trim() !== "" && (
+                  <button
+                    type="submit"
+                    onClick={() => hang({ text: s.draft })}
+                    style="padding:0.625rem 1rem;border:0;border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-primary);color:var(--cf-theme-color-primary-foreground);font-family:inherit;font-size:0.875rem;font-weight:500;cursor:pointer"
+                  >
+                    Hang it up
+                  </button>
+                )}
               </div>
-            )}
-            <div style="display:flex;gap:0.5rem">
-              {s.draft.trim() !== "" && (
-                <cf-button
-                  color="primary"
-                  size="lg"
-                  onClick={() => hang({ text: s.draft })}
-                >
-                  Hang it up
-                </cf-button>
-              )}
               {s.sign !== "" && (
                 <cf-button
                   color="neutral"
@@ -145,7 +155,7 @@ export default pattern((s: PatternState<State>) => {
               )}
             </div>
           </form>
-        </main>
+        </div>
       </cf-theme>
     ),
   };
