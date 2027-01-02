@@ -328,6 +328,8 @@ pub struct Verified {
     pub(crate) list_reason: bool,
     pub(crate) parts: bool,
     pub(crate) tab_list_changes: bool,
+    /// Whether the page learns which views it computes.
+    pub(crate) computed_views: bool,
     /// Bytes the transport appends after the directory encodes a description.
     pub(crate) description_suffix_bytes: usize,
     pub(crate) validity: u64,
@@ -461,6 +463,7 @@ pub(crate) fn direct(
         list_reason: false,
         parts: false,
         tab_list_changes: false,
+        computed_views: false,
         description_suffix_bytes: 0,
         validity: 0,
         interaction: None,
@@ -696,6 +699,7 @@ pub(crate) fn verify_delegated(
         list_reason: false,
         parts: false,
         tab_list_changes: false,
+        computed_views: false,
         description_suffix_bytes: 0,
         validity: 0,
         interaction: None,

@@ -155,6 +155,26 @@ impl DirectoryInputs {
             && self.references.as_ref().is_some_and(|refs| refs.is_empty())
     }
 
+    /// Whether the server can hand out the row of a singleton after it filled
+    /// in what the instance was given. A linked value and a reference stay with
+    /// the server, which checks them again for each read.
+    pub(super) fn gives_values(
+        &self,
+        relation: RelationId,
+        columns: &BTreeMap<InputId, FieldUse>,
+    ) -> bool {
+        self.bindings.as_ref().is_some_and(|bindings| {
+            bindings.iter().all(|(input, binding)| {
+                let elsewhere = columns
+                    .get(input)
+                    .is_none_or(|column| column.relation != relation);
+                elsewhere
+                    || matches!(&binding.source, Source::Value(given)
+                        if !inputs::has_reference(&given.value))
+            })
+        })
+    }
+
     /// Directory rows are keyed by the supplying instance. Configured rows
     /// have no DirectoryInputs and use the actor directly in Selection::owner.
     pub(super) fn collection_scope(
@@ -1917,5 +1937,68 @@ mod storage_tests {
         assert!(bytes.windows(32).any(|w| w == record.owner));
         assert!(decode::<Installation>(&bytes).unwrap() == record);
         assert!(decode::<Installation>(&bytes[..bytes.len() - 1]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod given_tests {
+    use super::*;
+    use commonfabric_core_store::instances::{Labeled, Link};
+
+    const SHARED: RelationId = RelationId(1);
+    const OWN: RelationId = RelationId(2);
+
+    /// Whether the server can hand out the shared row and the row of a person
+    /// if the first input, which is in the shared row, comes from `source`.
+    fn gives(source: Source) -> [bool; 2] {
+        let binding = |source| Binding {
+            source,
+            fields: Default::default(),
+            allow_skip: false,
+        };
+        let text = Stored::text(&"given".into());
+        let mut directory =
+            DirectoryInputs::unbound([3; 32], PrincipalId([4; 32]), PlanHash([5; 32]));
+        directory.bindings = Some(
+            [
+                (InputId(1), binding(source)),
+                (InputId(2), binding(value(text))),
+                // A collection has no column, and its rows are checked apart.
+                (InputId(3), binding(link())),
+            ]
+            .into(),
+        );
+        let column = |relation| FieldUse {
+            relation,
+            field: FieldId(1),
+        };
+        let columns = [(InputId(1), column(SHARED)), (InputId(2), column(OWN))];
+        [SHARED, OWN].map(|relation| directory.gives_values(relation, &columns.clone().into()))
+    }
+
+    fn value(value: Stored) -> Source {
+        Source::Value(Labeled { value, label: 0 })
+    }
+
+    fn link() -> Source {
+        Source::Reference(Link {
+            instance: [6; 32],
+            relation: 1,
+            row: [7; 32],
+            field: 1,
+            label: 0,
+            supplier: 0,
+            writable: false,
+        })
+    }
+
+    #[test]
+    fn only_a_row_whose_inputs_are_plain_values_is_handed_out() {
+        assert_eq!(gives(value(Stored::number(1.))), [true, true]);
+        let reference = Stored::Ref([8; 32]);
+        let record = Stored::Record([(1, reference.clone())].into());
+        for source in [link(), value(reference), value(record)] {
+            assert_eq!(gives(source.clone()), [false, true], "{source:?}");
+        }
     }
 }

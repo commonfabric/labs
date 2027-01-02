@@ -10,7 +10,7 @@
 
 use super::holds::Written;
 use super::{
-    demand::{Demand, dependencies, finished},
+    demand::{Abilities, Demand, checked_destination, dependencies, finished},
     *,
 };
 use crate::directory::application::input_columns;
@@ -51,6 +51,9 @@ pub struct View {
     pub needs: BTreeSet<Need>,
     /// Whether the view reads rows other than the page's own fields.
     pub reads_rows: bool,
+    /// Whether the browser computes the view, as long as its rows are few and
+    /// the person may read all of them.
+    pub local: bool,
 }
 
 impl View {
@@ -107,15 +110,41 @@ pub enum Shown {
     Unknown,
 }
 
+impl Shown {
+    /// Sums up whether the browser can compute each view that changes.
+    fn of(views: impl Iterator<Item = bool>) -> Self {
+        let all: BTreeSet<_> = views.collect();
+        match (all.contains(&true), all.contains(&false)) {
+            (false, false) => Shown::Unread,
+            (true, false) => Shown::All,
+            (false, true) => Shown::None,
+            (true, true) => Shown::Part,
+        }
+    }
+}
+
 /// One event of an element in a template.
 #[derive(Debug)]
 pub struct Control {
     pub step: Step,
     pub shown: Shown,
+    /// How much of it the browser computes with the views that it has now.
+    pub local: Shown,
     /// Why the browser cannot compute the rest of what the control changes.
     pub held_by: BTreeSet<Need>,
     /// Whether the handler changes only this tab.
     pub tab: bool,
+    /// Whether the page shows a text of the author until the answer. The control
+    /// names its group and the text, and an output of the page has the group.
+    pub preview: bool,
+}
+
+impl Control {
+    /// Whether the browser could show the whole result if it could also compute
+    /// the views that have one of `computed` as their only needs.
+    pub fn follows_with(&self, computed: &[Need]) -> bool {
+        self.held_by.iter().all(|need| computed.contains(need))
+    }
 }
 
 /// What the plan says about its page.
@@ -157,7 +186,11 @@ pub fn page(
         params: vec![],
         window: Default::default(),
     };
-    let demand = Demand::new(assets, plan, subscription, &policy, false, false)?;
+    let abilities = Abilities {
+        computed_views: true,
+        ..Default::default()
+    };
+    let demand = Demand::new(assets, plan, subscription, &policy, false, abilities)?;
     let facts = Facts {
         plan,
         policy: &policy,
@@ -171,19 +204,58 @@ pub fn page(
     let mut lists = Vec::new();
     let mut controls = Vec::new();
     let mounted = |template: &&TemplateDef| demand.mounted.contains(&template.view);
+    let has = |attributes: &PlanTable<Text, Attribute>, name: &str| {
+        attributes.contains_key(&Text::from(name))
+    };
+    let mut templates = plan.templates.values().filter(mounted);
+    let has_output = templates.any(|template| {
+        let mut nodes = vec![&template.root];
+        while let Some(node) = nodes.pop() {
+            match node {
+                TemplateNode::Element {
+                    attributes,
+                    children,
+                    ..
+                } => {
+                    if has(attributes, "data-pending-output") {
+                        return true;
+                    }
+                    nodes.extend(children);
+                }
+                TemplateNode::Fragment { children } | TemplateNode::Component { children, .. } => {
+                    nodes.extend(children);
+                }
+                _ => {}
+            }
+        }
+        false
+    });
     for template in plan.templates.values().filter(mounted) {
         let mut nodes = vec![&template.root];
         while let Some(node) = nodes.pop() {
             match node {
                 TemplateNode::Fragment { children } => nodes.extend(children),
                 TemplateNode::Element {
-                    children, events, ..
+                    tag,
+                    children,
+                    events,
+                    attributes,
                 }
                 | TemplateNode::Component {
-                    children, events, ..
+                    component: tag,
+                    children,
+                    events,
+                    properties: attributes,
                 } => {
                     nodes.extend(children);
-                    controls.extend(events.iter().map(|event| facts.control(event, &views)));
+                    let preview = has_output
+                        && matches!(tag.index_key(), b"button" | b"cf-textarea")
+                        && has(attributes, "data-pending-group")
+                        && has(attributes, "data-pending-text");
+                    controls.extend(events.iter().map(|event| Control {
+                        preview,
+                        ..facts.control(event, &views)
+                    }));
                 }
                 TemplateNode::Guest { events, .. } => {
                     controls.extend(events.iter().map(|event| facts.control(event, &views)));
@@ -295,15 +367,7 @@ impl Facts<'_> {
                     needs.insert(Need::Parts);
                 }
             }
-            let checked = |hole: &Hole| {
-                matches!(
-                    hole.sink,
-                    SinkClass::InsideLink
-                        | SinkClass::OutsideLink
-                        | SinkClass::Title
-                        | SinkClass::BlobSource
-                )
-            };
+            let checked = |hole: &Hole| checked_destination(&hole.sink);
             if template.holes.values().any(checked) {
                 needs.insert(Need::Destination);
             }
@@ -320,7 +384,11 @@ impl Facts<'_> {
         if self.demand.text_properties.contains_key(&id) {
             needs.insert(Need::TextField);
         }
-        View { needs, reads_rows }
+        View {
+            needs,
+            reads_rows,
+            local: self.demand.holds.contains(id) || !self.demand.remote.contains(&id),
+        }
     }
 
     /// The needs of the query of `view` itself.
@@ -427,8 +495,10 @@ impl Facts<'_> {
             return Control {
                 step,
                 shown: Shown::Unknown,
+                local: Shown::Unknown,
                 held_by: BTreeSet::new(),
                 tab: false,
+                preview: false,
             };
         };
         let handler = &self.plan.handlers[id];
@@ -436,16 +506,11 @@ impl Facts<'_> {
         let affected = views
             .iter()
             .filter(|(id, _)| written.affects(self.plan, self.policy, **id));
-        let (rows, held): (Vec<&View>, Vec<_>) = affected
-            .map(|(_, view)| view)
-            .partition(|view| view.follows_from_rows());
-        let shown = match (rows.is_empty(), held.is_empty()) {
-            (true, true) => Shown::Unread,
-            (false, true) => Shown::All,
-            (true, false) => Shown::None,
-            (false, false) => Shown::Part,
-        };
-        let mut held_by: BTreeSet<_> = held.iter().flat_map(|view| &view.needs).copied().collect();
+        let affected: Vec<&View> = affected.map(|(_, view)| view).collect();
+        let shown = Shown::of(affected.iter().map(|view| view.follows_from_rows()));
+        let local = Shown::of(affected.iter().map(|view| view.local));
+        let held = affected.iter().filter(|view| !view.follows_from_rows());
+        let mut held_by: BTreeSet<_> = held.flat_map(|view| &view.needs).copied().collect();
         held_by.remove(&Need::TextField);
         let mut relations = written.relations().peekable();
         Control {
@@ -455,9 +520,11 @@ impl Facts<'_> {
                 self.step(*id, handler, event, &written)
             },
             shown,
+            local,
             held_by,
             tab: relations.peek().is_some()
                 && relations.all(|id| self.plan.relations[&id].scope == Scope::PerSession),
+            preview: false,
         }
     }
 

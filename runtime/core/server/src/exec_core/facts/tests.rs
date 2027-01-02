@@ -9,8 +9,10 @@ fn page_of(body: &str) -> Page {
     let source = r#"
 import {type Default, type BlobRef, handler, type InstanceRef, members, pattern, type PatternState, type PerSession, UI} from "@commonfabric/pattern-language";
 interface Item { title: string; done: Default<boolean, false>; counter?: InstanceRef<{ value: number }>; }
+interface Note { text: string }
 interface State {
   items: Default<Item[], []>;
+  notes: Default<Note[], []>;
   address: Default<string, "">;
   draft: PerSession<Default<string, "">>;
 }
@@ -23,6 +25,7 @@ const copy = handler<{ item: Item }, State>(({ item }, s) => {
 const clear = handler<void, State>((_, s) => {
   for (const item of s.items.filter((item) => item.done)) s.items.remove(item);
 });
+const forget = handler<void, State>((_, s) => { for (const note of s.notes) s.notes.remove(note); });
 const name = handler<{ title: string }, State>(({ title }, s) => {
   if (!s.items.some((item) => item.title === title)) s.address = title;
 });
@@ -133,6 +136,30 @@ fn a_link_finishes_the_page_but_only_its_own_view_needs_that() {
     );
 }
 
+/// Each value or control here needs the server for its own view. A list
+/// beside it goes to the browser as rows.
+#[test]
+fn a_view_that_needs_the_server_keeps_no_other_view_there() {
+    for beside in [
+        "<a href={s.address}>Open</a>",
+        "<cf-input value={s.address} />",
+        "{s.notes.map((note) => <a href={note.text}>Open</a>)}",
+    ] {
+        let page = page_of(&format!(
+            "{beside}{{s.notes.map((note) => <p>{{note.text}}</p>)}}\
+             <button onClick={{forget(s)}}>Forget</button>"
+        ));
+        let (local, finished): (Vec<_>, Vec<_>) = page.views.values().partition(|view| view.local);
+        assert!(local.iter().any(|view| view.reads_rows), "{beside}");
+        assert!(
+            local.iter().all(|view| view.follows_from_rows()),
+            "{beside}"
+        );
+        assert!(!finished.is_empty(), "{beside}");
+        assert_ne!(page.controls[0].local, Shown::None, "{beside}");
+    }
+}
+
 #[test]
 fn a_link_holds_back_what_a_control_changes_in_the_same_view() {
     let page = page_of(
@@ -143,6 +170,31 @@ fn a_link_holds_back_what_a_control_changes_in_the_same_view() {
     };
     assert_eq!(control.shown, Shown::None);
     assert_eq!(control.held_by, [Need::Destination].into());
+}
+
+#[test]
+fn a_control_has_a_preview_if_it_says_where_and_what() {
+    let previews = |output: &str, attributes: &str| {
+        let list = r#"{s.items.map((item) => <div>
+          <span OUTPUT>{item.done ? "Done" : "Open"}</span>
+          <button ATTRIBUTES onClick={() => press({ item })}>Finish</button>
+          <input value={s.draft} onChange={draft(s)} />
+        </div>)}"#;
+        let page = page_of(
+            &list
+                .replace("OUTPUT", output)
+                .replace("ATTRIBUTES", attributes),
+        );
+        let controls = page.controls.iter();
+        let previews = controls.filter(|control| control.preview);
+        previews.map(|control| control.tab).collect::<Vec<_>>()
+    };
+    let output = "data-pending-output={item.title}";
+    let group = "data-pending-group={item.title}";
+    let both = r#"data-pending-group={item.title} data-pending-text="Done""#;
+    assert_eq!(previews(output, both), [false]);
+    assert!(previews(output, group).is_empty());
+    assert!(previews("", both).is_empty());
 }
 
 #[test]
