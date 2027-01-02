@@ -5,16 +5,21 @@
  * handlers import them, and neither has to know how a recipe is written.
  */
 
+/**
+ * What is written before the first `##`. The box shows the title and the time
+ * of every recipe, and a search costs as much as the text is long. So those
+ * functions search only these lines, and not the whole recipe.
+ */
+function headOf(text: string): string {
+  const end = text.indexOf("\n## ");
+  return end < 0 ? text : text.slice(0, end);
+}
+
 /** The text after the first `#`, or an empty text. */
 export function titleOf(text: string): string {
   // The parentheses make a group. `found[1]` is the text that it matched.
-  const found = text.match(/^# +(.+)/m);
+  const found = headOf(text).match(/^# +(.+)/m);
   return found ? found[1].trim() : "";
-}
-
-/** What is written before the first `##`. */
-function headOf(text: string): string {
-  return text.split("\n## ").at(0) ?? "";
 }
 
 /** The number of people in "Serves 4", or 0. */
@@ -33,7 +38,7 @@ export function timeOf(text: string): string {
 export function sectionOf(text: string, name: string): string {
   const sections = text.split("\n## ");
   const section = sections.find((part) =>
-    part.toLowerCase().startsWith(name.toLowerCase())
+    part.slice(0, name.length).toLowerCase() === name.toLowerCase()
   );
   if (section === undefined) return "";
   const end = section.indexOf("\n");
@@ -115,6 +120,8 @@ export function ingredientsFor(people: number, text: string): string {
 
 /** What is missing before the text can be kept as a recipe, or "". */
 export function problemWith(text: string): string {
+  // The box reads every recipe, so one endless text could keep it from opening.
+  if (text.length > 10_000) return "Keep it below 10,000 characters.";
   if (titleOf(text) === "") return "Start with a title, such as # Pancakes.";
   if (servesOf(text) === 0) return "Say how many it feeds, such as Serves 4.";
   if (ingredientsOf(text).length === 0) {
