@@ -18,6 +18,8 @@ export const hangsAndGives = test("hangs up, and gives away", (t) => {
       { name: "Silk scarf", kind: "scarf", from: 4, to: 11 },
     ]),
     ada.presses(button("Give away Silk scarf")),
-    ada.sees(wardrobe.clothes, []),
+    ada.sees(wardrobe.clothes, [{ name: "Silk scarf", gone: true }]),
+    ada.presses(button("Take back Silk scarf")),
+    ada.sees(wardrobe.clothes, [{ gone: false }]),
   ];
 });

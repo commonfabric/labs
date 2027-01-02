@@ -157,6 +157,9 @@ export const removesTowns =
       ada.presses(button("Remove Oslo")),
       ada.sees(page.town, "Lisbon"),
       ben.sees(page.town, "Lisbon"),
+      // Nobody has chosen Lisbon, so a second quick press removes nothing.
+      ada.lacks(button("Remove Lisbon")),
+      ada.presses(button("Lisbon")),
       ada.presses(button("Remove Lisbon")),
       // Without a town the page asks nobody and still shows clothes.
       ben.sees(page.town, undefined),
@@ -168,3 +171,17 @@ export const removesTowns =
       ada.sees(page.waiting, true),
     ];
   });
+
+export const givesAway = test("wears nothing that was given away", (t) => {
+  const ada = t.owner("Ada");
+  const page = WhatToWear({
+    clothes: [
+      { name: "Old hat", kind: "hat", color: "red", gone: true },
+      { name: "Jeans", kind: "trousers", color: "blue" },
+    ],
+  });
+  return [
+    ada.presses(button("freezing")),
+    ada.sees(page.today, ["Jeans"]),
+  ];
+});

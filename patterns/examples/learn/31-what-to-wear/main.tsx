@@ -146,7 +146,9 @@ export default pattern((s: PatternState<State>) => {
     .filter((garment) => chosen.includes(garment))
     .toSorted((a, b) => placeOf(a.kind) - placeOf(b.kind));
 
-  const inTheWash = s.clothes.filter((garment) => garment.washing === true);
+  const inTheWash = s.clothes.filter((garment) =>
+    garment.washing === true && !garment.gone
+  );
 
   const feels: Feel[] = ["freezing", "cold", "mild", "warm", "hot"];
   return {
@@ -166,7 +168,7 @@ export default pattern((s: PatternState<State>) => {
     [TITLE]: "What to wear",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#a8503a", dark: "#f0a58c" } }}>
-        <main style="display:grid;gap:2rem;width:100%;max-width:56rem;box-sizing:border-box;margin:0 auto;padding:2rem 1rem">
+        <div style="display:grid;gap:2rem;width:100%;max-width:56rem;box-sizing:border-box;margin:0 auto;padding:2rem 1rem">
           <header style="display:grid;gap:0.5rem">
             <h1 style="margin:0;font-size:1rem;color:var(--cf-theme-color-text-muted)">
               What to wear today
@@ -310,14 +312,18 @@ export default pattern((s: PatternState<State>) => {
                       {each.latitude}, {each.longitude}
                     </small>
                   </span>
-                  <cf-button
-                    variant="ghost"
-                    size="sm"
-                    aria-label={`Remove ${each.name}`}
-                    onClick={() => removeTown(s)({ town: each })}
-                  >
-                    Remove
-                  </cf-button>
+                  {each === s.town && (
+                    // Only the chosen town has it, so a second quick press
+                    // cannot remove the town that moves up.
+                    <cf-button
+                      variant="ghost"
+                      size="sm"
+                      aria-label={`Remove ${each.name}`}
+                      onClick={() => removeTown(s)({ town: each })}
+                    >
+                      Remove
+                    </cf-button>
+                  )}
                 </li>
               ))}
             </ul>
@@ -328,7 +334,7 @@ export default pattern((s: PatternState<State>) => {
               oncf-send={(e) => addTown(s)({ text: e.message })}
             />
           </section>
-        </main>
+        </div>
       </cf-theme>
     ),
   };

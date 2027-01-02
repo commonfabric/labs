@@ -25,9 +25,15 @@ interface State {
   newFeel: PerSession<Default<Feel, "mild">>;
 }
 
-const giveAway = handler<{ garment: Garment }, State>(({ garment }, s) => {
-  s.clothes.remove(garment);
-});
+/**
+ * Only marks the garment. If it left the list, the next one would move up, and a
+ * second quick press would give that one away too.
+ */
+const giveAway = handler<{ garment: Garment; gone: boolean }, State>(
+  ({ garment, gone }) => {
+    garment.gone = gone;
+  },
+);
 
 const chooseKind = handler<{ kind: Kind }, State>(({ kind }, s) => {
   s.newKind = kind;
@@ -50,6 +56,12 @@ const hang = handler<{ name: string; kind: Kind; feel: Feel }, State>(
     });
   },
 );
+
+function nameStyle(gone: boolean): string {
+  return gone
+    ? "flex:1;text-decoration:line-through;color:var(--cf-theme-color-text-muted)"
+    : "flex:1";
+}
 
 export const Wardrobe = pattern((s: PatternState<State>) => {
   const feels: Feel[] = ["freezing", "cold", "mild", "warm", "hot"];
@@ -132,14 +144,18 @@ export const Wardrobe = pattern((s: PatternState<State>) => {
                     strokeWidth="2"
                   />
                 </svg>
-                <span style="flex:1">{garment.name}</span>
+                <span style={nameStyle(garment.gone === true)}>
+                  {garment.name}
+                </span>
                 <cf-button
                   variant="ghost"
                   size="sm"
-                  aria-label={`Give away ${garment.name}`}
-                  onClick={() => giveAway(s)({ garment })}
+                  aria-label={garment.gone
+                    ? `Take back ${garment.name}`
+                    : `Give away ${garment.name}`}
+                  onClick={() => giveAway(s)({ garment, gone: !garment.gone })}
                 >
-                  Give away
+                  {garment.gone ? "Take back" : "Give away"}
                 </cf-button>
               </li>
             ))}

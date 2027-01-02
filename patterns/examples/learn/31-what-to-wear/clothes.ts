@@ -33,6 +33,9 @@ export interface Garment {
   /** Worn only when it rains. */
   forRain?: boolean;
   washing?: boolean;
+
+  /** Given away. It stays in the list and can be taken back. */
+  gone?: boolean;
 }
 
 /** The clothes that a new page starts with. */
@@ -125,7 +128,7 @@ export function outfit(
   rain: boolean,
 ): Garment[] {
   const fitting = clothes.filter((garment) =>
-    !garment.washing && fits(garment, degrees) &&
+    !garment.washing && !garment.gone && fits(garment, degrees) &&
     (rain || !garment.forRain)
   );
   const chosen: Garment[] = [];
