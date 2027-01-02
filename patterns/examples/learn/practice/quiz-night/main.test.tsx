@@ -323,3 +323,43 @@ export const tie = test("two equally close answers both get the point", (t) => {
     ada.sees(control("group", "Points of Cleo").textContent, "Cleo0"),
   ];
 });
+
+export const strangers = test("only a player goes on", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const cleo = t.writer("Cleo");
+  const quiz = QuizNight({ readers: [] });
+  return [
+    ada.sends(quiz.join, { name: "Ada" }),
+    cleo.sends(quiz.join, { name: "Cleo" }),
+    ada.sends(quiz.answer, ({ read }) => ({
+      question: read(quiz.questions)[0],
+      text: "1500",
+    })),
+    cleo.sends(quiz.answer, ({ read }) => ({
+      question: read(quiz.questions)[0],
+      text: "1600",
+    })),
+    ada.sees(quiz.opened, true),
+    ben.sends(quiz.next, ({ read }) => ({ after: read(quiz.questions)[0] }))
+      .refused("handler"),
+    ada.sees(quiz.opened, true),
+    ada.sends(quiz.next, ({ read }) => ({ after: read(quiz.questions)[0] })),
+    ada.sees(quiz.opened, false),
+  ];
+});
+
+export const nobody = test("a question without answers stays closed", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const quiz = QuizNight({ readers: [] });
+  return [
+    ben.sends(quiz.join, { name: "Ben" }),
+    // Ada has not joined, and Ben has not answered.
+    ada.sends(quiz.goOnWithout, ({ read }) => ({
+      person: read(quiz.players)[0].person,
+    })),
+    ada.sees(quiz.players, []),
+    ada.sees(quiz.opened, false),
+  ];
+});

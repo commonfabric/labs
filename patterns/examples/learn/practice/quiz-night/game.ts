@@ -104,18 +104,23 @@ export const answer = handler<{ question: Question; text?: string }, State>(
 );
 
 /** Closes the old answers again, together with the change of the question. */
-export const next = handler<{ after: Question }, State>(({ after }, s) => {
-  // Two people can press at the same time. The later press must not close the
-  // answers to a question that has been opened since.
-  if (after !== (s.current ?? s.questions.at(0))) return;
-  if (after.opened !== true) throw new Error("Somebody is still thinking.");
-  if (s.stored >= FULL) throw new Error("This quiz is full.");
-  const following = s.questions.find((q) => q.opened !== true);
-  if (following === undefined) throw new Error("Ask a question of your own.");
-  s.readers = [];
-  s.given = [];
-  s.current = following;
-});
+export const next = handler<{ after: Question }, State>(
+  ({ after }, s, { issuer }) => {
+    if (!s.people.some((p) => p.principal === issuer)) {
+      throw new Error("Join the quiz first.");
+    }
+    // Two people can press at the same time. The later press must not close the
+    // answers to a question that has been opened since.
+    if (after !== (s.current ?? s.questions.at(0))) return;
+    if (after.opened !== true) throw new Error("Somebody is still thinking.");
+    if (s.stored >= FULL) throw new Error("This quiz is full.");
+    const following = s.questions.find((q) => q.opened !== true);
+    if (following === undefined) throw new Error("Ask a question of your own.");
+    s.readers = [];
+    s.given = [];
+    s.current = following;
+  },
+);
 
 /** A player asks. Their number is the right one, and as closed as the others. */
 export const ask = handler<{ question?: string; text?: string }, State>(
@@ -154,7 +159,10 @@ export const goOnWithout = handler<RequiresOwner<{ person: Person }>, State>(
     if (question === undefined || question.opened === true) return;
     if (s.given.includes(person.principal)) return;
     const rest = s.people.filter((p) => p.principal !== person.principal);
-    if (rest.every((p) => s.given.includes(p.principal))) {
+    // Without other players there are no answers to open.
+    if (
+      rest.length > 0 && rest.every((p) => s.given.includes(p.principal))
+    ) {
       question.opened = true;
       s.readers = rest.map((p) => p.principal);
     }

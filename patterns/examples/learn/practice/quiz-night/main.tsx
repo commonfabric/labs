@@ -5,7 +5,8 @@
  * A quiz for a table of friends. Every answer is a number, and the closest one
  * gets a point. The answers stay closed until every player has answered.
  *
- * Level 5. Uses what 04, 21, 22 and 24 show.
+ * Practice for level 5. Uses what 04, 21, 22 and 24 show. To install it, give
+ * `cf instantiate` the empty list of readers: `--bindings '{"readers":[]}'`.
  *
  * The server keeps an answer from everybody, the owner included, and not only
  * the page. While somebody is still thinking, this is refused to each person:
