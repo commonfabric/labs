@@ -421,7 +421,12 @@ export const visits = test("a visit that makes no sense is not stored", (t) => {
     ada.sends(page.addVisit, undefined).refused("handler"),
     ada.fills(field("Next vaccination"), "soon"),
     ada.sends(page.addVisit, undefined).refused("handler"),
+    // While somebody types a day, the field sends "".
     ada.fills(field("Next vaccination"), ""),
+    ada.sees(field("Next vaccination").value, "soon"),
+    ada.presses(button("No next vaccination")),
+    ada.sees(field("Next vaccination").value, ""),
+    ada.lacks(button("No next vaccination")),
     ada.fills(field("Day of the visit"), "2023-11-15"),
     ada.sends(page.addVisit, undefined).refused("handler"),
     ada.sees(page.visits, []),

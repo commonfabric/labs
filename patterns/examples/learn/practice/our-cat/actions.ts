@@ -197,9 +197,16 @@ export const typeVaccine = handler<{ value: string }, State>((e, s) => {
   s.vaccine = e.value;
 });
 
-/** Unlike the other dates, this one can be taken away again. */
 export const chooseNext = handler<{ value: string }, State>((e, s) => {
-  s.next = e.value;
+  if (e.value !== "") s.next = e.value;
+});
+
+/**
+ * Unlike the other dates, this one can be taken away again. That needs a button:
+ * an empty field sends the same "" as a field in which somebody types.
+ */
+export const clearNext = handler<void, State>((_, s) => {
+  s.next = "";
 });
 
 /** What is wrong with the form for a visit, or "". */

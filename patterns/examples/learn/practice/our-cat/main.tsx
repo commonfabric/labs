@@ -38,6 +38,7 @@ import {
   chooseNext,
   chooseVisited,
   chooseWeighed,
+  clearNext,
   clearVisit,
   clearWeight,
   feed,
@@ -411,6 +412,15 @@ export default pattern((s: PatternState<State>, { viewer, time }) => {
                       onInput={chooseNext(s)}
                     />
                   </label>
+                  {s.next !== "" && (
+                    <cf-button
+                      variant="ghost"
+                      size="sm"
+                      onClick={clearNext(s)}
+                    >
+                      No next vaccination
+                    </cf-button>
+                  )}
                   <button type="submit" style={SUBMIT} onClick={addVisit(s)}>
                     Save visit
                   </button>
