@@ -149,13 +149,14 @@ export async function bootRowShell(
   start: () => Promise<Runtime>,
   initialUrl?: string,
 ) {
-  let runtime: Runtime | undefined;
   // A page that did not rest has ended, so the person gets a new one.
+  let comeBack = () => false;
   globalThis.addEventListener("pageshow", ({ persisted }) => {
-    if (persisted && !runtime?.comeBack?.()) location.reload();
+    if (persisted && !comeBack()) location.reload();
   });
   if (mountJoinPage(invitations, initialUrl)) return;
-  runtime = await start();
+  const runtime = await start();
+  comeBack = () => runtime.comeBack?.() ?? false;
   const current = runtime.location ?? readLocation(new URL(location.href));
   const session = await startSession(runtime, current);
   runtime.display(current);

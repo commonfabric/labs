@@ -299,7 +299,7 @@ These changes work on the present code, need no SQLite, and stay in use after R3
 | R2.2 | Links, titles and images in the browser | `holds.rs`, `links.rs`, `projection.rs`, `exec/src/client/{views,projected}.rs`, `abi/src/browser/` | A press on a page with links shows its result at once |
 | R2.3 | Looked-up values as inputs | `holds.rs` (`inputs`), `demand.rs`, `exec/src/client/views.rs`, `abi/src/browser/` | A list that mixes own rows with names from Home shows a press at once |
 | R2.4 | Relative places, then longer lists | `holds.rs`, `exec_core.rs`, `abi/src/browser/`, `exec/src/client/` | Removing one row sends one row. 1,000 rows and 512 KiB for a page. The first message stays below that of the finished page, or the list is not held |
-| R2.5 | Let the browser keep the last pages | `shell/src/row/{entry,update-controller}.ts`, `client/src/host/row-client-host.ts`, `server/src/http.rs` | Going back shows the page within one frame of the screen, with its scroll position |
+| R2.5 | Let the browser keep the last pages. Built | `shell/src/row/{entry,update-controller}.ts`, `client/src/host/row-client-host.ts`, `server/src/http.rs` | Going back shows the page within one frame of the screen, with its scroll position |
 
 **R2.1.** Two places decide for the whole page. `finished` in `demand.rs` says that
 a page starts from finished views, and `Holds::new` replaces some of these views
