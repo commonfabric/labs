@@ -325,6 +325,37 @@ Checks run in four places:
   always depends on it: the edit says how long the text before it was, and
   the field keeps its edits (LABEL-95). This requirement is proposed, and is
   part of the same row as LABEL-130.
+- **LABEL-132.** An event commits with the calls that it makes in its space, or
+  stores nothing (CALL-8). So whoever may read something that one of the
+  handlers stores learns that none of the others failed. What any of these
+  handlers read therefore counts for each write, each request and each new
+  instance of the event, as if one handler had read and written all of it
+  (§8.12.5). That holds also for a handler that changes something before it
+  calls, and for what an earlier call changed. The engine runs the event, and if
+  a handler changed something that was not checked against the reads of the
+  others, it runs the event again with the joined label. If a change still lacks
+  a part of the joined label after that, the event is refused with `policy`, and
+  the server logs a fault.
+
+  Open problem: a value can also decide how much fuel a handler uses, and so
+  whether the event runs out of it. The check of a write does not count that, for
+  one handler or for several. The label of a run's fuel names every value that
+  the run read, so checking writes against it would refuse events whose cost is
+  the same for each value.
+
+  The outcome of the event, the answer that a rule keeps of its event, and an
+  error about one of the handlers also show whether all of them succeeded. So
+  each carries the joined label of the handlers that ran, including one that
+  failed ([VIEW-68](07-queries-views-and-rules.md#rules)).
+
+  A call into another space is an event of that space. It runs after this event
+  has committed, so its own failure decides nothing here. It is made only if
+  none of these handlers failed, so what they read is part of its label. In a
+  space that not everybody can read, that includes the limit to its members, if
+  any of the handlers read something that the space stores.
+
+  This requirement is proposed, and is listed under
+  [Rulings needed](#rulings-needed).
 - **LABEL-74.** A check that lacks an input it needs refuses. This holds
   for a missing baseline in a comparison of declared labels, a missing set
   of members, a grant lookup that names no resource or no grantee, a
@@ -1139,6 +1170,7 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
 | A bookmark, a draft, or a per-row flag on a confidential row is refused, or is kept readable after its owner loses access to the row | DATA-67 | T-DATA-21 | D-018 |
 | A space's member list is expanded into per-principal atoms in row labels, so label size grows with members and a membership change re-interns labels across the relation | LABEL-110 | T-LABEL-43 | |
 | Text that an agent wrote is stored as the person's own writing | LABEL-112 | T-LABEL-45 | |
+| A public count changes only if a called verb does not fail, and a private value decides whether it fails | LABEL-132 | T-LABEL-47 | |
 | An unsealed micro-frame's keyed hash is accepted for a reviewed write, a grant, an outbox request, or a cross-space export before an ML-DSA-65 batch signature seals it | LABEL-79, LABEL-111 | T-LABEL-43 | |
 
 ## Tests
@@ -1449,6 +1481,28 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   stays readable to everyone. A private fact cannot decide that another
   person's value is replaced. The evaluator and the reference interpreter
   store the same labels.
+- **T-LABEL-47. What a failed call shows.** A page changes a public count and
+  calls a verb that fails if a private number is large. The event is refused for
+  a small and for a large number, whether the call comes before or after the
+  write, and if the called verb fails through a call of its own. The same holds
+  if another called verb makes the change, for a request to a service that
+  others can read, for a new instance, and for a called verb in another space.
+  If the event also calls a board in another space, directly or through a called
+  verb, the board refuses a public write for a small number and gets no call for
+  a large one. If not everybody can read the page's space, the board also refuses
+  the write if the verb beside the call reads stored data of that space, and
+  accepts it if that verb reads nothing. The event commits for a small number if
+  only the readers of the number may read the count or if the service keeps the
+  request to itself. If everybody may read the number, the call changes no
+  answer.
+  A rule whose event only calls the verb shows its answer or its error to the
+  readers of the number, and nobody else can tell one from the other. The
+  receipt of a press names the readers of the number, whether the press
+  committed or failed. A change of the members of the space is refused as a
+  public write is. A write to a field of the tab or of the person commits if the
+  field's type limits its readers to the person, and is refused otherwise, as it
+  is if one handler does all of it. A value keeps the evidence that its field
+  requires if the event runs twice, and an uploaded file is stored once.
 
 ## Interfaces to other modules
 
@@ -1581,6 +1635,7 @@ proposed.
 | Labels on rows and columns in place of paths in a document | The envelope of §4.6.4 is defined over paths |
 | The label of a test for a row's presence | LABEL-80 gives an absent result the existence label the relation declares. The specification's rule on existence labels has to confirm that this is the label, and say what a relation declares. |
 | A declaration of readers that names the acting principal | LABEL-130 stores it bound to the principal of the event, and LABEL-131 says when the label of a replaced value counts. The specification has to state both ([specs#173](https://github.com/commonfabric/specs/pull/173), open). Whether the ruling that every write carries the existence label of a row that the same event creates covers this clause has to be confirmed. As built it does not: an event that adds a private row can also write a shared field. |
+| The handlers that commit together | LABEL-132 treats an event with the calls that commit with it as one attempt. The specification has to say that too ([specs#181](https://github.com/commonfabric/specs/pull/181), open). |
 | A strict read and a withheld row outside its window | Whether a strict read is refused for a withheld row that no window of the result would show is not stated, and the answer decides what a refusal reveals |
 | What each row mode reveals | §8.17 has to state, for each mode, what a less-cleared viewer learns and who may declare the mode on which data |
 | An atom the engine classifies differently from the registry | Today's runtime treats an ingest atom as provenance where the specification binds it to the admitted bytes. This engine follows the registry under LABEL-15, and the difference between the two runtimes is a finding under LABEL-18. |
@@ -1726,6 +1781,7 @@ that go beyond those sections.
 | LABEL-116, LABEL-117, LABEL-120 | Passing a value on, building a collection and trimming text | §8.4.3, §8.5.6.2, §8.7.2 |
 | LABEL-129 | Evidence of a press on stored text and its use in one turn | §18.3.1.1 |
 | LABEL-130, LABEL-131 | Meaning of the current principal and the components of a stored value | §4.9.2, §8.12.8 |
+| LABEL-132 | The handlers that commit or fail together | §8.12.5 |
 
 The remaining requirements describe how the engine implements or tests the
 decisions above.
@@ -1766,3 +1822,4 @@ identified here. See [Rulings needed](#rulings-needed) for the runtime proposals
 | LABEL-107 | Which observations from a guest inherit the label of the frame? | None |
 | LABEL-109 | What does following a link release? | [#172](https://github.com/commonfabric/specs/pull/172) |
 | LABEL-130, LABEL-131 | When are readers bound at a write and when does a replaced value count? | [#173](https://github.com/commonfabric/specs/pull/173) |
+| LABEL-132 | Do the handlers that commit together count as one attempt? | [#181](https://github.com/commonfabric/specs/pull/181) |
