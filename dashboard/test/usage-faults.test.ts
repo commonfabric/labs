@@ -538,6 +538,36 @@ describe("clients that had no answer", () => {
     expect(said("refused-by-us")).toBe("our own fault, if it goes on");
   });
 
+  it("are on one card with the refusals of the same fault", () => {
+    const calm = hourOf(A, HOUR, 9);
+    const away = (from: number, host = A) =>
+      ours("directory-unavailable", 7, from, host);
+    const rows = [...calm, ...silent(9, 9), away(HOUR)];
+    const page = pageOf(rows);
+    const [one, ...more] = problems(readOf(rows), NOW);
+    expect(more).toEqual([]);
+    expect(one.title).toBe(
+      "At least 7 clients had requests refused by a fault of ours, and at least 9 waited for an answer, and most requests had none",
+    );
+    expect(one).toMatchObject({ status: "bad", clients: 9, from: HOUR });
+    expect(page.status).toBe("bad");
+    expect(headline(page)).toBe(`${one.title}, from 09:00 UTC`);
+    expect(page.body).toContain("grep -E 'directory-unavailable'");
+
+    // Another time, router or cause is another card.
+    for (
+      const other of [
+        away(HOUR + TEN),
+        away(HOUR, B),
+        refusalLine(A, HOUR, "stopped", "limit", { clients: 7 }),
+        ours("space-moved", 7, HOUR),
+      ]
+    ) {
+      const apart = [...calm, ...hourOf(B, HOUR, 9), ...silent(9, 9), other];
+      expect(titles(apart)).toHaveLength(2);
+    }
+  });
+
   it("are in the history too", () => {
     expect(limitEvents(silent(9, 9)).map(({ text }) => text)).toEqual([
       "9 clients waited for an answer, and most requests had none, from 09:00 to 09:10 UTC.",

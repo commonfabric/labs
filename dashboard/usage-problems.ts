@@ -341,6 +341,46 @@ function refusedTitle(worst: Met, count: Count, refusals: Refusals): string {
     : signInText({ ...worst, count }, refusals.clientsLeast);
 }
 
+/** The card for what is worst of one kind of refusal. */
+interface Card {
+  worst: Met;
+  problem: Problem;
+}
+
+/** Whether both are faults of one router in the same ten minutes. */
+const sameFault = (a: Met, b: Met): boolean =>
+  a.group === "ours" && b.group === "ours" && a.router === b.router &&
+  a.reasons.some(({ from }) => b.reasons.some((line) => line.from === from));
+
+/**
+ * `cards` as problems, with one for both when clients waited without an answer and
+ * had requests refused by the same fault. The refusals say its reason.
+ */
+function joinedCards(cards: readonly Card[]): Problem[] {
+  const isWait = ({ worst }: Card) => worst.kind.id === "no-answer";
+  const wait = cards.find(isWait);
+  const refusal = wait && cards.find((card) =>
+    !isWait(card) && card.worst.kind.scope === "principal" &&
+    sameFault(card.worst, wait.worst)
+  );
+  if (!wait || !refusal) return cards.map(({ problem }) => problem);
+  const { least } = wait.worst.count;
+  const both: Problem = {
+    ...refusal.problem,
+    status: worstStatus([refusal.problem.status, wait.problem.status]),
+    short: wait.problem.short,
+    title: `${refusal.problem.title}, and at least ${groupDigits(least)} ${
+      didText(wait.worst)
+    }`,
+    clients: Math.max(refusal.worst.count.least, least),
+    urgent: true,
+    told: false,
+    from: minOf([refusal, wait].map(({ problem }) => problem.from ?? Infinity)),
+  };
+  return cards.filter((card) => card !== wait)
+    .map((card) => card === refusal ? both : card.problem);
+}
+
 /**
  * What went wrong for clients in the last hour reported and since. As with a
  * limit, it counts for two hours after it was written. So does a fault that needs
@@ -367,7 +407,7 @@ function clientProblems(read: UsageRead, now: number): Problem[] {
       met.filter((one) => one.kind === kind && one.urgent === urgent)
     )
   );
-  const refused = cards.flatMap((met): Problem[] => {
+  const refused = joinedCards(cards.flatMap((met): Card[] => {
     const worst = worstOf(met);
     if (!worst || worst.status === "good") return [];
     const { urgent, group, record, reasons } = worst;
@@ -376,7 +416,7 @@ function clientProblems(read: UsageRead, now: number): Problem[] {
       one.acts === worst.acts && one.status === worst.status &&
       one.record.hour === record.hour
     )) ?? worst.count;
-    return [{
+    const problem: Problem = {
       status: worst.status,
       short: urgent
         ? "our own fault"
@@ -396,8 +436,9 @@ function clientProblems(read: UsageRead, now: number): Problem[] {
           : ""
       }${last?.hour === record.hour ? besides(last) : ""}`,
       ...placed(kind, worst, project),
-    }];
-  });
+    };
+    return [{ worst, problem }];
+  }));
   if (
     !last || isOld(read, now) || last.broken.least < USAGE_MANY_CLIENTS ||
     last.broken.least < USAGE_BROKEN_PART * last.broken.of
