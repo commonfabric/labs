@@ -42,7 +42,7 @@ export const comesBack = test("brings a card back when it is due", (t) => {
     ada.presses(button("Good")),
     ada.presses(button("il sale")),
     ada.presses(button("Again")),
-    ada.sees(deck.cards, [{ status: "in 4 days" }, { status: "in 1 minute" }]),
+    ada.sees(deck.cards, [{ status: "in 4 days" }, { front: "il sale" }]),
   ];
 });
 
