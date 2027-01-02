@@ -160,6 +160,15 @@ impl<'a> Fixture<'a> {
         Ok(plan.handlers.contains_key(&HandlerId(number.0)))
     }
 
+    /// Whether a pattern in the test uses the present time.
+    pub fn reads_time(&self) -> bool {
+        self.twin.instances.iter().any(|instance| {
+            let plan = instance.plan.verified();
+            let mut effects = plan.functions.iter().map(|function| &function.effects);
+            effects.any(|effects| effects.context.contains(&ContextValue::Time))
+        })
+    }
+
     /// The DID of the space.
     pub fn address(&self) -> String {
         space_key(&self.twin.seed).did().to_string()
