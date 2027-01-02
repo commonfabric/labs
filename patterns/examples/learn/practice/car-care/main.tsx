@@ -37,13 +37,13 @@ import {
 import {
   dateOf,
   dateShare,
+  dateText,
   distance,
-  dueDate,
   dueOf,
   dueText,
   explain,
-  inWords,
   kmShare,
+  kmText,
   numberText,
   odometerOf,
   readKm,
@@ -71,26 +71,19 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
   const today = dateOf(utcDay);
   const vehicles: Vehicle[] = ["Car", "Bicycle"];
   const readings = s.readings.filter((row) => row.vehicle === s.vehicle);
-  const odometer = odometerOf(readings);
+  const odometer = odometerOf(readings, today);
   const services = s.services
     .filter((service) => service.vehicle === s.vehicle)
     .map((service) => {
       const due = dueOf(service, odometer, today);
-      const date = dueDate(service);
-      return {
-        service,
-        name: service.name,
-        due: dueText(due),
-        days: urgency(due),
-        byDate: due.kind === "date",
-        date: date === undefined ? "" : inWords(date),
-        km: service.km === undefined ? "" : distance(service.at + service.km),
-        time: dateShare(service, today),
-        road: kmShare(service, odometer),
-      };
+      return { service, due, days: urgency(due) };
     })
     .toSorted((a, b) => a.days - b.days);
   const next = services[0];
+  const nextShare = next === undefined ? 0 : Math.max(
+    dateShare(next.service, today),
+    kmShare(next.service, odometer),
+  );
   const typed = readKm(s.typed);
   // What is typed cannot be right together with readings that are higher.
   const higher = typed.kind === "amount"
@@ -101,11 +94,11 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
     : `Remove ${higher} readings and save`;
   return {
     services: services.map((row) => ({
-      name: row.name,
-      due: row.due,
-      byDate: row.byDate,
-      date: row.date,
-      km: row.km,
+      name: row.service.name,
+      due: dueText(row.due),
+      byDate: row.due.kind === "date",
+      date: dateText(row.service),
+      km: kmText(row.service),
     })),
     km: odometer.km,
     readings: s.readings,
@@ -157,16 +150,18 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                     stroke="#f0533f"
                     stroke-width="8"
                   />
-                  <g transform={needle(Math.max(next.time, next.road))}>
+                  <g transform={needle(nextShare)}>
                     <path d="M26 100 L100 96 V104Z" fill="#f7b23b" />
                   </g>
                   <circle cx="100" cy="100" r="9" fill="#eef2f5" />
                 </svg>
               )}
               <h1 style="margin:0;font-size:1.25rem;line-height:1.3">
-                {next === undefined ? "Nothing to do" : next.name}
+                {next === undefined ? "Nothing to do" : next.service.name}
               </h1>
-              <span role="status">{next === undefined ? "" : next.due}</span>
+              <span role="status">
+                {next === undefined ? "" : dueText(next.due)}
+              </span>
               <div
                 role="img"
                 aria-label={`Odometer: ${distance(odometer.km)}`}
@@ -231,14 +226,14 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
               <div style={serviceStyle}>
                 <div style={rowStyle}>
                   <div style={`flex:1 1 9rem;${wrapStyle}`}>
-                    <strong>{row.name}</strong>
-                    <div>{row.due}</div>
+                    <strong>{row.service.name}</strong>
+                    <div>{dueText(row.due)}</div>
                   </div>
                   <div style="display:flex;gap:0.25rem">
                     <cf-button
                       variant="ghost"
                       color="neutral"
-                      aria-label={`Change ${row.name}`}
+                      aria-label={`Change ${row.service.name}`}
                       aria-pressed={row.service === s.selected}
                       onClick={() =>
                         select(s)({
@@ -251,7 +246,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                     </cf-button>
                     <cf-button
                       variant={row.days <= 0 ? "solid" : "outline"}
-                      aria-label={`Done: ${row.name}`}
+                      aria-label={`Done: ${row.service.name}`}
                       onClick={() => finish(s)({ service: row.service })}
                     >
                       Done
@@ -259,22 +254,30 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                   </div>
                 </div>
                 <div style={lanesStyle}>
-                  {row.date !== "" && (
+                  {row.service.months !== undefined && (
                     <div>
-                      {row.date}
+                      {dateText(row.service)}
                       <div style={trackStyle}>
                         <div
-                          style={laneStyle(row.time, row.byDate, row.days)}
+                          style={laneStyle(
+                            dateShare(row.service, today),
+                            row.due.kind === "date",
+                            row.days,
+                          )}
                         />
                       </div>
                     </div>
                   )}
-                  {row.km !== "" && (
+                  {row.service.km !== undefined && (
                     <div>
-                      {row.km}
+                      {kmText(row.service)}
                       <div style={trackStyle}>
                         <div
-                          style={laneStyle(row.road, !row.byDate, row.days)}
+                          style={laneStyle(
+                            kmShare(row.service, odometer),
+                            row.due.kind !== "date",
+                            row.days,
+                          )}
                         />
                       </div>
                     </div>
@@ -356,8 +359,8 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
             ))}
             <div style="padding-top:1rem">
               <cf-message-input
-                aria-label="Something else that returns"
-                placeholder="Something else that returns"
+                aria-label="Another service"
+                placeholder="Another service"
                 buttonText="Add"
                 oncf-send={(e) => add(s)({ name: e.message })}
               />

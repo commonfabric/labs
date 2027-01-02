@@ -229,8 +229,8 @@ export const changes = test("changes the limits of a new service", (t) => {
     services: [],
   });
   return [
-    ada.fills(field("Something else that returns"), " Polish "),
-    ada.presses(field("Something else that returns")),
+    ada.fills(field("Another service"), " Polish "),
+    ada.presses(field("Another service")),
     ada.sees(page.services, [{ name: "Polish", date: "November 14, 2024" }]),
     ada.sends(
       page.setMonths,
@@ -249,5 +249,42 @@ export const changes = test("changes the limits of a new service", (t) => {
     ada.presses(button("Remove")),
     ada.presses(button("Yes, remove it")),
     ada.sees(page.services, []),
+  ];
+});
+
+export const full = test("keeps the page small enough to open", (t) => {
+  const ada = t.owner("Ada");
+  const page = CarCare({
+    services: [
+      { vehicle: "Car", name: "1", km: 900, day: "2023-08-01", at: 3 },
+      { vehicle: "Car", name: "2", km: 900, day: "2023-08-01", at: 3 },
+      { vehicle: "Car", name: "3", km: 900, day: "2023-08-01", at: 3 },
+      { vehicle: "Car", name: "4", km: 900, day: "2023-08-01", at: 3 },
+      { vehicle: "Car", name: "5", km: 900, day: "2023-08-01", at: 3 },
+      { vehicle: "Car", name: "6", km: 900, day: "2023-08-01", at: 3 },
+      { vehicle: "Car", name: "7", km: 900, day: "2023-08-01", at: 3 },
+      { vehicle: "Car", name: "8", km: 900, day: "2023-08-01", at: 3 },
+      { vehicle: "Car", name: "9", km: 900, day: "2023-08-01", at: 3 },
+      { vehicle: "Car", name: "10", km: 900, day: "2023-08-01", at: 3 },
+      { vehicle: "Car", name: "11", km: 900, day: "2023-08-01", at: 3 },
+      { vehicle: "Car", name: "12", km: 900, day: "2023-08-01", at: 3 },
+      { vehicle: "Car", name: "13", km: 900, day: "2023-08-01", at: 3 },
+      { vehicle: "Car", name: "14", km: 900, day: "2023-08-01", at: 3 },
+      { vehicle: "Car", name: "15", km: 900, day: "2023-08-01", at: 3 },
+      { vehicle: "Car", name: "16", km: 900, day: "2023-08-01", at: 3 },
+      { vehicle: "Car", name: "17", km: 900, day: "2023-08-01", at: 3 },
+      { vehicle: "Car", name: "18", km: 900, day: "2023-08-01", at: 3 },
+      { vehicle: "Car", name: "19", km: 900, day: "2023-08-01", at: 3 },
+      { vehicle: "Car", name: "20", km: 900, day: "2023-08-01", at: 3 },
+    ],
+  });
+  return [
+    ada.fills(field("Another service"), "21"),
+    ada.presses(field("Another service")).refused("handler"),
+    ada.presses(button("Change 20")),
+    ada.presses(button("Remove")),
+    ada.presses(button("Yes, remove it")),
+    ada.presses(field("Another service")),
+    ada.sees(page.stored, (all) => all.length === 20),
   ];
 });

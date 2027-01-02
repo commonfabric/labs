@@ -8,7 +8,6 @@ import {
 } from "@commonfabric/pattern-language";
 import {
   dateOf,
-  odometerOf,
   type Reading,
   readKm,
   type Service,
@@ -69,14 +68,16 @@ export const read = handler<{ correct: boolean }, State>(
   },
 );
 
+/** What the odometer of this vehicle showed last. */
+function kmOf(readings: readonly Reading[], vehicle: Vehicle): number {
+  return readings.findLast((row) => row.vehicle === vehicle)?.km ?? 0;
+}
+
 /** The service starts again with today and with the last reading. */
 export const finish = handler<{ service: Service }, State>(
   ({ service }, s, { utcDay }) => {
     const day = dateOf(utcDay).toString();
-    const readings = s.readings.filter((row) =>
-      row.vehicle === service.vehicle
-    );
-    const at = odometerOf(readings).km;
+    const at = kmOf(s.readings, service.vehicle);
     // A second press would make `undo` forget the day before.
     if (service.day === day && service.at === at) return;
     s.last = { service, day: service.day, at: service.at };
@@ -159,14 +160,16 @@ export const setEvery = handler<{ service: Service; value: string }, State>(
 
 export const add = handler<{ name: string }, State>(
   ({ name }, s, { utcDay }) => {
-    if (name.trim() === "") throw new Error("Write what returns.");
-    const readings = s.readings.filter((row) => row.vehicle === s.vehicle);
+    if (name.trim() === "") throw new Error("Name the service.");
+    // The page computes with each service, and its work has a limit.
+    const count = s.services.filter((row) => row.vehicle === s.vehicle).length;
+    if (count >= 20) throw new Error("A vehicle has space for 20 services.");
     s.services.push({
       vehicle: s.vehicle,
       name: name.trim(),
       months: 12,
       day: dateOf(utcDay).toString(),
-      at: odometerOf(readings).km,
+      at: kmOf(s.readings, s.vehicle),
     });
     s.selected = s.services.at(-1);
     s.asking = false;

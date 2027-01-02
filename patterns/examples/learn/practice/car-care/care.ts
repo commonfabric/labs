@@ -2,7 +2,7 @@
 
 export type Vehicle = "Car" | "Bicycle";
 
-/** Something that returns after some months, some kilometers, or both. */
+/** Something that is due again after some months, some kilometers, or both. */
 export interface Service {
   vehicle: Vehicle;
   name: string;
@@ -107,33 +107,40 @@ export function dateOf(utcDay: number): Temporal.PlainDate {
   return new Temporal.PlainDate(1970, 1, 1).add({ days: utcDay });
 }
 
-/** Days from one date text to another. */
-function daysBetween(from: string, to: string): number {
-  return Temporal.PlainDate.from(from).until(Temporal.PlainDate.from(to)).days;
-}
-
 /** The latest reading, and the kilometers of a usual day. */
 export interface Odometer {
   km: number;
   day: string;
+
+  /** How many days ago that was. */
+  age: number;
 
   /** Zero as long as nobody can tell. */
   pace: number;
 }
 
 /** Compares the last reading with one about a year before, or with the first. */
-export function odometerOf(readings: Reading[]): Odometer {
+export function odometerOf(
+  readings: Reading[],
+  today: Temporal.PlainDate,
+): Odometer {
   const last = readings.at(-1);
-  if (last === undefined) return { km: 0, day: "1970-01-01", pace: 0 };
-  let days = 0;
-  let km = 0;
-  for (const reading of readings.toReversed()) {
-    days = daysBetween(reading.day, last.day);
-    km = last.km - reading.km;
-    if (days >= 365) break;
+  if (last === undefined) {
+    return { km: 0, day: today.toString(), age: 0, pace: 0 };
   }
-  // A few days say little. They can be a holiday trip.
-  return { km: last.km, day: last.day, pace: days < 14 ? 0 : km / days };
+  const end = Temporal.PlainDate.from(last.day);
+  // To make a date of each text takes much more work than to compare the texts.
+  const yearBefore = end.subtract({ days: 365 }).toString();
+  const first = readings.findLast((row) => row.day <= yearBefore) ??
+    readings.at(0) ?? last;
+  const days = Temporal.PlainDate.from(first.day).until(end).days;
+  return {
+    km: last.km,
+    day: last.day,
+    age: end.until(today).days,
+    // A few days say little. They can be a holiday trip.
+    pace: days < 14 ? 0 : (last.km - first.km) / days,
+  };
 }
 
 /** Whichever comes first. Only the cases with a date have `days`. */
@@ -166,8 +173,7 @@ export function dueOf(
     ? Math.min(9999, Math.ceil(left / odometer.pace))
     : 9999;
   // The kilometers since the last reading count too.
-  const since = Temporal.PlainDate.from(odometer.day).until(today).days;
-  const arrival = Math.max(0, driving - since);
+  const arrival = Math.max(0, driving - odometer.age);
   if (days !== undefined && days <= arrival) return { kind: "date", days };
   // Nobody plans ten years ahead. The kilometers say more then.
   return odometer.pace > 0 && arrival < 3650
@@ -227,21 +233,20 @@ export function dueText(due: Due): string {
 
 /** Such as "March 14, 2027". */
 export function inWords(date: Temporal.PlainDate): string {
-  const names = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-  ];
-  return `${names[date.month - 1] ?? ""} ${date.day}, ${date.year}`;
+  const names =
+    "January February March April May June July August September October November December";
+  return `${names.split(" ")[date.month - 1] ?? ""} ${date.day}, ${date.year}`;
+}
+
+/** The day that the date limit ends, or an empty text. */
+export function dateText(service: Service): string {
+  const date = dueDate(service);
+  return date === undefined ? "" : inWords(date);
+}
+
+/** The reading at which the distance is used up, or an empty text. */
+export function kmText({ at, km }: Service): string {
+  return km === undefined ? "" : distance(at + km);
 }
 
 /** What a typed number of kilometers means. */
