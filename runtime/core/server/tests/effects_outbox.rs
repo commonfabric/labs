@@ -365,10 +365,7 @@ fn the_commit_refuses_the_whole_overlay_for_a_value_that_the_person_may_not_send
         };
         let report = submit(&mut d, sent_to, ingress, vec![visible, hidden]);
         assert_eq!(report.refused, 1);
-        assert_eq!(
-            report.outcomes[0].1,
-            EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
-        );
+        assert_eq!(report.outcomes[0].1, EventOutcome::Refused(private_write()));
         assert!(report.outbox.is_empty());
         assert!(d.outbox().ready().unwrap().is_empty());
     }
@@ -482,6 +479,16 @@ fn a_personal_answer_needs_read_access_again_after_restart() {
 
 #[test]
 fn expiry_stops_dispatch_at_the_deadline() {
+    let (_dir, d, id, _sink) = fixture();
+    let request = d.outbox().request(id).unwrap().unwrap();
+    let sinks = BTreeMap::from([(SINK, spec(true))]);
+    let check = OutboxCheck { sinks: &sinks };
+    let result = check
+        .verify_event(d.outbox().store(), &request, DEADLINE)
+        .unwrap();
+    assert!(
+        matches!(result, Err(reason) if reason.class() == commonfabric_core_store::schema::outcome::ReasonClass::Guard)
+    );
     stopped(|_, _| {}, DEADLINE, Failure::Expired);
 }
 
@@ -628,7 +635,7 @@ fn a_handler_requiring_author_integrity_refuses_a_write_from_the_response() {
                      _: &EventOverlay| {
         allowed(input.arguments[0].label)
             .then_some(())
-            .ok_or(RefusalReason::class(ReasonClass::Policy))
+            .ok_or(private_write())
     };
     let mut seq = Sequencer::open(d.store_mut(), BatchLimits::default()).unwrap();
     let report = seq
@@ -1167,7 +1174,7 @@ fn a_refusal_by_another_commit_check_discards_the_outbox_entry() {
     let mut deny =
         |_: &QueuedEvent,
          _: &commonfabric_core_store::sequencer::OverlayView<'_>,
-         _: &EventOverlay| Err(RefusalReason::class(ReasonClass::Guard));
+         _: &EventOverlay| Err(RefusalReason::from(ReasonClass::Guard));
     let report = check
         .submit(
             &mut seq,
@@ -1780,4 +1787,18 @@ fn a_sweep_stops_at_a_hundred_requests_or_4_mebibytes() {
     drop(log);
     assert_eq!(swept(dir.path(), &d, DEADLINE), (20, true));
     assert_eq!(swept(dir.path(), &d, DEADLINE), (0, false));
+}
+
+fn private_write() -> commonfabric_core_store::log::RefusalReason {
+    let private = commonfabric_core_kernel::Label {
+        confidentiality: vec![vec![]],
+        ..Default::default()
+    };
+    let reason = commonfabric_core_store::schema::outcome::Reason::check_bound(
+        Some(&private),
+        &Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    commonfabric_core_store::log::RefusalReason::Denied(reason)
 }

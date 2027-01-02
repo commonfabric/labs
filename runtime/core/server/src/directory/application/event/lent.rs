@@ -21,7 +21,7 @@ pub(super) struct Lender {
 }
 
 /// The owner of each lent list, or why this event cannot write to the list.
-pub(super) type Lenders = BTreeMap<RelationId, Result<Lender, ReasonClass>>;
+pub(super) type Lenders = BTreeMap<RelationId, Result<Lender, Unprepared>>;
 
 /// Whether a handler can write to one of these lists. A row that it gets as an
 /// argument can be of any of them.
@@ -104,36 +104,40 @@ impl Execution<'_> {
         (lineage, known): (LineageId, (RelationId, &RelationDef)),
         policy: &BrowserPolicy,
         labels: &mut LabelDictionary,
-    ) -> Result<(Lent, Lender), ReasonClass> {
-        let store = self.core.ok_or(ReasonClass::Invalid)?.store();
+    ) -> Result<(Lent, Lender), Unprepared> {
+        let store = self
+            .core
+            .ok_or_else(|| Unprepared::fault("lender store"))?
+            .store();
         let plans = &self.application.plans;
         let id = Id::from_bytes(instance);
         let mut reader = self.reader.borrow_mut();
         let row = reader
             .read(|s| s.instance(id))
-            .map_err(|_| ReasonClass::Unavailable)?
+            .map_err(Unprepared::fault)?
             .ok_or(ReasonClass::NotFound)?;
-        let Ok(Delayed::Ready(installed)) =
+        let Delayed::Ready(installed) =
             installed_plan(&mut reader, store, plans, id, row.plan, || {
                 following::plan_lock(store, row.plan)
             })
+            .map_err(Unprepared::fault)?
         else {
-            return Err(ReasonClass::Unavailable);
+            return Err(ReasonClass::Unavailable.into());
         };
         let plan = &installed.plan;
         if plan.header.lineage != lineage {
             // Another program numbers its lists for itself.
-            return Err(ReasonClass::Unavailable);
+            return Err(ReasonClass::Invalid.into());
         }
         // The person can be new to this instance. Only this event uses the classes
         // that are missing for them.
         let mut classes = reader
             .read(|s| Ok(LabelStore::load(s)))
-            .map_err(|_| ReasonClass::Unavailable)?
-            .map_err(|_| ReasonClass::Unavailable)?;
+            .map_err(Unprepared::fault)?
+            .map_err(Unprepared::fault)?;
         let configured =
             crate::exec_core::install::is_configured(store, plan.header.lineage, instance)
-                .map_err(|_| ReasonClass::Unavailable)?;
+                .map_err(Unprepared::fault)?;
         let roles = if configured {
             BTreeMap::new()
         } else {
@@ -160,16 +164,14 @@ impl Execution<'_> {
                     )
                 })
                 .map(inputs::people)
-                .map_err(|_| ReasonClass::Unavailable)?
+                .map_err(Unprepared::fault)?
         };
         let person = did(&actor.0);
         for definition in plan.policies.values() {
             let shape = crate::exec_core::audience(definition, &person, &roles)
-                .map_err(|_| ReasonClass::Policy)?;
-            let shape = shape.try_into().map_err(|_| ReasonClass::Policy)?;
-            classes
-                .stage_class(&shape)
-                .map_err(|_| ReasonClass::Policy)?;
+                .map_err(Unprepared::fault)?;
+            let shape = shape.try_into().map_err(Unprepared::fault)?;
+            classes.stage_class(&shape).map_err(Unprepared::fault)?;
         }
         let mut policy = BrowserPolicy {
             instance,
@@ -179,13 +181,13 @@ impl Execution<'_> {
             ..policy.clone()
         };
         inputs::bind_roster(plan, &roles, &mut policy, &classes, actor)
-            .ok_or(ReasonClass::Policy)?;
+            .ok_or_else(|| Unprepared::fault("lender roster"))?;
         let mut resolved = PlanTable::new();
         for &class in policy.bindings.values() {
             let label = crate::exec_core::cursor::resolved_class(&classes, class)
                 .and_then(crate::directory::application::bindings::portable)
-                .ok_or(ReasonClass::Policy)?;
-            let label = labels.intern(label).map_err(|_| ReasonClass::Policy)?;
+                .ok_or_else(|| Unprepared::fault("lender label"))?;
+            let label = labels.intern(label).map_err(Unprepared::fault)?;
             resolved.insert(class, label);
         }
         let creator = self.core.and_then(|core| core.instance_creator(id));

@@ -4,7 +4,7 @@ use super::{Members, PrincipalId, Role, Session, SpaceVerb, Subject};
 use commonfabric_core_ir::plan::{Attribute, SpaceAction, TemplateDef, TemplateNode};
 use commonfabric_core_kernel::trusted::interaction::{Act, ActRefusal};
 use commonfabric_core_store::{
-    schema::outcome::{Reason, ReasonClass},
+    schema::outcome::Reason,
     space::{HandlerChange, Permitted, Surface},
 };
 use std::collections::BTreeMap;
@@ -148,20 +148,20 @@ impl HandlerMembership {
         shown: &mut Vec<Act>,
         claim: Option<[u8; 32]>,
     ) -> Result<HandlerChange, Reason> {
-        let guard = || Reason::new(ReasonClass::Guard);
+        let guard = Reason::guard;
         if self.deleted {
             return Err(guard());
         }
         let subject = match subject {
             Some(person) => {
                 let crate::Value::Principal(principal) = &*person.value else {
-                    return Err(Reason::new(ReasonClass::Invalid));
+                    return Err(Reason::invalid());
                 };
-                let did = String::from_utf16(&principal.to_utf16())
-                    .map_err(|_| Reason::new(ReasonClass::Invalid))?;
+                let did =
+                    String::from_utf16(&principal.to_utf16()).map_err(|_| Reason::invalid())?;
                 Subject::Principal(PrincipalId(
                     commonfabric_core_identity::parse_mldsa65_did(&did)
-                        .map_err(|_| Reason::new(ReasonClass::Invalid))?,
+                        .map_err(|_| Reason::invalid())?,
                 ))
             }
             None => Subject::Everyone,
@@ -178,12 +178,10 @@ impl HandlerMembership {
         let change = if verb == SpaceVerb::Leave {
             HandlerChange::Leave
         } else {
-            let evidence = || Reason::new(ReasonClass::Evidence);
+            let evidence = Reason::evidence;
             let allowed =
                 Permitted::check(self.space, verb, self.role, shown).map_err(|e| match e {
-                    ActRefusal::Role => {
-                        Reason::new(ReasonClass::missing_role(self.role, Role::Owner))
-                    }
+                    ActRefusal::Role => Reason::missing_role(self.role, Role::Owner),
                     ActRefusal::Evidence => evidence(),
                 })?;
             if self.session.acts_for {

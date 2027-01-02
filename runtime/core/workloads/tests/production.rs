@@ -158,7 +158,7 @@ async fn compiled_ballot_converges_recomputes_and_upgrades() {
     assert_eq!(
         guest.outcome(module.add(3, "forbidden")).await,
         Outcome::Refused {
-            reason: Reason::detailed(call::Detail::Handler(
+            reason: call::ReceivedReason::detailed(call::Detail::Handler(
                 "Only the host can change the poll."
                     .encode_utf16()
                     .collect()
@@ -169,7 +169,7 @@ async fn compiled_ballot_converges_recomputes_and_upgrades() {
     assert_eq!(
         guest.outcome(spoof).await,
         Outcome::Refused {
-            reason: Reason::new(ReasonClass::Invalid)
+            reason: call::ReceivedReason::plain(ReasonClass::Invalid)
         }
     );
     let receipt = host.commit(module.add(5, "Noodles")).await;
@@ -387,7 +387,7 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     actor.commit(m.event(3, "join", [])).await;
     let presses = vec![create(), edit(), unplaced, remove()];
     let mut outcomes = actor.pipeline(presses).await;
-    let reason = Reason::new(ReasonClass::Evidence);
+    let reason = call::ReceivedReason::plain(ReasonClass::Evidence);
     assert_eq!(outcomes.remove(2).kind, Outcome::Refused { reason });
     let transient = created(&outcomes[0].kind);
     // The retry record keeps the allocation for dependency resolution.
@@ -422,7 +422,10 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
         let Outcome::Refused { reason } = &outcome.kind else {
             panic!("dependent ran")
         };
-        assert_eq!(*reason, Reason::new(ReasonClass::Dependency));
+        assert_eq!(
+            *reason,
+            call::ReceivedReason::plain(ReasonClass::Dependency)
+        );
     }
     drop(actor);
     service.stop().await;
@@ -440,7 +443,7 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     assert_eq!(
         actor.outcome(dependent).await,
         Outcome::Refused {
-            reason: Reason::new(ReasonClass::Dependency)
+            reason: call::ReceivedReason::plain(ReasonClass::Dependency)
         }
     );
     let mut update = edit();
@@ -485,7 +488,7 @@ async fn a_failed_predecessor_read_does_not_poison_the_retry() {
     };
     let s = module.start().await;
     let mut actor = s.socket(1).await;
-    let reason = Reason::new(ReasonClass::Unavailable);
+    let reason = Reason::unavailable().into();
     assert_eq!(actor.outcome(retry()).await, Outcome::Refused { reason });
     drop(actor);
     s.stop().await;
@@ -550,13 +553,13 @@ async fn mixed_scope_uses_only_the_authenticated_sessions_supplied_field() {
     assert_eq!(
         actor.outcome(wrong).await,
         Outcome::Refused {
-            reason: Reason::new(ReasonClass::Invalid)
+            reason: call::ReceivedReason::plain(ReasonClass::Invalid)
         }
     );
     assert_eq!(
         actor.outcome(m.add(4, "ignored")).await,
         Outcome::Refused {
-            reason: Reason::new(ReasonClass::Invalid)
+            reason: call::ReceivedReason::plain(ReasonClass::Invalid)
         }
     );
     drop(actor);

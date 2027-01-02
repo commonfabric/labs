@@ -132,7 +132,7 @@ export const refused = (clientEventId: string) =>
   editor.settle({
     kind: "refused",
     clientEventId,
-    reason: { class: "policy" },
+    reason: { class: "label" },
     generation: 0n,
   });
 

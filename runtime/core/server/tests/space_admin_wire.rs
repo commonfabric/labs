@@ -691,7 +691,7 @@ async fn home_names_the_lifetime_limit_for_each_kind_of_delegation() {
             None,
         );
         let reply = invoke(&mut owner, request.clone()).await;
-        let expected = call::Reason::detailed(call::Detail::Limit {
+        let expected = call::ReceivedReason::detailed(call::Detail::Limit {
             limit: call::Limit::DelegationLifetimeMs,
             value,
         });
@@ -4718,8 +4718,10 @@ async fn mixed_merge(interrupt_replay: bool) {
     assert!(space.branches(actor).unwrap().is_empty());
 }
 
+/// A write on a branch can need a label class that no row of the space has yet, here for the
+/// place of a row in an index. The branch then stores the same row as the main line.
 #[tokio::test]
-async fn branch_refuses_an_uninstalled_index_visibility_join() {
+async fn branch_stores_a_new_label_class_of_an_index() {
     use commonfabric_core_ir::plan::{LineageId, RelationId};
     use commonfabric_core_kernel::{Atom, Clearance, IntegrityAtom, Label, make_principal};
     use commonfabric_core_store::{
@@ -4834,19 +4836,12 @@ export const List = pattern((s: PatternState<State>) => ({
         panic!()
     };
     let branch = u64::from_le_bytes(bytes.as_slice().try_into().unwrap());
-    let request = ClientMessage::Event(edit.clone())
+    let request = ClientMessage::Event(edit)
         .encode_scoped(Some(branch))
         .unwrap();
     let (reply, _) = FrameMessage::decode_batch(&exchange(&mut owner, request).await).unwrap();
-    let Outcome::Receipt(receipt) = &reply.replies[0].kind else {
-        panic!("{reply:?}")
-    };
-    assert_eq!(
-        receipt.disposition,
-        Disposition::Refused {
-            reason: call::Reason::new(ReasonClass::Unsupported(Unsupported::Branch))
-        }
-    );
+    assert_eq!(result(&reply), &Value::Unit);
+    let edit = unit_event(&mut owner, app, "edit", 7).await;
     assert_eq!(result(&invoke(&mut owner, edit).await), &Value::Unit);
     server.stop().await;
 
@@ -4861,8 +4856,9 @@ export const List = pattern((s: PatternState<State>) => ({
         .get(&store, actor, &clearance, relation, &row.id)
         .unwrap()
         .unwrap();
-    assert_eq!(saved.visibility, row.visibility);
-    assert_eq!(saved.fields, row.fields);
+    assert_ne!(saved.fields, row.fields);
+    assert_eq!(saved.visibility, main.visibility);
+    assert_eq!(saved.fields, main.fields);
 }
 
 #[tokio::test]
@@ -6598,7 +6594,7 @@ async fn instance_arguments_check_each_provider_as_the_current_reader() {
         .call(&join, args.clone(), [27; 32], &mut confirm)
         .await
         .unwrap();
-    assert_eq!(denied["class"], "policy", "{denied}");
+    assert_eq!(denied["class"], "label", "{denied}");
     commit(
         &mut owner,
         other,
@@ -6853,7 +6849,7 @@ async fn instance_exports_protect_private_reads_and_public_writes() {
     ));
     let denied = invoke(&mut owner, book.call("copy", 5, book.external())).await;
     assert!(
-        matches!(&denied.outcomes[0].kind, Outcome::Refused{reason} if reason.class()==ReasonClass::Policy),
+        matches!(&denied.outcomes[0].kind, Outcome::Refused{reason} if reason.class()==ReasonClass::Label),
         "{denied:?}"
     );
     assert_value(
@@ -6990,7 +6986,7 @@ async fn instance_arguments_require_session_delivery_and_respect_the_acts_for_fl
     ));
     let denied = invoke(&mut agent, book.call("append", 8, book.external())).await;
     assert!(
-        matches!(&denied.outcomes[0].kind, Outcome::Refused{reason} if reason.class()==ReasonClass::Policy),
+        matches!(&denied.outcomes[0].kind, Outcome::Refused{reason} if reason.class()==ReasonClass::Label),
         "{denied:?}"
     );
     let kept = invoke(&mut agent, book.call("keep", 9, book.external())).await;
@@ -7319,6 +7315,8 @@ mod older_fields;
 mod older_indexes;
 #[path = "support/open_again.rs"]
 mod open_again;
+#[path = "support/optional_fields.rs"]
+mod optional_fields;
 #[path = "support/page_limits.rs"]
 mod page_limits;
 #[path = "support/pages_of_others.rs"]
@@ -8158,7 +8156,7 @@ async fn an_agent_of_an_owner_forbids_runtime_relaxations_unless_its_reads_are_b
         let reply = invoke(&mut agent, state).await;
         if refused {
             let refusal = cross_space_verbs::refused(&reply.replies[0].kind);
-            assert_eq!(refusal, Some(ReasonClass::Policy), "{reply:?}");
+            assert_eq!(refusal, Some(ReasonClass::Label), "{reply:?}");
         } else {
             assert_eq!(result(&reply), &Value::Unit);
         }
@@ -8505,7 +8503,7 @@ async fn a_value_written_back_before_the_runtime_opens_a_field_stays_closed() {
     assert!(
         matches!(
             &receipt.disposition,
-            Disposition::Refused { reason } if reason.class() == ReasonClass::Policy
+            Disposition::Refused { reason } if reason.class() == ReasonClass::Label
         ),
         "{receipt:?}"
     );

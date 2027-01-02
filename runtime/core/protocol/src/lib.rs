@@ -54,6 +54,10 @@ pub enum Error {
     Handle,
     Arguments,
     Label,
+    Handler,
+    Unsupported,
+    Unavailable,
+    Runtime,
 
     Digest,
 
@@ -77,6 +81,10 @@ impl Error {
             Self::Handle => "unknown_handle",
             Self::Arguments => "invalid_arguments",
             Self::Label => "invalid_label",
+            Self::Handler => "handler",
+            Self::Unsupported => "unsupported",
+            Self::Unavailable => "unavailable",
+            Self::Runtime => "runtime_fault",
 
             Self::Digest => "digest_mismatch",
 

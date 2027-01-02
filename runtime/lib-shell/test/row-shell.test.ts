@@ -469,10 +469,10 @@ describe("Compiled-row shell", () => {
       "The pattern says: Choose a room",
     );
     expect(refusalMessage({ class: "handler" })).toBe(
-      "The pattern refused this action.",
+      "The pattern could not finish this action.",
     );
-    expect(refusalMessage({ class: "policy" })).toBe(
-      "This action is not allowed by the space’s policy.",
+    expect(refusalMessage({ class: "label" })).toBe(
+      "The label on this data does not allow this action.",
     );
   });
 
@@ -3149,6 +3149,43 @@ describe("Compiled-row shell", () => {
 });
 
 describe("T-SHARE-14 room creation", () => {
+  it("reviews a grant to everyone and skips review for a private room", async () => {
+    for (const subjects of [[], ["everyone"]]) {
+      const steps: string[] = [];
+      const step = (name: string) => {
+        steps.push(name);
+        return Promise.resolve();
+      };
+      await createRoom(
+        {
+          receipts: () => Promise.resolve(new Set<string>()),
+          acknowledge: () => Promise.resolve(),
+        },
+        "01".repeat(32),
+        subjects,
+        {
+          create: () => step("create"),
+          install: () => Promise.resolve("root"),
+          remaining() {
+            steps.push("members");
+            return Promise.resolve(subjects);
+          },
+          review: () => step("review"),
+          grant: (subject) => step("grant/" + subject),
+          record: () => step("record"),
+          offer: () => step("offer"),
+          callback: () => step("callback"),
+        },
+      );
+      expect(steps).toEqual([
+        "create",
+        ...(subjects.length ? ["members", "review", "grant/everyone"] : []),
+        "record",
+        "callback",
+      ]);
+    }
+  });
+
   for (
     const stop of [
       "intent",

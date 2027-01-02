@@ -2370,7 +2370,7 @@ export const Links = pattern((s: PatternState<State>) => ({
             position: labels.position(),
             // The only policy that depends on the reader.
             bindings: plan.policies.iter().map(|(&id, _)| (id, bob)).collect(),
-            access: commonfabric_core_exec::cfc::Access {
+            access: commonfabric_core_exec::cfc::Stored {
                 facts: vec![Atom::User("bob".into())],
                 ..Default::default()
             },

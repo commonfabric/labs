@@ -782,7 +782,7 @@ async fn a_shared_write_does_not_show_whether_a_private_value_fails_a_call() {
                 result.outcome()
             );
             if number == 1 {
-                result.refuses(ReasonClass::Policy);
+                result.refuses(ReasonClass::Label);
             }
         }
     }
@@ -816,7 +816,7 @@ async fn a_called_verb_does_not_show_what_its_caller_read() {
         if number == 1 {
             result.commits();
         } else {
-            result.refuses(ReasonClass::Policy);
+            result.refuses(ReasonClass::Label);
         }
     }
 }
@@ -850,7 +850,7 @@ async fn a_receipt_names_what_a_called_verb_read() {
 /// A verb that the handler calls next decides the event too.
 #[tokio::test]
 async fn a_later_call_decides_what_an_event_stores() {
-    for (number, class) in [(1, ReasonClass::Policy), (100, ReasonClass::Handler)] {
+    for (number, class) in [(1, ReasonClass::Label), (100, ReasonClass::Handler)] {
         let source = guarded(number, "Default<number, 0>", "item.mark(); item.toggle();")
             .replace("toggle: Verb<void> }", "toggle: Verb<void>; mark: Verb<void> }")
             .replace(
@@ -878,7 +878,7 @@ async fn a_write_to_the_tab_beside_a_private_call_needs_the_persons_own_field() 
         result.commits();
         let open = "PerSession<Default<number, 0>>";
         let result = pressed(&guarded(1, open, send), 1, Press::Member).await;
-        result.refuses(ReasonClass::Policy);
+        result.refuses(ReasonClass::Label);
     }
 }
 

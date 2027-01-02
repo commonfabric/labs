@@ -79,7 +79,7 @@ impl member::Source for Members {
         let catalog = &self.0;
         let actor = PrincipalId(
             crate::auth::parse_did(&request.viewer)
-                .ok_or(Refusal::Refused)?
+                .ok_or(Refusal::Unavailable)?
                 .digest(),
         );
         let binding = catalog
@@ -90,7 +90,7 @@ impl member::Source for Members {
         catalog
             .reader
             .lock()
-            .map_err(|_| Refusal::Refused)?
+            .map_err(|_| Refusal::Unavailable)?
             .read(|snapshot| {
                 let Ok(store) = LabelStore::load(snapshot) else {
                     return Ok(());
@@ -132,7 +132,7 @@ impl member::Source for Members {
                 }
                 Ok(())
             })
-            .map_err(|_| Refusal::Refused)
+            .map_err(|_| Refusal::Unavailable)
     }
 }
 

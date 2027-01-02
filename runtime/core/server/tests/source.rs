@@ -3456,12 +3456,16 @@ async fn t_call_1_returns_the_new_row_and_replays_the_receipt_after_restart() {
                 {
                     assert!(minted[0].place.take().is_some());
                 }
+                let commonfabric_core_store::log::EventOutcome::Invocation {
+                    receipt: stored,
+                    applied: true,
+                } = logged
+                else {
+                    panic!("Expected a committed invocation")
+                };
                 assert_eq!(
-                    logged,
-                    commonfabric_core_store::log::EventOutcome::Invocation {
-                        receipt: receipt.clone(),
-                        applied: true,
-                    }
+                    *receipt,
+                    commonfabric_core_store::schema::outcome::ReceivedOutcome::from(*stored)
                 );
                 assert_eq!(batch.header.space_position, head.space_position);
                 assert_eq!(receipt.generation, head.generation);
@@ -3502,7 +3506,7 @@ async fn t_call_8_rejections_leave_the_same_retry_key_available() {
         assert_eq!(
             frame.replies[0].kind,
             Outcome::Rejected {
-                reason: Reason::new(class)
+                reason: ReceivedReason::plain(class)
             }
         );
     }
@@ -3545,7 +3549,7 @@ async fn t_call_23_replays_a_refusal_instead_of_running_corrected_arguments() {
         assert_eq!(
             receipt.disposition,
             Disposition::Refused {
-                reason: Reason::new(ReasonClass::Evidence)
+                reason: ReceivedReason::plain(ReasonClass::Evidence)
             }
         );
         assert_eq!(recorded.get_or_insert_with(|| receipt.clone()), receipt);

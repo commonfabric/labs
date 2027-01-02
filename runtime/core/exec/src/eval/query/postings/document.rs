@@ -1,9 +1,10 @@
 //! What a text index holds of one stored row.
 //!
-//! A search over a `filter` or a `map` reads the index of the collection
-//! beneath it (SEARCH-38, SEARCH-39). The functions of the search then run
-//! when a row is written, on that row alone. A change to the keys or to the
-//! classes that this module gives needs a new `search::FORMAT`.
+//! A search over a `filter` or a `map` normally reads the collection's index
+//! (SEARCH-38, SEARCH-39). Its functions run on each row when it is written.
+//! If a reference they read can be absent for this reader, the search scans
+//! the reader's rows instead. A change to the keys or to the classes that
+//! this module gives needs a new `search::FORMAT`.
 
 use super::*;
 use crate::{World, client};
@@ -297,7 +298,7 @@ impl<'a> RowRun<'a> {
         let session = cfc::Session::authenticated(
             "".into(),
             public,
-            cfc::Access::default().clearances(0, Default::default()).0,
+            cfc::Stored::default().clearances(0, Default::default()).0,
             vec![],
             vec![],
             0,
@@ -336,7 +337,7 @@ impl<'a> RowRun<'a> {
         self.budget = self.budget.saturating_sub(run.fuel_used);
         self.reads
             .extend(run.observations.fields.keys().map(|(_, field)| *field));
-        run.result.map_err(|_| Refusal::Refused)
+        run.result.map_err(|_| Refusal::Unavailable)
     }
 
     fn constant(&self, id: ConstantId) -> Result<Value, Refusal> {

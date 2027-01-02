@@ -641,8 +641,8 @@ async fn a_call_carries_what_its_handler_gets_of_the_board_as_an_input() {
     for (nonce, (name, expected, n)) in (20..).zip([
         ("addNext", None, 1.0f64),
         ("addIfOne", None, 2.0),
-        ("addOther", Some(ReasonClass::Policy), 2.0),
-        ("addSaved", Some(ReasonClass::Policy), 2.0),
+        ("addOther", Some(ReasonClass::Label), 2.0),
+        ("addSaved", Some(ReasonClass::Label), 2.0),
     ]) {
         let event = unit_event(&mut owner, view, name, nonce).await;
         let called = reply(&mut owner, event).await;
@@ -748,7 +748,7 @@ async fn a_call_returns_a_reference_to_its_space_with_a_vector() {
 async fn a_vector_in_a_call_keeps_the_label_of_its_components() {
     let mut spaces = Spaces::with(SHELF, SHARING).await;
     let called = spaces.verb("shareStored", [spaces.receiver()]).await;
-    assert_eq!(refused(&called), Some(ReasonClass::Policy), "{called:?}");
+    assert_eq!(refused(&called), Some(ReasonClass::Label), "{called:?}");
     spaces.restart(Spaces::open_view).await;
     find(
         spaces.server.as_ref().unwrap(),
@@ -897,7 +897,7 @@ async fn a_call_labels_a_draft_that_the_view_was_created_with() {
     let draft = [("View.draft", Value::Number(7.0f64.to_bits()))];
     let mut spaces = Spaces::configured(settings(), BOARD, &drafting(), &draft).await;
     let called = spaces.verb("send", []).await;
-    assert_eq!(refused(&called), Some(ReasonClass::Policy), "{called:?}");
+    assert_eq!(refused(&called), Some(ReasonClass::Label), "{called:?}");
     spaces.count(0.0).await;
     spaces.restart(Spaces::open_view).await;
     let called = spaces.verb("send", []).await;
@@ -1222,8 +1222,8 @@ async fn a_reviewed_press_calls_another_space_once() {
     spaces.stop().await;
 }
 
-// LABEL-77. A fault in the board's verb commits nothing, so the same evidence
-// causes the same fault again.
+// LABEL-77. An out-of-range argument to toFixed fails in the handler.
+// It commits nothing, so the same evidence can reach that computation again.
 #[tokio::test]
 async fn a_fault_of_the_board_does_not_use_up_the_review() {
     let view = REVIEWED_VIEW.replacen("board.add({by:1});", "board.add({by:14});", 1);
@@ -1232,10 +1232,7 @@ async fn a_fault_of_the_board_does_not_use_up_the_review() {
     for _ in 0..2 {
         let event = confirmed(&mut spaces, &press);
         let called = reply(&mut spaces.tab, event).await;
-        assert!(
-            matches!(&called, Outcome::Receipt(receipt) if receipt.disposition == Disposition::Fault),
-            "{called:?}"
-        );
+        assert_eq!(refused(&called), Some(ReasonClass::Handler), "{called:?}");
     }
     spaces.count(0.0).await;
     spaces.stop().await;
@@ -1945,12 +1942,11 @@ async fn a_view_calls_a_board_that_the_persons_home_names() {
 }
 
 #[tokio::test]
-async fn a_refusal_by_the_board_reaches_the_caller_without_its_text() {
+async fn a_refusal_by_the_board_reaches_the_caller_with_its_text() {
     let mut spaces = Spaces::new(VIEW).await;
     let by = Argument::Number(Number::new(13.0));
     let called = spaces.verb("addTyped", [by]).await;
-    assert_eq!(refused(&called), Some(ReasonClass::Handler), "{called:?}");
-    assert!(!format!("{called:?}").contains("Thirteen"), "{called:?}");
+    assert_board_refusal(&called, ReasonClass::Handler);
     spaces.count(0.0).await;
     spaces.stop().await;
 }
@@ -2092,10 +2088,10 @@ export const Page = pattern((s:PatternState<State>)=>({
     let mut tab = Harness::visit(addr, &[(spaces.view, view, 2); 4]).await;
     let draft = |tab: &Harness, index| tab.view(index).one("b").text.clone();
 
-    let policy = Some(ReasonClass::Policy);
+    let label = Some(ReasonClass::Label);
     tab.turn(0, caller, page).await;
     let sent = tab.fire(0, click("Both")).await.outcome.unwrap();
-    assert_eq!(refused(&sent), policy, "{sent:?}");
+    assert_eq!(refused(&sent), label, "{sent:?}");
     // A press can name one whose answer is on its way (CLIENT-53). The server then puts
     // the draft in and states where it is from, also in a session that did not fill it.
     for reconnected in [false, true] {
@@ -2115,7 +2111,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         }
         tab.send(&ask).await;
         let sent = tab.answer(&ask).await;
-        assert_eq!(refused(&sent), policy, "{reconnected}: {sent:?}");
+        assert_eq!(refused(&sent), label, "{reconnected}: {sent:?}");
     }
     let filled = tab.fire(0, click("Fill")).await.outcome.unwrap();
     assert_eq!(refused(&filled), None, "{filled:?}");
@@ -2127,11 +2123,11 @@ export const Page = pattern((s:PatternState<State>)=>({
             assert_eq!(draft(&tab, 0), "7");
         }
         let sent = tab.fire(0, click("Send")).await.outcome.unwrap();
-        assert_eq!(refused(&sent), policy, "{reconnected}: {sent:?}");
+        assert_eq!(refused(&sent), label, "{reconnected}: {sent:?}");
         // The browser says so for a composer that another instance calls too.
         tab.turn(0, caller, page).await;
         let sent = tab.fire(0, click("Ask")).await.outcome.unwrap();
-        assert_eq!(refused(&sent), policy, "{reconnected}: {sent:?}");
+        assert_eq!(refused(&sent), label, "{reconnected}: {sent:?}");
         tab.turn(0, spaces.view, view).await;
     }
     spaces.count(0.0).await;
@@ -2304,7 +2300,7 @@ async fn a_call_carries_data_stored_beside_the_view_with_its_label() {
         let called = spaces.verb(name, []).await;
         assert_eq!(
             refused(&called),
-            Some(ReasonClass::Policy),
+            Some(ReasonClass::Label),
             "{name}: {called:?}"
         );
     }
@@ -2397,7 +2393,7 @@ async fn an_event_stores_a_value_whose_label_is_new_to_its_space() {
     // and a copy keeps it. The space has stored that label, but not the one with
     // both certificates, of which `signed` adds its own. `secret` has none.
     for (name, expected) in [
-        ("signSecret", Some(ReasonClass::Policy)),
+        ("signSecret", Some(ReasonClass::Evidence)),
         ("checkApproved", None),
         ("signApproved", None),
     ] {
@@ -2418,7 +2414,7 @@ async fn a_call_returns_private_data_of_the_board_with_its_label() {
     spaces.role(None).await;
     for (name, expected) in [
         ("addSame", None),
-        ("addKept", Some(ReasonClass::Policy)),
+        ("addKept", Some(ReasonClass::Label)),
         ("keepKept", None),
     ] {
         let event = spaces.exported(name, []);
@@ -2439,7 +2435,7 @@ async fn a_call_keeps_a_label_of_the_view_that_equals_the_boards() {
     let mut spaces = Spaces::with(&keeping(), &storing()).await;
     spaces.role(None).await;
     spaces.restart(Spaces::open_view).await;
-    for (name, expected) in [("addSame", None), ("addSecret", Some(ReasonClass::Policy))] {
+    for (name, expected) in [("addSame", None), ("addSecret", Some(ReasonClass::Label))] {
         let event = spaces.exported(name, []);
         let called = reply(&mut spaces.owner, event).await;
         assert_eq!(refused(&called), expected, "{name}: {called:?}");
@@ -2505,7 +2501,7 @@ async fn a_call_keeps_the_boards_label_if_a_row_of_the_view_has_it() {
         let called = reply(&mut spaces.owner, event).await;
         assert_eq!(
             refused(&called),
-            Some(ReasonClass::Policy),
+            Some(ReasonClass::Label),
             "{name}: {called:?}"
         );
     }
@@ -2539,7 +2535,7 @@ async fn a_button_sends_stored_data_with_its_label() {
         let mut page = spaces.page(2).await;
         let event = press(&mut spaces);
         let called = reply(&mut page, event).await;
-        assert_eq!(refused(&called), Some(ReasonClass::Policy), "{called:?}");
+        assert_eq!(refused(&called), Some(ReasonClass::Label), "{called:?}");
         spaces.count(0.0).await;
         spaces.restart(Spaces::open_view).await;
         let mut page = spaces.page(2).await;
@@ -2760,7 +2756,7 @@ export const Board = pattern((s:PatternState<State>)=>({
 /// view's space has stored only the call before this is known.
 #[tokio::test]
 async fn a_called_space_does_not_show_whether_a_private_value_fails_a_nested_call() {
-    for (limit, reason) in [(1, ReasonClass::Policy), (100, ReasonClass::Handler)] {
+    for (limit, reason) in [(1, ReasonClass::Label), (100, ReasonClass::Handler)] {
         let board = BOARD
             .replace(
                 "{pattern,",
@@ -2799,7 +2795,7 @@ type State = {{guard?:InstanceRef<Checking>;"#
 /// learn whether a private limit made another call of the event fail.
 #[tokio::test]
 async fn a_board_does_not_learn_whether_a_private_value_fails_a_call_beside_it() {
-    for (limit, reason) in [(1, ReasonClass::Policy), (100, ReasonClass::Handler)] {
+    for (limit, reason) in [(1, ReasonClass::Label), (100, ReasonClass::Handler)] {
         let view = VIEW
             .replace(
                 "{pattern,",
@@ -2954,7 +2950,7 @@ const reset ="#,
         let called = spaces.verb(name, given).await;
         assert_eq!(
             refused(&called),
-            Some(ReasonClass::Policy),
+            Some(ReasonClass::Label),
             "{name}: {called:?}"
         );
         spaces.count(1.0).await;
@@ -2984,7 +2980,7 @@ async fn a_called_verb_can_call_another_instance() {
     }
     // The runtime does not pass on the readers of the view's data yet.
     let called = spaces.verb("addSaved", []).await;
-    assert_eq!(refused(&called), Some(ReasonClass::Policy), "{called:?}");
+    assert_eq!(refused(&called), Some(ReasonClass::Label), "{called:?}");
     spaces.role(Some(Role::Reader)).await;
     let called = spaces.verb("addOne", []).await;
     assert!(refused(&called).is_some(), "{called:?}");
@@ -3581,6 +3577,31 @@ fn assert_receipts(spaces: &Spaces, expected: u32) {
     assert_eq!(count("SELECT count(*) FROM outgoing_receipts"), expected);
 }
 
+/// A missing board reveals no detail. The handler can show the person its error.
+fn assert_board_refusal(called: &Outcome, expected: ReasonClass) {
+    assert_eq!(refused(called), Some(expected), "{called:?}");
+    let reason = match called {
+        Outcome::Refused { reason } => reason,
+        Outcome::Receipt(receipt) => {
+            let Disposition::Refused { reason } = &receipt.disposition else {
+                panic!("{called:?}")
+            };
+            reason
+        }
+        _ => panic!("{called:?}"),
+    };
+    assert_eq!(
+        reason.detail(),
+        (expected == ReasonClass::Handler)
+            .then(
+                || commonfabric_core_store::schema::outcome::Detail::Handler(
+                    "Thirteen is not allowed.".encode_utf16().collect()
+                )
+            )
+            .as_ref()
+    );
+}
+
 /// A public view can name both boards. Each decides the person's role for itself.
 async fn two_boards() -> (Spaces, Space, Space) {
     let view = VIEW
@@ -3625,8 +3646,7 @@ async fn a_second_board_can_refuse_without_undoing_the_first_or_the_view() {
         }
         let event = spaces.exported("both", []);
         let called = reply(&mut spaces.tab, event.clone()).await;
-        assert_eq!(refused(&called), Some(expected), "{called:?}");
-        assert!(!format!("{called:?}").contains("Thirteen"));
+        assert_board_refusal(&called, expected);
         spaces.restart(|_| ()).await;
         assert_eq!(reply(&mut spaces.tab, event).await, called);
         spaces.count(n).await;

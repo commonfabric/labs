@@ -1994,7 +1994,7 @@ impl Live {
         mut self,
         peer: &Peer,
         kept: Kept,
-        receipt: call::Outcome,
+        receipt: call::Outcome<call::ReceivedReason>,
     ) -> HostResult<Self> {
         let outcome = EventOutcome {
             client_event_id: kept.event.clone(),

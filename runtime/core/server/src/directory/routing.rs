@@ -5887,7 +5887,7 @@ impl Shared {
                 peer,
                 Some(EventOutcome {
                     client_event_id: m.client_event_id.clone(),
-                    kind: crate::protocol::Outcome::Rejected { reason },
+                    kind: crate::protocol::Outcome::rejected(reason),
                 }),
                 false,
                 branch,
@@ -6407,12 +6407,15 @@ impl Shared {
             }
             Request::View(ClientMessage::Event(m), _) if m.instance == live.instance => {
                 if (21..=27).contains(&m.handler) {
-                    if peer.verified.write_bound().is_some() {
+                    if let Some(reason) = crate::protocol::Reason::check_bound(
+                        peer.verified.write_bound().as_ref(),
+                        &Default::default(),
+                    )? {
                         return live.publish(
                             peer,
                             Some(EventOutcome {
                                 client_event_id: m.client_event_id.clone(),
-                                kind: crate::queue::rejected(ReasonClass::Policy),
+                                kind: crate::protocol::Outcome::rejected(reason),
                             }),
                             false,
                             branch,
@@ -6506,35 +6509,36 @@ impl Shared {
                 }
                 // RULING-PENDING(IDENT-26) Only issuer-private destinations
                 // can absorb a floor. Mutations also check the stored target.
-                if peer.verified.write_bound().is_some_and(|floor| {
-                    if branch.is_none()
-                        && matches!(
-                            verb,
-                            SpaceVerbId::Branch
-                                | SpaceVerbId::Discard
-                                | SpaceVerbId::Instantiate
-                                | SpaceVerbId::Bind
-                                | SpaceVerbId::Remove
-                                | SpaceVerbId::Name
-                                | SpaceVerbId::Unname
-                        )
-                    {
-                        let private_store = commonfabric_core_kernel::Label {
-                            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(
-                                peer.verified.issuer().to_string(),
-                            )]],
-                            ..Default::default()
+                if let Some(floor) = peer.verified.write_bound()
+                    && let Some(reason) = {
+                        let target = if branch.is_none()
+                            && matches!(
+                                verb,
+                                SpaceVerbId::Branch
+                                    | SpaceVerbId::Discard
+                                    | SpaceVerbId::Instantiate
+                                    | SpaceVerbId::Bind
+                                    | SpaceVerbId::Remove
+                                    | SpaceVerbId::Name
+                                    | SpaceVerbId::Unname
+                            ) {
+                            commonfabric_core_kernel::Label {
+                                confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(
+                                    peer.verified.issuer().to_string(),
+                                )]],
+                                ..Default::default()
+                            }
+                        } else {
+                            Default::default()
                         };
-                        !commonfabric_core_kernel::decisions::can_write(&floor, &private_store)
-                    } else {
-                        true
+                        crate::protocol::Reason::check_bound(Some(&floor), &target)?
                     }
-                }) {
+                {
                     return live.publish(
                         peer,
                         Some(EventOutcome {
                             client_event_id: m.client_event_id.clone(),
-                            kind: crate::queue::rejected(ReasonClass::Policy),
+                            kind: crate::protocol::Outcome::rejected(reason),
                         }),
                         false,
                         branch,
@@ -18169,7 +18173,7 @@ export default pattern((s: PatternState<State>) => {{
             let mut session = cfc::Session::authenticated(
                 "".into(),
                 LabelDictionary::new().public(),
-                cfc::Access::default().clearances(0, Default::default()).0,
+                cfc::Stored::default().clearances(0, Default::default()).0,
                 vec![],
                 vec![],
                 0,
@@ -19985,7 +19989,7 @@ export const Board=pattern((s:PatternState<State>)=>({count:s.lines.length,add:a
                 AuthorityCase::DelegateVerbs(all),
                 "pass",
                 by(),
-                Some(ReasonClass::Policy),
+                Some(ReasonClass::Label),
             ),
             (AuthorityCase::DelegateVerbs(own), "addTwo", None, scope),
             (AuthorityCase::Verb(sender, "addTwo"), "addTwo", None, scope),
@@ -20858,7 +20862,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         // The delegate's request is private to the person (IDENT-26). It
         // exceeds the public ceiling of the service in this case.
         let initial = match held {
-            Held::Revoked => "policy",
+            Held::Revoked => "label",
             _ => NO_AGENT,
         };
         // The error of each run that no longer waits, and how many of them the
@@ -22057,7 +22061,10 @@ export const Pages=pattern((s:PatternState<State>)=>{
         }
 
         /// The relation whose rows have `field`.
-        fn relation(&self, field: &str) -> commonfabric_core_store::schema::RelationKey {
+        pub(in crate::directory) fn relation(
+            &self,
+            field: &str,
+        ) -> commonfabric_core_store::schema::RelationKey {
             let mut fields = self.lock.fields.iter();
             let (&relation, _) = fields.find(|(_, f)| f.active.contains_key(field)).unwrap();
             self.key(relation)
@@ -22071,7 +22078,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
         }
 
         /// Calls the verb `name` without arguments as event `n`.
-        fn submit(
+        pub(in crate::directory) fn submit(
             &self,
             shared: &Shared,
             turn: &mut Turn,
@@ -22097,7 +22104,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
         }
 
         /// Makes the same call, and returns why the event was refused.
-        fn refusal(
+        pub(in crate::directory) fn refusal(
             &self,
             shared: &Shared,
             turn: &mut Turn,
@@ -22117,7 +22124,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
             (n, peer): (u8, &Arc<Peer>),
             name: &str,
             argument: Option<commonfabric_core_protocol::argument::Argument>,
-        ) -> HostResult<Option<call::Reason>> {
+        ) -> HostResult<Option<call::ReceivedReason>> {
             let message = self.message(n, name, argument);
             let mut refusal = None;
             turn.slot.update(|live| {
@@ -22186,7 +22193,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
         }
 
         /// The call of the verb `name` as event `n`.
-        fn message(
+        pub(in crate::directory) fn message(
             &self,
             n: u8,
             name: &str,
@@ -23567,11 +23574,7 @@ const create="#,
         space.submit(shared, &mut turn, 3, &first, "seed")?;
         for (n, verb) in (4..).zip(["create", "tell", "all"]) {
             let refusal = space.refusal(shared, &mut turn, (n, &first), verb, None)?;
-            assert_eq!(
-                refusal,
-                Some(crate::protocol::ReasonClass::Policy),
-                "{verb}"
-            );
+            assert_eq!(refusal, Some(crate::protocol::ReasonClass::Label), "{verb}");
         }
         Ok(())
     }
@@ -23638,11 +23641,7 @@ export const Issues=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),f
         space.submit(shared, &mut turn, 2, &first, "add")?;
         for (n, verb) in (3..).zip(["find", "scan", "miss", "scanMiss"]) {
             let refusal = space.refusal(shared, &mut turn, (n, &first), verb, None)?;
-            assert_eq!(
-                refusal,
-                Some(crate::protocol::ReasonClass::Policy),
-                "{verb}"
-            );
+            assert_eq!(refusal, Some(crate::protocol::ReasonClass::Label), "{verb}");
         }
         Ok(())
     }
@@ -28510,7 +28509,7 @@ export const Notes=pattern((s:PatternState<State>)=>{
             limit: call::Limit::DailyCalls,
             value: 2,
         };
-        assert_eq!(reason, Some(call::Reason::detailed(limit)));
+        assert_eq!(reason, Some(call::ReceivedReason::detailed(limit)));
         // The press is saved, and only what its rule would send waits.
         space.submit(shared, &mut turn, 4, &ada, "add")?;
         assert_eq!(calls(&turn)?, 1);

@@ -86,3 +86,84 @@ export function queryResult(rows: readonly Row[]): Response {
     rows: rows.map((row) => ({ f: row.map((v) => ({ v })) })),
   });
 }
+
+/** A line on one reason in the ten minutes from `from`, written after them. */
+export function refusalLine(
+  host: string,
+  from: number,
+  reason: string,
+  group: string,
+  fields: Record<string, unknown> = {},
+): Row {
+  return line(host, from + 11 * 60_000, {
+    event: "memory-router-usage-refusals",
+    from: from / 1000,
+    covered_secs: 600,
+    reason,
+    group,
+    outcome: "refused",
+    scope: "principal",
+    clients: 1,
+    requests: 1,
+    most: 1,
+    times: 1,
+    came_through: 0,
+    median_ms: null,
+    longest_ms: null,
+    end_unknown: 0,
+    refused_for_good: 0,
+    not_followed: 0,
+    uncounted: 0,
+    ...fields,
+  });
+}
+
+/**
+ * The lines on one kind of request in the ten minutes from `from`: a summary,
+ * and the ranges of time if there was an answer.
+ */
+export function timesLines(
+  host: string,
+  from: number,
+  request: string,
+  who: string,
+  [first_bucket, ...buckets]: number[],
+  fields: Record<string, unknown> = {},
+): Row[] {
+  const answered = buckets.reduce((sum, count) => sum + count, 0);
+  const written = from + 11 * 60_000;
+  const same = { from: from / 1000, request, who };
+  const summary = line(host, written, {
+    event: "memory-router-usage-times",
+    ...same,
+    covered_secs: 600,
+    clients: 3,
+    waited: 0,
+    waited_over_ms: 2000,
+    asked: answered,
+    answered,
+    busy: 0,
+    refused: 0,
+    unanswered: 0,
+    untimed: 0,
+    p50_ms: null,
+    p95_ms: null,
+    p99_ms: null,
+    max_ms: answered > 0 ? 60_000 : null,
+    to_host_p50_ms: null,
+    to_host_p95_ms: null,
+    client_p50_ms: null,
+    client_max_ms: null,
+    top_requests_percent: 40,
+    top_bytes_percent: 30,
+    uncounted: 0,
+    ...fields,
+  });
+  const ranges = line(host, written, {
+    event: "memory-router-usage-time-ranges",
+    ...same,
+    first_bucket,
+    buckets,
+  });
+  return answered > 0 ? [summary, ranges] : [summary];
+}

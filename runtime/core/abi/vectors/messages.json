@@ -295,7 +295,7 @@
             "kind": "refused",
             "generation": "9",
             "reason": {
-              "class": "policy",
+              "class": "label",
               "detail": {
                 "function": 2,
                 "instruction": 5,

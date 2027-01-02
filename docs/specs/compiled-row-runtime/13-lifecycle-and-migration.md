@@ -733,6 +733,8 @@ anything in this section.
   at the base position has other fields. When an event calls other instances
   in the space, each runs its version on the branch. The caller and its
   receivers write to the overlay together.
+  The space stores a new label class before a branch records a row that
+  names it. Class numbers belong to the space and survive a merge or discard.
   If a branch cannot take what an event wrote, the branch records the event as
   refused, and the space goes on. A merge runs it again, as it does every event
   of the branch (LIFE-23).
@@ -745,9 +747,12 @@ anything in this section.
   event's writes commit. A call to another space is recorded in the replayed
   event's commit and runs separately (XSPACE-67). Earlier accepted events
   stand. Row states are never merged.
-  A merge has no
-  evidence of a reviewed press, so it refuses a verb that needs one, whether
-  a field or the deployment asks for it.
+  Each event reads the page's rows, the members of the space and the creator
+  of the instance on the main line. A file upload must still be valid when
+  the event runs again. A read grant held by the session that merges the
+  branch does not extend to events by another person. A merge has no evidence
+  of a reviewed press, so it refuses a verb that needs one, whether a field or
+  the deployment asks for it.
 - **LIFE-24.** A recovery is an input authorized by the space's owner. It
   writes rows back to their values at an earlier position, leaves out rows
   whose expiry has passed, and leaves the plane of grants and revocations
@@ -1037,7 +1042,7 @@ and a case that shows it:
       ben.sends(tasting.vote, { flavor: "fig" }).refused("handler"),
       ada.sees(tasting.tally, [{ name: "plum", votes: 1 }]),
       wait({ hours: 25 }),
-      ben.sends(tasting.close, {}).refused("policy"),
+      ben.sends(tasting.close, {}).refused("label"),
     ];
   });
   ```

@@ -51,7 +51,7 @@ const errors = {
   "stale-render": "EINVAL",
   dependency: "EAGAIN",
   handler: "EACCES",
-  policy: "EACCES",
+  label: "EACCES",
   guard: "EACCES",
   evidence: "EACCES",
   budget: "EAGAIN",

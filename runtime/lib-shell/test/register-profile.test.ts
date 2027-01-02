@@ -122,7 +122,7 @@ describe("registerProfile()", () => {
     ],
     [
       "a refused write",
-      { invoke: [{ kind: "refused", reason: { class: "policy" } }] },
+      { invoke: [{ kind: "refused", reason: { class: "label" } }] },
       "Registering persona profile in Home failed",
     ],
   ];

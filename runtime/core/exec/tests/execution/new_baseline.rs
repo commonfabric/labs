@@ -1035,7 +1035,7 @@ fn a_gesture_that_the_element_never_offered_is_an_error() {
 
 fn never_offered(core: &mut BrowserCore, button: u32) {
     for (binding, event_type, error) in [
-        (0, "change", Refusal::Refused),
+        (0, "change", Refusal::Unavailable),
         (9, "click", Refusal::Missing),
     ] {
         let mut gesture = click(button);

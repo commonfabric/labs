@@ -13,7 +13,7 @@ use commonfabric_core_store::{
     outbox::{Outbox, Request, RequestId, State},
     schema::{
         Value,
-        outcome::{Detail, Disposition, Outcome, Reason, ReasonClass, Shown},
+        outcome::{Detail, Disposition, Outcome, Reason, Shown},
     },
     sequencer::{EventOverlay, Sequencer},
 };
@@ -221,7 +221,9 @@ impl PersonRequest {
 }
 
 /// The request whose state an outcome of a verb tells.
-pub fn told(outcome: &Disposition) -> Option<RequestId> {
+pub fn told<R: commonfabric_core_store::schema::outcome::Redact>(
+    outcome: &Disposition<R>,
+) -> Option<RequestId> {
     match outcome {
         Disposition::Committed {
             result: Shown::Value(Value::Bytes(id)),
@@ -308,7 +310,7 @@ impl SpaceInstance {
         else {
             let mut out = not_found(event.key);
             out.disposition = Disposition::Refused {
-                reason: Reason::new(ReasonClass::Invalid),
+                reason: Reason::invalid(),
             };
             return Ok(out);
         };
@@ -365,7 +367,7 @@ impl SpaceInstance {
         if !matches!(result, Err(Error::Format(REFUSED))) {
             return self.fence_unknown(result);
         }
-        let refusal = Some(Reason::detailed(Detail::Row(id)));
+        let refusal = Some(Reason::row(id));
         let result = call.submit_in(&mut self.store, None, refusal, None, |_| unreachable!());
         self.fence_unknown(result)
     }

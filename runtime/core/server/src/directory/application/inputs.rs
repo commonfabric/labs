@@ -2,7 +2,12 @@
 //! its compiler lock. Collection occurrences are minted inside the writer turn.
 
 use super::*;
-use crate::{exec_core, plans::verified::Declared, protocol::ReasonClass, resolve::Passed};
+use crate::{
+    exec_core::{self, columns},
+    plans::verified::Declared,
+    protocol::ReasonClass,
+    resolve::Passed,
+};
 use commonfabric_core_exec::space_instance::{
     AdminError, InitialState, PrincipalId, Role, following::plan_lock_in, initial_occurrence,
     stored_value,
@@ -580,9 +585,7 @@ impl Inputs {
                     .ok_or_else(invalid)?;
                 let mut label = floor.clone();
                 label.confidentiality.extend(shape.confidentiality);
-                let id = classes
-                    .write(store, |tx| tx.intern_class(label))
-                    .map_err(refusal(ReasonClass::Policy))?;
+                let id = classes.write(store, |tx| tx.intern_class(label))?;
                 raised.insert(class, id);
             }
         }
@@ -740,9 +743,7 @@ fn stored_class(store: &mut Store, classes: &mut LabelStore, label: &FactoredLab
     if let Some(class) = classes.find_class(label) {
         return Ok(class);
     }
-    classes
-        .write(store, |tx| tx.intern_class_shape(label))
-        .map_err(refusal(ReasonClass::Policy))
+    Ok(classes.write(store, |tx| tx.intern_class_shape(label))?)
 }
 
 /// The readers that a value keeps in a field, or a row if there is no `field`,
@@ -1515,8 +1516,6 @@ pub(crate) fn reference(
     {
         return Ok(None);
     }
-    // Each person or session has its own value of such a field, and a link has
-    // one value for every reader.
     let column = FieldUse {
         relation: key.relation,
         field: FieldId(edge.field),
@@ -1524,9 +1523,6 @@ pub(crate) fn reference(
     let Some(plan) = plan(src.plan)? else {
         return Ok(None);
     };
-    if plan.interface.field_scopes.contains_key(&column) {
-        return Ok(None);
-    }
     let Some(rules) = reader_rules(&plan, &column) else {
         return Ok(None);
     };
@@ -1551,18 +1547,32 @@ pub(crate) fn reference(
         };
     let instance = snapshot.instance_label(source)?.unwrap_or(0);
     Ok((|| {
-        let value = stored.fields.get(&edge.field)?;
-        if has_reference(value) {
+        let (value, own) = if plan.interface.field_scopes.contains_key(&column) {
+            // A link gives every reader the same value. A personal or session
+            // value belongs only to its owner, so the link reads the default.
+            let field = plan
+                .relations
+                .get(&column.relation)?
+                .fields
+                .get(&column.field)?;
+            (
+                columns::default(&plan, field).ok()?,
+                labels.dictionary().public(),
+            )
+        } else {
+            let field = if stored.field_labels.contains_key(&edge.field) {
+                LabelPosition::Field(edge.field)
+            } else {
+                LabelPosition::RowDerived
+            };
+            let own = labels.row_label(snapshot, key, &stored, field).ok()?;
+            (stored.fields.get(&edge.field)?.clone(), own)
+        };
+        if value == columns::ABSENT || has_reference(&value) {
             return None;
         }
         let link = labels.label(edge.label)?.clone();
         let mut label = labels.join(&link, &labels.label(instance)?.clone()).ok()?;
-        let field = if stored.field_labels.contains_key(&edge.field) {
-            LabelPosition::Field(edge.field)
-        } else {
-            LabelPosition::RowDerived
-        };
-        let own = labels.row_label(snapshot, key, &stored, field).ok()?;
         for position in [
             LabelPosition::RowDeclared,
             LabelPosition::RowExistence,
@@ -1588,7 +1598,7 @@ pub(crate) fn reference(
             None => None,
         };
         Some(Reference {
-            value: value.clone(),
+            value,
             stored: label,
             roles: people(current_roles(
                 policy_parameters(rules.iter()),
@@ -2110,13 +2120,32 @@ fn readable_target(live: &Live, peer: &Peer, instance: [u8; 32]) -> Result<Insta
     if !peer.direct_read(live).is_some_and(|r| r.can_read()) {
         return Err(peer.missing_role(live, Role::Reader).into());
     }
-    if live
+    if let Some(class) = live
         .core
         .store()
         .read(|s| s.instance_label(Id::from_bytes(instance)))?
-        .is_some_and(|c| c != 0)
+        && class != 0
     {
-        return Err(ReasonClass::Policy.into());
+        let classes = commonfabric_core_store::labels::LabelStore::open(live.core.store())?;
+        let source =
+            classes
+                .class_shape(class)
+                .ok_or(commonfabric_core_store::binding::Error::Format(
+                    "Missing instance label",
+                ))?;
+        let mut labels = commonfabric_core_kernel::LabelDictionary::new();
+        let bound = labels
+            .intern(source.clone())
+            .map_err(commonfabric_core_store::labels::Error::from)?;
+        let public = labels.public();
+        if let commonfabric_core_kernel::Access::Refused(denied) = labels
+            .check_write(&bound, &public)
+            .map_err(commonfabric_core_store::labels::Error::from)?
+        {
+            return Err(AdminError::Denied(crate::protocol::Reason::label(
+                denied, None,
+            )));
+        }
     }
     Ok(target)
 }

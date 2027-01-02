@@ -48,7 +48,7 @@ async fn agent(server: &Server, bounded: bool) -> Socket {
     s
 }
 
-fn receipt(frame: &FrameMessage) -> &call::Outcome {
+fn receipt(frame: &FrameMessage) -> &call::ReceivedOutcome {
     let Outcome::Receipt(o) = &frame.replies[0].kind else {
         panic!("{frame:?}")
     };
@@ -103,7 +103,7 @@ async fn t_ident_16() {
         private()
     );
     assert!(
-        matches!(&receipt(&refused).disposition,Disposition::Refused{reason} if reason.class()==ReasonClass::Policy),
+        matches!(&receipt(&refused).disposition,Disposition::Refused{reason} if reason.class()==ReasonClass::Label),
         "{refused:?}"
     );
     assert_eq!(
@@ -714,7 +714,7 @@ async fn t_ident_16_and_life_25_bounded_agent_instance_lifecycle() {
     for request in [bind(24, public.app.1), remove(25, public.app.1)] {
         let denied = invoke(&mut bounded, request).await;
         assert!(
-            matches!(&receipt(&denied).disposition, Disposition::Refused {reason} if reason.class() == ReasonClass::Policy),
+            matches!(&receipt(&denied).disposition, Disposition::Refused {reason} if reason.class() == ReasonClass::Label),
             "{denied:?}"
         );
     }
@@ -811,7 +811,7 @@ async fn t_ident_16_and_life_25_bounded_agent_instance_lifecycle() {
     let denied = invoke(&mut bounded, shared).await;
     assert!(matches!(
         &receipt(&denied).disposition,
-        Disposition::Refused { reason } if reason.class() == ReasonClass::Policy
+        Disposition::Refused { reason } if reason.class() == ReasonClass::Label
     ));
     assert_eq!(ids(&rows(&mut other, target, 12, None).await).len(), 1);
     assert_eq!(
@@ -1268,8 +1268,9 @@ const seed=handler<void,State>((_,s)=>{
     for (const key of ["a","b"]) s.items.push({key,note:key});
 });
 const total=handler<void,Pick<State,"items">>((_,s)=>s.items.filter(r=>r.key==="a").length);
+const found=handler<void,Pick<State,"items">>((_,s)=>s.items.filter(r=>r.note==="b").length);
 export const List=pattern((s:PatternState<State>)=>({
-    seed:seed(s), total:total(s), count:s.count, matches:s.items.filter(r=>r.key==="a")
+    seed:seed(s), total:total(s), found:found(s), count:s.count, matches:s.items.filter(r=>r.key==="a")
 }));
 "#;
     let (frame, lock, target) = install_instance(
@@ -1312,11 +1313,22 @@ export const List=pattern((s:PatternState<State>)=>({
             row.field_labels
                 .insert(lock.fields[&number].active["note"], class);
             row.expiry = expiry.map(|t| TimestampSecs(t as i64));
-            tx.upsert_row(relation, &row)?;
             Ok(class)
         })
         .unwrap();
     assert_eq!(labels.label(class).is_none(), expiry.is_some());
+    // An index has the labels of the fields that it holds, as after an event.
+    let plans = store.retained_plans().unwrap();
+    let plan = plans.iter().find(|p| p.header.lineage == relation.lineage);
+    let def = &plan.unwrap().relations[&relation.relation];
+    for index in row.visibility.keys().copied().collect::<Vec<_>>() {
+        let label = row.index_label(def, index, |id| labels.class_shape(id));
+        let class = labels.find_class(&label.unwrap()).unwrap();
+        row.visibility.insert(index, class);
+    }
+    labels
+        .write(&mut store, |tx| tx.upsert_row(relation, &row))
+        .unwrap();
     (app, view)
 }
 
@@ -1393,6 +1405,63 @@ async fn t_view_26_home_grant_checks_clearance_on_unloaded_fields() {
         })
     ));
     server.stop().await;
+}
+
+/// A press reads the space as the session's views do: also what only the person
+/// may read who lent the session their access.
+#[tokio::test]
+async fn a_press_reads_what_the_session_may_read_for_a_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = indexed_with_unmatched_note(dir.path(), private(), None).await;
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let found = unit_event(&mut owner, app, "found", 8).await;
+    let press = |n: u8| EventMessage {
+        client_event_id: vec![n; 32],
+        ..found.clone()
+    };
+    let one = Value::Number(1f64.to_bits());
+    assert_eq!(result(&invoke(&mut owner, press(8)).await), &one);
+    // Person 2 can write to the space, but the note is private to person 1.
+    let frame = invoke(&mut server.connect(2).await, press(9)).await;
+    assert!(
+        matches!(receipt(&frame).disposition, Disposition::Undisclosed),
+        "{frame:?}"
+    );
+    let session = read_session(&server, &mut owner, 10, false).await;
+    let event = ClientMessage::Event(press(10)).encode().unwrap();
+    let reply = multiplex::routed(&mut owner, session, event).await;
+    let frame = FrameMessage::decode_batch(&reply).unwrap().0;
+    // The receipt goes to the sender. The comparison depends on the private
+    // note, so the receipt discloses neither its outcome nor the count (CALL-16).
+    assert!(
+        matches!(receipt(&frame).disposition, Disposition::Undisclosed),
+        "{frame:?}"
+    );
+    server.stop().await;
+
+    // The grant lets the handler read the note. Check what it actually counted
+    // in the labeled receipt before delivery to the sender (IDENT-24).
+    let store = Store::open(instance_bindings::database(dir.path(), app.0)).unwrap();
+    let batch = store
+        .read(|s| {
+            let head = s.image_positions()?;
+            commonfabric_core_store::log::read_batch(s, head.generation, head.batch)
+        })
+        .unwrap()
+        .unwrap();
+    let [event] = batch.events.as_slice() else {
+        panic!("Expected one press")
+    };
+    assert_eq!(event.principal, id(2));
+    let commonfabric_core_store::log::EventOutcome::Invocation { receipt, .. } = &event.outcome
+    else {
+        panic!("{:?}", event.outcome)
+    };
+    assert!(
+        matches!(&receipt.disposition, Disposition::Committed { result: Shown::Value(n), .. } if *n == one),
+        "{receipt:?}"
+    );
 }
 
 #[tokio::test]

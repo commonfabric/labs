@@ -246,7 +246,7 @@ async fn a_public_write_does_not_show_whether_a_private_value_fails_a_call() {
         "before", "after", "nested", "sibling", "created", "kept", "copied",
     ] {
         let refusal = guarded.press(page, verb).await;
-        assert_eq!(refusal, Some(ReasonClass::Policy), "{verb}");
+        assert_eq!(refusal, Some(ReasonClass::Label), "{verb}");
     }
     let guard = guarded.guard;
     assert_eq!(guarded.press(guard, "raise").await, None);
@@ -380,7 +380,7 @@ async fn a_field_of_a_tab_or_a_person_needs_readers_beside_a_private_call() {
         "personAlone",
     ] {
         let refusal = guarded.press(page, verb).await;
-        assert_eq!(refusal, Some(ReasonClass::Policy), "{verb}");
+        assert_eq!(refusal, Some(ReasonClass::Label), "{verb}");
     }
     guarded.server.stop().await;
 }
@@ -391,7 +391,7 @@ async fn a_change_of_the_members_does_not_show_whether_a_private_value_fails_a_c
     let mut guarded = Guarded::new().await;
     let (guard, page) = (guarded.guard, guarded.page);
     let refusal = guarded.press_as(OTHER, page, "leave").await;
-    assert_eq!(refusal, Some(ReasonClass::Policy));
+    assert_eq!(refusal, Some(ReasonClass::Label));
     assert_eq!(guarded.press_as(OTHER, guard, "raise").await, None);
     assert!(guarded.press_as(OTHER, page, "leave").await.is_some());
     guarded.shows(OTHER, "shown", "count 0, slips 0").await;

@@ -20,7 +20,7 @@ use crate::{
     schema::{
         Index, RelationKey, Value,
         key::Kind,
-        outcome::{Detail, Disposition, Limit, Outcome, Reason, ReasonClass},
+        outcome::{Disposition, Limit, Outcome, Reason, ReasonClass},
     },
 };
 
@@ -70,17 +70,25 @@ pub enum RefusalReason {
     CommitPages,
 }
 
-impl RefusalReason {
-    pub fn class(class: ReasonClass) -> Self {
-        Self::Denied(Reason::new(class))
+impl From<ReasonClass> for RefusalReason {
+    fn from(class: ReasonClass) -> Self {
+        match Reason::from_class(class) {
+            Some(reason) => Self::Denied(reason),
+            None => {
+                eprintln!("Cannot record a label refusal without a kernel decision");
+                Self::Fault
+            }
+        }
     }
+}
 
+impl RefusalReason {
     /// Converts a refusal without an invocation's observation label.
     pub fn disposition(self) -> Disposition {
         match self {
             Self::Denied(reason) => Disposition::Refused { reason },
             Self::CommitPages => Disposition::Refused {
-                reason: Reason::new(ReasonClass::Budget),
+                reason: Reason::budget(),
             },
             Self::Fault => Disposition::Fault,
             Self::Undisclosed => Disposition::Undisclosed,
@@ -147,10 +155,10 @@ impl EventOutcome {
                 // an observation label only the budget class can be released.
                 if reason == RefusalReason::CommitPages && receipt.observation.is_some() {
                     receipt.disposition = Disposition::Refused {
-                        reason: Reason::detailed(Detail::Limit {
-                            limit: Limit::CommitPages,
-                            value: crate::binding::COMMIT_PAGES as u64,
-                        }),
+                        reason: Reason::limited(
+                            Limit::CommitPages,
+                            crate::binding::COMMIT_PAGES as u64,
+                        ),
                     };
                 } else {
                     receipt.disposition = reason.disposition();
@@ -642,7 +650,7 @@ mod outcome_tests {
                 event: None,
                 request: None,
                 generation: 0,
-                disposition: RefusalReason::class(class).disposition(),
+                disposition: RefusalReason::from(class).disposition(),
                 not_kept: vec![],
                 observation: None,
             }),
@@ -655,7 +663,7 @@ mod outcome_tests {
         assert!(!applied);
         assert_eq!(
             receipt.disposition,
-            RefusalReason::class(class).disposition()
+            RefusalReason::from(class).disposition()
         );
         let shown = receipt.observation.unwrap();
         assert_eq!(shown.id, 0);

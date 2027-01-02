@@ -89,7 +89,6 @@ only a part of the change needs it.
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
 | 1.1c | Keep the delegation lifetime cap on retry | Every rollback build reads `delegation-lifetime-ms` |  | A retry returns `budget` without the cap |
-| 1.3 | Only the kernel says `label` |  |  | Watch the count of faults in the log |
 | 2.2 | Data of a space carries the clause | 2.1 |  | An agent that read two private spaces cannot add to a shared list until 8.9, or until 2.5 if the list hides rows, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
 | 3.2 | The kernel's release | 2.1 | specs#178, specs#158 | No caller |
 | 8.2 (part 2) | Pages for every session | Deploy the `cf` and harness that sign `Authority::Export` |  |  |
@@ -98,14 +97,12 @@ only a part of the change needs it.
 | 1.10 | A component says that a value is withheld | 1.5 |  | Until it lands, an input whose value is withheld looks empty, and typing replaces the value |
 | 17.2 | An approved function may read what it counts | 1.5, 17.1 |  | Somebody who watches a total sees it change when Ana votes. After 2.2, a released total may leave the space until 17.3. Until 17.4, review all code that calls such a function |
 
-Change 1.3 and the server part of 8.2 both edit `event.rs`. Land 1.3 first.
-
 ### Step 3
 
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
 | 3.4 | Declare and use the release | 3.2; tests in another space: 2.2 | specs#178, specs#158 | Convert every composer here: after 3.5 an unconverted one stores posts that others cannot read |
-| 1.4 | A refused write says why | 1.3 |  |  |
+| 1.4 | A refused write says why |  |  |  |
 | 1.6 | A withheld list withholds its place | 1.5 | E | Open pages reload (new feature name) |
 | 2.3a | Membership of any space on one server | 2.2 |  |  |
 | 3.11 | A cursor reaches whoever may read it | 2.2 |  |  |
@@ -181,7 +178,6 @@ In `calls.rs`, land 2.4 before 3.5. In `state.rs`, land 1.4 before 2.5.
 | 9.7 | Calls to another server | 9.6 | C |  |
 | 9.8 | Complete reads | 9.6, 1.6, 5.7, 5.8, [labs#11186](https://github.com/commonfabric/labs/pull/11186) | C |  |
 | 9.9 | Rules that read another server | 9.8 | C |  |
-| 9.11 | A handler creates a space | nothing | B |  |
 | 12.6 | Parts on another server | 9.6 | C | The page's server passes the messages on, and `connect-src 'self'` stays |
 | 16.3 to 16.9 | Groups. [Plan 16](16-groups.md) says what each needs. 16.3 can start after 2.3a, and 16.4 after 2.4 | 2.3a, 2.4, then 2.5 and 9.6 | G | Until 16.5, somebody who gets in through a group can only read |
 

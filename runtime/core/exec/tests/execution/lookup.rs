@@ -1280,6 +1280,6 @@ fn a_point_read_does_not_observe_a_removal_in_another_collection() {
     w.existence.insert(REL, private);
     assert!(matches!(
         read(&w, &mut labels, cached),
-        Err(Refusal::Refused)
+        Err(Refusal::Denied(_))
     ));
 }

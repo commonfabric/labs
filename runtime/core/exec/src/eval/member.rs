@@ -107,11 +107,12 @@ impl FailedRead {
         Self { refusal, label }
     }
 
-    /// The end of a count over values. `Refused` says there that a label could
-    /// not be joined, so the failure has no label either.
+    /// A failed join leaves no label under which to disclose the failure.
     fn within(refusal: Refusal, read: Result<TimedLabel, Refusal>) -> Self {
-        let refused = refusal == Refusal::Refused;
-        Self::after(refusal, if refused { Err(refusal) } else { read })
+        match refusal {
+            Refusal::Fault(_) => Self::after(Refusal::Unavailable, Err(refusal)),
+            _ => Self::after(refusal, read),
+        }
     }
 
     fn after(refusal: Refusal, read: Result<TimedLabel, Refusal>) -> Self {
@@ -139,9 +140,7 @@ impl FailedRead {
     fn beside(self, labels: &mut LabelDictionary, audience: &TimedLabel) -> Self {
         let read = self.label.and_then(|label| {
             let label = label.unwrap_or_else(|| labels.public());
-            labels
-                .join_ids(&label, audience)
-                .map_err(|_| Refusal::Refused)
+            labels.join_ids(&label, audience).map_err(Refusal::from)
         });
         Self::after(self.refusal, read)
     }
@@ -244,7 +243,7 @@ fn join(
     a: &TimedLabel,
     b: &TimedLabel,
 ) -> Result<TimedLabel, Refusal> {
-    labels.join_ids(a, b).map_err(|_| Refusal::Refused)
+    labels.join_ids(a, b).map_err(Refusal::from)
 }
 
 /// Whether the reader gets a new value, with fields selected from this one. Of a
@@ -277,7 +276,7 @@ fn read(
 }
 
 fn read_label(value: &Datum, labels: &mut LabelDictionary) -> Result<TimedLabel, Refusal> {
-    value.joined_label(labels).map_err(|_| Refusal::Refused)
+    value.joined_label(labels).map_err(Refusal::from)
 }
 
 fn translate(
@@ -298,11 +297,12 @@ fn translate(
             return Ok(value.clone());
         }
         (_, Value::Reason(reason)) => Value::Reason(*reason),
+        // A row wraps the value of an optional column too.
+        (Translation::Optional(ty) | Translation::OptionalColumn(ty), Value::Some(v)) => {
+            Value::Some(translate(v, ty, labels, remaining)?)
+        }
         (Translation::OptionalColumn(ty), _) => {
             Value::Some(translate(value, ty, labels, remaining)?)
-        }
-        (Translation::Optional(ty), Value::Some(v)) => {
-            Value::Some(translate(v, ty, labels, remaining)?)
         }
         (Translation::Array(ty), Value::Array(items)) => Value::Array(
             items
@@ -313,7 +313,7 @@ fn translate(
         (Translation::Map(ty), Value::Map(entries)) => Value::Map(
             entries
                 .iter()
-                .map(|(k, v)| Ok((k.clone(), translate(v, ty, labels, remaining)?)))
+                .map(|(k, v)| Ok::<_, Refusal>((k.clone(), translate(v, ty, labels, remaining)?)))
                 .collect::<Result<_, _>>()?,
         ),
         (Translation::Union(cases), Value::Union { tag, payload }) => Value::Union {
@@ -355,6 +355,18 @@ fn translate(
                     None if column.optional => {
                         *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
                     }
+                    None if matches!(
+                        column.value,
+                        Translation::Optional(_) | Translation::OptionalColumn(_)
+                    ) =>
+                    {
+                        *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
+                        let inputs = labels.observed(&value.label)?;
+                        result.insert(
+                            column.target,
+                            Datum::new(Value::Undefined, labels.computed(&inputs)),
+                        );
+                    }
                     None => return Err(Refusal::Missing),
                 }
             }
@@ -365,9 +377,7 @@ fn translate(
     let label = if !selects(shape, &value.value) && data == *value.value {
         value.label.clone()
     } else {
-        let inputs = labels
-            .observed(&value.label)
-            .map_err(|_| Refusal::Refused)?;
+        let inputs = labels.observed(&value.label)?;
         labels.computed(&inputs)
     };
     Ok(Datum::new(data, label))
@@ -454,20 +464,25 @@ pub fn carry(
             };
             let scoped = source.plan.interface.field_scopes.contains_key(&column)
                 && !source.world.scoped_fields.contains(&column);
-            let value = match scoped {
-                true => Err(Refusal::Refused),
-                false => cfc::project_field(
+            // A scoped field or one without the required evidence stays
+            // unavailable. A fault in the dictionary stops the read.
+            let withheld =
+                || Datum::new(Value::Reason(UnavailableReason::Refused), existence.clone());
+            let value = if scoped {
+                withheld()
+            } else {
+                match cfc::project_field(
                     source.world,
                     (key.relation, field),
                     &definition.ty,
                     stored.fields.get(&field),
                     labels,
-                ),
+                ) {
+                    Ok(value) => value,
+                    Err(Refusal::Denied(_)) => withheld(),
+                    Err(other) => return Err(FailedRead::unread(other)),
+                }
             };
-            // The read of such a field fails, and the others keep their values.
-            let value = value.unwrap_or_else(|_| {
-                Datum::new(Value::Reason(UnavailableReason::Refused), existence.clone())
-            });
             named_rows(&value, &mut pending);
             fields.insert(field, value);
         }
@@ -644,7 +659,7 @@ fn window_result(
         .and_then(|()| selection.finish(shape, window.is_some(), floor, labels));
     result.map_err(|refusal| {
         let label = join_nested_labels(selection.membership, &selection.values, labels);
-        let label = label.map_err(|_| Refusal::Refused);
+        let label = label.map_err(Refusal::from);
         let label = label.and_then(|label| match floor {
             Some(floor) => join(labels, &label, floor),
             None => Ok(label),
@@ -731,9 +746,7 @@ impl Selection<'_> {
                             Translation::Optional(_) | Translation::OptionalColumn(_)
                         ) =>
                     {
-                        let by = labels
-                            .observed(&row.record.label)
-                            .map_err(|_| Refusal::Refused)?;
+                        let by = labels.observed(&row.record.label)?;
                         missing = Datum::new(Value::Undefined, labels.computed(&by));
                         &missing
                     }
@@ -959,7 +972,7 @@ impl QuerySource {
                 .iter()
                 .any(|a| cfc::readable(a, reader.session.clearance(), labels) != Ok(true))
         {
-            return Err(FailedRead::unread(Refusal::Refused));
+            return Err(FailedRead::unread(Refusal::Unavailable));
         }
         let plan = self.plan.plan();
         let (shape, argument, window) = match member {
@@ -989,7 +1002,7 @@ impl QuerySource {
         let floor = match view.label {
             LabelExpr::Declared { policy } => {
                 let floor = self.world.policies.get(&policy);
-                Some(floor.ok_or(FailedRead::unread(Refusal::Refused))?)
+                Some(floor.ok_or(FailedRead::unread(Refusal::Unavailable))?)
             }
             _ => None,
         };
@@ -1034,7 +1047,7 @@ impl QuerySource {
                         .filter(|_| reader.isolated && refusal != Refusal::Limit);
                     // A query without a label failed to join one.
                     let label = failed.as_ref().map(|value| value.label.clone());
-                    let label = label.or(observed).ok_or(Refusal::Refused);
+                    let label = label.or(observed).ok_or(Refusal::Unavailable);
                     let label = label.and_then(|label| match floor {
                         Some(floor) => join(dictionary, &label, floor),
                         None => Ok(label),
@@ -1082,12 +1095,12 @@ impl QuerySource {
             let (mut value, bytes) = evaluate(argument, labels)
                 .map_err(|failed| failed.beside(labels, &self.audience))?;
             value.label = cfc::observe(labels, &value.label, &self.audience)
-                .map_err(|_| FailedRead::after(Refusal::Refused, Err(Refusal::Refused)))?;
+                .map_err(|_| FailedRead::after(Refusal::Unavailable, Err(Refusal::Unavailable)))?;
             (value, bytes, false)
         };
         if cfc::readable(&value, reader.session.clearance(), labels) != Ok(true) {
             let label = read_label(&value, labels);
-            return Err(FailedRead::after(Refusal::Refused, label));
+            return Err(FailedRead::after(Refusal::Unavailable, label));
         }
         Ok(Answer {
             value,
@@ -1126,9 +1139,9 @@ mod tests {
             assert_eq!(failed.refusal, Refusal::Limit);
             assert_eq!(failed.label, Ok(Some(audience.clone())));
         }
-        let unknown = FailedRead::after(Refusal::Refused, Err(Refusal::Refused));
+        let unknown = FailedRead::after(Refusal::Unavailable, Err(Refusal::Unavailable));
         let unknown = unknown.beside(&mut labels, &audience);
-        assert_eq!(unknown.label, Err(Refusal::Refused));
+        assert_eq!(unknown.label, Err(Refusal::Unavailable));
     }
 
     /// The new identity depends on the row and on its space.
@@ -1390,6 +1403,23 @@ mod tests {
             let expected = read.map(|v| (0, v)).into_iter().collect();
             let result = translate(&given, &shape, &mut labels, &mut 20).unwrap();
             assert_eq!(result, record(expected, &bare_whole));
+        }
+
+        // A reader that allows `undefined` gets the field in each case, with one
+        // wrapper around a value.
+        let shape = Translation::OptionalColumn(Box::new(Translation::Copy));
+        let shape = Translation::Record(vec![column(3, 0, false, shape)]);
+        let some = |label| Datum::new(Value::Some(int(7, &inner)), label);
+        let absent = |label| Datum::new(Value::Undefined, label);
+        for (given, read) in [
+            (None, absent(bare_whole.clone())),
+            (Some(absent(presence.clone())), absent(presence.clone())),
+            (Some(int(7, &inner)), some(bare_inner)),
+            (Some(some(presence.clone())), some(presence)),
+        ] {
+            let given = record(given.map(|v| (3, v)).into_iter().collect(), &whole);
+            let result = translate(&given, &shape, &mut labels, &mut 20).unwrap();
+            assert_eq!(result, record(vec![(0, read)], &bare_whole));
         }
     }
 
@@ -1930,7 +1960,7 @@ export const Page = pattern((s: PatternState<{card: InstanceRef<Card>}>) => ({
             let failure = match answer {
                 Ok(Answer { value, .. }) => value.reason().map(|_| value.label),
                 Err(failed) => {
-                    assert_eq!(failed.refusal, Refusal::Refused);
+                    assert_eq!(failed.refusal, Refusal::Handler);
                     failed.label.unwrap()
                 }
             };
