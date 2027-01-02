@@ -319,6 +319,7 @@ export default pattern((s: PatternState<State>) => {
                     <cf-button
                       color="primary"
                       variant={hasPreview ? "outline" : "solid"}
+                      aria-label={hasPreview ? "Read it again" : "Read it"}
                       onClick={() => read(s)({ sample: false })}
                     >
                       {hasPreview ? "Read it again" : "Read it"}
