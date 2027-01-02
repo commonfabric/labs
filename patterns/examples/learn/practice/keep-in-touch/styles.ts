@@ -4,10 +4,11 @@ import type { Standing } from "./friends.ts";
 
 /**
  * How far a friend is from the middle, in percent of the way to the edge. After
- * a call it is 40. At 70 is the ring, and who is late drifts on, up to 88.
+ * a call it is 40. At 70 is the ring, and who is late drifts on, up to 88. Who is
+ * not due stays below 60, because a dot is wide and would touch the ring.
  */
 function distance(share: number): number {
-  return share <= 1 ? 40 + 30 * share : 70 + 18 * Math.min(1, share - 1);
+  return share < 1 ? 40 + 20 * share : 70 + 18 * Math.min(1, share - 1);
 }
 
 /** The direction of a friend. Around the top, the ring has its text. */
@@ -93,9 +94,13 @@ export function initials(name: string): string {
     : `${start(first, 1)}${start(second, 1)}`;
 }
 
-/** The card has the whole name. */
-export function shortName(name: string): string {
-  return name.length > 12 ? `${start(name, 11).trim()}…` : name;
+/**
+ * The card has the whole name. Among many friends on a phone, a long one would
+ * cover the dot of somebody else, which nobody could press then.
+ */
+export function shortName(name: string, count: number): string {
+  const most = isCrowded(count) ? 5 : 12;
+  return name.length > most ? `${start(name, most - 1).trim()}…` : name;
 }
 
 /** The name stands on a light strip, because the ring can run behind it. */

@@ -125,11 +125,9 @@ export function standingOf(
   const left = friend.every - passed;
   const share = passed / friend.every;
   const later = friend.later;
-  // Days that are written like "2027-01-02" sort correctly as texts.
-  if (later !== undefined && later > today.toString()) {
-    const wait = today.until(Temporal.PlainDate.from(later)).days;
-    return { kind: "put off", left: wait, share };
-  }
+  const wait = later === undefined ? 0 : today.until(dateOf(later)).days;
+  // After a call, the next one can be due later than the day to wait for.
+  if (wait > Math.max(0, left)) return { kind: "put off", left: wait, share };
   return { kind: left <= 0 ? "due" : "fine", left, share };
 }
 

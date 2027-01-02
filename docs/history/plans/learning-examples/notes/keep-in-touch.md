@@ -61,3 +61,41 @@ that nobody can press. What works: a number in the starting row (`ago: 12`), and
 function that takes it off today as long as the row has no day of its own. The
 first press then stores a real day. The examples stay the same whenever somebody
 opens a new page, and all buttons work on them.
+
+### A text that is not sent yet goes to another row
+
+Kind: surprise. Severity: wrong data. Checked: in a browser, once before the
+repair and once after it.
+
+```text
+{friend !== undefined && <cf-message-input oncf-send={(e) => addLine(s)({ friend, line: e.message })} />}
+```
+
+The card shows one friend at a time. I typed a line for Emil, did not save it,
+and pressed Mara. The card showed Mara, and the field still held the line for
+Emil. "Save" stored it with Mara. The same happened with a name: while one person
+typed a new name for Mara, another person removed Mara. The card then showed the
+next friend, and the typed name was still in the field.
+
+The element stays the same when another row is shown, and it keeps what a person
+has typed. What helped: a list with one member, which gives each row an element
+of its own.
+
+```text
+{board.filter((row) => row.friend === friend).map(({ friend }) => <section>…</section>)}
+```
+
+The line that was not saved is gone then. `cf test` has no step that reads the
+text in a field, so no test shows either case.
+
+### A native field does not say when a person begins to write
+
+Kind: missing feature. Severity: costs time. Checked: `deno check` refuses
+`onFocus` on a `textarea`.
+
+A field that sends its whole text when the person leaves it removes what somebody
+else has stored meanwhile. In a browser, the line of a second person was gone,
+without a message. To notice this, a handler needs the text from the moment at
+which the person began. `cf-textarea` has `oncf-focus` for it. Its `oncf-change`
+also has `oldValue`, which is not that text: by the time of the event, it is the
+new value already (read in the source of the component, not run).

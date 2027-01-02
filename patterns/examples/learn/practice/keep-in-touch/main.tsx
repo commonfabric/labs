@@ -26,6 +26,7 @@ import {
 import {
   add,
   addLine,
+  beginNote,
   open,
   putOff,
   remove,
@@ -92,7 +93,8 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
     ? undefined
     : due[0]?.friend ?? next?.friend;
   const friend = s.selected ?? first;
-  const standing = friend === undefined ? undefined : standingOf(friend, today);
+  // Somebody else can remove the friend whose fields are open here.
+  const panel = s.selected === undefined ? "closed" : s.panel;
   const day = friend === undefined ? undefined : lastDay(friend, today);
   const days = day === undefined ? undefined : daysSince(day, today);
   // Until the end of the next day, the card asks for a line about the call.
@@ -117,6 +119,8 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
     putOff: putOff(s),
     setEvery: setEvery(s),
     setDay: setDay(s),
+    beginNote: beginNote(s),
+    setNote: setNote(s),
     [TITLE]: "Keep in touch",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#b3452c", dark: "#f5a58c" } }}>
@@ -197,7 +201,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                       row.friend === friend,
                     ) && (
                       <span style={nameStyle}>
-                        {shortName(row.friend.name)}
+                        {shortName(row.friend.name, count)}
                       </span>
                     )}
                   </button>
@@ -207,7 +211,15 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
           </section>
 
           <div style={`flex:2 1 18rem;${columnStyle}`}>
-            {friend !== undefined && standing !== undefined && (
+            {
+              /* One element for each row, so that a line which is not saved yet
+              does not move to the card of the next friend. */
+            }
+            {board.filter((row) =>
+              row.friend === friend
+            ).map((
+              { friend, standing },
+            ) => (
               <section aria-label="Card" style={cardStyle}>
                 <div style="display:flex;flex-wrap:wrap;align-items:flex-start;gap:0.5rem">
                   <div style="flex:1 1 8rem;min-width:0">
@@ -222,7 +234,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                       /* Below the fields, a double click would close them and
                       then meet "We talked", which moves there. */
                     }
-                    {s.panel !== "closed" && (
+                    {panel !== "closed" && (
                       <cf-button
                         onClick={() => open(s)({ friend, panel: "closed" })}
                       >
@@ -233,8 +245,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                       variant="ghost"
                       color="neutral"
                       aria-label={`Change ${friend.name}`}
-                      onClick={() =>
-                        open(s)({ friend, panel: "change" })}
+                      onClick={() => open(s)({ friend, panel: "change" })}
                     >
                       Change
                     </cf-button>
@@ -279,8 +290,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                     <cf-button
                       variant="outline"
                       color="neutral"
-                      onClick={() =>
-                        putOff(s)({ friend, days: 7 })}
+                      onClick={() => putOff(s)({ friend, days: 7 })}
                     >
                       In a week
                     </cf-button>
@@ -313,7 +323,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                     ))}
                   </section>
                 )}
-                {s.panel !== "closed" && (
+                {panel !== "closed" && (
                   <div style={columnStyle}>
                     <label style={labelStyle}>
                       Name
@@ -353,16 +363,18 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                     </label>
                     <label style={labelStyle}>
                       What you talked about
-                      <textarea
+                      <cf-textarea
                         aria-label="What you talked about"
+                        size="lg"
                         rows={3}
-                        style={fieldStyle}
                         value={friend.note}
-                        onChange={(e) => setNote(s)({ friend, value: e.value })}
+                        oncf-focus={() => beginNote(s)({ friend })}
+                        oncf-change={(e) =>
+                          setNote(s)({ friend, value: e.value })}
                       />
                     </label>
                     <div style={sidesStyle}>
-                      {s.panel === "change" && !fresh && day !== undefined && (
+                      {panel === "change" && !fresh && day !== undefined && (
                         <cf-button
                           variant="ghost"
                           color="neutral"
@@ -379,7 +391,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                         Remove
                       </cf-button>
                     </div>
-                    {s.panel === "remove" && (
+                    {panel === "remove" && (
                       <div style={columnStyle}>
                         <p style="margin:0">
                           Remove {friend.name} and all lines about your calls?
@@ -400,7 +412,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                   </div>
                 )}
               </section>
-            )}
+            ))}
             {friend === undefined && count > 0 && (
               <p style={mutedStyle}>Press a friend to see the last call.</p>
             )}

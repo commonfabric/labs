@@ -30,6 +30,9 @@ export interface State {
 
   /** What is open below the card. */
   panel: PerSession<Default<Panel, "closed">>;
+
+  /** What the friend's row said when this tab began to change the note. */
+  noteBefore: PerSession<string | undefined>;
 }
 
 export const select = handler<{ friend: Friend }, State>(({ friend }, s) => {
@@ -181,14 +184,32 @@ export const setDay = handler<{ friend: Friend; value: string }, State>(
     if (Temporal.PlainDate.compare(day.value, dayNumber(utcDay + 1)) > 0) {
       throw new Error("This day is still to come.");
     }
-    friend.day = day.value.toString();
+    const newDay = day.value.toString();
+    // A later day is another call. So nobody has to wait for one any more.
+    if (newDay > (lastDay(friend, dayNumber(utcDay)) ?? "")) {
+      friend.later = undefined;
+    }
+    friend.day = newDay;
   },
 );
 
+export const beginNote = handler<{ friend: Friend }, State>(
+  ({ friend }, s) => {
+    s.noteBefore = friend.note;
+  },
+);
+
+/**
+ * The field sends the whole note. If somebody else has added a line since this
+ * person began to write, both texts stay.
+ */
 export const setNote = handler<{ friend: Friend; value: string }, State>(
-  ({ friend, value }) => {
-    if (value.length > 1000) throw new Error("Use up to 1,000 letters.");
-    friend.note = value.trim();
+  ({ friend, value }, s) => {
+    const alone = (s.noteBefore ?? friend.note) === friend.note;
+    const note = alone ? value.trim() : `${friend.note}\n${value}`.trim();
+    if (note.length > 1000) throw new Error("Use up to 1,000 letters.");
+    friend.note = note;
+    s.noteBefore = note;
   },
 );
 
