@@ -79,7 +79,7 @@ export const App = pattern((s:PatternState<{title:string}>)=>({title:s.title}));
                 kind: "committed",
                 requestId: 5,
                 generation,
-                positions: { space: 1n },
+                positions: { space: BigInt(Number.MAX_SAFE_INTEGER) },
                 result: saved.planHash,
                 minted: [],
               });

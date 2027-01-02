@@ -119,6 +119,7 @@ async function link(
         "commonfabric_core_kernel",
         "commonfabric_core_exec",
         "commonfabric_core_fetch",
+        "rusqlite",
         "tokio",
         "serde_json",
       ].includes(name)

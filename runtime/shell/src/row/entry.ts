@@ -79,7 +79,7 @@ import {
   registrationStatus,
 } from "./panels.ts";
 import { deviceLogin, promptRoot } from "./sign-in.ts";
-import { openWithNotice } from "./busy.ts";
+import { openWithNotice, unavailableNotice } from "./busy.ts";
 import { proposeSpaceAct } from "./space-act.ts";
 import { installTheme } from "./theme.ts";
 import {
@@ -358,8 +358,11 @@ function interruption() {
 }
 
 /** Replaces the page with the notice that it has no connection. */
-function showInterruption() {
-  const notice = element("p", "Connection interrupted. Reconnecting…");
+function showInterruption(error?: unknown) {
+  const message = error instanceof ServerUnavailable
+    ? unavailableNotice
+    : "Reconnecting…";
+  const notice = element("p", "Connection interrupted. " + message);
   notice.className = "row-interruption";
   document.body.replaceChildren(notice);
 }
@@ -635,7 +638,7 @@ async function browserRuntime(
   }
 
   /** Says that the page has lost its connection, and opens it on another. */
-  function recover() {
+  function recover(error?: unknown) {
     const previous = primary;
     const turn = ++interruptions;
     session.disconnected();
@@ -643,7 +646,7 @@ async function browserRuntime(
     if (kept) kept.interrupted();
     else {
       release();
-      showInterruption();
+      showInterruption(error);
     }
     reconnect().catch((error) => {
       // The new connection was lost as well, and that recovery goes on.
@@ -682,6 +685,7 @@ async function browserRuntime(
         if (primary !== previous || !isInterruption(error, backoff)) {
           throw error;
         }
+        if (!primary && !stopped && !ending) showInterruption(error);
       }
     }
   }
@@ -921,7 +925,7 @@ async function browserRuntime(
     recovers(error) {
       if (!current || stopped || ending) return false;
       // Without a first connection there is no close event to follow.
-      if (!primary && isInterruption(error, backoff)) recover();
+      if (!primary && isInterruption(error, backoff)) recover(error);
       return interruptions > 0;
     },
     subscriptions: () => pattern?.subscriptions ?? 1,
@@ -1327,7 +1331,7 @@ export async function startRowShell(
             interruption()?.remove();
             throw error;
           }
-          showInterruption();
+          showInterruption(error);
           await server.channels?.refresh(backoff.next(false));
         }
       }

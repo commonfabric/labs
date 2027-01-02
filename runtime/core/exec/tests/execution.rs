@@ -42,6 +42,11 @@ fn oracle_world(world: &World) -> oracle::World {
             .collect(),
         field_labels: BTreeMap::clone(&world.field_labels),
         integrity: BTreeMap::clone(&world.integrity),
+        existence_ceilings: world
+            .existence_ceilings
+            .iter()
+            .map(|(&id, label)| (id, label.clone()))
+            .collect(),
         query_parameters: world
             .query_parameters
             .iter()
@@ -9126,6 +9131,9 @@ mod stored_evidence;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/failures.rs"]
 mod failures;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/generated_lists.rs"]
+mod generated_lists;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/removed_targets.rs"]
 mod removed_targets;
