@@ -90,6 +90,21 @@ impl TemplateNode {
         result
     }
 
+    /// Whether this template gives a stored file to a guest. The guest asks for
+    /// the file by its place in the view.
+    pub fn gives_files(&self) -> bool {
+        fn holds_file(shape: &ValueShape) -> bool {
+            shape.kind.index_key() == b"blob" || shape.fields.iter().any(holds_file)
+        }
+        match self {
+            Self::Fragment { children }
+            | Self::Element { children, .. }
+            | Self::Component { children, .. } => children.iter().any(Self::gives_files),
+            Self::Guest { frame, .. } => frame.bindings.iter().any(|b| holds_file(&b.shape)),
+            _ => false,
+        }
+    }
+
     /// Collects the holes in the rendered text and property sinks of this
     /// template only.
     pub fn shown_holes(&self) -> PlanKeys<HoleId> {

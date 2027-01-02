@@ -6,6 +6,7 @@ use super::*;
 pub(super) use crate::exec_core::window::{ReadFailure, view_image};
 use crate::{
     exec_core::{
+        LinkWindow,
         demand::{passes_storage, shows_members},
         embedded, install,
     },
@@ -379,33 +380,6 @@ fn draws_parts(installed: &InstancePlan, assets: Option<&crate::http::PlanAssets
     Some(shows || passes_storage(assets, plans))
 }
 
-/// Validates a CLIENT-110 destination without contacting it.
-pub(in crate::directory) fn outside_url(url: &str) -> bool {
-    if url
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
-    {
-        return false;
-    }
-    let Some((scheme, rest)) = url.split_once(':') else {
-        return false;
-    };
-    if scheme.eq_ignore_ascii_case("mailto") || scheme.eq_ignore_ascii_case("tel") {
-        return !rest.is_empty() && !rest.starts_with('/');
-    }
-    let destination = url.split_once('#').map_or(url, |(base, _)| base);
-    let Ok(uri) = destination.parse::<axum::http::Uri>() else {
-        return false;
-    };
-    uri.scheme_str()
-        .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
-        && uri.authority().is_some_and(|a| {
-            !a.host().is_empty()
-                && !a.as_str().contains('@')
-                && (a.as_str() == a.host() || a.port().is_some())
-        })
-}
-
 impl Live {
     // Resolve as the recipient under the target's existence label and
     // deployment authority before release.
@@ -526,20 +500,20 @@ impl Live {
             .unwrap_or_else(|| Some(Label::default()))
     }
 
+    /// Releases the links of `image` without an earlier decision about them.
     pub(super) fn release_links(
         &self,
         peer: &Peer,
         plan: &ExecutablePlan,
         image: &mut views::Image,
         dependencies: &mut BTreeSet<[u8; 32]>,
-    ) {
-        views::release_links(
-            plan,
-            &crate::auth::did(&peer.session.principal.0),
-            image,
-            |id| self.link_address(peer, id, dependencies),
-            outside_url,
-        );
+    ) -> LinkWindow {
+        let mut window = LinkWindow::default();
+        let dependencies = std::cell::RefCell::new(dependencies);
+        let address = |id| self.link_address(peer, id, &mut dependencies.borrow_mut());
+        let targets = &mut Default::default();
+        window.release_checked(plan, acting(peer), Some(address), image, targets);
+        window
     }
 }
 
@@ -1127,10 +1101,6 @@ impl crate::exec_core::LinkResolver for Addresses {
     fn inside(&self, _: crate::session::ActingSession, id: [u8; 32]) -> Option<String> {
         self.0.get(&id).cloned()
     }
-
-    fn outside(&self, url: &str) -> bool {
-        outside_url(url)
-    }
 }
 
 #[derive(PartialEq)]
@@ -1146,7 +1116,7 @@ struct Authority {
 /// require the same published source and authority as the original lookup.
 #[derive(Default)]
 pub(super) struct Destinations {
-    window: crate::exec_core::LinkWindow,
+    window: LinkWindow,
     authority: Option<Authority>,
     batch: u64,
     addresses: Addresses,
@@ -1300,8 +1270,10 @@ impl Destinations {
             return Some(());
         }
         if installed.branch.is_some() || !peer.direct() {
-            *self = Self::default();
-            live.release_links(peer, plan, image, dependencies);
+            *self = Self {
+                window: live.release_links(peer, plan, image, dependencies),
+                ..Default::default()
+            };
             return Some(());
         }
         let authority = Authority {
@@ -1396,17 +1368,24 @@ impl Destinations {
             self.window = Default::default();
         }
         self.handles = handles;
-        let actor = crate::session::ActingSession {
-            id: crate::session::SessionId(u64::from_le_bytes(peer.id[..8].try_into().ok()?)),
-            principal: peer.session.principal,
-        };
+        let targets = &mut Default::default();
         self.window
-            .release(plan, actor, Some(&next), image, &mut Default::default());
+            .release(plan, acting(peer), Some(&next), image, targets);
         self.batch = position.batch;
         self.authority = Some(authority);
         self.foreign = foreign;
         self.addresses = next;
         Some(())
+    }
+}
+
+fn acting(peer: &Peer) -> crate::session::ActingSession {
+    let [id, ..] = peer.id.as_chunks().0 else {
+        unreachable!("an identifier has 32 bytes")
+    };
+    crate::session::ActingSession {
+        id: crate::session::SessionId(u64::from_le_bytes(*id)),
+        principal: peer.session.principal,
     }
 }
 
@@ -1499,6 +1478,7 @@ impl Subscription {
         failure: &mut Option<(ReadFailure, bool)>,
         scan: &mut Option<super::TextRead>,
         delta: bool,
+        mut holds: Option<Holds>,
     ) -> Option<crate::exec_core::window::Rendered> {
         let plan: &ExecutablePlan = &installed.plan;
         let mut windows = windows::Windows::new(installed, projection.policy.time);
@@ -1715,10 +1695,10 @@ impl Subscription {
             }
         }
         views::release_parts(&mut image, &parts);
-        if browser && cursor::check_loads() && !projection.narrowed {
-            // The reference read must not inherit cached destination decisions.
-            live.release_links(peer, plan, &mut image, dependencies);
-        } else {
+        // The reference read must not inherit cached destination decisions.
+        let reference = browser && cursor::check_loads() && !projection.narrowed;
+        let checked = reference.then(|| live.release_links(peer, plan, &mut image, dependencies));
+        if !reference {
             self.destinations.borrow_mut().release(
                 live,
                 peer,
@@ -1786,7 +1766,7 @@ impl Subscription {
             session,
             policy: &projection.policy,
         };
-        let mut admission = if projection.local.is_empty() {
+        let mut admission = if projection.local.is_empty() && projection.whole.rows.is_empty() {
             None
         } else {
             let (viewer, display) = release.policy.session(session, 0, labels).ok()?;
@@ -1798,6 +1778,7 @@ impl Subscription {
             )
         };
         let mut admits = |entry: &ConfirmedRow| admission.as_mut().is_some_and(|a| a.admits(entry));
+        let pins = subscription::visible_pins(projection.pins, &image);
         let rows = if !browser {
             // A row export checks direct editor copies against session
             // defaults and never receives durable singleton state.
@@ -1814,11 +1795,6 @@ impl Subscription {
             });
             rows
         } else {
-            // The checked view already contains the selected fields. Shipping
-            // entire singleton rows would require access to unrelated columns.
-            policy
-                .inputs
-                .retain(|_, field| plan.relations[&field.relation].scope == Scope::PerSession);
             // A mapped window can rename columns. Keep the storage key
             // only when the checked row released every stored value.
             let mut candidates = projection
@@ -1846,6 +1822,24 @@ impl Subscription {
                     }
                 }
             }
+            if let Some(holds) = &mut holds {
+                let whole = std::mem::take(&mut projection.whole);
+                let held = holds.deliver_read(plan, &policy, &mut image, whole, &mut admits);
+                let held = held.ok()?;
+                confirmed.retain(|entry| !holds.complete().contains(&entry.relation));
+                confirmed.extend(held);
+                policy.computed = holds.computed();
+                let window = &self.destinations.borrow().window;
+                policy.links = checked.as_ref().unwrap_or(window).addresses(holds);
+            }
+            // A finished view contains the fields that it shows. The row of an
+            // input goes to the page only if the person may read all of it.
+            policy.inputs.retain(|_, field| {
+                plan.relations[&field.relation].scope == Scope::PerSession
+                    || holds
+                        .as_ref()
+                        .is_some_and(|holds| holds.complete().contains(&field.relation))
+            });
             confirmed
         };
 
@@ -1878,7 +1872,8 @@ impl Subscription {
                 .requests
                 .map_or_else(Vec::new, |host| host.take_missing()),
             expiry,
-            pins: subscription::visible_pins(projection.pins, &image),
+            pins,
+            holds,
             policy,
             classes,
             positions,
@@ -3320,36 +3315,6 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
     }
 
     #[test]
-    fn web_destinations_keep_fragments_out_of_the_authority() {
-        assert!(outside_url("HTTP://example.com"));
-        assert!(outside_url("HTTPS://example.com"));
-        assert!(outside_url("https://example.com#section@1"));
-        assert!(outside_url("http://example.com/path?q=@#anchor"));
-        assert!(outside_url("mailto:team@example.org?subject=Hello%20there"));
-        assert!(outside_url("TEL:+15550123"));
-        for invalid in [
-            "javascript:alert(1)",
-            "data:text/plain,hi",
-            "blob:https://example.com/id",
-            "file:///tmp/file",
-            "cf://example.com",
-            "not a URL",
-            "tel:",
-            "mailto://example.org",
-            "mailto:test@example.org\n",
-            "http://user:pass@example.com",
-            "https://example.com:65536",
-            "https://user@example.com#section",
-            "https://@example.com#section",
-            "https://example.com#back\\slash",
-            "https://#example.com",
-            "ftp://example.com#section",
-        ] {
-            assert!(!outside_url(invalid), "{invalid}");
-        }
-    }
-
-    #[test]
     fn a_press_can_compose_an_address_without_sending_it_in_the_view() {
         use commonfabric_core_abi::ViewEncoding;
         let (plan, lock) = compile_links(
@@ -3404,13 +3369,7 @@ export const Links=pattern((s:PatternState<State>)=>({
         let mut image =
             view_image(&plan, &request, &eval(), &display, &mut labels, true, None).unwrap();
         views::check_window(eval(), &request, display, &image, &mut labels).unwrap();
-        views::release_links(
-            &plan,
-            &member.principal,
-            &mut image,
-            |_| unreachable!(),
-            outside_url,
-        );
+        views::release_links(&plan, &member.principal, &mut image, |_| unreachable!());
         // A released and a withheld link share the row with the button.
         // Neither display encoding is a string that its argument can read.
         let delivered = views::restore(&plan, &image, &mut labels).unwrap();
@@ -3799,13 +3758,7 @@ type State = {{"#,
             let mut image =
                 view_image(&plan, &request, &eval, &display, &mut labels, true, None).unwrap();
             views::check_window(eval, &request, display.clone(), &image, &mut labels).unwrap();
-            views::release_links(
-                &plan,
-                &member.principal,
-                &mut image,
-                |_| unreachable!(),
-                outside_url,
-            );
+            views::release_links(&plan, &member.principal, &mut image, |_| unreachable!());
             let mut actual = vec![];
             for output in image.values() {
                 for row in &output.rows {
@@ -4049,7 +4002,7 @@ export const Links=pattern((s:PatternState<State>)=>({
         let mut image =
             view_image(&plan, &request, &eval, &display, &mut labels, true, None).unwrap();
         let viewer = &link_member(2).principal;
-        views::release_links(&plan, viewer, &mut image, |_| None, outside_url);
+        views::release_links(&plan, viewer, &mut image, |_| None);
         let mut links: Vec<_> = plan
             .templates
             .values()
@@ -4215,16 +4168,10 @@ export const Links=pattern((s:PatternState<State>)=>({
                 view_image(plan, &request, &eval, &display, &mut labels, true, None).unwrap();
             views::check_window(eval, &request, display, &image, &mut labels).unwrap();
             let mut resolved = vec![];
-            views::release_links(
-                plan,
-                &member.principal,
-                &mut image,
-                |id| {
-                    resolved.push(id);
-                    Some(ADDRESS.to_owned())
-                },
-                outside_url,
-            );
+            views::release_links(plan, &member.principal, &mut image, |id| {
+                resolved.push(id);
+                Some(ADDRESS.to_owned())
+            });
             let withheld = |sink: SinkClass| {
                 plan.templates
                     .values()

@@ -12,7 +12,7 @@ mod editor;
 mod engine;
 #[cfg(feature = "measure")]
 pub mod facts;
-mod holds;
+pub(crate) mod holds;
 pub(crate) mod window;
 use commonfabric_core_abi::collaborative::{EDIT, Submission};
 pub(crate) use editor::{Cursor, Stream};
@@ -65,7 +65,6 @@ pub(crate) trait DirectoryLinks: Send + Sync {
     /// the first that returns counts.
     fn opens_in_ms(&self) -> Option<u32>;
     fn inside(&self, store: &Store, handle: [u8; 32]) -> Option<String>;
-    fn outside(&self, url: &str) -> bool;
     /// The address of an instance that the page shows, wherever it is stored.
     fn part(&self, target: &commonfabric_core_store::instances::ExternalInstance)
     -> Option<String>;
@@ -2148,13 +2147,15 @@ impl BrowserBindings {
                 .verified();
             policy.inputs.retain(|id, f| {
                 plan.relations[&f.relation].scope == Scope::PerSession
-                    || demand.holds.relations().any(|r| r == f.relation)
+                    || demand.holds.complete().contains(&f.relation)
                     || demand.projected_editors.contains_key(id)
                         && rows.iter().any(|row| {
                             row.relation == f.relation && row.row.fields.contains_key(&f.field.0)
                         })
             });
         }
+        policy.computed = demand.holds.computed();
+        policy.links = demand.links.addresses(&demand.holds);
         policy.members.clone_from(members);
         let children = self
             .assets
@@ -2280,7 +2281,7 @@ impl BrowserBindings {
                 .selection
                 .directory
                 .is_some(),
-            self.roots.sessions.get(&actor.id).is_some_and(|s| s.parts),
+            self.roots.abilities(actor),
         )?;
         demand.request_id = request.request_id;
         demand.parameters.clone_from(&request.parameters);
@@ -3043,6 +3044,10 @@ impl BrowserBindings {
                             .filter(|entry| !demand.relations.contains(&entry.relation))
                             .map(|entry| (entry.row.id, entry.relation))
                             .collect::<BTreeMap<_, _>>();
+                        // The state refers to these rows. They have their own edits.
+                        for row in peer.recipient.support(sub) {
+                            removed.remove(&row.row.id);
+                        }
                         for row in rows {
                             removed.remove(&row.row.id);
                             if peer
@@ -3083,6 +3088,8 @@ impl BrowserBindings {
                         prior.mounts != policy.mounts
                             || prior.undrawn != policy.undrawn
                             || prior.removed != policy.removed
+                            || prior.computed != policy.computed
+                            || prior.links != policy.links
                     })
                     || peer.recipient.policy_position(sub) != Some(policy.position);
                 presence_dirty |= policy_changed;
@@ -3574,7 +3581,7 @@ impl Bindings for BrowserBindings {
                 .selection
                 .directory
                 .is_some(),
-            self.roots.sessions.get(&actor.id).is_some_and(|s| s.parts),
+            self.roots.abilities(actor),
         )?;
         self.promote_instances(image, store, policy.instance)?;
         self.promote_neighbors(image, store, &demand)?;

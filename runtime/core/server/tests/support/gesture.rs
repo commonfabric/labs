@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 use tokio_tungstenite::tungstenite::Message;
 
-const SPACE: u8 = 7;
+pub(super) const SPACE: u8 = 7;
 
 /// The inputs of a compiled pattern that a fixture binds to stored fields.
 pub fn stored_inputs(compiled: &CompiledPlan, plan: &ExecutablePlan) -> Vec<[u32; 3]> {
@@ -110,6 +110,11 @@ pub fn carries(message: &ServerMessage, text: &str) -> bool {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct View {
     elements: Vec<Element>,
+
+    /// The title that the page gives to the shell.
+    #[serde(default)]
+    pub title: Option<String>,
+
     pub refused: bool,
     replaced: bool,
     wait: Option<Wait>,
@@ -576,7 +581,7 @@ pub struct Harness {
     hash: PlanHash,
     root: u32,
     viewers: Vec<Viewer>,
-    providers: BTreeMap<String, ([u8; 32], u32)>,
+    pub(super) providers: BTreeMap<String, ([u8; 32], u32)>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<HostResult<()>>,
     _dir: tempfile::TempDir,
@@ -1018,10 +1023,16 @@ impl Harness {
     /// Opens each page again as a page that does not learn how its lists change.
     #[allow(dead_code)]
     pub async fn reopen_older(&mut self) {
+        self.reopen_with(&["base"]).await;
+    }
+
+    /// Opens each page again as a page that understands only these features.
+    #[allow(dead_code)]
+    pub async fn reopen_with(&mut self, features: &[&str]) {
         for viewer in &mut self.viewers {
             let url = format!("ws://{}/ws", self.addr);
-            let base = vec!["base".into()];
-            let opened = open_with_features(url, viewer.signer, browser(), None, base).await;
+            let features = features.iter().map(ToString::to_string).collect();
+            let opened = open_with_features(url, viewer.signer, browser(), None, features).await;
             let (socket, first) =
                 view_in(opened, self.addr, SPACE, self.hash, false, self.root).await;
             *viewer = Viewer::start(socket, first, viewer.signer);
@@ -1343,6 +1354,7 @@ impl Harness {
     pub fn make(&mut self, actor: usize, gesture: Gesture<'_>) -> Made {
         let viewer = &mut self.viewers[actor];
         let request = viewer.renderer.request(b'G', &gesture.select(&viewer.view));
+        assert!(!request.is_empty(), "Expected one bound gesture");
         let page = viewer.paint_count;
         viewer.queued.push(page);
         Made {
@@ -1394,6 +1406,7 @@ impl Harness {
     pub fn submit_at(&mut self, actor: usize, gesture: Gesture<'_>, millis: f64) -> Submission {
         let viewer = &mut self.viewers[actor];
         let mut encoded = viewer.renderer.request(b'G', &gesture.select(&viewer.view));
+        assert!(!encoded.is_empty(), "Expected one bound gesture");
         encoded.splice(5..5, millis.to_le_bytes());
         self.submit_timed(actor, encoded)
     }

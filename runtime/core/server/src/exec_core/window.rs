@@ -463,6 +463,8 @@ pub(crate) struct Rendered {
     pub expiry: ProviderExpiry,
     pub mounted_membership: bool,
     pub pins: crate::exec_core::WindowTargets,
+    /// The views that the browser computes from now on.
+    pub holds: Option<super::holds::Holds>,
     pub policy: client::BrowserPolicy,
     pub positions: Positions,
     pub image: views::Image,

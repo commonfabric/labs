@@ -3568,6 +3568,7 @@ impl Execution<'_> {
                         &windows,
                         None,
                         None,
+                        None,
                         false,
                         self.began,
                         self.event_labels,

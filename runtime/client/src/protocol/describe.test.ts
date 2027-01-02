@@ -283,6 +283,61 @@ describe("row deliveries from the signed socket", () => {
     expect(besideNull(named)).toBeUndefined();
   });
 
+  it("finds the mounts of a page that computes some of its views", () => {
+    const policies = new FrameWriter("payload");
+    policies.u32(1); // Subscriptions.
+    policies.u32(2);
+    policies.bytes(new Uint8Array(3 * 8 + 4)); // Positions, time and partition.
+    policies.blob(new Uint8Array());
+    policies.u32(0); // Bindings.
+    policies.u32(0); // Floors.
+    policies.u32(0xffff_fffa); // The views that the page computes.
+    policies.u32(2);
+    policies.u32(7);
+    policies.u32(8);
+    policies.u32(0xffff_fff9); // An address with the rows that links name.
+    policies.u32(1);
+    policies.blob(new TextEncoder().encode("cf://host/space/cfrow1:"));
+    policies.u32(2);
+    policies.bytes(new Uint8Array(2 * 32));
+    policies.u32(0xffff_ffff); // One mount, which stays as it was.
+    policies.u32(1);
+    policies.u32(0xffff_ffff);
+    policies.u32(3);
+    policies.u32(0); // Inputs.
+    const { frame } = exportedFrame();
+    const message = { ...frame, identifiers: policies.finish() };
+    expect(reviewMounts(message)).toEqual(new Map([[2, [3]]]));
+  });
+
+  it("finds the mounts of a page in a space with each kind of member", () => {
+    const policies = new FrameWriter("payload");
+    policies.u32(1); // Subscriptions.
+    policies.u32(2);
+    policies.bytes(new Uint8Array(3 * 8 + 4)); // Positions, time and partition.
+    policies.blob(new Uint8Array());
+    policies.u32(0); // Bindings.
+    policies.u32(0); // Floors.
+    policies.u32(0xffff_fffd); // Members, each with its row and its role.
+    policies.u32(3);
+    policies.bytes(new Uint8Array(33));
+    policies.u8(0); // Everyone.
+    policies.bytes(new Uint8Array(33));
+    policies.u8(1); // A person.
+    policies.bytes(new Uint8Array(32));
+    policies.bytes(new Uint8Array(33));
+    policies.u8(2); // A group.
+    policies.text("group");
+    policies.u32(0xffff_ffff); // One mount, which stays as it was.
+    policies.u32(1);
+    policies.u32(0xffff_ffff);
+    policies.u32(3);
+    policies.u32(0); // Inputs.
+    const { frame } = exportedFrame();
+    const message = { ...frame, identifiers: policies.finish() };
+    expect(reviewMounts(message)).toEqual(new Map([[2, [3]]]));
+  });
+
   it("decodes only exported rows in a frame shared with a browser", () => {
     const { description, frame } = exportedFrame();
     const identifiers = new FrameWriter("payload");

@@ -15,7 +15,9 @@ use commonfabric_core_exec::{Datum, Value, client::Event};
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::plan::{HandlerId, PlanHash};
 use commonfabric_core_kernel::LabelDictionary;
-use commonfabric_core_protocol::session::{TAB_LIST_CHANGES, UNANSWERED_EVENTS};
+use commonfabric_core_protocol::session::{
+    COMPUTED_LINKS, COMPUTED_VIEWS, TAB_LIST_CHANGES, UNANSWERED_EVENTS,
+};
 use commonfabric_core_server::{auth::PROTOCOL, protocol::*};
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
@@ -215,6 +217,8 @@ fn browser_features() -> Vec<String> {
         "removed-rows",
         "list-reason",
         TAB_LIST_CHANGES,
+        COMPUTED_VIEWS,
+        COMPUTED_LINKS,
         UNANSWERED_EVENTS,
     ]
     .map(String::from)

@@ -94,7 +94,7 @@ export function reviewSend(
   labels.apply(first.rows, false);
   const name = String(holes[0]);
   const { column } = chat.title;
-  const window = projectionEdits(first.rows, false).find((w) =>
+  const window = projectionEdits(first.rows, false, "review").find((w) =>
     w.view === view && w.template === 0
   );
   const row = window?.edits.find((e) =>

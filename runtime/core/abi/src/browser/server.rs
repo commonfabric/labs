@@ -1,6 +1,6 @@
 //! Encodes authoritative first deliveries and release frames for the row host.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use commonfabric_core_exec::client::{
     BrowserPolicy, ConfirmedRow, First, Frame, Outcome, PlanBytes, RowEdit,
@@ -11,7 +11,8 @@ use commonfabric_core_store::schema::Value;
 
 use super::{MAX_ITEMS, Writer, blob_out};
 use crate::{Error, Result};
-use commonfabric_core_exec::client::views::{Changes, Frames, diff};
+use commonfabric_core_exec::client::views::{Changes, Frames, Links, diff};
+use commonfabric_core_ir::identity::Id;
 
 fn count(write: &mut Writer, count: usize) -> Result<()> {
     if count > MAX_ITEMS {
@@ -107,9 +108,34 @@ pub enum ViewEncoding {
     Compact,
 }
 
+/// Writes each address once for all links that lead to it. An address that ends
+/// in its row leaves the row out, as [`super::read_links`] expects.
+fn links(write: &mut Writer, links: &Links) -> Result<()> {
+    let mut places = BTreeMap::<&str, Vec<&Id>>::new();
+    for (id, to) in links {
+        let row = id.to_string();
+        let digits = row.strip_prefix(super::ROW_ADDRESS).unwrap_or(&row);
+        let place = to.strip_suffix(digits);
+        let place = place.filter(|place| place.ends_with(super::ROW_ADDRESS));
+        let to = place.unwrap_or(to);
+        places.entry(to).or_default().push(id);
+    }
+    count(write, places.len())?;
+    for (to, rows) in places {
+        blob_out(write, to.as_bytes())?;
+        count(write, rows.len())?;
+        for id in rows {
+            write.bytes(id.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+/// `shown` has the addresses of the links, or what changes in them.
 fn policy(
     write: &mut Writer,
     p: &BrowserPolicy,
+    shown: &Links,
     expose: &dyn Fn(&Label) -> Label,
     encoding: ViewEncoding,
 ) -> Result<()> {
@@ -170,6 +196,17 @@ fn policy(
         for row in &p.removed {
             write.bytes(row.as_bytes())?;
         }
+    }
+    if !p.computed.is_empty() {
+        write.u32(u32::MAX - 5)?;
+        count(write, p.computed.len())?;
+        for view in &p.computed {
+            write.u32(view.0)?;
+        }
+    }
+    if !shown.is_empty() {
+        write.u32(u32::MAX - 6)?;
+        links(write, shown)?;
     }
     if let Some(mounts) = &p.mounts {
         write.u32(u32::MAX)?;
@@ -319,7 +356,8 @@ impl ViewEncoding {
         expose: &dyn Fn(&Label) -> Label,
     ) -> Option<Vec<u8>> {
         let (message, labels) = delivery.parts();
-        frame(message, labels, delivery.views(), expose, self).ok()
+        let addresses = delivery.links();
+        frame(message, labels, delivery.views(), addresses, expose, self).ok()
     }
 }
 
@@ -356,8 +394,8 @@ fn first(
     if let Some(count) = subscription.window.count {
         meta.u32(count)?;
     }
-    policy(&mut meta, &message.policy, expose, encoding)?;
     let p = &message.policy;
+    policy(&mut meta, p, &p.links, expose, encoding)?;
     if !p.children.is_empty() || !p.members.is_empty() || !p.targets.is_empty() {
         slots(&mut meta, p)?;
         if !p.targets.is_empty() {
@@ -484,7 +522,7 @@ impl ViewEncoding {
             }
             let mut entry = Writer::payload();
             entry.u32(id).ok()?;
-            policy(&mut entry, p, &Label::clone, self).ok()?;
+            policy(&mut entry, p, &p.links, &Label::clone, self).ok()?;
             let bytes = entry.finish();
             table.bytes(&bytes).ok()?;
             ranges.push(start..start + bytes.len());
@@ -499,6 +537,7 @@ fn frame(
     message: &Frame,
     labels: &[(u32, Label)],
     views: &Frames,
+    addresses: &BTreeMap<u32, Links>,
     expose: &dyn Fn(&Label) -> Label,
     encoding: ViewEncoding,
 ) -> Result<Vec<u8>> {
@@ -513,11 +552,13 @@ fn frame(
         .iter()
         .filter_map(|d| d.policy.as_ref().map(|p| (d.subscription, p)))
         .collect::<Vec<_>>();
+    let unchanged = Links::default();
     if !policies.is_empty() {
         count(&mut table, policies.len())?;
         for &(id, p) in &policies {
             table.u32(id)?;
-            policy(&mut table, p, expose, encoding)?;
+            let changes = addresses.get(&id).unwrap_or(&unchanged);
+            policy(&mut table, p, changes, expose, encoding)?;
         }
         extensions(&mut table, &policies)?;
     }
@@ -712,6 +753,7 @@ mod tests {
             },
             &[],
             &Default::default(),
+            &Default::default(),
             &Clone::clone,
             ViewEncoding::Base,
         )
@@ -760,7 +802,15 @@ mod tests {
                 ..Default::default()
             };
             let mut write = Writer::payload();
-            policy(&mut write, &given, &Clone::clone, ViewEncoding::Base).unwrap();
+            let links = Default::default();
+            policy(
+                &mut write,
+                &given,
+                &links,
+                &Clone::clone,
+                ViewEncoding::Base,
+            )
+            .unwrap();
             let bytes = write.finish();
             let mut read = Reader::payload(&bytes);
             assert!(matches!(
@@ -801,13 +851,31 @@ mod tests {
                 slot: 6,
             }],
             removed: vec![id_from_bytes(&[6; 32]), id_from_bytes(&[7; 32])],
+            computed: [ViewId(7), ViewId(8)].into(),
+            links: [
+                (1, "cf://host/space/cfrow1:".to_owned() + &"01".repeat(32)),
+                (2, "cf://host/space/cfrow1:".to_owned() + &"02".repeat(32)),
+                // Another row, and a link that no longer opens.
+                (3, "cf://host/space/cfrow1:".to_owned() + &"02".repeat(32)),
+                (4, String::new()),
+            ]
+            .into_iter()
+            .map(|(n, to)| (id_from_bytes(&[n; 32]), to))
+            .collect(),
             viewer_role: Some(commonfabric_core_store::schema::Role::Reader),
             ..Default::default()
         };
         let mut write = Writer::payload();
         write.u32(1).unwrap();
         write.u32(5).unwrap();
-        policy(&mut write, &expected, &Clone::clone, ViewEncoding::Base).unwrap();
+        policy(
+            &mut write,
+            &expected,
+            &expected.links,
+            &Clone::clone,
+            ViewEncoding::Base,
+        )
+        .unwrap();
         let table = write.finish();
         let ranges = mount_delivery(&table, true).unwrap().windows;
         assert_eq!(ranges.len(), 3);
@@ -891,6 +959,7 @@ mod tests {
                 message,
                 &[],
                 &Default::default(),
+                &Default::default(),
                 &Clone::clone,
                 ViewEncoding::Base,
             )
@@ -967,6 +1036,7 @@ mod tests {
             &message,
             &[],
             &Default::default(),
+            &Default::default(),
             &Clone::clone,
             ViewEncoding::Base,
         )
@@ -986,6 +1056,7 @@ mod tests {
         let bytes = frame(
             &duplicate,
             &[],
+            &Default::default(),
             &Default::default(),
             &Clone::clone,
             ViewEncoding::Base,
@@ -1054,7 +1125,15 @@ mod tests {
             rows(&mut table, &[], &changes, &Label::clone, encoding).unwrap();
             let first = table.finish();
             let body = blob(&mut Reader::payload(&first)).unwrap();
-            let bytes = frame(&message, &[], &windows, &Label::clone, encoding).unwrap();
+            let bytes = frame(
+                &message,
+                &[],
+                &windows,
+                &Default::default(),
+                &Label::clone,
+                encoding,
+            )
+            .unwrap();
             let ServerMessage::Frame(decoded) = ServerMessage::decode(&bytes).unwrap() else {
                 panic!("Expected a frame")
             };
@@ -1095,6 +1174,7 @@ mod tests {
         let bytes = frame(
             &message,
             &[],
+            &Default::default(),
             &Default::default(),
             &Label::clone,
             ViewEncoding::Base,
@@ -1160,6 +1240,7 @@ mod tests {
             frame(
                 &message,
                 &[],
+                &Default::default(),
                 &Default::default(),
                 &Label::clone,
                 ViewEncoding::Base,

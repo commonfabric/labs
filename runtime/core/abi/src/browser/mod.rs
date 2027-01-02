@@ -8,6 +8,7 @@ use commonfabric_core_exec::{
         Allocation, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedDelta,
         ConfirmedRow, Event, First, Frame, Gesture, GestureMode, Outcome, PlanBytes, Provenance,
         RowEdit, SessionFields, Settlement, TabLists, TabValues, Unanswered, tab_lists::TabRow,
+        views::Links,
     },
     render::{Change, InstanceRef},
     subs::ViewWindow,
@@ -47,6 +48,13 @@ impl Core {
     #[doc(hidden)]
     pub fn never_waits(&mut self) {
         self.browser.never_waits = true;
+    }
+
+    /// Why this core did not compute the last press.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn unpredicted(&self) -> Option<commonfabric_core_exec::client::Unpredicted> {
+        self.browser.unpredicted
     }
 
     /// Applies a server message using the row-client CRAB envelope.
@@ -756,6 +764,27 @@ fn policy_inputs(read: &mut Reader) -> Result<PlanTable<InputId, FieldUse>> {
     })
 }
 
+/// How an address ends that names a row, before the identifier of the row.
+const ROW_ADDRESS: &str = "cfrow1:";
+
+/// Reads the addresses of links, grouped by address. An address that lacks its
+/// row names the row of each link.
+fn read_links(read: &mut Reader) -> Result<Links> {
+    let places = list(read, |r| {
+        let to = std::str::from_utf8(blob(r)?).map_err(|_| Error::Encoding)?;
+        let rows = list(r, |r| r.fixed::<32>())?;
+        Ok((to.to_owned(), rows))
+    })?;
+    let links = places.iter().flat_map(|(to, rows)| {
+        rows.iter().map(move |row| {
+            let id = id_from_bytes(row);
+            let place = to.strip_suffix(ROW_ADDRESS);
+            (id, place.map_or(to.clone(), |place| format!("{place}{id}")))
+        })
+    });
+    unique(links.collect())
+}
+
 fn read_policy(
     read: &mut Reader,
     prior: Option<&[commonfabric_core_exec::client::views::Mount]>,
@@ -827,6 +856,18 @@ fn read_policy(
     } else {
         vec![]
     };
+    let computed = if read.remaining().starts_with(&(u32::MAX - 5).to_le_bytes()) {
+        read.u32()?;
+        list(read, |r| Ok(ViewId(r.u32()?)))?.into_iter().collect()
+    } else {
+        Default::default()
+    };
+    let links = if read.remaining().starts_with(&(u32::MAX - 6).to_le_bytes()) {
+        read.u32()?;
+        read_links(read)?
+    } else {
+        Default::default()
+    };
     let mounts = if read.remaining().starts_with(&u32::MAX.to_le_bytes()) {
         read.u32()?;
         record(read.remaining().len());
@@ -868,6 +909,8 @@ fn read_policy(
         mounts,
         undrawn,
         removed,
+        computed,
+        links,
         space_members,
         viewer_role,
         inputs,

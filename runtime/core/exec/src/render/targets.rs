@@ -240,6 +240,12 @@ impl Target {
             let name = author(evidence.integrity(), evaluator.session.principal_key());
             value = Datum::new(Value::Text(name.as_str().into()), value.label);
         }
+        if allowed
+            && let Some(links) = evaluator.links
+            && matches!(hole.sink, SinkClass::InsideLink | SinkClass::OutsideLink)
+        {
+            value = crate::client::views::follow(evaluator, def.view, hole, &value, links, labels)?;
+        }
         Ok(allowed.then_some(value))
     }
 }

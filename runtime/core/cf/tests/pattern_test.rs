@@ -1771,10 +1771,13 @@ fn handler_creates_a_linked_child_with_its_inputs() {
             }
         })
         .collect::<Vec<_>>();
-    assert_eq!(children.len(), 1);
+    // The board of the test comes first.
+    let [_, child] = children[..] else {
+        panic!("{} instances", children.len())
+    };
     store
         .read(|snapshot| {
-            let child = snapshot.instance(children[0])?.unwrap();
+            let child = snapshot.instance(child)?.unwrap();
             let bindings = snapshot.bindings(child.id)?;
             assert_eq!(bindings.len(), 1);
             let Source::Value(title) = &bindings.values().next().unwrap().source else {

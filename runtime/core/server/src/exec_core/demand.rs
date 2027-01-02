@@ -140,15 +140,15 @@ pub(super) fn checked_destinations(plan: &ExecutablePlan) -> bool {
     plan.templates
         .values()
         .flat_map(|t| t.holes.values())
-        .any(|h| {
-            matches!(
-                h.sink,
-                SinkClass::InsideLink
-                    | SinkClass::OutsideLink
-                    | SinkClass::Title
-                    | SinkClass::BlobSource
-            )
-        })
+        .any(|h| checked_destination(&h.sink))
+}
+
+/// Whether the server decides where a value of this sink may lead.
+pub(super) fn checked_destination(sink: &SinkClass) -> bool {
+    matches!(
+        sink,
+        SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title | SinkClass::BlobSource
+    )
 }
 
 /// Returns whether `plan` shows an instance that a row of its own names. Such an
@@ -433,6 +433,19 @@ fn reads_captured_list(plan: &ExecutablePlan, routes: &PlanTable<SiteId, Handler
     })
 }
 
+/// What the browser of a session can do that decides which rows a page gets.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Abilities {
+    /// It opens the instances that a page shows by itself.
+    pub parts: bool,
+
+    /// It learns which views it computes.
+    pub computed_views: bool,
+
+    /// It decides where the links of these views lead.
+    pub computed_links: bool,
+}
+
 impl Demand {
     /// The relations of which the browser gets rows beside the finished views.
     pub fn released_relations(&self) -> impl Iterator<Item = RelationId> {
@@ -442,6 +455,13 @@ impl Demand {
             .copied()
             .chain(self.holds.relations())
             .chain(editors.map(|editor| editor.field.relation))
+    }
+
+    /// Whether the page edits a field of `relation` for this person, and gets
+    /// only that field of the row.
+    pub fn edits(&self, relation: RelationId) -> bool {
+        let mut editors = self.projected_editors.values();
+        editors.any(|editor| editor.field.relation == relation)
     }
 
     /// Hydrate response rows for the server-side join, keeping them out of
@@ -573,7 +593,7 @@ impl Demand {
         // Few pages have a row that a view shows in full, so this waits for one.
         let mut admission = None;
         let mut rows = BTreeMap::new();
-        for &relation in &self.prediction {
+        for &relation in self.prediction.difference(self.holds.complete()) {
             let Some(source) = root.relation(key(plan, relation)) else {
                 continue;
             };
@@ -624,8 +644,9 @@ impl Demand {
         subscription: BrowserSubscription,
         policy: &BrowserPolicy,
         directory: bool,
-        opens_parts: bool,
+        abilities: Abilities,
     ) -> HostResult<Self> {
+        let opens_parts = abilities.parts;
         let view = plan.views.get(&subscription.view).ok_or("Unknown view")?;
         // Every bound singleton is needed to resolve the browser's input table.
         let mut relations: BTreeSet<_> = policy.inputs.values().map(|f| f.relation).collect();
@@ -864,6 +885,11 @@ impl Demand {
             .collect();
         // Keep the checked text for a page that loses an input hold.
         remote.extend(text_properties.keys());
+        // A guest asks for a file by its place in a finished view.
+        let templates = plan.templates.values();
+        let files = templates.filter(|template| template.root.gives_files());
+        let files = files.map(|template| template.view);
+        remote.extend(files.filter(|view| mounted.contains(view)));
         let calls: BTreeMap<_, _> = (mounted.iter())
             .map(|&id| (id, calls::read_by(plan, id)))
             .filter(|(_, states)| !states.is_empty())
@@ -1111,7 +1137,7 @@ impl Demand {
                 relations
             },
         };
-        demand.holds = holds::Holds::new(&verified, policy, &demand);
+        demand.holds = holds::Holds::new(&verified, policy, &demand, abilities);
         Ok(demand)
     }
 }

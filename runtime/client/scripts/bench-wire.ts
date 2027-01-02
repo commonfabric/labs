@@ -185,9 +185,9 @@ export async function wire(
         const list = (index: number) =>
           demo.topicViews["entry#Topics.[UI]/list/" + index];
         if (first.kind !== "first") throw new Error("Missing Topics baseline");
-        const activity = projectionEdits(first.rows, false).find((window) =>
-          window.view === list(0) && window.template === 1
-        );
+        const activity = projectionEdits(first.rows, false, "review").find((
+          window,
+        ) => window.view === list(0) && window.template === 1);
         const numbers = activity?.edits.flatMap((edit) =>
           edit.kind === "place" ? [demo.topicIds.indexOf(edit.id) + 1] : []
         );

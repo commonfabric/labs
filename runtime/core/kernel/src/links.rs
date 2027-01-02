@@ -23,6 +23,34 @@ pub fn is_direct_event(atom: &IntegrityAtom) -> bool {
         && received_at.is_empty() && value_digest.is_empty())
 }
 
+/// Whether a link may have the outside address `url` (CLIENT-110). Nothing
+/// contacts the address.
+pub fn outside_url(url: &str) -> bool {
+    if url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return false;
+    };
+    if scheme.eq_ignore_ascii_case("mailto") || scheme.eq_ignore_ascii_case("tel") {
+        return !rest.is_empty() && !rest.starts_with('/');
+    }
+    let destination = url.split_once('#').map_or(url, |(base, _)| base);
+    let Ok(uri) = destination.parse::<http::Uri>() else {
+        return false;
+    };
+    uri.scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+        && uri.authority().is_some_and(|a| {
+            !a.host().is_empty()
+                && !a.as_str().contains('@')
+                && (a.as_str() == a.host() || a.port().is_some())
+        })
+}
+
 /// Decides whether the outside address `url` is sent to `viewer`, so that it
 /// leaves when they follow its link (LABEL-109). `labels` are those of the
 /// address and of what chose it, the last one that of its text. The caller has
@@ -73,6 +101,36 @@ pub(crate) fn may_lift(label: &Label, person: &str) -> bool {
 /// `people` must be permitted to read all of them.
 pub fn may_open(labels: &[Label], people: Option<&Label>) -> bool {
     people.is_none_or(|people| labels.iter().all(|label| within_ceiling(label, people)))
+}
+
+#[test]
+fn web_destinations_keep_fragments_out_of_the_authority() {
+    assert!(outside_url("HTTP://example.com"));
+    assert!(outside_url("HTTPS://example.com"));
+    assert!(outside_url("https://example.com#section@1"));
+    assert!(outside_url("http://example.com/path?q=@#anchor"));
+    assert!(outside_url("mailto:team@example.org?subject=Hello%20there"));
+    assert!(outside_url("TEL:+15550123"));
+    for invalid in [
+        "javascript:alert(1)",
+        "data:text/plain,hi",
+        "blob:https://example.com/id",
+        "file:///tmp/file",
+        "cf://example.com",
+        "not a URL",
+        "tel:",
+        "mailto://example.org",
+        "mailto:test@example.org\n",
+        "http://user:pass@example.com",
+        "https://example.com:65536",
+        "https://user@example.com#section",
+        "https://@example.com#section",
+        "https://example.com#back\\slash",
+        "https://#example.com",
+        "ftp://example.com#section",
+    ] {
+        assert!(!outside_url(invalid), "{invalid}");
+    }
 }
 
 #[test]
