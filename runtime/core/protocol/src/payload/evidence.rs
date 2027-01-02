@@ -115,10 +115,24 @@ macro_rules! variants {
     }
 }
 
-fields!(Label {
-    confidentiality,
-    integrity
-});
+impl Binary for Label {
+    fn read(input: &mut Reader) -> Result<Self> {
+        Ok(Self {
+            confidentiality: Binary::read(input)?,
+            integrity: Binary::read(input)?,
+        })
+    }
+    /// Leaves out which functions made the value, because only the server that
+    /// ran them vouches for them. With less evidence, a receiver can only
+    /// refuse more.
+    fn write(&self, out: &mut Writer) -> Result<()> {
+        self.confidentiality.write(out)?;
+        let sent = |atom: &&IntegrityAtom| !matches!(atom, IntegrityAtom::TransformedBy(_));
+        count(out, self.integrity.iter().filter(sent).count())?;
+        let mut sent = self.integrity.iter().filter(sent);
+        sent.try_for_each(|atom| atom.write(out))
+    }
+}
 fields!(PinnedSource { url, commit_sha });
 fields!(CommandCapture {
     kernel_name,
@@ -347,6 +361,30 @@ mod tests {
                 label
             );
         }
+    }
+
+    #[test]
+    fn a_label_travels_without_the_functions_that_made_its_value() {
+        let sent = Label {
+            confidentiality: vec![vec![Atom::User("did:ada".into())]],
+            integrity: vec![IntegrityAtom::RuntimeImage {
+                image_hash: "image".into(),
+            }],
+        };
+        let operation = Operation::Verified {
+            code_hash: [1; 32],
+            operation: "tally".into(),
+        };
+        let mut made =
+            decisions::exchange::derive_transformed_label(std::slice::from_ref(&sent), &operation);
+        made.integrity.extend(sent.integrity.iter().cloned());
+        assert_eq!(made.integrity.len(), 2);
+        let mut output = Writer::payload();
+        encode(&mut output, &made).unwrap();
+        let received = decode::<Label>(&mut Reader::payload(&output.finish()));
+        assert_eq!(received.unwrap(), sent);
+        // A list of claims that is no label can be a requirement.
+        assert!(encode(&mut Writer::payload(), &made.integrity).is_err());
     }
 
     /// The client's own check of a label reads the same bytes
