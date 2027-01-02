@@ -195,3 +195,30 @@ async fn a_release_has_evidence_once_its_source_gives_its_plan() {
     assert!(has_evidence(&host, space, plan).await);
     host.stop().await;
 }
+
+/// The evidence itself stays on the server, so it does not keep a page from
+/// opening that shows what such a function made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_shows_what_a_function_with_evidence_made() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("public")).unwrap();
+    let mut host = Host::start(root.path()).await;
+    let space = host.create(None, 10).await;
+    let address = host.address(space);
+    let saved = release(&mut host, &address, POLL, None, 11, 0).await;
+    assert!(has_evidence(&host, space, hash(&saved["plan_hash"])).await);
+    let verb = at(&address, Entity::SpaceInstance, vec!["instantiate".into()]).unwrap();
+    let args = json!({"lineage": saved["lineage"], "bindings": {}, "root": false});
+    let mut confirm = |_: &serde_json::Value| Ok(false);
+    let made = host.client.call(&verb, args, [18; 32], &mut confirm);
+    let made = committed(made.await.unwrap());
+    let instance = parse_lenient(made["instance"].as_str().unwrap(), None).unwrap();
+    let Some(Entity::Row(instance)) = instance.entity().cloned() else {
+        panic!("{instance:?}")
+    };
+    let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
+    let view = lock.views.active["entry#Poll.[UI]"];
+    let tab = socket::authenticate_url(format!("ws://{}/ws", host.authority), 1).await;
+    socket::subscription(tab, space.to_vec(), instance.to_vec(), true, view).await;
+    host.stop().await;
+}
