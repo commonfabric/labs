@@ -189,6 +189,24 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         is_fixed
     }
 
+    /// Gives the task `id` a private list with this number of texts as its state.
+    fn set_private_list(&mut self, id: u16, length: usize) {
+        let label = self.labels.intern(private()).unwrap();
+        let text = Datum::new(Value::Text("tag".into()), label.clone());
+        self.set_state_value(id, Datum::new(Value::Array(vec![text; length]), label));
+    }
+
+    fn set_state_value(&mut self, id: u16, value: Datum) {
+        let relation = self.relation();
+        let field = FieldId(self.lock.fields[&relation.0].active["state"]);
+        let row = RowKey {
+            relation,
+            id: row_id(id),
+        };
+        let row = self.world.rows.get_mut(&row).unwrap();
+        row.fields.insert(field, value);
+    }
+
     /// Makes it private that the task `id` exists.
     pub(super) fn hide(&mut self, id: u16) {
         let label = self.labels.intern(private()).unwrap();
@@ -695,6 +713,39 @@ fn a_row_keeps_its_own_author_and_gains_no_other() {
             assert!(row.integrity().is_empty(), "{list}");
         }
     }
+}
+
+/// The fuel that is left decides what else can run, and that is visible. So the
+/// length of a list that a reader may not know must not change what its row costs.
+#[test]
+fn a_row_costs_the_same_however_long_a_list_in_it_is() {
+    let fuel = [0, 1, 50].map(|length| {
+        let list = "{ list: s.tasks.map((t) => ({ v: t.state })) }";
+        let mut tasks = Tasks::with_state("string[]", list);
+        tasks.insert(1, PUBLIC, "a", None);
+        tasks.set_private_list(1, length);
+        let (output, fuel) = tasks.fuel_view();
+        assert_eq!(output.unwrap().rows.len(), 1);
+        fuel
+    });
+    assert_eq!(fuel, [fuel[0]; 3]);
+}
+
+#[test]
+fn a_field_that_nests_too_deeply_names_the_limit() {
+    use commonfabric_core_oplib::collections::MAX_DEPTH;
+    let list = "{ list: s.tasks.map((t) => ({ v: t.state })) }";
+    let mut tasks = Tasks::with_state("string[]", list);
+    tasks.insert(1, PUBLIC, "a", None);
+    let public = tasks.labels.public();
+    let mut value = Datum::new(Value::Reason(UnavailableReason::Error), public.clone());
+    for _ in 0..=MAX_DEPTH {
+        value = Datum::new(Value::Array(vec![value]), public.clone());
+    }
+    tasks.set_state_value(1, value);
+    let (output, counts) = tasks.measured_view();
+    assert!(output.is_err());
+    assert_eq!(counts.limit, Some((Limit::ValueDepth, MAX_DEPTH as u64)));
 }
 
 #[test]

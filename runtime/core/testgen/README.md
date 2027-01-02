@@ -32,7 +32,9 @@ It is a library for tests and is not part of a shipped build.
 - `tests/paired.rs` runs each case on the reference interpreter and the
   executor. The viewer must observe the same result, fault, changes and fuel in
   both states. The two interpreters must produce the same record. A second test
-  runs handlers built around each operation, and requires some to complete.
+  ends each run at every possible fuel limit, because where a run ends must not
+  tell the viewer anything either. A third test runs handlers built around each
+  operation, and requires some to complete.
 - `tests/known.rs` holds one minimal case for each known difference between the
   interpreters. `tests/interpreters/compare.rs` excuses those differences in
   generated cases. A difference that is fixed fails its test in `known.rs`,

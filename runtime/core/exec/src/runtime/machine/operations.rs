@@ -5,7 +5,9 @@ use std::rc::Rc;
 use crate::{eval::order::Key, issues::marker, try_map};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::{Access, PrincipalClaim};
-use commonfabric_core_oplib::{profile::BootstrapLibraryOp, search, vector};
+use commonfabric_core_oplib::{
+    collections::MAX_MEDIA_TYPE, profile::BootstrapLibraryOp, search, vector,
+};
 
 use super::{Datum, Failure, FailureKind, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::runtime::{Change, CollectionEdit, Destination, Read, Reference, numeric};
@@ -456,6 +458,9 @@ impl Machine<'_, '_, '_> {
                 if matches!(op, BlobSize { .. }) {
                     numeric::number(file.size as f64)
                 } else {
+                    // The length can be private, and the memory that is left is
+                    // not. So every media type costs as much as the longest.
+                    self.allocate(MAX_MEDIA_TYPE.saturating_sub(file.media_type.len()))?;
                     Value::Text(Text::from(file.media_type.as_str()))
                 }
             }

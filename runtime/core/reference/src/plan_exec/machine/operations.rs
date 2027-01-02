@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::{Access, PrincipalClaim};
-use commonfabric_core_oplib::{profile::BootstrapLibraryOp, vector};
+use commonfabric_core_oplib::{collections::MAX_MEDIA_TYPE, profile::BootstrapLibraryOp, vector};
 
 use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::plan_exec::{Change, CollectionEdit, Destination, Read, Reference, library, numeric};
@@ -727,6 +727,10 @@ impl Machine<'_, '_, '_> {
                     return Err(RunFault::InvalidValue.into());
                 };
                 if matches!(instruction.operation, BlobType { .. }) {
+                    // The length can be private, and the memory that is left is
+                    // not. So every media type costs as much as the longest.
+                    let length = file.2.index_key().len();
+                    self.allocate(MAX_MEDIA_TYPE.saturating_sub(length))?;
                     Value::Text(file.2.clone())
                 } else {
                     Value::Number(Number::new(file.3 as f64))

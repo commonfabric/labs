@@ -1,4 +1,5 @@
-//! Checks which files of another space a run would store (EFFECT-56).
+//! Checks which files of another space a run would store (EFFECT-56), and what
+//! the use of a file tells about it.
 
 use super::json::App;
 use super::*;
@@ -107,4 +108,58 @@ fn only_a_reader_of_the_file_learns_why_its_event_is_refused() {
     ] {
         assert_eq!(app.refuse_foreign_files(run, &HERE, viewer), expected);
     }
+}
+
+/// Whether a run reaches its memory limit is visible, also to a reader who may
+/// not know the file whose type it uses.
+#[test]
+fn the_memory_of_a_run_does_not_tell_how_long_the_type_of_a_file_is() {
+    // These copies fill nearly all of the memory, and a text fills the rest.
+    let copies = "length += list.slice().length;".repeat(127);
+    let mut app = App::new(&format!(
+        r#"
+import {{handler, pattern, type BlobRef, type Default, type PatternState}} from '@commonfabric/pattern-language';
+type State = {{length: Default<number, 0>}};
+const use = handler<{{file: BlobRef; list: boolean[]; rest: number}}, State>(({{file, list, rest}}, s) => {{
+  let length = 0;
+  {copies}
+  s.length = length + "x".repeat(rest).length + file.type.length;
+}});
+export default pattern((s: PatternState<State>) => ({{length: s.length, use: use(s)}}));
+"#
+    ));
+    let mut fits = |media_type: &str, rest: u32| {
+        let file = BlobRef {
+            space: HERE,
+            hash: [2; 32],
+            media_type: media_type.into(),
+            size: 1,
+            upload: None,
+        };
+        let public = app.labels.public();
+        let file = Datum::new(Value::Blob(Box::new(file)), public.clone());
+        let element = Datum::new(Value::Bool(true), public.clone());
+        let list = Datum::new(Value::Array(vec![element; 4096]), public.clone());
+        let rest = Datum::new(Value::Number(Number::new(rest.into())), public);
+        let event = Value::Record([(0, file), (1, list), (2, rest)].into());
+        match app.send("use", event, "alice").0.result {
+            Ok(_) => true,
+            Err(failed) => {
+                assert_eq!(failed.fault, RunFault::ResourceLimit);
+                false
+            }
+        }
+    };
+    let longest = format!("a/{}", "b".repeat(253));
+    let (mut most, mut too_much) = (0_u32, 300_000);
+    while most + 1 < too_much {
+        let rest = most.midpoint(too_much);
+        match fits(&longest, rest) {
+            true => most = rest,
+            false => too_much = rest,
+        }
+    }
+    assert!(most > 0);
+    assert!(fits("a/b", most));
+    assert!(!fits("a/b", too_much));
 }
