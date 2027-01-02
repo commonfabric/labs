@@ -151,9 +151,9 @@ impl Host {
                     let compared = self.shared.following.compared.lock().unwrap();
                     let mut entries = compared.entries.iter();
                     if let Some((_, result)) = entries.find(|((p, _), _)| *p == plan)
-                        && let Some(version) = result.get()
+                        && let Some(compiled) = result.get()
                     {
-                        return version.clone();
+                        return compiled.as_ref().map(|c| c.version.clone());
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -255,5 +255,7 @@ async fn a_release_names_the_compiler_of_a_server_that_gives_its_plan() {
     host.stop().await;
 }
 
+#[path = "tests/evidence.rs"]
+mod evidence;
 #[path = "tests/privacy.rs"]
 mod privacy;

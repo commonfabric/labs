@@ -7,7 +7,7 @@ use super::*;
 use crate::{
     auth::log_error,
     compile::{CompileError, CompilePool},
-    source::compiled_plan,
+    source::{FromSource, compiled_plan},
 };
 use commonfabric_core_exec::space_instance::Saved;
 use tokio::sync::OnceCell;
@@ -54,10 +54,10 @@ impl Compiler {
     }
 }
 
-/// For a plan and a bundle, the version of this server's compiler if it gives
-/// that plan from that bundle. Spaces that run one release share the entry.
-/// It ends with the process, so another build compares again.
-pub(super) type Compared = Mutex<Cache<(Hash, Hash), Arc<OnceCell<Option<String>>>, 128>>;
+/// For a plan and a bundle, what this server's compiler gives if that is the
+/// plan. Spaces that run one release share the entry. It ends with the process,
+/// so another build compares again.
+pub(super) type Compared = Mutex<Cache<(Hash, Hash), Arc<OnceCell<Option<FromSource>>>, 128>>;
 
 /// Why a comparison could not reach its space.
 enum Stopped {
@@ -150,7 +150,8 @@ async fn run(dir: Arc<Shared>, space: SpaceId, release: Saved) {
 }
 
 /// Compiles one release and records the compiler if it gives the release's
-/// plan.
+/// plan. The functions that a policy of the plan names have evidence from then
+/// on.
 async fn compare(dir: &Arc<Shared>, space: SpaceId, release: Saved) -> Result<(), Stopped> {
     let (plan, Some(bundle)) = (release.plan_hash, release.bundle_id) else {
         return Ok(());
@@ -166,7 +167,7 @@ async fn compare(dir: &Arc<Shared>, space: SpaceId, release: Saved) -> Result<()
             }
         }
     };
-    let version = result
+    let compiled = result
         .get_or_try_init(|| async {
             let read = move |live: &mut Live| Ok(live.core.installed_source(plan)?);
             let source = with_space(dir, space, read).await?;
@@ -175,19 +176,40 @@ async fn compare(dir: &Arc<Shared>, space: SpaceId, release: Saved) -> Result<()
             Ok::<_, Stopped>(compile(dir.following.runtime(), &source, plan).await)
         })
         .await?;
-    if let Some(version) = version.clone() {
-        let record =
-            move |live: &mut Live| Ok(live.core.record_compiler(plan, bundle, &version)?);
-        with_space(dir, space, record).await?;
+    if let Some(FromSource { version, linked }) = compiled.clone() {
+        let record = move |live: &mut Live| {
+            live.core.record_compiler(plan, &linked, bundle, &version)?;
+            live.application.plans.gains_evidence(live.core.store())
+        };
+        if with_space(dir, space, record).await? {
+            reload(dir, space, release).await?;
+        }
         #[cfg(test)]
         dir.following.compiler_changed.notify_waiters();
     }
     Ok(())
 }
 
-/// Returns the version of this server's compiler if it gives `plan` from
-/// `source`.
-async fn compile(rt: &Runtime, source: &StoredSourceBundle, plan: PlanHash) -> Option<String> {
+/// Makes the pages of a space use new copies of its plans. As after an
+/// installation, a browser can have to connect again.
+async fn reload(dir: &Arc<Shared>, space: SpaceId, release: Saved) -> Result<(), Stopped> {
+    let turn = dir.turn(space).await.map_err(|_| Stopped::Refused)?;
+    let reloaded = recompile::in_turn(dir, turn, release, |live| {
+        live.publication_changed(true)?;
+        Ok(Some(()))
+    });
+    if reloaded.await.map_err(Stopped::Failed)?.is_some() {
+        let shared = dir.clone();
+        let announce = move || shared.invalidate_home(space);
+        let announced = dir.tasks.spawn_blocking(announce).await;
+        announced.map_err(|error| Stopped::Failed(error.into()))?;
+        dir.deliver_once_admitted(space);
+    }
+    Ok(())
+}
+
+/// Returns what this server's compiler gives from `source` if that is `plan`.
+async fn compile(rt: &Runtime, source: &StoredSourceBundle, plan: PlanHash) -> Option<FromSource> {
     let server = PrincipalId(rt.key.did().digest());
     let mut failures = 0;
     loop {
@@ -196,7 +218,7 @@ async fn compile(rt: &Runtime, source: &StoredSourceBundle, plan: PlanHash) -> O
         let result = compiled_plan(&pool, server, source, plan).await;
         drop((pool, turn));
         let wait = match result {
-            Ok(version) => return version,
+            Ok(compiled) => return compiled,
             Err(CompileError::Busy { retry_after_ms }) => {
                 Duration::from_millis(retry_after_ms).max(Duration::from_secs(1))
             }

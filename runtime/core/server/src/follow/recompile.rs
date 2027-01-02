@@ -253,7 +253,7 @@ fn wait(last: &Recompile) -> Option<Duration> {
 
 /// Runs `work` in the space's turn if the space is awake and the lineage still
 /// runs the version `running`.
-async fn in_turn<T: Send + 'static>(
+pub(super) async fn in_turn<T: Send + 'static>(
     dir: &Shared,
     mut turn: Turn,
     running: Saved,

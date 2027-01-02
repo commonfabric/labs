@@ -1496,7 +1496,7 @@ fn a_plan_is_a_basis_only_once_it_is_known_to_come_from_its_source() {
     ));
 
     // A server that compiles the source later can find the same plan.
-    s.record_compiler(running.plan_hash, bundle.bundle_hash, "7")
+    s.record_compiler(running.plan_hash, &[], bundle.bundle_hash, "7")
         .unwrap();
     let (plan, _) = s.compiled_version(LINEAGE, u64::MAX).unwrap().unwrap();
     assert_eq!(plan, running.plan_hash);

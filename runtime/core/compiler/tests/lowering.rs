@@ -8921,7 +8921,7 @@ fn exchange_sets_cannot_take_ownership_of_imported_rules() {
 }
 
 #[test]
-fn exchange_rule_notices_do_not_hide_invalid_rule_sets() {
+fn an_exchange_rule_set_needs_a_static_array_of_local_rules() {
     for (args, reason) in [
         ("", "expected one static argument"),
         ("release", "expected a static array of local rules"),
@@ -8936,25 +8936,6 @@ fn exchange_rule_notices_do_not_hide_invalid_rule_sets() {
         assert_eq!(error.severity, Severity::Error);
         assert_eq!(error.message, reason);
     }
-}
-
-/// The rule compiles, because the same source becomes right once a server gives
-/// the evidence.
-#[test]
-fn exchange_rule_for_evidence_that_no_server_gives_has_a_notice() {
-    let notices = |source: &str| match parity(&request(source)) {
-        CompileResponse::Analyzed { diagnostics, .. } => diagnostics,
-        rejected => panic!("{rejected:?}"),
-    };
-    let [notice] = &notices(WITNESSED_RULES)[..] else {
-        panic!("one notice for the rule")
-    };
-    assert_eq!(
-        (&notice.severity, notice.rule.as_str(), notice.line),
-        (&Severity::Notice, "LANG-27", 3)
-    );
-    assert!(notice.message.ends_with("so this rule never applies."));
-    assert_eq!(notices(READER_RULES), []);
 }
 
 #[test]

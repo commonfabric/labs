@@ -12,9 +12,10 @@ use crate::{
     http::PlanAssets,
 };
 use axum::body::Bytes;
+use commonfabric_core_compiler::recorded_version;
 use commonfabric_core_exec::{
     eval::indexed::SortedWindow,
-    space_instance::{PrivatePlan, outdated},
+    space_instance::{PrivatePlan, following::compilers, outdated},
 };
 use commonfabric_core_ir::plan::{
     ExecutablePlan, PlanHash, QueryId, SubPlanTarget, WishSource, WishSpec, decode_executable,
@@ -96,6 +97,13 @@ impl PlanAsset {
     /// The windows that the engine can read through an index.
     pub(crate) fn windows(&self) -> &BTreeMap<QueryId, SortedWindow> {
         &self.windows
+    }
+
+    /// Whether a policy of the plan names functions that the copy does not
+    /// endorse, and `store` now says that the plan comes from its source.
+    fn gains_evidence(&self, store: &Store) -> HostResult<bool> {
+        Ok(self.installed.lacks_endorsement()
+            && from_source(store, self.installed.verified().hash())?)
     }
 
     fn cost(&self) -> usize {
@@ -401,8 +409,34 @@ impl SpacePlans {
         false
     }
 
-    /// Verifies the plan in `bytes` if it links no other one. A plan that does
-    /// is only decoded, and its hash is not checked.
+    /// Whether the space keeps a copy of a plan without evidence that `store`
+    /// now allows. The next use of the plan makes another copy.
+    pub(crate) fn gains_evidence(&self, store: &Store) -> HostResult<bool> {
+        let used = self.used.borrow();
+        for plan in used.values().filter_map(Weak::upgrade) {
+            if plan.gains_evidence(store)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Returns `plan` unless another copy of it would have more evidence.
+    pub(crate) fn unless_outdone(
+        &self,
+        store: &Store,
+        plan: Option<Arc<PlanAsset>>,
+    ) -> HostResult<Option<Arc<PlanAsset>>> {
+        match plan {
+            Some(plan) if plan.gains_evidence(store)? => Ok(None),
+            plan => Ok(plan),
+        }
+    }
+
+    /// Verifies the plan in `bytes` if that needs nothing from a store. The
+    /// imports of a plan come from there, and so does what is known about its
+    /// origin, which matters if a policy names functions of the plan. Such a
+    /// plan is only decoded, and its hash is not checked.
     fn single(&self, hash: PlanHash, bytes: &[u8]) -> Option<Declared> {
         if let Some(plan) = self.verified(hash, bytes) {
             return Some(Declared::Verified(plan));
@@ -419,7 +453,7 @@ impl SpacePlans {
                 return None;
             }
         };
-        if !plan.sub_plans.is_empty() {
+        if !plan.sub_plans.is_empty() || !plan.interface.transformations.is_empty() {
             return Some(Declared::Decoded(plan.into()));
         }
         match InstalledPlan::from_executable(plan, hash) {
@@ -435,10 +469,10 @@ impl SpacePlans {
         }
     }
 
-    /// Verifies the plan in `bytes` against its hash. A plan that links others
-    /// needs their code from `store`. Returns nothing for other code than the
-    /// hash names, and for a plan that does not pass the checks. A read that
-    /// fails is an error, because a later one can succeed.
+    /// Verifies the plan in `bytes` against its hash. The store has the imports
+    /// of the plan and the record of its compiler. Returns nothing for other
+    /// code than the hash names, and for a plan that does not pass the checks.
+    /// A read that fails is an error, because a later one can succeed.
     pub(crate) fn plan(
         &self,
         store: &Store,
@@ -467,8 +501,10 @@ impl SpacePlans {
         private: Option<PrivatePlan<'_>>,
     ) -> HostResult<Option<Arc<PlanAsset>>> {
         match self.single(hash, bytes) {
-            Some(Declared::Verified(plan)) => return Ok(Some(plan)),
-            Some(Declared::Decoded(_)) => {}
+            Some(Declared::Verified(plan)) if !plan.gains_evidence(store)? => {
+                return Ok(Some(plan));
+            }
+            Some(_) => {}
             None => return Ok(None),
         }
         let retained = private.map_or_else(Vec::new, |plan| {
@@ -624,6 +660,17 @@ pub(crate) fn configured(store: &Store) -> HostResult<Vec<Instance>> {
         .filter(|lineage| retained.contains(lineage))
         .filter_map(|lineage| crate::exec_core::install::configured(store, lineage).transpose())
         .collect()
+}
+
+/// Whether a compiler is recorded that gave the plan `hash` from a source
+/// (PLAN-96). The server writes the version when it compiles a save, and for a
+/// release once its bundle gave the same plan (LIFE-97). `0.0.0` names no
+/// single compiler. Any source will do, because the hash covers the code and
+/// the modules that the evidence names. So every installation of the plan in a
+/// space has the same evidence, and it stays valid.
+pub(crate) fn from_source(store: &Store, hash: PlanHash) -> HostResult<bool> {
+    let mut versions = compilers(store, hash)?;
+    Ok(versions.any(|version| recorded_version(&version).is_some_and(|version| version > 0)))
 }
 
 /// Whether `bytes` are the ones that a plan's hash was made from. This build

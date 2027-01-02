@@ -19,7 +19,8 @@ use std::collections::{BTreeMap, BTreeSet};
 const GENERATIONS: u32 = 7;
 const MAPS: u32 = 9;
 const RELEASE_LINKS: u32 = 8;
-/// For a release's plan, a compiler that gave it and the bundle it came from.
+/// For a release's plan, a compiler that gave it and the bundle it came from. For
+/// a plan that one links, the compiler and no bundle.
 const COMPILERS: u32 = 10;
 const INTERNAL: u32 = 28;
 const INVALID: Error = Error::Format("Invalid release generation");
@@ -169,6 +170,13 @@ fn release_compiler(
     plan: PlanHash,
     bundle: Hash,
 ) -> binding::Result<Option<String>> {
+    let compared = compared(store, plan)?.filter(|(_, source)| *source == bundle);
+    Ok(compared.map(|(version, _)| version))
+}
+
+/// Returns the version of a compiler that gave `plan` for a release. The bundle
+/// is the one whose entry pattern has this plan, and empty for a linked plan.
+fn compared(store: &Store, plan: PlanHash) -> binding::Result<Option<(String, Vec<u8>)>> {
     let Some(mut row) = projection::get(store, COMPILERS, plan.0)? else {
         return Ok(None);
     };
@@ -177,10 +185,20 @@ fn release_compiler(
     else {
         return Err(INVALID);
     };
-    if source != bundle {
-        return Ok(None);
-    }
-    String::from_utf8(version).map(Some).map_err(|_| INVALID)
+    let version = String::from_utf8(version).map_err(|_| INVALID)?;
+    Ok(Some((version, source)))
+}
+
+/// The recorded versions of compilers that gave `plan`, from a save or from the
+/// bundle of a release. Any bundle counts, because the hash of a plan fixes its
+/// code and the modules that it names.
+pub fn compilers(store: &Store, plan: PlanHash) -> binding::Result<impl Iterator<Item = String>> {
+    let saved = match store.source_bundle_hash(plan)? {
+        Some(bundle) => store.compiler_version(plan, bundle)?,
+        None => None,
+    };
+    let compared = compared(store, plan)?.map(|(version, _)| version);
+    Ok(saved.into_iter().chain(compared))
 }
 
 /// The admin install and its audit digest are committed in the same batch.
@@ -555,19 +573,28 @@ impl SpaceInstance {
         Ok(release_compiler(&self.store, saved.plan_hash, bundle)?.is_some())
     }
 
-    /// Records that compiler `version` gave `plan` from `bundle` (LIFE-97).
-    /// Only a server that compiled the bundle itself can know this. It stays
-    /// true for every release with this plan and bundle, and no other.
+    /// Records that compiler `version` gave `plan`, and the plans in `linked`
+    /// that it links, from `bundle` (LIFE-97). Only a server that compiled the
+    /// bundle itself can know this. It stays true for every release with this
+    /// plan and bundle, and no other. A linked plan is not what the bundle
+    /// compiles to, so its row does not name the bundle.
     pub fn record_compiler(
         &mut self,
         plan: PlanHash,
+        linked: &[PlanHash],
         bundle: Hash,
         version: &str,
     ) -> binding::Result<()> {
         let mut rows = projection::load(&self.store, COMPILERS)?;
-        let mut row = projection::row(plan.0, 0, Value::Text(version.as_bytes().to_vec()));
-        row.fields.insert(2, Value::Bytes(bundle.to_vec()));
-        rows.insert(plan.0, row);
+        let row = |plan: PlanHash, bundle: &[u8]| {
+            let mut row = projection::row(plan.0, 0, Value::Text(version.as_bytes().to_vec()));
+            row.fields.insert(2, Value::Bytes(bundle.to_vec()));
+            row
+        };
+        for &linked in linked {
+            rows.entry(linked.0).or_insert_with(|| row(linked, &[]));
+        }
+        rows.insert(plan.0, row(plan, &bundle));
         self.store
             .write(|writer| projection::publish(writer, COMPILERS, rows))
     }
@@ -983,7 +1010,7 @@ mod tests {
         assert!(space.uncompared_release(&release).unwrap());
         assert_eq!(version(&space), "release");
         let first = release.bundle_id.unwrap();
-        space.record_compiler(plan, first, "7").unwrap();
+        space.record_compiler(plan, &[], first, "7").unwrap();
         assert!(!space.uncompared_release(&release).unwrap());
         assert_eq!(version(&space), "7");
 
@@ -991,11 +1018,36 @@ mod tests {
         let release = install(&mut space, 3, Some(source("second")));
         assert!(space.uncompared_release(&release).unwrap());
         assert_eq!(version(&space), "release");
-        space.record_compiler(plan, first, "7").unwrap();
+        space.record_compiler(plan, &[], first, "7").unwrap();
         assert_eq!(version(&space), "release");
 
         let release = install(&mut space, 4, Some(source("first")));
         assert!(!space.uncompared_release(&release).unwrap());
         assert_eq!(version(&space), "7");
+    }
+
+    #[test]
+    fn a_plan_that_a_release_links_has_a_compiler_and_no_bundle() {
+        let mut space = space();
+        let [plan, linked, other] = [4, 5, 6].map(|n| PlanHash([n; 32]));
+        let [first, second] = [[1; 32], [2; 32]];
+        let recorded = |space: &SpaceInstance, plan| {
+            compilers(&space.store, plan).unwrap().collect::<Vec<_>>()
+        };
+        space.record_compiler(plan, &[linked], first, "7").unwrap();
+        assert_eq!(recorded(&space, plan), ["7"]);
+        assert_eq!(recorded(&space, linked), ["7"]);
+        assert!(recorded(&space, other).is_empty());
+        let from = |space: &SpaceInstance, plan, bundle| {
+            release_compiler(&space.store, plan, bundle).unwrap()
+        };
+        assert_eq!(from(&space, plan, first).as_deref(), Some("7"));
+        assert_eq!(from(&space, linked, first), None);
+
+        // A release of its own names the bundle, and stays known after another
+        // release links it.
+        space.record_compiler(linked, &[], second, "7").unwrap();
+        space.record_compiler(plan, &[linked], first, "8").unwrap();
+        assert_eq!(from(&space, linked, second).as_deref(), Some("7"));
     }
 }

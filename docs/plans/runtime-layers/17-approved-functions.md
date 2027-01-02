@@ -15,7 +15,8 @@ evidence for it (statement 3 of the guide).
   could see it without a release.
 - Decided by the owner: no setting lists approved functions. The label of the
   votes names the policy, and the policy names the function. For now the runtime
-  vouches for every function that it compiled.
+  vouches for every function that a policy names in a plan that it compiled,
+  other than those of handlers.
 - Decided by the owner: the first version does not hide what somebody learns by
   comparing two totals ([Later](#later)).
 - CFC §5.3.5: the evidence covers everything that the function read, its
@@ -58,11 +59,12 @@ export const pollRules = exchangeRules([releaseTally]);
 export type Vote = Confidential<boolean, readonly [PolicyOf<typeof pollRules>]>;
 ```
 
-The rule never applies. Paths are in `runtime/core/`.
+The server vouches for the functions that it compiled, other than those of
+handlers (PLAN-96). The total is still not shown to somebody who may not read the
+votes. Paths are in `runtime/core/`.
 
 | What stops it                                                                                                                       | Where                                                                                           |
 | ----------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| No server gives the evidence. Only tests call `endorse_operations`                                                                  | `verify/src/plan.rs`. The compiler says so in a notice (`compiler/src/types/exchange.rs`)       |
 | A read of a vote is refused if the person who opened the page may not read it. Nobody may, so the function never runs to its end    | `use_label` in `exec/src/runtime/machine/state.rs`, `observe` in `exec/src/eval/query.rs`       |
 | A function that reads stored rows, or is given a stored list, gets no evidence                                                      | the conditions on `effects` and `slot.mutable` in `nested_call` (`exec/src/runtime/machine.rs`) |
 | What the function read stays in the branch label of the run, and `with_branch` adds it to the result again, after the evidence      | the same                                                                                        |
@@ -92,26 +94,6 @@ shown. `fuel_label` keeps what the function read, because the cost depends on
 it.
 
 ## Changes
-
-**1. The server vouches for functions that it compiled.** If the source record
-of a plan names the version of a compiler (PLAN-96), the plan is known to come
-from its source. The server then passes the `transformation_binding` of each
-approved function to `endorse_operations`, except for the function of a handler.
-Its evidence would also cover what caused the handler to run, which CFC §5.3.5
-excludes: `use_label` records every read of the run, and `commit` adds the
-evidence after the labels of the whole event. For a followed release this is the
-case once the server has compiled its bundle with the same result (LIFE-97). A
-plan without a version, with the version `0.0.0`, or from another server gets
-nothing: it could name a module that its code does not come from.
-`server/src/plans/verified.rs` keeps installed plans by hash, so a plan that it
-already keeps needs the evidence when the comparison ends. `cf test` compiles
-from source and does the same (`workloads/src/pattern_test/setup.rs`). The
-notice of the compiler goes, and so do the sentences about it in
-`compiler/README.md`. _Tests:_ `server/tests/source.rs` and
-`server/tests/follow_releases.rs`: a saved pattern has the evidence, also after
-a restart; a followed release has it after the comparison and not before; a
-release whose plan differs from its bundle never has it. _Person:_ nothing. +200
-−30. Depends on nothing.
 
 **2. An approved function may read what it counts.** Carry out the
 [target](#target) in `nested_call`, `use_label` and `observe`. `principal_of` in
@@ -143,7 +125,7 @@ refused as today, because the total would be wrong. _Tests,_ in
 And one test in `cf test`, with a poll under `patterns/examples/` that authors
 can copy (`patterns-legacy/examples/cfc-exchange-rules/blessed-computation.tsx`
 has the rule). _Person:_ the first sentences of this plan. +400 −80. Depends on
-1 and on change 5 of plan 1, which edits the same functions.
+change 5 of plan 1, which edits the same functions.
 
 **3. A rule can release to the readers of the space.** `dropClause` leaves no
 clause. Until change 2 of plan 2 this means the space. From then on it means
@@ -245,16 +227,17 @@ nobody has read call the function. +450 −20. Depends on 2.
   and two of them compare notes, they know Ana's vote. A page can bring this
   about, also after change 4, because it says to which list `signal` writes: it
   can keep a second list and send Ana's vote there. Noise helps against both.
-- **A policy that is already in use begins to work.** Its rule has had no effect
-  so far. No pattern under `patterns/` has such a rule, only some under
-  `patterns-legacy/`. Before change 1, list the patterns on the servers of the
-  team whose policy names a function, and read each function.
+- **A policy that is already in use begins to work.** What its rule releases is
+  still withheld, for the reasons under [Today](#today). No pattern under
+  `patterns/` has such a rule, only some under `patterns-legacy/`. Before change
+  2, list the patterns on the servers of the team whose policy names a function,
+  and read each function.
 - **A function that returns the votes releases them.** Nothing but the author of
   the policy prevents this.
 
 ## Check first
 
-This plan comes from reading the code. Nothing in it was run.
+The changes above come from reading the code. Nothing in them was run.
 
 1. Whether the core in the browser computes such a total itself. It has neither
    the votes nor the evidence, so it has to wait for the server.
@@ -281,8 +264,7 @@ evidence about the input. A parameter states its requirement as §8.8 and §8.10
 say, and a function whose input does not meet it is not run (§8.10). The
 requirement is part of the source that the identity of the function names, so
 the calling page cannot change it. §8.5.6 has the claim that a list is complete,
-and a filtered list loses it (§8.5.5). In the runtime specification, LABEL-126
-and LANG-27 say that no server gives evidence about a function, and LABEL-116
-says what the evidence covers. LABEL-92 says that a value above the reader's
-clearance is withheld at the read, which stays true outside an approved
-function.
+and a filtered list loses it (§8.5.5). In the runtime specification, PLAN-96
+says for which functions the server gives evidence, and LABEL-116 says what the
+evidence covers. LABEL-92 says that a value above the reader's clearance is
+withheld at the read, which stays true outside an approved function.

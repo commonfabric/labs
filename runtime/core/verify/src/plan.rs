@@ -644,9 +644,38 @@ impl InstalledPlan {
         !self.checks.get().endorsed.is_empty()
     }
 
+    /// The functions that a policy of the plan names, without those of handlers.
+    /// What caused a handler to run is among the labels that its evidence would
+    /// cover, and evidence may not release that (CFC §5.3.5).
+    fn approved(&self) -> impl Iterator<Item = (FunctionId, &Transformation)> {
+        let named = self.plan.interface.transformations.iter();
+        named.map(|(&id, op)| (id, op)).filter(|(id, _)| {
+            let mut handlers = self.plan.handlers.values();
+            handlers.all(|handler| handler.function != *id)
+        })
+    }
+
+    /// Whether the plan has functions that [`Self::endorse_compiled`] would
+    /// endorse, and no endorsement.
+    pub fn lacks_endorsement(&self) -> bool {
+        !self.endorses_operations() && self.approved().next().is_some()
+    }
+
+    /// Endorses each function that a policy of the plan names and that is not
+    /// the function of a handler. Call this only for a plan that a trusted
+    /// compiler is known to have made from its source (PLAN-96). Another plan
+    /// can name a module that its code does not come from.
+    pub fn endorse_compiled(&mut self) -> Admission<()> {
+        let measurements = self
+            .approved()
+            .map(|(id, op)| transformation_binding(&self.plan, id, &op.module, &op.symbol))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.endorse_operations(self.hash, &measurements)
+    }
+
     /// Applies trusted host measurements for this exact executable. Each measurement
-    /// covers one slot, its body, defining module and export. The host supplies these
-    /// independently of the compiler and of the declarations in the plan.
+    /// covers one slot, its body, defining module and export. The host decides from
+    /// what it knows about the origin of the plan, which the plan cannot state itself.
     pub fn endorse_operations(
         &mut self,
         expected: PlanHash,

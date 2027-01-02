@@ -415,16 +415,23 @@ pub(crate) fn stored_request(stored: &StoredSourceBundle) -> Result<CompileReque
     })
 }
 
-/// Compiles a stored bundle again and returns the version of the compiler if
-/// the entry pattern's plan is `expected`, and `None` if it is another plan or
-/// the bundle does not compile. An error says only that the compile did not
-/// finish.
+/// What the compiler gives for a stored bundle.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FromSource {
+    pub version: String,
+    /// The plans that the entry pattern's plan links, directly or not.
+    pub linked: Vec<PlanHash>,
+}
+
+/// Compiles a stored bundle again and returns the result if the entry
+/// pattern's plan is `expected`, and `None` if it is another plan or the bundle
+/// does not compile. An error says only that the compile did not finish.
 pub(crate) async fn compiled_plan(
     pool: &CompilePool,
     principal: PrincipalId,
     stored: &StoredSourceBundle,
     expected: PlanHash,
-) -> Result<Option<String>, CompileError> {
+) -> Result<Option<FromSource>, CompileError> {
     let Some(frame) = stored_request(stored)
         .ok()
         .and_then(|request| request.encode().ok())
@@ -436,7 +443,14 @@ pub(crate) async fn compiled_plan(
         Ok(offer
             .ok()
             .filter(|offer| offer.saved.source.plan_hash == expected)
-            .map(|offer| offer.source.compiler_version))
+            .map(|offer| {
+                let plans = offer.plans.iter();
+                let hashes = plans.map(|plan| plan.installed.verified().hash());
+                FromSource {
+                    linked: hashes.filter(|&hash| hash != expected).collect(),
+                    version: offer.source.compiler_version,
+                }
+            }))
     })?;
     compiled.await.map_err(|_| CompileError::CompilerFailed)?
 }

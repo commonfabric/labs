@@ -82,7 +82,6 @@ only a part of the change needs it.
 | --- | --- | --- | --- | --- |
 | 1.5 | A withheld field withholds itself |  | specs#161 (in part) | An argument of a click loses its limits until 3.5, as today |
 | 2.1 | The atom `Space` |  |  |  |
-| 17.1 | The server vouches for functions that it compiled |  |  | Rules that name a function begin to apply. Read those functions first |
 
 ### Step 2
 
@@ -95,7 +94,7 @@ only a part of the change needs it.
 | 13.2 | Advice for a release, a wished collection and optional fields | 3.4, 1.6, 13.10 |  | Each part waits for its own prerequisite |
 | 11.5b, 11.5c | `commonfabric/infra` removes both keys, then the fields go | 11.5a on every host | | 11.5a is the oldest build to go back to |
 | 1.10 | A component says that a value is withheld | 1.5 |  | Until it lands, an input whose value is withheld looks empty, and typing replaces the value |
-| 17.2 | An approved function may read what it counts | 1.5, 17.1 |  | Somebody who watches a total sees it change when Ana votes. After 2.2, a released total may leave the space until 17.3. Until 17.4, review all code that calls such a function |
+| 17.2 | An approved function may read what it counts | 1.5 |  | Somebody who watches a total sees it change when Ana votes. After 2.2, a released total may leave the space until 17.3. Until 17.4, review all code that calls such a function |
 
 ### Step 3
 

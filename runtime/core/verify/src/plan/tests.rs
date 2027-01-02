@@ -7874,6 +7874,47 @@ fn exchange_verifies_the_policy_reference_and_bound_code_after_round_trip() {
     let other = installed.endorse_operations(PlanHash([0; 32]), &[binding]);
     assert!(matches!(other, Err(PlanRejection::HashMismatch)));
     assert!(!installed.endorses_operations());
+
+    // For a plan from its source the host measures each function that a policy
+    // names, except the function of a handler.
+    assert!(installed.lacks_endorsement());
+    installed.endorse_compiled().unwrap();
+    assert!(!installed.lacks_endorsement());
+    assert!(installed.verified().endorsed_operation(id).is_some());
+    let mut plan = installed.verified().executable().clone();
+    let handler = plan.handlers[&HANDLE].function;
+    let (module, symbol) = (module, Text::from("press"));
+    let binding = transformation_binding(&plan, handler, &module, &symbol).unwrap();
+    let press = Transformation {
+        module,
+        symbol,
+        binding,
+    };
+    plan.interface.transformations.clear();
+    plan.interface.transformations.insert(handler, press);
+    let table = plan.interface.module_policies.get_mut(&digest).unwrap();
+    table.rules[0].guard = ExchangeGuard::Transformation {
+        chain: vec![WitnessStep::Export {
+            symbol: "press".into(),
+        }],
+        to_seal: false,
+    };
+    let table = plan.interface.module_policies.remove(&digest).unwrap();
+    let digest = table.digest().unwrap();
+    plan.interface.module_policies.insert(digest, table);
+    let clauses = &mut plan.policies.get_mut(&POLICY).unwrap().confidentiality;
+    let clause = clauses.clauses.iter().next().unwrap().clone();
+    let mut atom = clause.alternatives.iter().next().unwrap().clone();
+    atom.parameters[2] = AtomParameter::Digest { bytes: digest };
+    clauses.clauses = [PolicyClause {
+        alternatives: [atom].into(),
+    }]
+    .into();
+    let hash = executable_hash(&plan).unwrap();
+    let mut installed = InstalledPlan::from_executable(plan, hash).unwrap();
+    assert!(!installed.lacks_endorsement());
+    installed.endorse_compiled().unwrap();
+    assert!(!installed.endorses_operations());
 }
 
 #[test]
