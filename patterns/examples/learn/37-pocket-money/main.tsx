@@ -134,13 +134,19 @@ const clearForm = handler<void, State>((_, s) => {
   s.price = "";
 });
 
-const ask = handler<{ what: string; price: string }, State>(
+/**
+ * The form sends no values, and the handler takes them from `s`. What the page
+ * shows can lack the last letter if somebody presses right after typing it.
+ * `putIn` does the same.
+ */
+const ask = handler<{ what?: string; price?: string }, State>(
   (e, s, { issuer }) => {
     const me = s.people.find((person) => person.principal === issuer);
-    const what = e.what.trim();
-    const cents = centsIn(e.price);
+    const what = (e.what ?? s.what).trim();
+    const price = (e.price ?? s.price).trim();
+    const cents = centsIn(price);
     // The second of two quick presses finds both fields empty.
-    if (what === "" && e.price.trim() === "") return;
+    if (what === "" && price === "") return;
     if (me === undefined) throw new Error("Join the page first.");
     if (what === "") throw new Error("Write what you would like.");
     if (cents === 0) throw new Error("Write the price like 4.50.");
@@ -157,11 +163,12 @@ const takeBack = handler<{ ask: Ask }, State>(({ ask }, s, { issuer }) => {
 });
 
 /** `RequiresOwner` refuses the event from anybody who is not a parent. */
-const putIn = handler<RequiresOwner<{ what: string; price: string }>, State>(
+const putIn = handler<RequiresOwner<{ what?: string; price?: string }>, State>(
   (e, s) => {
-    const what = e.what.trim();
-    const cents = centsIn(e.price);
-    if (what === "" && e.price.trim() === "") return;
+    const what = (e.what ?? s.what).trim();
+    const price = (e.price ?? s.price).trim();
+    const cents = centsIn(price);
+    if (what === "" && price === "") return;
     if (what === "") throw new Error("Write where the money comes from.");
     if (cents === 0) throw new Error("Write the amount like 4.50.");
     s.deposits.push({ what, cents });
@@ -386,8 +393,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                       <button
                         type="submit"
                         style={SUBMIT}
-                        onClick={() =>
-                          putIn(s)({ what: s.what, price: s.price })}
+                        onClick={() => putIn(s)({})}
                       >
                         Put it in
                       </button>
@@ -396,7 +402,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                       <button
                         type="submit"
                         style={SUBMIT}
-                        onClick={() => ask(s)({ what: s.what, price: s.price })}
+                        onClick={() => ask(s)({})}
                       >
                         Ask
                       </button>
