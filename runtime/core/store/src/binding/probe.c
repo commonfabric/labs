@@ -17,7 +17,7 @@
 /* SQLite's file-control interface exposes sqlite3_file, but no Unix fd.
  * This prefix of the bundled unixFile must match the pinned amalgamation. */
 #if SQLITE_VERSION_NUMBER != 3055000
-#error Recheck the bundled SQLite unixFile layout before upgrading
+#error Recheck the unixFile layout and the order of log writes in this SQLite
 #endif
 typedef struct {
     sqlite3_file file;
