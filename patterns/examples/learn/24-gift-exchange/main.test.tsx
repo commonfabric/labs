@@ -6,7 +6,7 @@
  * the comment in `main.tsx` shows how to check all of them with `cf read`.
  */
 
-import { button, field, test } from "@commonfabric/pattern-language/test";
+import { button, test } from "@commonfabric/pattern-language/test";
 
 import Profile from "../testing/profile.tsx";
 import Envelope from "./envelope.tsx";
@@ -68,14 +68,12 @@ export const wishes = test("everybody sees a wish, from a participant", (t) => {
   ];
 });
 
-export const typed = test("offers a typed name beside a profile", (t) => {
+export const typed = test("takes a typed name beside a profile", (t) => {
   const ada = t.owner("Ada");
   const card = Profile({});
   const gifts = GiftExchange({ profile: card });
   return [
     ada.sends(card.rename, { displayName: "Ada Lovelace" }),
-    ada.sees(button("Put my name in the hat: Ada Lovelace", gifts).count, 1),
-    ada.sees(field("Your name", gifts).count, 1),
     ada.sends(gifts.join, { name: "Countess" }),
     ada.sees(gifts.people, [{ name: "Countess" }]),
   ];

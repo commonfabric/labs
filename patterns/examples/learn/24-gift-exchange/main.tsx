@@ -47,7 +47,8 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import { join, nameIn, nameOf, type People, pictureOf } from "../people.ts";
+import { Join } from "../join.tsx";
+import { join, nameOf, type People, pictureOf } from "../people.ts";
 import Envelope from "./envelope.tsx";
 
 type EnvelopeRef = InstanceRef<{ giver: Principal; receiver: Principal }>;
@@ -150,7 +151,6 @@ export default pattern((s: PatternState<State>, { viewer }) => {
   const role = myRole();
   const canWrite = role === "owner" || role === "writer";
   const me = s.people.find((p) => p.principal === viewer);
-  const ownName = nameIn(s.profile, viewer);
   const ownWish = s.wishes.find((w) => w.by === viewer)?.text ?? "";
   const drawn = s.matches.length > 0;
 
@@ -280,27 +280,13 @@ export default pattern((s: PatternState<State>, { viewer }) => {
               You can look, but not take part. Ask the owner to let you in.
             </p>
           )}
-          {!drawn && me === undefined && canWrite && (
-            <div style={column}>
-              {ownName !== "" && (
-                <cf-button
-                  size="lg"
-                  color="primary"
-                  variant="solid"
-                  onClick={() => joinHere({})}
-                >
-                  Put my name in the hat: {ownName}
-                </cf-button>
-              )}
-              <cf-message-input
-                aria-label="Your name"
-                placeholder={ownName === ""
-                  ? "Your name for the hat"
-                  : "Or under another name"}
-                buttonText="Take part"
-                oncf-send={(e) => joinHere({ name: e.message })}
-              />
-            </div>
+          {!drawn && (
+            <Join
+              why="Join to put your name in the hat. The others see it there."
+              people={s.people}
+              profile={s.profile}
+              join={joinHere}
+            />
           )}
 
           {role === "owner" && !drawn && s.people.length > 0 && (
