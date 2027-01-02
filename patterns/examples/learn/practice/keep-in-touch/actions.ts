@@ -31,6 +31,13 @@ export interface State {
   /** What is open below the card. */
   panel: PerSession<Default<Panel, "closed">>;
 
+  /**
+   * What the date field shows: the day from when the fields were opened. A day
+   * that comes back into the field while somebody types would make it begin the
+   * year again.
+   */
+  shownDay: PerSession<Default<string, "">>;
+
   /** What the friend's row said when this tab began to change the note. */
   noteBefore: PerSession<string | undefined>;
 }
@@ -79,6 +86,7 @@ export const takeBack = handler<
   friend.note = before?.note ?? "";
   friend.later = before?.later;
   friend.ago = undefined;
+  s.shownDay = before?.day ?? "";
   if (before !== undefined) s.talks.remove(before);
   s.selected = friend;
   // Everything stays in its place, so the second press of a double click does
@@ -118,9 +126,10 @@ export const stopWaiting = handler<{ friend: Friend }, State>(
 
 /** `friend` is the one on the card, which can be there without a press. */
 export const open = handler<{ friend: Friend; panel: Panel }, State>(
-  ({ friend, panel }, s) => {
+  ({ friend, panel }, s, { utcDay }) => {
     s.selected = friend;
     s.panel = panel;
+    s.shownDay = lastDay(friend, dayNumber(utcDay)) ?? "";
   },
 );
 
@@ -151,6 +160,7 @@ export const add = handler<{ name: string }, State>((e, s) => {
   s.friends.push({ name, every: 30, note: "" });
   s.selected = s.friends.at(-1);
   s.panel = "change";
+  s.shownDay = "";
 });
 
 /** An example that gets another name is a friend of yours from then on. */

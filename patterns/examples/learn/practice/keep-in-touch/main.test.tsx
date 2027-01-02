@@ -118,6 +118,7 @@ export const lateCorrection = test("takes an older call back", (t) => {
     ada.presses(button("Change Mara")),
     ada.presses(button("The last call did not happen")),
     ada.sees(page.circle, [{ when: "19 days late" }]),
+    ada.sees(field("Day of the last call").value, "2023-10-01"),
     ada.lacks(button("The last call did not happen")),
     ada.presses(button("Done")),
     // The first call has no other one before it.
@@ -193,6 +194,11 @@ export const earlierDay = test("counts from a day that you enter", (t) => {
     ada.presses(button("Change Mara")),
     ada.fills(field("Day of the last call"), "2023-11-12"),
     ada.sees(page.circle, [{}, { name: "Mara", when: "due in 28 days" }]),
+    // The page writes no day into the field while somebody types there.
+    ada.sees(field("Day of the last call").value, "2023-10-01"),
+    ada.presses(button("Done")),
+    ada.presses(button("Change Mara")),
+    ada.sees(field("Day of the last call").value, "2023-11-12"),
     // Every two weeks, the next day is November 26. Every week, it is 19.
     ada.fills(control("combobox", "How often"), "14"),
     ada.sees(page.circle, [{}, { name: "Mara", when: "due in 12 days" }]),

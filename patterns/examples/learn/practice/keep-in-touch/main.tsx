@@ -357,7 +357,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                         aria-label="Day of the last call"
                         type="date"
                         style={fieldStyle}
-                        value={day ?? ""}
+                        value={s.shownDay}
                         onChange={(e) => setDay(s)({ friend, value: e.value })}
                       />
                     </label>
