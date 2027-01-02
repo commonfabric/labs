@@ -146,3 +146,18 @@ async fn a_press_changes_the_title_at_once() {
         app.shutdown().await;
     }
 }
+
+/// A page of an earlier version takes its title only from a finished view.
+#[tokio::test]
+async fn a_page_that_cannot_draw_links_gets_its_title_from_the_server() {
+    for known in [&["base"][..], &["base", "computed-views"]] {
+        for mut app in pages("<b>{s.count}</b>").await {
+            app.reopen_with(known).await;
+            let submitted = app.submit(0, click("More"));
+            assert_eq!(app.view(0).title.as_deref(), Some("Page 0"));
+            app.settle(submitted).await;
+            assert_eq!(app.view(0).title.as_deref(), Some("Page 1"));
+            app.shutdown().await;
+        }
+    }
+}

@@ -208,9 +208,9 @@ named features.
   it names none, and the page sends the fields of the tab only for the views
   that it can tell are finished.
   With `computed-links`, these views can have links to rows, to instances and to
-  outside locations. The policy then has the addresses of the rows and instances
+  outside locations, and the title of the page. The policy then has the addresses of the rows and instances
   ([CLIENT-49](09-client-and-rendering.md)). A page that does not list it gets
-  the views with such links finished. A server that does not offer it does the
+  the views with such links or a title finished. A server that does not offer it does the
   same for every page.
   With `compact-views`, a browser reads an update that names the row just
   placed by its position in the edit sequence. A field with one label and
