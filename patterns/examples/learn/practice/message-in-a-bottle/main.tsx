@@ -42,8 +42,8 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import { Join } from "../../join.tsx";
-import { join, nameOf, type People, type Person } from "../../people.ts";
+import { Join, join } from "../../join.tsx";
+import { nameOf, type People, type Person } from "../../people.ts";
 import Bottle, { type Me } from "./bottle.tsx";
 import Letter, { type BottleRef } from "./letter.tsx";
 import Sea from "./sea.tsx";

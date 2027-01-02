@@ -10,7 +10,7 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import { join } from "../people.ts";
+import { join } from "../join.tsx";
 import { save, type State, typeMinutes } from "./handlers.ts";
 
 const fill = handler<{ count: number }, State>(({ count }, s, { utcDay }) => {

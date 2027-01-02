@@ -23,8 +23,8 @@ import {
   TITLE,
   UI,
 } from "@commonfabric/pattern-language";
-import { Join } from "../join.tsx";
-import { join, nameOf, type People, type Person } from "../people.ts";
+import { Join, join } from "../join.tsx";
+import { nameOf, type People, type Person } from "../people.ts";
 import { BLOOM, Flower, type Kind } from "./flower.tsx";
 import { type Habit, Plant } from "./plant.tsx";
 

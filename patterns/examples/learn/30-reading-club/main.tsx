@@ -22,8 +22,8 @@ import {
   type Wish,
 } from "@commonfabric/pattern-language";
 
-import { Join } from "../join.tsx";
-import { join, nameOf, type People, type Person } from "../people.ts";
+import { Join, join } from "../join.tsx";
+import { nameOf, type People, type Person } from "../people.ts";
 import { Shelf, type ShelfRef } from "./shelf.tsx";
 
 /** A book that the club reads or could read. */

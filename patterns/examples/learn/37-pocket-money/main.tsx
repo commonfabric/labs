@@ -43,8 +43,8 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import { Join } from "../join.tsx";
-import { join, nameOf, type People } from "../people.ts";
+import { Join, join } from "../join.tsx";
+import { nameOf, type People } from "../people.ts";
 import { Jar } from "./jar.tsx";
 import { centsIn, dollars } from "./money.ts";
 

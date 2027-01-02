@@ -17,7 +17,6 @@
 import {
   type BlobRef,
   type Default,
-  handler,
   type InstanceRef,
   isUnavailable,
   type Principal,
@@ -41,7 +40,7 @@ export interface Person {
   profile?: InstanceRef<ProfileView>;
 }
 
-/** The part of a page's state that `join()` uses. */
+/** The part of a page's state that `join()` in `join.tsx` uses. */
 export interface People {
   /**
    * A wish asks for something by name instead of by address. This one asks the
@@ -85,27 +84,3 @@ export function pictureOf(person: Person): BlobRef | undefined {
   if (nameIn(person.profile, person.principal) === "") return undefined;
   return person.profile?.profile?.picture;
 }
-
-/**
- * Adds the sender to the page: under the name in their profile, or under the
- * name that they type. Somebody who joins again changes how they appear.
- *
- * A person may have a private profile, whose name they may read and others may
- * not. The server refuses to store such a name where others can read it, so a
- * page always has to offer a field for a name too.
- */
-export const join = handler<{ name?: string }, People>(
-  ({ name = "" }, s, { issuer }) => {
-    const typed = name.trim();
-    const shown = typed === "" ? nameIn(s.profile, issuer) : typed;
-    if (shown === "") throw new Error("Enter your name first.");
-    const profile = typed === "" ? s.profile : undefined;
-    const me = s.people.find((p) => p.principal === issuer);
-    if (me === undefined) {
-      s.people.push({ principal: issuer, name: shown, profile });
-    } else {
-      me.name = shown;
-      me.profile = profile;
-    }
-  },
-);

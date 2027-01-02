@@ -34,8 +34,8 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import { Join } from "../../join.tsx";
-import { join, nameOf } from "../../people.ts";
+import { Join, join } from "../../join.tsx";
+import { nameOf } from "../../people.ts";
 import {
   answer,
   ask,

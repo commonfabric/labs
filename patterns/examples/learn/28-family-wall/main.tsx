@@ -24,8 +24,8 @@ import {
   type Wish,
 } from "@commonfabric/pattern-language";
 
-import { Join } from "../join.tsx";
-import { join, nameOf, type People, type Person } from "../people.ts";
+import { Join, join } from "../join.tsx";
+import { nameOf, type People, type Person } from "../people.ts";
 import { Countdown } from "./countdown.tsx";
 import { Picture } from "./picture.tsx";
 import { Poem } from "./poem.tsx";

@@ -135,6 +135,6 @@ A name without a number is a practice pattern.
 | Store pictures and files                             | 39                 |
 | Make one application out of several patterns         | 40                 |
 
-`people.ts` holds what most examples from level 5 on share: joining a page, and
-showing a person's name and picture. `testing/profile.tsx` stands in for a
-person's profile in tests.
+Most examples from level 5 on share two files. `people.ts` has the people on a
+page with their names and pictures, and `join.tsx` has the controls with which
+somebody joins. `testing/profile.tsx` stands in for a person's profile in tests.

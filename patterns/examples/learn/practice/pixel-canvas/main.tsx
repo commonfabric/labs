@@ -16,8 +16,7 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import { Join } from "../../join.tsx";
-import { join } from "../../people.ts";
+import { Join, join } from "../../join.tsx";
 import {
   beginLine,
   choose,

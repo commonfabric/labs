@@ -13,6 +13,7 @@
  */
 
 import {
+  handler,
   type InstanceRef,
   myRole,
   pattern,
@@ -22,7 +23,36 @@ import {
   type Wish,
 } from "@commonfabric/pattern-language";
 
-import { nameIn, type Person, type ProfileView } from "./people.ts";
+import {
+  nameIn,
+  type People,
+  type Person,
+  type ProfileView,
+} from "./people.ts";
+
+/**
+ * Adds the sender to the page: under the name in their profile, or under the
+ * name that they type. Somebody who joins again changes how they appear.
+ *
+ * A person may have a private profile, whose name they may read and others may
+ * not. The server refuses to store such a name where others can read it, so a
+ * page always has to offer a field for a name too.
+ */
+export const join = handler<{ name?: string }, People>(
+  ({ name = "" }, s, { issuer }) => {
+    const typed = name.trim();
+    const shown = typed === "" ? nameIn(s.profile, issuer) : typed;
+    if (shown === "") throw new Error("Enter your name first.");
+    const profile = typed === "" ? s.profile : undefined;
+    const me = s.people.find((p) => p.principal === issuer);
+    if (me === undefined) {
+      s.people.push({ principal: issuer, name: shown, profile });
+    } else {
+      me.name = shown;
+      me.profile = profile;
+    }
+  },
+);
 
 interface JoinInput {
   /** Why somebody would join, as a sentence. */

@@ -52,8 +52,8 @@ import {
   type Verb,
 } from "@commonfabric/pattern-language";
 
-import { Join } from "../join.tsx";
-import { join, nameOf, type People, pictureOf } from "../people.ts";
+import { Join, join } from "../join.tsx";
+import { nameOf, type People, pictureOf } from "../people.ts";
 import Envelope from "./envelope.tsx";
 
 type EnvelopeRef = InstanceRef<{

@@ -19,8 +19,8 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import { Join } from "../join.tsx";
-import { join, nameOf, type Person } from "../people.ts";
+import { Join, join } from "../join.tsx";
+import { nameOf, type Person } from "../people.ts";
 import type { MetronomeContract } from "./contract.ts";
 import {
   addPiece,

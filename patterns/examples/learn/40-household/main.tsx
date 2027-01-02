@@ -37,8 +37,8 @@ import {
   undo,
 } from "../21-family-chores/chores.ts";
 import { rhythm, turnText } from "../21-family-chores/turns.ts";
-import { Join } from "../join.tsx";
-import { join, nameOf } from "../people.ts";
+import { Join, join } from "../join.tsx";
+import { nameOf } from "../people.ts";
 import {
   addEntry,
   byTime,

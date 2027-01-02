@@ -22,8 +22,8 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import { Join } from "../join.tsx";
-import { join, type People } from "../people.ts";
+import { Join, join } from "../join.tsx";
+import { type People } from "../people.ts";
 
 /** One step of the recipe. Whether it is done is stored for everybody. */
 interface Step {
