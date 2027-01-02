@@ -246,6 +246,15 @@ in the middle of a commit and of a checkpoint. The version is part of the format
 of a text index, so each store rebuilds its text indexes from their rows after
 the update.
 
+The browser module gets the same SQLite from the crate `sqlite-wasm-rs`, a
+dependency of `rusqlite`. Two things in `runtime/core/.cargo/` are for this
+build. `config.toml` names the parts of SQLite that it leaves out, because each
+page downloads the rest. `wasm-ar.sh` takes the place of `ar`, because the one
+of macOS writes an empty library from WebAssembly objects. The build also needs
+a `clang` that can compile for WebAssembly, as the one of Xcode and those of the
+Linux distributions can. Cargo reads `config.toml` only if it starts in
+`runtime/core` or below.
+
 ### GitHub Actions
 
 Every step under `.github/` that names an action outside this repository

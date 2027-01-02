@@ -1,7 +1,8 @@
 # Compiled row core checks and floors
 
 Run the core checks from this directory. Cargo reads the Rust pin, components,
-and Wasm target from `rust-toolchain.toml`. The Wasm test runner uses Node.
+and Wasm target from `rust-toolchain.toml`. The Wasm test runner uses Node. The
+Wasm build compiles SQLite with `clang`.
 
 ```sh
 cargo fmt --all --check

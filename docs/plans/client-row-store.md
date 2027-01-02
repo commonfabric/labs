@@ -382,23 +382,42 @@ pages end first, and such a page then opens as today.
 
 | Change | Content | Where | Done when |
 | --- | --- | --- | --- |
-| R3.1 | The store crate builds for the browser | `store/`, `wasm/`, `wasm-size-ceiling.txt` | A test in the module creates the tables of each pattern in `patterns/`, and the size and speed limits below hold |
+| R3.1 | The tables of the store build for the browser. Built | `store/src/tables/`, `exec/src/eval/indexed/`, `wasm/`, `.cargo/` | The tests of the tables pass in a browser module, and the times below leave room for the limits |
 | R3.2 | Send a row once for a session | `abi/src/browser/`, `server/src/exec_core/`, `server/src/directory/routing.rs` | A page with 20 cards that read one list gets the list once |
 | R3.3 | Fill the store from the server's messages | `exec/src/client/store.rs` (new), `client/mod.rs`, `client/image.rs` | In every test the store and the present maps have equal rows after each message |
 | R3.4 | Read from the store | `exec/src/eval/indexed.rs`, `client/{mod,image,views,projected,prediction}.rs`, and the parts of `server/src/exec_core/{world,projection}.rs` that load rows for the evaluator | `Snapshot.confirmed`, `decoded`, `support` and `held_lists` are gone |
 | R3.5 | Waiting presses in a savepoint | `client/prediction.rs`, `client/matching.rs`, `client/session.rs` | The overlay code for waiting presses is gone. The paired run has no new difference |
 
-**R3.1.** `store/src/binding` has about 17,000 lines, and all of it is built only
-for the server. The browser needs the part that reads and writes rows: `rows.rs`,
-`aggregate.rs`, `groups.rs`, and the creation of tables from `schema/plan.rs`,
-which `mod.rs` calls. This part moves to `store/src/tables/`, takes a connection,
-and has no file, log, lease or thread. The server's `Snapshot` and the browser's
-store both use it. The feature `client` turns it on for WebAssembly.
+**R3.1.** The browser needs the part of the store that reads and writes rows, and
+not the one for files. The first part is in `store/src/tables/`. It takes a
+connection, and has no log, lease or thread. The server's `Snapshot` and the
+tables of a page (`tables::Memory`) both use it. The feature `tables` turns it on
+for WebAssembly, and `eval/indexed/` and `Source::Sqlite` are built there too. A
+query inside a view that reads another instance through a mount still needs the
+server's `World`. It follows in R3.4. [Dependencies](../development/DEPENDENCIES.md)
+says how SQLite is built for the browser.
 
-`eval/indexed/{first,groups}.rs`, `Source::Sqlite`, `Mount` and `InstanceIndex`
-lose their exclusion from WebAssembly.
+A page makes only the indexes that order rows. The others serve label checks over
+large lists, and for the few rows of a page it is faster to read these than to make
+an index. SQLite reads the list of all its tables for each new one, so to make many
+takes more time than their number says. R3.3 therefore makes only the tables of
+lists that the page holds.
 
-Limits, measured in the real module in Chrome, Safari and Firefox:
+Nothing in a page uses the tables yet, so the published module has no SQLite in it.
+These are the times of a module of its own in V8, built for size like the published
+one, while other builds ran on the machine:
+
+| What | Time |
+| --- | --- |
+| Make the tables of a pattern: median of all in `patterns/`, Topics, FabriChat, Home | 0.2, 3, 5 and 10 ms |
+| Write a row | 0.02 ms |
+| Read a row by its identifier | 0.006 ms |
+| Write two rows, then read and decode 50, 200 and 1,000 rows | 0.17, 0.42 and 1.7 ms |
+
+SQLite and this code add about 275,000 bytes with gzip to a module that uses them.
+
+Limits for R3.3 and R3.4, measured in the real module in Chrome, Safari and
+Firefox:
 
 | What | Limit |
 | --- | --- |
