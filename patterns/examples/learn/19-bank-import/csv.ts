@@ -36,8 +36,10 @@ function readFields(parts: string[], separator: string): string[] {
 /** Takes a CSV text apart, and leaves out empty lines. */
 export function readCsv(text: string): CsvRow[] {
   const lines = text.split("\n");
-  // Semicolons separate fields in countries that write 12,50 for an amount.
-  const separator = (lines[0] ?? "").includes(";") ? ";" : ",";
+  // Semicolons separate fields in countries that write 12,50 for an amount. The
+  // name of a column can have one too, in quotation marks, so leave those out.
+  const header = (lines[0] ?? "").replaceAll(/"[^"]*"?/g, "");
+  const separator = header.includes(";") ? ";" : ",";
   const rows: CsvRow[] = [];
   let row = "";
   let start = 1;

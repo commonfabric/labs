@@ -180,6 +180,13 @@ export const readsOtherForms = test("reads semicolons and commas", (t) => {
     ada.lacks(button("Save")),
     ada.presses(button("Read it")),
     ada.sees(bank.problems, [{ place: "Line 1" }]),
+    // The semicolon in quotation marks separates nothing.
+    ada.fills(
+      field("Statement"),
+      'Date,Payee,Amount,"Reference; bank"\n2026-12-24,Bike Shop,-5,A1',
+    ),
+    ada.presses(button("Read it")),
+    ada.sees(bank.found, [{ payee: "Bike Shop", spent: 500 }]),
   ];
 });
 
