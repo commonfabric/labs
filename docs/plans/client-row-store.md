@@ -286,6 +286,8 @@ value with a lifetime cannot be read at all. The change:
   `exec/src/client/image.rs` does it for whole rows today, on the next paint. A
   single field that expires needs code of its own. The host sets a timer for the
   earliest time.
+- `Worlds::collection` in `server/src/exec_core/world.rs` decides by the number of
+  rows whether a page can get a list. It then counts the live rows only.
 - The kernel refuses a label that offers an expiry as one alternative among others
   (`InvalidExpiryClause` in `kernel/src/factored.rs`). The compiler reports a
   lifetime in such a place as an error, with the line.
