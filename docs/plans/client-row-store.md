@@ -328,6 +328,8 @@ because of an earlier one. It cannot repeat these steps itself:
 - Time that the test lets pass, and answers that it invents for the server.
 - A press that the test expects to be refused.
 - A step after one of these that needs what it would have made.
+- A press whose page differs from the answer, if the second changed between them. The
+  page and the server each read their own clock.
 
 It repeats a call of a verb that has the number of a handler over another session,
 because the page reads that number as the handler. Such a call lacks the values of
