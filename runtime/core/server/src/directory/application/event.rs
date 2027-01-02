@@ -3490,9 +3490,9 @@ impl Execution<'_> {
                 {
                     return None;
                 }
-                // A press resolves its instance handles below. Other events
-                // need the stored rows that refer to those instances.
-                let unresolved = !matches!(input, Input::Verb(..))
+                // A press or call resolves its instance handles below. Other
+                // events need the stored rows that refer to those instances.
+                let unresolved = !matches!(input, Input::Verb(..) | Input::Call(_))
                     && commonfabric_core_exec::instances::contains_instance_handle(plan, ty);
                 super::cursor::handler(plan, handler, rows, unresolved)
             })
@@ -4090,6 +4090,33 @@ impl Execution<'_> {
                 }
             }
             supplied = Some(argument);
+        } else if let Input::Call(call) = input {
+            let mut argument =
+                commonfabric_core_exec::across::transfer(call.argument, call.labels, &mut labels)?;
+            external.clone_from(call.external);
+            if commonfabric_core_exec::instances::contains_instance_handle(
+                plan,
+                definition.argument_row_type,
+            ) {
+                let mut frame = crate::exec_core::composition::Frame::directory(
+                    installed.hash,
+                    Id::from_bytes(instance),
+                    session.clone(),
+                    caller.clone(),
+                    world,
+                    positions.space,
+                );
+                self.show_argument(
+                    (self.live.ok_or(ReasonClass::Unavailable)?, call.session),
+                    (installed, handler),
+                    &mut frame,
+                    (&external, false),
+                    &mut argument,
+                    &mut labels,
+                )?;
+                world = frame.world;
+            }
+            supplied = Some(argument);
         }
         let stated = tab_label.clone().unwrap_or_else(|| labels.public());
         if let Some(label) = tab_label {
@@ -4436,12 +4463,8 @@ impl Execution<'_> {
                     .ok_or(ReasonClass::Invalid)?;
                 argument
             }
-            Input::Call(call) => {
-                let argument = commonfabric_core_exec::across::transfer(
-                    call.argument,
-                    call.labels,
-                    &mut labels,
-                )?;
+            Input::Call(_) => {
+                let argument = supplied.ok_or(ReasonClass::Invalid)?;
                 client::event_relations(plan, definition.argument_row_type, &argument)
                     .ok_or(ReasonClass::Invalid)?;
                 // What the caller read decided that there is a call. That
@@ -5936,6 +5959,7 @@ impl Execution<'_> {
                         }
                         stored.fields.remove(&field.0);
                         stored.field_labels.remove(&field.0);
+                        stored.reference_labels.remove(&field.0);
                         continue;
                     }
                     if def.scope == Scope::PerSpace
@@ -6026,6 +6050,7 @@ impl Execution<'_> {
                         continue;
                     }
                     stored.fields.remove(&field.0);
+                    stored.reference_labels.remove(&field.0);
                     stored.field_labels.insert(field.0, class(&v.label)?);
                     if let Some(original) = originals.get(&(relation, id, field.0)) {
                         stored.fields.insert(field.0, original.clone());
