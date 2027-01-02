@@ -20,7 +20,7 @@ export const readsTheSample = test("previews a statement and saves it", (t) => {
     ada.sees(bank.known, 2),
     ada.sees(bank.problems, [
       { place: "Line 13", reason: '"2026-12-32" is not a date.' },
-      { place: "Line 17", reason: '"see receipt" is not an amount.' },
+      { place: "Line 17", reason: '"see receipt" is not a clear amount.' },
     ]),
     // The preview has changed nothing yet.
     ada.sees(bank.spent, 156690),
@@ -61,11 +61,51 @@ export const twoPeople = test("two people import the same statement", (t) => {
     ben.sees(bank.found, []),
     ben.presses(button("Try it with a sample statement")),
     ada.presses(button("Save 16 payments")),
-    // What Ben sees as new is saved now, which the preview does not know.
-    ben.presses(button("Save 16 payments")).refused("handler"),
-    ben.presses(button("Read it again")),
-    ben.sees(bank.known, 16),
+    ada.sees(bank.spent, 168815),
+    // What Ben sees as new is saved now, so this adds nothing.
+    ben.presses(button("Save 16 payments")),
     ben.sees(bank.found, []),
+    ben.sees(bank.spent, 168815),
+  ];
+});
+
+export const changedMeanwhile = test("compares again when it saves", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const bank = BankImport({
+    payments: [
+      { day: "2026-12-01", payee: "Zig", spent: 500, category: "Other" },
+    ],
+  });
+  return [
+    ben.fills(field("Statement"), "Date,Payee,Amount\n2026-12-09,Zig,-3"),
+    ben.presses(button("Read it")),
+    ben.sees(bank.found, [{ category: "Other" }]),
+
+    // Ada imports the same payment, and there is one payment as before.
+    ada.presses(button("Remove all payments")),
+    ada.presses(button("Yes, remove them")),
+    ada.fills(field("Statement"), "Date,Payee,Amount\n2026-12-09,Zig,-3"),
+    ada.presses(button("Read it")),
+    ada.presses(button("Save 1 payment")),
+    ben.presses(button("Save 1 payment")),
+    ben.sees(bank.payments, [{ payee: "Zig" }]),
+  ];
+});
+
+export const sortedMeanwhile = test("gives a payee one category", (t) => {
+  const ada = t.owner("Ada");
+  const bank = BankImport({
+    payments: [
+      { day: "2026-12-01", payee: "Zig", spent: 500, category: "Other" },
+    ],
+  });
+  return [
+    ada.fills(field("Statement"), "Date,Payee,Amount\n2026-12-09,Zig,-3"),
+    ada.presses(button("Read it")),
+    ada.fills(control("combobox", "Category of Zig on Dec 1"), "Fun"),
+    ada.presses(button("Save 1 payment")),
+    ada.sees(bank.parts, [{ name: "Fun", spent: 800 }]),
   ];
 });
 
@@ -149,18 +189,20 @@ export const readsAmounts = test("reads only amounts that are clear", (t) => {
     ada.fills(
       field("Statement"),
       // The first amount has a minus sign that is not the one on a keyboard.
-      "Date;Payee;Amount\n2026-12-01;A;\u221212.50\n2026-12-02;B;-1,234,567.89\n2026-12-03;C;-0.125\n2026-12-04;D;-1,234.567\n2026-12-05;E;-1.5.3\n2026-12-06;F;99999999999999999",
+      "Date;Payee;Amount\n2026-12-01;A;\u221212.50\n2026-12-02;B;-1,234,567.89\n2026-12-03;C;-0.125\n2026-12-04;D;-1,234.567\n2026-12-05;E;-1.5.3\n2026-12-06;F;99999999999999999\n2026-12-07;G;-1.125\n2026-12-08;H;-1.234.567",
     ),
     ada.presses(button("Read it")),
     ada.sees(bank.found, [
       { payee: "A", spent: 1250 },
       { payee: "B", spent: 123456789 },
+      { payee: "H", spent: 123456700 },
     ]),
     ada.sees(bank.problems, [
-      { place: "Line 4", reason: '"-0.125" is not an amount.' },
+      { place: "Line 4", reason: '"-0.125" is not a clear amount.' },
       { place: "Line 5" },
       { place: "Line 6" },
       { place: "Line 7" },
+      { place: "Line 8" },
     ]),
   ];
 });

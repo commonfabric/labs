@@ -61,7 +61,8 @@ interface Entries {
 
 /**
  * Reads "-1,234.50", "1.234,50" and "12" as whole cents. Anything else gives
- * undefined, so that a wrong guess never ends up in a sum.
+ * undefined, so that a wrong guess never ends up in a sum. "1.125" is such a
+ * text, because it can be one and an eighth or more than a thousand.
  */
 export function readCents(text: string): number | undefined {
   // Some banks write the minus of printed text, which is another character.
@@ -79,7 +80,7 @@ export function readCents(text: string): number | undefined {
     const size = Math.abs(Number(first));
     const grouped = size >= 1 && size <= 999 &&
       groups.every((group) => group.length === 3);
-    if (!grouped) return undefined;
+    if (!grouped || (!hasCents && groups.length === 1)) return undefined;
   }
   const digits = `${first}${groups.join("")}${cents.padEnd(2, "0")}`;
   const total = Number(digits);
@@ -94,8 +95,8 @@ export function readDay(text: string): string | undefined {
     ? text.split(".").toReversed().map((part) => part.padStart(2, "0"))
       .join("-")
     : text;
-  // `Temporal.PlainDate.from` would stop the whole import at a wrong date.
-  // `decode` gives a result that says whether it worked.
+  // `Temporal.PlainDate.from` would stop the whole import at a wrong date, and
+  // `decode` does not.
   const day = decode<Temporal.PlainDate>(iso);
   return day.status === "fulfilled" ? day.value.toString() : undefined;
 }
@@ -200,7 +201,7 @@ export function readStatement(text: string): Reading {
     if (day === undefined) {
       mistakes.push({ place, reason: `"${date}" is not a date.` });
     } else if (cents === undefined) {
-      mistakes.push({ place, reason: `"${amount}" is not an amount.` });
+      mistakes.push({ place, reason: `"${amount}" is not a clear amount.` });
     } else {
       // A statement writes money that leaves the account with a minus.
       bookings.push({ day, payee, spent: 0 - cents });

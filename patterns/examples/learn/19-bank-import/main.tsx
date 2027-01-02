@@ -22,6 +22,7 @@ import {
 import { money, monthName, plural, shortDay, signed } from "./format.ts";
 import { type November, sampleStatement } from "./sample.ts";
 import {
+  type Booking,
   categories,
   type Category,
   guessCategory,
@@ -62,9 +63,6 @@ interface State {
 
   /** How many payments of the text are saved already. */
   known: PerUser<Default<number, 0>>;
-
-  /** How many payments were saved when the text was read. */
-  compared: PerUser<Default<number, 0>>;
 }
 
 /** Empties the preview. */
@@ -80,15 +78,9 @@ const write = handler<{ value: string }, State>(({ value }, s) => {
   dropPreview(s);
 });
 
-/** Reads the text and stores the result as the preview. */
-const read = handler<{ sample: boolean }, State>(({ sample }, s) => {
-  if (sample) s.text = sampleStatement();
-  dropPreview(s);
-
-  const { bookings, mistakes } = readStatement(s.text);
-  for (const { place, reason } of mistakes) s.problems.push({ place, reason });
-
-  let known = 0;
+/** The payments that are not saved yet, each with a category. */
+function newOnes(s: PatternState<State>, bookings: Booking[]): Payment[] {
+  const found: Payment[] = [];
   const copies = new Map<string, number>();
   for (const booking of bookings) {
     const { day, payee, spent } = booking;
@@ -102,16 +94,27 @@ const read = handler<{ sample: boolean }, State>(({ sample }, s) => {
     const saved = s.payments.filter((one) =>
       one.day === day && one.payee === payee && one.spent === spent
     );
-    if (copy <= saved.length) {
-      known++;
-      continue;
-    }
+    if (copy <= saved.length) continue;
     const before = s.payments.find((one) => one.payee === payee);
     const category = before?.category ?? guessCategory(booking);
+    found.push({ day, payee, spent, category });
+  }
+  return found;
+}
+
+/** Reads the text and stores the result as the preview. */
+const read = handler<{ sample: boolean }, State>(({ sample }, s) => {
+  if (sample) s.text = sampleStatement();
+  dropPreview(s);
+
+  const { bookings, mistakes } = readStatement(s.text);
+  for (const { place, reason } of mistakes) s.problems.push({ place, reason });
+
+  const found = newOnes(s, bookings);
+  for (const { day, payee, spent, category } of found) {
     s.found.push({ day, payee, spent, category });
   }
-  s.known = known;
-  s.compared = s.payments.length;
+  s.known = bookings.length - found.length;
 });
 
 const clear = handler<void, State>((_, s) => {
@@ -122,11 +125,10 @@ const clear = handler<void, State>((_, s) => {
 const save = handler<void, State>((_, s) => {
   // The second of two quick presses finds nothing.
   if (s.found.length === 0) return;
-  // The preview compared the text with the payments of that moment.
-  if (s.payments.length !== s.compared) {
-    throw new Error("The payments have changed. Read the statement again.");
-  }
-  for (const { day, payee, spent, category } of s.found) {
+  // Somebody can change the saved payments while the preview is open. So this
+  // compares the text with them again, and does not take the preview as it is.
+  const { bookings } = readStatement(s.text);
+  for (const { day, payee, spent, category } of newOnes(s, bookings)) {
     s.payments.push({ day, payee, spent, category });
   }
   s.text = "";
