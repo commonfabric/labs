@@ -37,6 +37,10 @@ not try to build one.
 only description is in the README of `patterns/showcase/oat-milk-court`. A section "Keep a
 value closed until a condition holds" could show B, and say when a label is better.
 
+Confirmed by a second run for B, with two additions (`vp10.md`): `read_row` of `cf
+session` shows a closed row to any member who has its address, and an owner can read
+the list in a version that is saved only on a branch.
+
 ### `cf undo` of the event that opens something closes it again
 
 Kind: documentation. Severity: blocks a promise. Checked: run.
@@ -48,6 +52,9 @@ not name.
 
 An owner has a second way: `cf recover <space> <position>` takes the whole space back, and
 closes the ratings again after they were read.
+
+Confirmed by a second run. `open` takes `RequiresOwner` now, so a friend cannot send it
+and then undo it. The event of `once` runs as the person who installed the page.
 
 ### After `cf undo`, a name can stay in a list that a later event has extended
 
@@ -65,6 +72,8 @@ public list said that all had rated, and a rating was missing. A handler cannot 
 that two values written by one event are both there later. `open()` in `hunt.ts` takes the
 name out again. When Ben changed a rating and undid the change, nothing was wrong.
 
+Confirmed by a second run.
+
 ### The key of a `once` call is used up, also if the handler did nothing
 
 Kind: documentation. Severity: small. Checked: run.
@@ -73,6 +82,10 @@ The key is a counter in the state. After `cf recover` to an earlier position, th
 reached a value that it had had before, and the event was not sent, although everything
 was rated again. Another press raised the counter, by design. The guide says that a call
 sends once for each new key, and does not say that a restored space keeps the old ones.
+
+Confirmed by a second run. After a recovery the page showed that all had rated, and
+nothing opened. The key is a random number now, and the next rating opened the flat in
+each of three recoveries.
 
 ### A part for each row raises the number of rows that a page holds
 
@@ -83,6 +96,10 @@ with 100 flats and eight friends (`projection refused: Limit`), and opened it wi
 With the same card as a part, `<House flat={flat} … />`, it opened with 400. On the server
 200 were tried and opened. I did not look for the cause in the code. The price: `cf test`
 does not draw a part, so its buttons are not in any test.
+
+Corrected by a second run: that was with closed ratings. With eight ratings open on each
+flat, `cf test` opens 110 flats and refuses 150. The server opened 150 of them, for a
+writer and for a reader.
 
 ### A part that takes a row with a `PerUser` field cannot be tested alone
 
