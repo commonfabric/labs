@@ -23,12 +23,16 @@ import {
 } from "@commonfabric/pattern-language";
 
 import { join, nameIn, nameOf, type People, pictureOf } from "../people.ts";
+import { big, cardStyle, face, grow, heading, quiet } from "./styles.ts";
 import {
   type Chore,
   dayOf,
   daysLeft,
+  inDays,
   latest,
+  rhythm,
   type Turn,
+  turnText,
   whoseTurn,
 } from "./turns.ts";
 
@@ -48,7 +52,7 @@ interface State extends People {
 /**
  * Records that the sender did a chore. `issuer` is the principal of whoever
  * sent the event. It comes from the server and not from the page, so nobody
- * can record a chore under another person's name.
+ * can record a chore for somebody else.
  */
 const finish = handler<{ chore: Chore }, State>(
   ({ chore }, s, { issuer, time, utcDay }) => {
@@ -98,32 +102,6 @@ const removeChore = handler<RequiresOwner<{ chore: Chore }>, State>(
 const chooseEvery = handler<{ days: number }, State>(({ days }, s) => {
   s.newEvery = days;
 });
-
-function rhythm(every: number): string {
-  return every === 1 ? "every day" : `every ${every} days`;
-}
-
-function turnText(name: string, mine: boolean): string {
-  if (mine) return "Your turn";
-  return name === "" ? "Waits for the first person" : `${name}’s turn`;
-}
-
-function inDays(days: number): string {
-  return days === 1 ? "tomorrow" : `in ${days} days`;
-}
-
-function cardStyle(mine: boolean): string {
-  const look = mine
-    ? "background-color:var(--cf-theme-color-primary-soft);border-color:var(--cf-theme-color-primary)"
-    : "background-color:var(--cf-theme-color-surface);border-color:var(--cf-theme-color-border)";
-  return `display:flex;align-items:center;gap:0.75rem;padding:0.75rem 1rem;border-width:1px;border-style:solid;border-radius:1rem;${look}`;
-}
-
-const face = "width:2.75rem;height:2.75rem;border-radius:50%;object-fit:cover";
-const big = "font-size:1.75rem;line-height:1";
-const grow = "flex:1;min-width:0";
-const quiet = "color:var(--cf-theme-color-text-muted);font-size:0.875rem";
-const heading = "margin:0.75rem 0 0;font-size:1rem";
 
 // `viewer` is the principal of whoever looks at the page.
 export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
@@ -200,32 +178,31 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
           </div>
 
           {!canHelp && <p style={quiet}>You can look, but not take turns.</p>}
-          {canHelp && me === undefined && ownName !== "" && (
-            <cf-button
-              color="primary"
-              variant="solid"
-              size="lg"
-              onClick={() => joinHere({})}
-            >
-              Take turns as {ownName}
-            </cf-button>
-          )}
-          {canHelp && me === undefined && ownName === "" && (
+          {canHelp && me === undefined && (
             <div style="display:grid;gap:0.5rem">
-              <p style="margin:0">
-                You have no profile yet. What does your family call you?
-              </p>
+              {ownName !== "" && (
+                <cf-button
+                  color="primary"
+                  variant="solid"
+                  size="lg"
+                  onClick={() => joinHere({})}
+                >
+                  Take turns as {ownName}
+                </cf-button>
+              )}
               <cf-message-input
                 aria-label="Your name"
-                placeholder="Your name"
-                buttonText="Take turns"
+                placeholder={ownName === ""
+                  ? "What does your family call you?"
+                  : "Or under another name"}
+                buttonText="Join"
                 oncf-send={(e) => joinHere({ name: e.message })}
               />
             </div>
           )}
           {me !== undefined && me.profile === undefined && ownName !== "" && (
-            <cf-button variant="outline" onClick={() => joinHere({})}>
-              Use my profile, {ownName}
+            <cf-button variant="ghost" size="sm" onClick={() => joinHere({})}>
+              Use the name in my profile, {ownName}
             </cf-button>
           )}
 
@@ -309,7 +286,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                 </div>
                 <cf-message-input
                   aria-label="New chore"
-                  placeholder="Another chore, such as folding the laundry"
+                  placeholder="Another chore"
                   buttonText="Add"
                   oncf-send={(e) => add({ title: e.message })}
                 />

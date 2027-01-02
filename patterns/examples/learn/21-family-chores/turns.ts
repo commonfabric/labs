@@ -1,4 +1,4 @@
-/** Works out whose turn a chore is, and when it is due again. */
+/** Works out whose turn a chore is and when it is due, and says it in words. */
 
 import type { Principal } from "@commonfabric/pattern-language";
 
@@ -23,7 +23,10 @@ export interface Turn {
   at: number;
 }
 
-/** The day of a turn in UTC, counted as `utcDay` counts days. */
+/**
+ * The day of a turn, counted as `utcDay` counts days. These days begin at
+ * midnight in Greenwich, which is in the afternoon in California.
+ */
 export function dayOf(turn: Turn): number {
   return Math.floor(turn.at / 86400);
 }
@@ -67,4 +70,17 @@ export function daysLeft(chore: Chore, turns: Turn[], today: number): number {
   return last === undefined
     ? 0
     : Math.max(0, dayOf(last) + chore.every - today);
+}
+
+export function rhythm(every: number): string {
+  return every === 1 ? "every day" : `every ${every} days`;
+}
+
+export function turnText(name: string, mine: boolean): string {
+  if (mine) return "Your turn";
+  return name === "" ? "Waits for the first person" : `${name}’s turn`;
+}
+
+export function inDays(days: number): string {
+  return days === 1 ? "tomorrow" : `in ${days} days`;
 }

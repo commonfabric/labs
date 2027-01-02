@@ -4,11 +4,14 @@
  * Three things belong together here:
  *
  * - A principal is the identity that a person is signed in with. The server
- *   knows who sent an event, so nobody can act under another person's name.
- *   A principal is a key and has no name that a person would recognize.
+ *   knows who sent an event, so nobody can act as somebody else. A principal is
+ *   a key and has no name that a person would recognize.
  * - A profile is a small page on which a person keeps their own name and
  *   picture. A person's home offers it to the pages that they open.
  * - A `Person` is a row that connects the two for one page.
+ *
+ * Everybody chooses their own name, so two people can have the same one. Compare
+ * people by `principal` and never by name.
  */
 
 import {
@@ -31,7 +34,7 @@ export interface ProfileView {
 export interface Person {
   principal: Principal;
 
-  /** The name on joining, for when the profile cannot be read. */
+  /** The name on joining, for when there is no profile or it cannot be read. */
   name: string;
 
   /** A reference, so a new name in the profile shows here too. */
@@ -84,15 +87,19 @@ export function pictureOf(person: Person): BlobRef | undefined {
 }
 
 /**
- * Adds the sender to the page. The profile decides the name, and only a person
- * without one types it. Joining again takes over a profile made since then.
+ * Adds the sender to the page: under the name in their profile, or under the
+ * name that they type. Somebody who joins again changes how they appear.
+ *
+ * A person may have a private profile, whose name they may read and others may
+ * not. The server refuses to store such a name where others can read it, so a
+ * page always has to offer a field for a name too.
  */
 export const join = handler<{ name?: string }, People>(
   ({ name = "" }, s, { issuer }) => {
-    const own = nameIn(s.profile, issuer);
-    const shown = own === "" ? name.trim() : own;
+    const typed = name.trim();
+    const shown = typed === "" ? nameIn(s.profile, issuer) : typed;
     if (shown === "") throw new Error("Enter your name first.");
-    const profile = own === "" ? undefined : s.profile;
+    const profile = typed === "" ? s.profile : undefined;
     const me = s.people.find((p) => p.principal === issuer);
     if (me === undefined) {
       s.people.push({ principal: issuer, name: shown, profile });

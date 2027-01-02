@@ -2,7 +2,7 @@
 
 import { button, test, wait } from "@commonfabric/pattern-language/test";
 
-import Profile from "../../../system/profile/main.tsx";
+import Profile from "../testing/profile.tsx";
 import Chores from "./main.tsx";
 
 export const takesTurns = test("passes a chore on to the next person", (t) => {
@@ -76,11 +76,15 @@ export const profiles = test("the name comes from the own profile", (t) => {
     ada.sends(home.join, {}).refused("handler"),
     ada.sends(home.join, { name: "Mom" }),
     ada.sends(profile.rename, { displayName: "Ada" }),
-    ada.presses(button("Use my profile, Ada", home)),
+    ada.sees(home.people, [{ name: "Mom" }]),
+    ada.presses(button("Use the name in my profile, Ada", home)),
     ada.sees(home.people, [{ name: "Ada" }]),
     // A new name in the profile shows without another event here.
     ada.sends(profile.rename, { displayName: "Ada L." }),
     ben.sees(home.people, [{ name: "Ada L." }]),
+    // Somebody who prefers another name types it.
+    ada.sends(home.join, { name: "Mom" }),
+    ben.sees(home.people, [{ name: "Mom" }]),
     // This test offers Ada's profile to everybody. It gives Ben no name.
     ben.sends(home.join, {}).refused("handler"),
   ];
