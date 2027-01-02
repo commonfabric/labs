@@ -323,6 +323,9 @@ fn creates(
     .unwrap();
     // An application through a pattern reference has a site of its own.
     let mut reference = oracle_world(&world);
+    let allocate = std::rc::Rc::new(|_, _| Some(Id::from_bytes([93; 32])));
+    world.new_space = Some(allocate.clone());
+    reference.new_space = Some(allocate);
     for &site in plan.sub_plans.keys() {
         let ceiling = labels.public();
         world.destinations.insert(
@@ -367,6 +370,41 @@ fn creates(
         .unwrap();
     assert_eq!(run.fuel_used, expected.fuel_used);
     (run, expected)
+}
+
+#[test]
+fn create_space_returns_the_host_address_in_both_interpreters() {
+    let source = r#"
+import { createSpace, type Default, handler, type InstanceRef, pattern, type PatternState }
+  from "@commonfabric/pattern-language";
+type State = { count: Default<number, 0> };
+export const Room = pattern((s: PatternState<State>) => ({ count: s.count }));
+const add = handler<{}, State>((_, _s) => {
+  const room: InstanceRef<{ count: number }> = createSpace(Room);
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let (run, expected) = creates(
+        source,
+        Value::Record(Default::default()),
+        &mut LabelDictionary::new(),
+    );
+    run.result.unwrap();
+    expected.result.unwrap();
+    let runtime::Change::CreateInstance { instance, .. } = &run.changes[0].change else {
+        panic!("Expected a space creation");
+    };
+    assert_eq!(instance.instance(), Some(Id::from_bytes([93; 32])));
+    let oracle::Change::CreateInstance {
+        instance: other, ..
+    } = &expected.changes[0].change
+    else {
+        panic!("Expected a space creation");
+    };
+    assert_eq!(
+        &*other.value,
+        &oracle::Value::Reference(oracle::Reference::Handle(Id::from_bytes([93; 32])))
+    );
+    assert_eq!(instance.label, other.label);
 }
 
 fn private_label(labels: &mut LabelDictionary) -> commonfabric_core_kernel::TimedLabel {

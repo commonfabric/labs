@@ -34,9 +34,15 @@ impl EmbeddingBinding {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type AllocateSpace = dyn Fn(SubPlanUseId, Id) -> Option<Id>;
+
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    /// Maps the event's allocation to a stable handle for a new space's root.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub new_space: Option<Rc<AllocateSpace>>,
     pub embeddings: BTreeMap<String, EmbeddingBinding>,
     pub rows: BTreeMap<RowKey, Row>,
     /// Authenticated value bindings, including arrays supplied to query inputs.

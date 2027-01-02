@@ -1268,8 +1268,9 @@ const seed=handler<void,State>((_,s)=>{
     for (const key of ["a","b"]) s.items.push({key,note:key});
 });
 const total=handler<void,Pick<State,"items">>((_,s)=>s.items.filter(r=>r.key==="a").length);
+const found=handler<void,Pick<State,"items">>((_,s)=>s.items.filter(r=>r.note==="b").length);
 export const List=pattern((s:PatternState<State>)=>({
-    seed:seed(s), total:total(s), count:s.count, matches:s.items.filter(r=>r.key==="a")
+    seed:seed(s), total:total(s), found:found(s), count:s.count, matches:s.items.filter(r=>r.key==="a")
 }));
 "#;
     let (frame, lock, target) = install_instance(
@@ -1312,11 +1313,22 @@ export const List=pattern((s:PatternState<State>)=>({
             row.field_labels
                 .insert(lock.fields[&number].active["note"], class);
             row.expiry = expiry.map(|t| TimestampSecs(t as i64));
-            tx.upsert_row(relation, &row)?;
             Ok(class)
         })
         .unwrap();
     assert_eq!(labels.label(class).is_none(), expiry.is_some());
+    // An index has the labels of the fields that it holds, as after an event.
+    let plans = store.retained_plans().unwrap();
+    let plan = plans.iter().find(|p| p.header.lineage == relation.lineage);
+    let def = &plan.unwrap().relations[&relation.relation];
+    for index in row.visibility.keys().copied().collect::<Vec<_>>() {
+        let label = row.index_label(def, index, |id| labels.class_shape(id));
+        let class = labels.find_class(&label.unwrap()).unwrap();
+        row.visibility.insert(index, class);
+    }
+    labels
+        .write(&mut store, |tx| tx.upsert_row(relation, &row))
+        .unwrap();
     (app, view)
 }
 
@@ -1393,6 +1405,63 @@ async fn t_view_26_home_grant_checks_clearance_on_unloaded_fields() {
         })
     ));
     server.stop().await;
+}
+
+/// A press reads the space as the session's views do: also what only the person
+/// may read who lent the session their access.
+#[tokio::test]
+async fn a_press_reads_what_the_session_may_read_for_a_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = indexed_with_unmatched_note(dir.path(), private(), None).await;
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let found = unit_event(&mut owner, app, "found", 8).await;
+    let press = |n: u8| EventMessage {
+        client_event_id: vec![n; 32],
+        ..found.clone()
+    };
+    let one = Value::Number(1f64.to_bits());
+    assert_eq!(result(&invoke(&mut owner, press(8)).await), &one);
+    // Person 2 can write to the space, but the note is private to person 1.
+    let frame = invoke(&mut server.connect(2).await, press(9)).await;
+    assert!(
+        matches!(receipt(&frame).disposition, Disposition::Undisclosed),
+        "{frame:?}"
+    );
+    let session = read_session(&server, &mut owner, 10, false).await;
+    let event = ClientMessage::Event(press(10)).encode().unwrap();
+    let reply = multiplex::routed(&mut owner, session, event).await;
+    let frame = FrameMessage::decode_batch(&reply).unwrap().0;
+    // The receipt goes to the sender. The comparison depends on the private
+    // note, so the receipt discloses neither its outcome nor the count (CALL-16).
+    assert!(
+        matches!(receipt(&frame).disposition, Disposition::Undisclosed),
+        "{frame:?}"
+    );
+    server.stop().await;
+
+    // The grant lets the handler read the note. Check what it actually counted
+    // in the labeled receipt before delivery to the sender (IDENT-24).
+    let store = Store::open(instance_bindings::database(dir.path(), app.0)).unwrap();
+    let batch = store
+        .read(|s| {
+            let head = s.image_positions()?;
+            commonfabric_core_store::log::read_batch(s, head.generation, head.batch)
+        })
+        .unwrap()
+        .unwrap();
+    let [event] = batch.events.as_slice() else {
+        panic!("Expected one press")
+    };
+    assert_eq!(event.principal, id(2));
+    let commonfabric_core_store::log::EventOutcome::Invocation { receipt, .. } = &event.outcome
+    else {
+        panic!("{:?}", event.outcome)
+    };
+    assert!(
+        matches!(&receipt.disposition, Disposition::Committed { result: Shown::Value(n), .. } if *n == one),
+        "{receipt:?}"
+    );
 }
 
 #[tokio::test]
@@ -2254,29 +2323,36 @@ export const Board=pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
+/// Sends a request about a file of space 10.
+pub(super) async fn post(
+    addr: SocketAddr,
+    token: &[u8],
+    path: &str,
+    body: &[u8],
+) -> (u16, Vec<u8>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST /api/{path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nAuthorization: Bearer {}\r\nX-CF-Space: {}\r\nContent-Type: image/png\r\nConnection: close\r\n\r\n",
+        body.len(),
+        hex::encode(token),
+        hex::encode(id(10)),
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).await.unwrap();
+    let end = bytes.windows(4).position(|v| v == b"\r\n\r\n").unwrap() + 4;
+    let status = std::str::from_utf8(&bytes[9..12]).unwrap();
+    (status.parse().unwrap(), bytes[end..].to_vec())
+}
+
 /// A file is fetched over HTTP through a view the session was sent. The fetch
 /// tests the session's bound again.
 #[tokio::test]
 async fn a_public_bound_loses_a_delivered_file_when_the_space_becomes_private() {
     use commonfabric_core_protocol::argument::{Argument, BlobRef, encode_arguments};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    async fn post(addr: SocketAddr, token: &[u8], path: &str, body: &[u8]) -> (u16, Vec<u8>) {
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let head = format!(
-            "POST /api/{path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nAuthorization: Bearer {}\r\nX-CF-Space: {}\r\nContent-Type: image/png\r\nConnection: close\r\n\r\n",
-            body.len(),
-            hex::encode(token),
-            hex::encode(id(10)),
-        );
-        stream.write_all(head.as_bytes()).await.unwrap();
-        stream.write_all(body).await.unwrap();
-        let mut bytes = Vec::new();
-        stream.read_to_end(&mut bytes).await.unwrap();
-        let end = bytes.windows(4).position(|v| v == b"\r\n\r\n").unwrap() + 4;
-        let status = std::str::from_utf8(&bytes[9..12]).unwrap();
-        (status.parse().unwrap(), bytes[end..].to_vec())
-    }
 
     let dir = tempfile::tempdir().unwrap();
     let policy = serde_json::json!({

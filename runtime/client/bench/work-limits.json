@@ -126,9 +126,9 @@
     "bytes": 242260
   },
   "fabrichat, 100 messages: send a message": {
-    "rowsRead": 143,
+    "rowsRead": 120,
     "rowsDecoded": 0,
-    "steps": 12956,
+    "steps": 12549,
     "transactions": 5,
     "syncs": 6,
     "messages": 3,
@@ -153,9 +153,9 @@
     "bytes": 242380
   },
   "fabrichat, 1000 messages: send a message": {
-    "rowsRead": 143,
+    "rowsRead": 120,
     "rowsDecoded": 0,
-    "steps": 12956,
+    "steps": 12549,
     "transactions": 5,
     "syncs": 6,
     "messages": 3,

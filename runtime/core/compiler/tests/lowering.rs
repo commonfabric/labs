@@ -408,6 +408,33 @@ export default pattern((s:PatternState<State>)=>({{[UI]:<ul>{{s.open.map(task=>{
 }
 
 #[test]
+fn a_default_is_a_literal_value_of_a_required_field() {
+    for (field, message) in [
+        (
+            r#"note?: Default<string, "x">"#,
+            "optional fields cannot also have defaults",
+        ),
+        ("count: Default<number, number>", "write a literal default"),
+        (
+            "items: Default<{ title: string }[], { title: string }[]>",
+            "write a literal default",
+        ),
+        (
+            "items: Default<{ title: string }[], [null]>",
+            "write a tuple of literal records for a collection default",
+        ),
+    ] {
+        let source = format!(
+            r#"
+import {{pattern,type Default,type PatternState}} from '@commonfabric/pattern-language';
+type State = {{ {field} }};
+export default pattern((s: PatternState<State>) => ({{ title: "Page" }}));"#
+        );
+        refused_with(&request(&source), message, field);
+    }
+}
+
+#[test]
 fn a_handler_adds_rows_through_a_name_that_it_takes_from_the_state() {
     let source = |state: &str, body: &str| {
         request(&format!(
@@ -2990,7 +3017,7 @@ export default pattern((s:PatternState<{{by:Default<number,1>}}>)=>{{
 /// The instance has neither a view nor a title. The part allows for that.
 #[test]
 fn a_part_takes_an_instance_that_only_gives_values() {
-    let (_, plan) = linked(&request(
+    let (app, plan) = linked(&request(
         r#"
 import {pattern,UI,type InstanceRef,type JSX,type PatternState} from '@commonfabric/pattern-language';
 const Scale=pattern((s:PatternState<{by:number}>)=>({result:s.by*2}));
@@ -3002,6 +3029,7 @@ export default pattern((s:PatternState<{}>)=>{
 "#,
     ));
     assert_eq!(plan.sub_plans.len(), 2);
+    assert!(!app.diagnostics.iter().any(|d| d.rule == "LANG-59"));
 }
 
 #[test]
@@ -16774,11 +16802,9 @@ fn collection_defaults_reject_linked_children() {
             r#"items:Favorite[]; books:Default<{title:string}[],[{title:"Dawn"}]>"#,
         );
     let diagnostic = refused(&request, "PLAN-50");
-    assert!(
-        diagnostic
-            .message
-            .contains("declares starting rows, which only the entry pattern can do")
-    );
+    assert!(diagnostic.message.contains(
+        "declares starting rows, which only an entry pattern or the root of a new space can do"
+    ));
     assert_ne!((diagnostic.line, diagnostic.column), (1, 1));
 }
 

@@ -62,6 +62,11 @@ where
             .collection_point(field, reference)
     }
 
+    fn identifies_instances(&self) -> bool {
+        self.projections
+            .is_some_and(QueryBindings::identifies_instances)
+    }
+
     fn project(&self, operator: &Operator, rows: &[OutputRow]) -> Result<QueryOutput, Refusal> {
         self.projections
             .ok_or(Refusal::Missing)?
