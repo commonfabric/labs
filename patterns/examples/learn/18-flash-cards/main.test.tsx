@@ -37,6 +37,12 @@ export const comesBack = test("brings a card back when it is due", (t) => {
     ada.presses(button("il pane")),
     ada.presses(button("Good")),
     ada.sees(deck.cards, [{ status: "in 2 days" }, { status: "in 2 days" }]),
+    wait({ days: 2, minutes: 2 }),
+    ada.presses(button("il pane")),
+    ada.presses(button("Good")),
+    ada.presses(button("il sale")),
+    ada.presses(button("Again")),
+    ada.sees(deck.cards, [{ status: "in 4 days" }, { status: "in 1 minute" }]),
   ];
 });
 
