@@ -42,8 +42,12 @@ async fn pages(title: &str, line: &str) -> [Harness; 2] {
 
 /// As [`pages`], with `patterns` that the page can show.
 async fn pages_with(patterns: &str, title: &str, line: &str) -> [Harness; 2] {
+    pages_of(PAGE, patterns, title, line).await
+}
+
+async fn pages_of(page: &str, patterns: &str, title: &str, line: &str) -> [Harness; 2] {
     let owner = format!("{:?}", socket::key(1).did().to_string());
-    let source = PAGE.replace("PATTERNS", patterns).replace("TITLE", title);
+    let source = page.replace("PATTERNS", patterns).replace("TITLE", title);
     let source = source.replace("LINE", line);
     let source = source.replace("OWNER", &owner);
     let plan = compile(&source);
@@ -153,6 +157,33 @@ async fn a_new_line_waits_for_a_field_that_the_page_lacks() {
         for person in [0, 1] {
             assert_eq!(shown(&app, person, "i"), ["First"]);
         }
+        app.shutdown().await;
+    }
+}
+
+/// As in the tests above, but a row can lack the instance.
+#[tokio::test]
+async fn a_row_with_an_optional_instance_shows_a_field_once_the_page_has_it() {
+    let optional = PAGE
+        .replace(
+            "{ card: InstanceRef<Card> }[]",
+            "{ card?: InstanceRef<Card> }[]",
+        )
+        .replace(
+            "isUnavailable(one.card.title) ? \"\" : one.card.title",
+            "one.card?.title ?? \"none\"",
+        );
+    for mut app in pages_of(&optional, "", "string", "A line").await {
+        press(&mut app, "Make").await;
+        let picked = app.submit(0, click("Pick"));
+        assert!(shown(&app, 0, "i").is_empty());
+        app.settle(picked).await;
+        for person in [0, 1] {
+            assert_eq!(shown(&app, person, "i"), ["First"]);
+        }
+        let again = app.submit(0, click("Pick"));
+        assert_eq!(shown(&app, 0, "i"), ["First", "First"]);
+        app.settle(again).await;
         app.shutdown().await;
     }
 }
@@ -285,6 +316,79 @@ async fn private_greetings() -> Vec<(Harness, Harness)> {
         pages.push((app, owner));
     }
     pages
+}
+
+/// The first person may not read the name that the first list shows, so its view
+/// comes finished. Its rows take no room from those of the other list.
+#[tokio::test]
+async fn a_list_without_its_name_takes_no_room_from_another_list() {
+    let second = format!("{:?}", socket::key(2).did().to_string());
+    let home = PRIVATE_HOME.replace("ONLY", &second);
+    let source = GREETING
+        .replace("handler,", "handler, isUnavailable,")
+        .replace("count: Default<number, 0> }", "count: Default<number, 0>;
+  names: Default<{ text: string }[], []>; rows: Default<{ text: string }[], []> }")
+        .replace("export default", r#"const fill = handler<void, State>((_, s) => {
+  for (let i = 0; i < 30; i++) { s.names.push({ text: "n" }); s.rows.push({ text: "r" }); }
+});
+const mark = handler<void, State>((_, s) => { s.rows.push({ text: "marked" }); });
+export default"#)
+        .replace("<p>{s.name ?? \"nobody\"} {s.count}</p>", r#"<button onClick={fill(s)}>Fill</button>
+  <button onClick={mark(s)}>Mark</button>
+  {s.names.map((one) => <i>{isUnavailable(s.name) ? "hidden" : s.name}{one.text}</i>)}{s.rows.map((one) => <b>{one.text}</b>)}"#);
+    for (mut app, _) in greetings(&source, &home).await {
+        press(&mut app, "Fill").await;
+        assert_eq!(shown(&app, 0, "i")[0], "hiddenn");
+        let marked = app.submit(0, click("Mark"));
+        assert_eq!(shown(&app, 0, "b").last().unwrap(), "marked");
+        app.settle(marked).await;
+        app.shutdown().await;
+    }
+}
+
+/// The server computes the text, because its view also reads a name that the person
+/// may not read. Only the tab has the list, and the page has the other name for the
+/// lines. So the page puts the text together.
+#[tokio::test]
+async fn a_page_joins_a_name_with_a_list_of_the_tab_in_a_view_of_the_server() {
+    let second = format!("{:?}", socket::key(2).did().to_string());
+    let home = PRIVATE_HOME.replace("ONLY", &second).replace(
+        r#"title: s.open ? "Bea" : s.title"#,
+        r#"title: "Ada", secret: s.title"#,
+    );
+    let source = GREETING
+        .replace("handler,", "handler, isUnavailable, type PerSession,")
+        .replace(
+            "count: Default<number, 0> }",
+            r#"count: Default<number, 0>;
+  secret?: Wish<string, "home", "secret">; lines: Default<{ text: string }[], []>;
+  drafts: PerSession<Default<{ text: string }[], []>> }"#,
+        )
+        .replace(
+            "export default",
+            r#"const line = handler<void, State>((_, s) => { s.lines.push({ text: "!" }); });
+const draft = handler<void, State>((_, s) => { s.drafts.push({ text: "" }); });
+export default"#,
+        )
+        .replace(
+            r#"<p>{s.name ?? "nobody"} {s.count}</p>"#,
+            r#"<button onClick={line(s)}>Line</button>
+  <button onClick={draft(s)}>Draft</button>
+  <p>{`${s.name ?? "nobody"} ${s.drafts.length}`}</p>
+  <b>{isUnavailable(s.secret) ? "hidden" : "open"}</b>
+  {s.lines.map((one) => <i>{s.name}{one.text}</i>)}"#,
+        );
+    for (mut app, _) in greetings(&source, &home).await {
+        press(&mut app, "Line").await;
+        assert_eq!(
+            [shown(&app, 0, "i"), shown(&app, 0, "b")],
+            [["Ada!"], ["hidden"]]
+        );
+        assert_eq!(shown(&app, 0, "p"), ["Ada 0"]);
+        app.submit(0, click("Draft"));
+        assert_eq!(shown(&app, 0, "p"), ["Ada 1"]);
+        app.shutdown().await;
+    }
 }
 
 /// Presses the button that counts, as the first person. The page shows `early`

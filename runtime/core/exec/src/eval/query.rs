@@ -586,6 +586,7 @@ impl Read<'_, '_> {
             let lacking = self.evaluator.partial
                 && matches!(&parameter.source, ParameterSource::Input { input }
                     if !self.evaluator.world.inputs.contains_key(input)
+                    && !self.evaluator.world.looked_up.contains_key(input)
                     && !self.evaluator.world.query_parameters.contains_key(&(id, parameter.id)));
             let value = if lacking {
                 let reason = Value::Reason(UnavailableReason::Error);
