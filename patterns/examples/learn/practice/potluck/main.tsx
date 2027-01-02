@@ -49,9 +49,10 @@ import {
 } from "./dishes.ts";
 
 export default pattern((s: PatternState<State>, { viewer }) => {
-  const me = s.people.find((p) => p.principal === viewer);
   const role = myRole();
   const canWrite = role === "owner" || role === "writer";
+  // Somebody who can only read now may have joined before. They get no controls.
+  const joined = canWrite && s.people.some((p) => p.principal === viewer);
 
   const places = s.dishes.map((dish) => {
     const offer = s.offers.find((o) => o.dish === dish);
@@ -148,10 +149,10 @@ export default pattern((s: PatternState<State>, { viewer }) => {
               {places.map((p) => (
                 <button
                   type="button"
-                  aria-label={p.taken || me === undefined
+                  aria-label={p.taken || !joined
                     ? `${p.dish.title}: ${p.who}`
                     : `Bring: ${p.dish.title}`}
-                  disabled={p.taken || me === undefined}
+                  disabled={p.taken || !joined}
                   style={placeStyle}
                   onClick={() => bring({ dish: p.dish })}
                 >
@@ -165,7 +166,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
             </div>
           </section>
 
-          {me !== undefined && (
+          {joined && (
             <section style={section} aria-label="What you bring">
               <h2 style={heading}>You bring</h2>
               {own.length === 0 && (
@@ -202,8 +203,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                 aria-label="Something else"
                 placeholder="Something that is not on the table"
                 buttonText="Bring it"
-                oncf-send={(e) =>
-                  other({ title: e.message })}
+                oncf-send={(e) => other({ title: e.message })}
               />
               {undecided && (
                 <div>
@@ -237,7 +237,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
             })}
           </section>
 
-          {me !== undefined && (
+          {joined && (
             <details>
               <summary>I cannot come after all</summary>
               <div style={`${section};padding:0.75rem 1rem`}>
@@ -280,8 +280,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                   aria-label="Ask for something"
                   placeholder="What else does the table need?"
                   buttonText="Ask"
-                  oncf-send={(e) =>
-                    askFor({ title: e.message })}
+                  oncf-send={(e) => askFor({ title: e.message })}
                 />
               </div>
             </details>
