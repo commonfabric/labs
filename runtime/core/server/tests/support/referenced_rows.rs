@@ -2,6 +2,7 @@
 
 use super::{
     cross_space_verbs::holds,
+    instance_bindings::{instance, pattern},
     refused_plans::{Desk, PAGE},
     undone_rows::{gets, joined, press},
     *,
@@ -190,6 +191,42 @@ export const Page = pattern((s:PatternState<State>)=>({
         if reason.class() == ReasonClass::NotFound),
         "{reply:?}"
     );
+    desk.server.stop().await;
+}
+
+/// CLIENT-18. A wrong form is an error of the client, whatever row the event names.
+#[tokio::test]
+async fn a_malformed_event_is_invalid_if_it_names_a_row_that_was_not_sent() {
+    let source = r#"
+import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {said:Default<string,"nothing">}
+const add = handler<void,State>((_,s)=>{ s.said="added"; });
+export const Counter = pattern((s:PatternState<State>)=>({add:add(s),said:s.said}));
+"#;
+    let (mut desk, _) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
+    let n = desk.next();
+    let lock = pattern(&mut desk.owner, desk.space, source, n).await;
+    let n = desk.next();
+    let counter = instance(&mut desk.owner, desk.space, &lock, n, &[]).await;
+    let n = desk.next();
+    let mut add = unit_event(&mut desk.owner, counter, "add", n).await;
+    add.owning_row = Some(vec![9; 32]);
+    let mut short = add.clone();
+    short.client_event_id = vec![1; 8];
+    let mut unstated = add.clone();
+    unstated.statement = vec![1];
+    for (event, expected) in [
+        (add, ReasonClass::NotFound),
+        (short, ReasonClass::Invalid),
+        (unstated, ReasonClass::Invalid),
+    ] {
+        let reply = invoke(&mut desk.owner, event).await;
+        let Outcome::Rejected { reason } = &reply.replies[0].kind else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(reason.class(), expected, "{reply:?}");
+    }
+    assert!(gets(&mut desk, counter, "said", None, "nothing").await);
     desk.server.stop().await;
 }
 

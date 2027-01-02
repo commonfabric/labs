@@ -3732,8 +3732,11 @@ impl Bindings for BrowserBindings {
                     cursor::event_row(plan, handler, &event.message, directory.lock.as_deref())
                 && !directory.borrowed.contains_key(&relation)
                 && !state.inputs.values().any(|f| f.relation == relation)
-                && let Some(row) =
-                    worlds.window_row(image.sequenced(), hash, instance, (key(plan, relation), id))
+                && let Some(row) = worlds.window_row(
+                    image.sequenced(),
+                    Some((hash, instance)),
+                    (key(plan, relation), id),
+                )
                 && self
                     .reader(event.session.principal, instance)
                     .visible(plan, relation, row)

@@ -1455,11 +1455,11 @@ impl Worlds {
     /// A page that already evaluated a whole list benefits from promoting
     /// it once. Only reuse a stored row when the page read a partial window
     /// at this head and has no outstanding edits to the collection.
+    /// `target` limits this to the pages of one instance at one plan.
     pub(super) fn window_row(
         &self,
         root: &image::Root,
-        plan: PlanHash,
-        instance: [u8; 32],
+        target: Option<(PlanHash, [u8; 32])>,
         key: StoredKey,
     ) -> Option<&image::Row> {
         let (k, _) = key;
@@ -1469,8 +1469,7 @@ impl Worlds {
         let pos = root.positions();
         self.entries.values().find_map(|entry| {
             if entry.head != (pos.generation, pos.batch)
-                || entry.plan != Some(plan)
-                || entry.instance != instance
+                || target.is_some_and(|t| (entry.plan, entry.instance) != (Some(t.0), t.1))
                 || entry.activated.contains(&k.relation)
                 || entry.loaded.contains(&k.relation)
                 || entry.dirty.iter().any(|(r, _)| *r == k)
@@ -1480,7 +1479,7 @@ impl Worlds {
             let row = entry.pages.rows.get(&key)?;
             let count = *entry.inspected.get(&k.relation)?;
             let kept = entry.pages.rows.keys().filter(|(r, _)| *r == k).count();
-            (row.partition == 0 && row.owner == instance && kept < count).then_some(row)
+            (row.partition == 0 && row.owner == entry.instance && kept < count).then_some(row)
         })
     }
 
@@ -2559,8 +2558,7 @@ export const Links = pattern((s: PatternState<State>) => ({
             worlds
                 .window_row(
                     image.sequenced(),
-                    plan.hash(),
-                    policy.instance,
+                    Some((plan.hash(), policy.instance)),
                     (relation, id),
                 )
                 .map(|row| row.version)

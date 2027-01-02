@@ -981,6 +981,13 @@ impl Live {
         if let Err(class) = taken {
             return Ok((self, Some(rejected(class)), None));
         }
+        if message.client_event_id.len() < 16 {
+            return Ok((self, Some(rejected(ReasonClass::Invalid)), None));
+        }
+        let stated = match statement::read(&message.statement) {
+            Ok(stated) => stated,
+            Err(reason) => return Ok((self, Some(Outcome::Rejected { reason }), None)),
+        };
         let ui = installed.ui.as_ref();
         // CLIENT-18: a row that the session was never sent does not exist for it.
         let space = self.core.space_id();
@@ -996,14 +1003,9 @@ impl Live {
                 || message.owning_row.is_some())
             || (!message.dependencies.is_empty()
                 && (ui.is_none() || branch.is_some() || crate::exec_core::is_refresh(message)))
-            || message.client_event_id.len() < 16
         {
             return Ok((self, Some(rejected(ReasonClass::Invalid)), None));
         }
-        let stated = match statement::read(&message.statement) {
-            Ok(stated) => stated,
-            Err(reason) => return Ok((self, Some(Outcome::Rejected { reason }), None)),
-        };
         let controls = ui.and_then(|_| {
             let id = branch.unwrap_or(0);
             self.application
@@ -1790,11 +1792,11 @@ impl Live {
                         if !alters_members
                             && overlay.2.children.is_empty()
                             && overlay.2.removed_owners.is_empty()
-                            && overlay.2.external.is_empty()
                             && overlay.2.patterns.is_empty()
                         {
                             resume_rows = Some(resume);
                         }
+                        let links_space = !overlay.2.external.is_empty();
                         let caller = Some(Caller {
                             peer,
                             message: Some(message),
@@ -1901,6 +1903,7 @@ impl Live {
                             || !report.changed.is_empty()
                             || !report.parts.is_empty();
                         personal = resume_rows.is_some()
+                            && !links_space
                             && others.iter().all(|&id| id == instance)
                             && !consumes_claim
                             && changes_one_person(&report, &installed.plan);
@@ -2243,6 +2246,12 @@ impl Live {
             let Disposition::Committed { minted, .. } = receipt.disposition else {
                 return Err(ReasonClass::Dependency);
             };
+            // The receipt shows these rows to the session, as its delivery does.
+            let mut ids = peer.ids.lock().unwrap();
+            for row in &minted {
+                ids.sent(self.core.space_id(), row.id);
+            }
+            drop(ids);
             created.insert(id, minted);
         }
         let invalid = || {

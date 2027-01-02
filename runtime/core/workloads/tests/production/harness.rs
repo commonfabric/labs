@@ -404,7 +404,7 @@ impl Module {
     pub fn event<const N: usize>(&self, id: u64, name: &str, args: [Datum; N]) -> Event {
         Event {
             subscription: 1,
-            id: id.to_le_bytes().to_vec(),
+            id: u128::from(id).to_le_bytes().to_vec(),
             space: installed::id(SPACE).to_vec(),
             instance: self.instance.to_vec(),
             plan: self.hash,

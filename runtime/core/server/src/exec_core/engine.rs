@@ -1108,6 +1108,13 @@ impl ExecSpaceCore {
                 exports_changed = true;
             }
         }
+        // If the commit edited one row of a list that pages show in part, every
+        // reader of this release can use the page that one of them read.
+        let edited = match report.changed.as_slice() {
+            &[key] if advance => resources.worlds.window_row(image.sequenced(), None, key),
+            _ => None,
+        };
+        let edited = edited.map(|row| (report.changed[0].0, row.clone()));
         install_report(image, resources.sequencer, report)?;
         // A directory event can write through an index without loading
         // the list. The parallel readers of a release have no local worlds.
@@ -1196,8 +1203,15 @@ impl ExecSpaceCore {
         };
         self.bindings
             .stage_release(&mut resources, image, &report)?;
-        self.bindings
-            .release_batch(resources, &[], report, exports_changed)
+        self.bindings.released_page = edited.and_then(|(relation, before)| {
+            let store = resources.sequencer.store();
+            resources.worlds.refresh_pages(store, relation, before)
+        });
+        let delivery = self
+            .bindings
+            .release_batch(resources, &[], report, exports_changed);
+        self.bindings.released_page = None;
+        delivery
     }
 }
 

@@ -62,7 +62,7 @@ type Space = Pick<
   "space" | "signers" | "handlers" | "root" | "optionRelation" | "chat"
 >;
 
-/** Mounts a writer's reviewed surface before starting the concurrent sends. */
+/** Opens the page before starting the concurrent sends. */
 async function writer(
   demo: Space,
   url: string,
@@ -80,27 +80,26 @@ async function writer(
     core: browserSupport,
   });
   const actions: Awaited<ReturnType<typeof reviewSend>>[] = [];
-  if (sends) {
-    const response = receive(socket);
-    socket.send(encodeMessage({
-      kind: "subscribe",
-      requestId: 1,
-      subId: 1,
-      space: demo.space,
-      instance: demo.root.instanceId,
-      view: demo.root.rootViewId,
-      parameters: new Uint8Array(),
-      window: { cursor: new Uint8Array(), count: 50 },
-      heldPlanHashes: [],
-      includeChanges: false,
-    }));
-    const first = decodeServerMessage(await response);
-    if (first.kind !== "first") throw new Error("Expected room subscription");
-    for (let i = 0; i < sends; i++) {
-      actions.push(
-        reviewSend(demo, user, first),
-      );
-    }
+  const response = receive(socket);
+  socket.send(encodeMessage({
+    kind: "subscribe",
+    requestId: 1,
+    subId: 1,
+    space: demo.space,
+    instance: demo.root.instanceId,
+    view: demo.root.rootViewId,
+    parameters: new Uint8Array(),
+    window: { cursor: new Uint8Array(), count: 50 },
+    heldPlanHashes: [],
+    includeChanges: false,
+    // A voter only needs the options that it names. Changes of other voters
+    // would count towards the size of its receipts.
+    once: !sends,
+  }));
+  const first = decodeServerMessage(await response);
+  if (first.kind !== "first") throw new Error("Expected the page of a writer");
+  for (let i = 0; i < sends; i++) {
+    actions.push(reviewSend(demo, user, first));
   }
   const pending = new Map<
     string,

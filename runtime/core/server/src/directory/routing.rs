@@ -2489,8 +2489,11 @@ impl Shared {
         replies: impl IntoIterator<Item = (&'a Peer, EventOutcome)>,
         changed: bool,
         instance: SpaceId,
+        staged: bool,
     ) -> HostResult<()> {
-        self.invalidate_from(live.core.space_id(), Some(RuleCause::session(writer)))?;
+        let cause = Some(RuleCause::session(writer));
+        let staged = staged.then(|| live.core.store());
+        self.publish_rules(live.core.space_id(), cause, staged)?;
         let release = live.release(
             replies,
             changed,
@@ -2641,7 +2644,7 @@ impl Shared {
                     .map(|w| (&*w.peer, w.event()))
                     .collect::<Vec<_>>();
                 // The group leaves the events of a page to `dispatch`.
-                let staged = match turn.slot.live.as_ref() {
+                let mut staged = match turn.slot.live.as_ref() {
                     Some(live) if !batch[0].peer.engine => self
                         .stage_engine_rules(live.core.store(), id, &batch[0].peer)?
                         .is_some(),
@@ -2684,6 +2687,7 @@ impl Shared {
                                 ok_replies,
                                 changed,
                                 instance,
+                                std::mem::take(&mut staged),
                             )?;
                         }
                     }
@@ -3431,7 +3435,7 @@ impl Shared {
         }
         // A server that stops between the commit and its publication finds here
         // which rules of other spaces still have to run.
-        let staged = match (&request, slot.live.as_ref()) {
+        let mut staged = match (&request, slot.live.as_ref()) {
             (Request::View(ClientMessage::Event(_), _), Some(live)) => self
                 .stage_engine_rules(live.core.store(), id, peer)?
                 .is_some(),
@@ -3480,7 +3484,10 @@ impl Shared {
                 self.publish_home(id, slot)?;
             }
             if write && (result.is_ok() || slot.live.is_some()) {
-                self.invalidate_from(id, Some(RuleCause::session(peer)))?;
+                let live = slot.live.as_ref().filter(|_| staged);
+                let store = live.map(|live| live.core.store());
+                self.publish_rules(id, Some(RuleCause::session(peer)), store)?;
+                staged &= store.is_none();
             }
             Ok(())
         };
@@ -3855,7 +3862,20 @@ impl Shared {
     pub(super) fn invalidate_from(
         self: &Arc<Self>,
         home: SpaceId,
+        writer: Option<RuleCause>,
+    ) -> HostResult<()> {
+        self.publish_rules(home, writer, None)
+    }
+
+    /// Publishes what a commit left in `home`. `staged` is its store if the rules
+    /// of other spaces are stored there. They are removed once the catalog has them
+    /// and before they start, because a rule that finds `home` busy has to wait, and
+    /// the next rule would run before it.
+    fn publish_rules(
+        self: &Arc<Self>,
+        home: SpaceId,
         mut writer: Option<RuleCause>,
+        staged: Option<&commonfabric_core_store::binding::Store>,
     ) -> HostResult<()> {
         let cut = self.unpublished_cut(home);
         let (ranks, rule_targets) = self.delivery_graph(home, cut.is_some())?;
@@ -3890,21 +3910,25 @@ impl Shared {
             true
         });
         let mut pending = Vec::new();
+        if let Some(cut) = cut
+            && let Some(cause) = &writer
+            && !targets.is_empty()
+        {
+            let chains = self.chains.lock().unwrap();
+            let depth = chains.get(&home).map_or(0, |chain| chain.last);
+            drop(chains);
+            let chain = (&cause.writer, depth.max(cause.writer.hops));
+            self.catalog.queue_chain(home, cut, chain, &targets)?;
+            pending = self.catalog.pending_rules(Some(RuleCut {
+                source: home,
+                generation: cut.0,
+                position: cut.1,
+            }))?;
+        }
+        if let Some(store) = staged {
+            super::restore::clear_engine_intent(store)?;
+        }
         if let Some(cut) = cut {
-            if let Some(cause) = &writer
-                && !targets.is_empty()
-            {
-                let chains = self.chains.lock().unwrap();
-                let depth = chains.get(&home).map_or(0, |chain| chain.last);
-                drop(chains);
-                let chain = (&cause.writer, depth.max(cause.writer.hops));
-                self.catalog.queue_chain(home, cut, chain, &targets)?;
-                pending = self.catalog.pending_rules(Some(RuleCut {
-                    source: home,
-                    generation: cut.0,
-                    position: cut.1,
-                }))?;
-            }
             self.published.lock().unwrap().insert(home, cut);
             self.end_chain(home);
         }
@@ -26692,6 +26716,66 @@ export const Work=pattern((s:PatternState<State>)=>({ask:ask(s),n:s.n}));"#;
         Ok(())
     }
 
+    /// The board is in use when the first rule reads it, and free before the second
+    /// one does.
+    #[tokio::test]
+    async fn rules_that_wait_for_a_board_keep_their_order() -> HostResult<()> {
+        const CODE: &str = r#"
+import {pattern,handler,once,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{n:number}>;
+interface State {board?:Board; saved:Default<{text:string}[],[]>}
+const connect=handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const save=handler<{text:string},State>(({text},s)=>{s.saved.push({text});});
+export const Watcher=pattern((s:PatternState<State>)=>{
+ const {board}=s;
+ const send=save(s);
+ const n=board===undefined?0:board.n;
+ return {connect:connect(s),send,
+ a:once(send,n>0?{text:`a${n}`}:undefined,`${n}`).pending,
+ b:once(send,n>0?{text:`b${n}`}:undefined,`${n}`).pending};
+});"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let watcher = RuleSpace::install(&directory, &peer, CODE, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+        // The rules may store what everybody can read.
+        let file = super::super::sharded_path(&dir.path().join("data"), board.id);
+        let mut store = commonfabric_core_store::binding::Store::open(file.join("space.sqlite"))?;
+        let everyone = commonfabric_core_store::members::Subject::Everyone;
+        store.set_member(everyone, Some(Role::Reader))?;
+        store.park()?;
+        let mut turn = shared.turn(watcher.id).await.unwrap();
+        watcher.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+        let held = Arc::new(Mutex::new(None));
+        let used = held.clone();
+        let live = turn.slot.live.as_mut().unwrap();
+        live.application.after_rule_read = Some(Box::new(move || {
+            drop(used.lock().unwrap().take().expect("the board is in use"));
+        }));
+        drop(turn);
+        let mut turn = shared.turn(board.id).await.unwrap();
+        {
+            let mut held = held.lock().unwrap();
+            board.act(shared, &mut turn, (2, &peer), "add", None)?;
+            *held = Some(turn);
+        }
+        rules_have_run(shared).await?;
+        assert!(held.lock().unwrap().is_none());
+        let turn = shared.turn(watcher.id).await.unwrap();
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        let mut versions = vec![];
+        for rule in watcher.plan.rules.keys() {
+            let calls = store.read(|s| s.scan_relation(watcher.key(rule.0)))?;
+            versions.extend(calls.iter().map(|call| call.version));
+        }
+        assert_eq!(versions.len(), 2);
+        assert!(versions.is_sorted(), "{versions:?}");
+        Ok(())
+    }
+
     /// The rules of other spaces use all that the server has for rules.
     #[tokio::test]
     async fn a_writer_does_not_wait_until_a_rule_of_the_same_space_can_run() -> HostResult<()> {
@@ -30208,7 +30292,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                     let instance = live.instance;
                     assert!(
                         shared
-                            .publish_group(live, &peer, [(&*peer, receipt)], true, instance)
+                            .publish_group(live, &peer, [(&*peer, receipt)], true, instance, false)
                             .is_err()
                     );
                     assert!(output.try_recv().is_err());
@@ -30566,7 +30650,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             .unwrap()
             .insert(source, (0, if open_hub { 2 } else { 1 }));
         *revocation.0.lock().unwrap() = Arc::downgrade(shared);
-        shared.publish_group(live, &peer, [], true, instance)?;
+        shared.publish_group(live, &peer, [], true, instance, false)?;
         drop(turn);
         shared.tasks.close();
         shared.tasks.wait().await;

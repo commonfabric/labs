@@ -221,7 +221,7 @@ impl Service {
             .send(
                 viewer,
                 HandlerId(0),
-                counter.to_le_bytes().to_vec(),
+                u128::from(counter).to_le_bytes().to_vec(),
                 &payload,
             )
             .await;
@@ -238,7 +238,7 @@ impl Service {
 
     async fn admit(&mut self, request: &Request, counter: u64) -> Result<Request, SubjectError> {
         let mut id = vec![u8::from(request.retry_key.is_some())];
-        id.extend(request.retry_key.unwrap_or(counter).to_le_bytes());
+        id.extend(u128::from(request.retry_key.unwrap_or(counter)).to_le_bytes());
         let payload =
             serde_json::to_string(&(request.at, &request.action, request.named_principal))
                 .map_err(backend)?;

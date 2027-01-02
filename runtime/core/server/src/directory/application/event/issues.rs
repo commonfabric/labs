@@ -961,6 +961,8 @@ struct Remote<'a> {
     busy: &'a mut BTreeSet<SpaceId>,
     /// See [`Evaluated::opens`].
     opens: &'a mut Option<u64>,
+    /// Whether a rule of the instance waits for the space that has changed.
+    waits: bool,
 }
 
 /// What an evaluation for a change of another space left.
@@ -1220,6 +1222,7 @@ impl Live {
                         held,
                         busy: &mut busy,
                         opens: &mut opens,
+                        waits: false,
                     }),
                 ),
                 &mut round,
@@ -1282,6 +1285,7 @@ impl Live {
                 && (*space == remote.cause.cut.source || directory.admit_local(*space).is_ok())
         });
         let waiting = !waits.is_empty();
+        remote.waits |= waits.contains(&remote.cause.cut.source);
         remote.busy.append(&mut waits);
         waiting
     }
@@ -2338,6 +2342,11 @@ impl Live {
                     // What a person's change made due is in the rows that this
                     // change left. A later change is not theirs.
                     if firing::personal(&rule.principal) && !self.read_at(remote.cause.cut) {
+                        missing.insert(remote.cause.cut.source);
+                    }
+                    // The events of an instance's rules keep the order of the rules, so a
+                    // rule also waits if an earlier one does.
+                    if remote.waits {
                         missing.insert(remote.cause.cut.source);
                     }
                     if self.waits(remote, &missing) {

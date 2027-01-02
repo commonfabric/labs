@@ -957,7 +957,9 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   for a home. Where a change of another space asked for
   the evaluation, a space that the rule or its handler reads and that is
   occupied with other work is not a failure either. The rule is evaluated again
-  once that space is free. If the changed space has a later change that asks for
+  once that space is free. If it waits for the changed space, the rules of its
+  instance that come after it wait with it, so that their events keep the order
+  of the rules. If the changed space has a later change that asks for
   the same evaluation by the time the rule runs, the earlier one no longer sends
   an event that has the principal of a person. It is as if the later change had
   come before the evaluation began. The next evaluation that somebody who may

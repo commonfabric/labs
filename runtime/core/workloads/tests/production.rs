@@ -40,6 +40,9 @@ async fn nested_authors_survive_reopen_and_subsequent_edits() {
     service = module.start().await;
     let mut socket = service.socket(1).await;
     socket.subscribe(1).await;
+    // The server has to send a row to a connection before an event can name it.
+    let listing = module.output("listing");
+    socket.subscribe_view(2, 2, listing).await;
     for (i, agent) in [true, false].into_iter().enumerate() {
         let target = module.reference("topics", ids[i]);
         let update = module.event(
@@ -265,6 +268,7 @@ async fn compiled_ballot_converges_recomputes_and_upgrades() {
     assert_eq!(after_batch[1], original[1]);
     let serial = module.start_at(&serial_dir).await;
     let mut actor = serial.socket(1).await;
+    actor.subscribe(3).await;
     for (event, expected) in turns().zip(&outcomes) {
         assert_eq!(actor.commit(event).await, expected.kind);
     }
@@ -303,6 +307,7 @@ async fn compiled_ballot_converges_recomputes_and_upgrades() {
     assert_eq!(saved(&module), after_batch);
     let service = module.start().await;
     let mut upgraded = service.socket(1).await;
+    upgraded.subscribe(1).await;
     upgraded.commit(module.add(210, "Soup")).await;
     upgraded.commit(module.cast(211, option, 1)).await;
     drop(upgraded);
@@ -318,7 +323,7 @@ fn minted(m: &Module, event: u64) -> Vec<Minted> {
     let bytes: Vec<u8> = db
         .query_row(
             "SELECT outcome FROM events WHERE retry_key=?",
-            [event.to_le_bytes()],
+            [u128::from(event).to_le_bytes()],
             |row| row.get(0),
         )
         .unwrap();
@@ -353,7 +358,7 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     let provisional = [44; 32];
     let follow = |mut event: commonfabric_core_exec::client::Event| {
         let cause = AllocationCause {
-            event: 4u64.to_le_bytes().to_vec(),
+            event: 4u128.to_le_bytes().to_vec(),
             creation,
         };
         event.dependencies.push(cause.event.clone());
@@ -374,7 +379,7 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     let remove = || follow(m.event(6, "removeOption", [m.reference("options", provisional)]));
     // A page of an older build names the row by its ordinal alone.
     let mut unplaced = edit();
-    unplaced.id = 12u64.to_le_bytes().to_vec();
+    unplaced.id = 12u128.to_le_bytes().to_vec();
     let mut cause = unplaced.causes[&Id::from_bytes(provisional)].clone();
     cause.creation.place = None;
     unplaced.causes.insert(Id::from_bytes(provisional), cause);
@@ -399,7 +404,7 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     );
     assert_eq!(actor.commit(create()).await, retired);
     let mut dependent = m.add(8, "forbidden");
-    dependent.dependencies.push(7u64.to_le_bytes().to_vec());
+    dependent.dependencies.push(7u128.to_le_bytes().to_vec());
     let mut transitive = m.add(9, "forbidden");
     transitive.dependencies.push(dependent.id.clone());
     let mut unknown = m.add(10, "forbidden");
@@ -431,7 +436,7 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     assert_eq!(actor.commit(edit()).await, outcomes[1].kind);
     assert_eq!(actor.commit(remove()).await, outcomes[2].kind);
     let mut dependent = m.add(12, "forbidden");
-    dependent.dependencies.push(7u64.to_le_bytes().to_vec());
+    dependent.dependencies.push(7u128.to_le_bytes().to_vec());
     assert_eq!(
         actor.outcome(dependent).await,
         Outcome::Refused {
@@ -439,8 +444,8 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
         }
     );
     let mut update = edit();
-    update.id = 13u64.to_le_bytes().to_vec();
-    update.dependencies[0] = 2u64.to_le_bytes().to_vec();
+    update.id = 13u128.to_le_bytes().to_vec();
+    update.dependencies[0] = 2u128.to_le_bytes().to_vec();
     update.causes.values_mut().next().unwrap().event = update.dependencies[0].clone();
     actor.commit(update).await;
     drop(actor);
@@ -454,8 +459,7 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
 }
 
 #[tokio::test]
-async fn a_failed_predecessor_read_aborts_without_poisoning_retry() {
-    use futures_util::StreamExt;
+async fn a_failed_predecessor_read_does_not_poison_the_retry() {
     use rusqlite::Connection;
     let module = Module::compile("lunch-poll/main.tsx");
     let s = module.start().await;
@@ -465,7 +469,7 @@ async fn a_failed_predecessor_read_aborts_without_poisoning_retry() {
     s.stop().await;
     let retry = || {
         let mut event = module.add(2, "recovered");
-        event.dependencies.push(1u64.to_le_bytes().to_vec());
+        event.dependencies.push(1u128.to_le_bytes().to_vec());
         event
     };
     let original: Vec<u8> = {
@@ -481,23 +485,8 @@ async fn a_failed_predecessor_read_aborts_without_poisoning_retry() {
     };
     let s = module.start().await;
     let mut actor = s.socket(1).await;
-    actor.submit(retry()).await;
-    let closed = tokio::time::timeout(std::time::Duration::from_secs(10), actor.socket.next())
-        .await
-        .unwrap();
-    use commonfabric_core_abi::session::{Closing, Control};
-    let message = closed.unwrap().unwrap().into_data();
-    assert!(
-        matches!(
-            Control::decode(&message),
-            Some(Control::Closing {
-                reason: Closing::Restart,
-                ..
-            })
-        ),
-        "{:?}",
-        ServerMessage::decode(&message)
-    );
+    let reason = Reason::new(ReasonClass::Unavailable);
+    assert_eq!(actor.outcome(retry()).await, Outcome::Refused { reason });
     drop(actor);
     s.stop().await;
     {
@@ -505,7 +494,7 @@ async fn a_failed_predecessor_read_aborts_without_poisoning_retry() {
         assert_eq!(
             db.query_row(
                 "SELECT count(*) FROM events WHERE retry_key=?",
-                [2u64.to_le_bytes()],
+                [2u128.to_le_bytes()],
                 |r| r.get::<_, i64>(0)
             )
             .unwrap(),
@@ -544,6 +533,7 @@ async fn mixed_scope_uses_only_the_authenticated_sessions_supplied_field() {
     let m = Module::compile(path.to_str().unwrap());
     let s = m.start().await;
     let mut actor = s.socket(1).await;
+    actor.subscribe(1).await;
     actor.commit(m.event(1, "join", [])).await;
     let draft = FieldId(m.field("/PerSession", "optionDraft"));
     let mut event = m.add(2, "ignored");

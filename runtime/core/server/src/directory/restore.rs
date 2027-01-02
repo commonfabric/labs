@@ -1103,7 +1103,10 @@ pub(super) fn space_writer(database: &Path) -> rusqlite::Result<Connection> {
 // Erases what `stage_engine_intent` stored, once the rules of other spaces wait in
 // the catalog or nothing was committed.
 pub(super) fn clear_engine_intent(store: &binding::Store) -> HostResult<()> {
-    space_writer(store.path())?.execute("DELETE FROM engine_intent", [])?;
+    let db = space_writer(store.path())?;
+    // The catalog takes the same rules twice if a loss of power undoes this.
+    db.execute_batch("PRAGMA synchronous=NORMAL")?;
+    db.execute("DELETE FROM engine_intent", [])?;
     Ok(())
 }
 
