@@ -212,5 +212,14 @@ export const adds = test("adds a crop from a seed packet", (t) => {
     ada.presses(button("after")),
     ada.presses(control("form", "Add a crop")),
     ada.sees(page.crops, [{ name: "Basil" }, { name: "Dill", sow: 26 }]),
+    // Sown ten weeks after the last frost, this is ripe in the next garden year.
+    ada.fills(field("Crop"), "Leeks"),
+    ada.fills(field("Weeks from the last frost"), "10"),
+    ada.fills(field("Weeks until it is ripe"), "20"),
+    ada.presses(control("form", "Add a crop")).refused("handler"),
+    // Three weeks in pots, and ripe after two.
+    ada.fills(field("Weeks until it is ripe"), "2"),
+    ada.presses(control("checkbox", "Start it in pots indoors")),
+    ada.presses(control("form", "Add a crop")).refused("handler"),
   ];
 });

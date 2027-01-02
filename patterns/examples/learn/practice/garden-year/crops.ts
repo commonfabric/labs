@@ -36,7 +36,7 @@ export type StartingCrops = [
     sowEnd: 13;
     plant: 23;
     pick: 33;
-    pickEnd: 42;
+    pickEnd: 44;
     growing: true;
   },
   {
@@ -46,7 +46,7 @@ export type StartingCrops = [
     sowEnd: 15;
     plant: 22;
     pick: 31;
-    pickEnd: 41;
+    pickEnd: 44;
     growing: true;
   },
   {
@@ -96,7 +96,7 @@ export type StartingCrops = [
     growing: true;
   },
   {
-    name: "Beetroot";
+    name: "Beets";
     color: "#b8446f";
     sow: 16;
     sowEnd: 28;
@@ -119,8 +119,8 @@ export type StartingCrops = [
     sow: 17;
     sowEnd: 20;
     plant: 22;
-    pick: 34;
-    pickEnd: 39;
+    pick: 37;
+    pickEnd: 46;
     growing: true;
   },
   {

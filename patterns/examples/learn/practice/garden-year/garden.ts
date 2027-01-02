@@ -122,23 +122,18 @@ export function stepBefore(crop: Crop): Step | undefined {
   return crop.step === "planted" ? "sown" : undefined;
 }
 
+/** When a job can begin or, if its time has come, its last day. */
+export function whenText(from: number, end: number, garden: GardenYear) {
+  return from <= garden.week
+    ? `until ${inWords(firstDay(garden, end).subtract({ days: 1 }))}`
+    : `from ${inWords(firstDay(garden, from))}`;
+}
+
 /** Such as "March 2". */
 export function inWords(date: Temporal.PlainDate): string {
-  const names = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-  ];
-  return `${names[date.month - 1] ?? ""} ${date.day}`;
+  const names =
+    "January February March April May June July August September October November December";
+  return `${names.split(" ")[date.month - 1] ?? ""} ${date.day}`;
 }
 
 /** What to do, such as "Sow indoors". */

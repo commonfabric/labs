@@ -112,6 +112,8 @@ export const add = handler<void, State>((_, s) => {
   if (!Number.isInteger(ripe) || ripe < 2 || ripe > 30) {
     throw new Error("A crop here is ripe 2 to 30 weeks after sowing.");
   }
+  // The page computes with each crop, and its work has a limit.
+  if (s.crops.length >= 40) throw new Error("The beds hold 40 crops.");
   const sow = FROST_WEEK + (s.side === "before" ? -weeks : weeks);
   // Plants from the house go out two weeks after the last frost, or when they
   // have had three weeks in their pots.

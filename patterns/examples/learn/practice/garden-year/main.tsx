@@ -37,7 +37,6 @@ import {
 import {
   dateOf,
   doneName,
-  firstDay,
   FROST_WEEK,
   gardenYear,
   inWords,
@@ -47,6 +46,7 @@ import {
   stepOf,
   taskName,
   weeksLate,
+  whenText,
 } from "./garden.ts";
 import {
   bedStyle,
@@ -71,29 +71,12 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
   const growing = s.crops.filter((crop) => crop.growing);
   const resting = s.crops.filter((crop) => !crop.growing);
   const jobs = growing
-    .map((crop) => {
-      const job = nextJob(crop, garden);
-      const open = job.from <= garden.week;
-      // The last day of the job is the day before the week that is too late.
-      const last = firstDay(garden, job.end).subtract({ days: 1 });
-      return {
-        crop,
-        name: crop.name,
-        color: crop.color,
-        step: job.step,
-        from: job.from,
-        open,
-        task: taskName(crop, job.step),
-        when: open
-          ? `until ${inWords(last)}`
-          : `from ${inWords(firstDay(garden, job.from))}`,
-      };
-    })
+    .map((crop) => ({ crop, ...nextJob(crop, garden) }))
     .toSorted((a, b) => a.from - b.from);
-  const open = jobs.filter((job) => job.open);
-  const later = jobs.filter((job) => !job.open);
+  const open = jobs.filter((job) => job.from <= garden.week);
+  const later = jobs.filter((job) => job.from > garden.week);
   // A phone has room for the name of every second month.
-  const months = [0, 2, 4, 6, 8, 10];
+  const months = [1, 3, 5, 7, 9];
   // The beds begin in the middle of a month. This is the first whole one.
   const firstMonth = new Temporal.PlainDate(
     garden.start.year,
@@ -105,10 +88,10 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
   const done = finish(s);
   return {
     jobs: jobs.map((job) => ({
-      name: job.name,
-      task: job.task,
-      when: job.when,
-      open: job.open,
+      name: job.crop.name,
+      task: taskName(job.crop, job.step),
+      when: whenText(job.from, job.end, garden),
+      open: job.from <= garden.week,
     })),
     crops: s.crops,
     finish: done,
@@ -158,18 +141,22 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
           {open.length > 0 && (
             <section aria-label="Now" style={packetsStyle}>
               {open.map((job) => (
-                <div style={packetStyle(job.color)}>
-                  <div style={pictureStyle(job.color)}>
+                <div style={packetStyle(job.crop.color)}>
+                  <div style={pictureStyle(job.crop.color)}>
                     <svg viewBox="0 0 48 48" width="48" height="48">
                       <path d={picturePath(job.step)} fill="#2c2116" />
                     </svg>
                   </div>
                   <div style={packetTextStyle}>
-                    <strong>{job.name}</strong>
-                    <span>{job.task}</span>
-                    <span style={mutedStyle}>{job.when}</span>
+                    <strong>{job.crop.name}</strong>
+                    <span>{taskName(job.crop, job.step)}</span>
+                    <span style={mutedStyle}>
+                      {whenText(job.from, job.end, garden)}
+                    </span>
                     <cf-button
-                      aria-label={`Done: ${job.task}, ${job.name}`}
+                      aria-label={`Done: ${
+                        taskName(job.crop, job.step)
+                      }, ${job.crop.name}`}
                       onClick={() => done({ crop: job.crop, step: job.step })}
                     >
                       Done
@@ -182,18 +169,20 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
 
           <section aria-label="Next" style={packetsStyle}>
             {later.slice(0, 4).map((job) => (
-              <div style={packetStyle(job.color)}>
+              <div style={packetStyle(job.crop.color)}>
                 <div style={packetTextStyle}>
-                  <strong>{job.name}</strong>
-                  <span>{job.task}</span>
-                  <span style={mutedStyle}>{job.when}</span>
+                  <strong>{job.crop.name}</strong>
+                  <span>{taskName(job.crop, job.step)}</span>
+                  <span style={mutedStyle}>
+                    {whenText(job.from, job.end, garden)}
+                  </span>
                 </div>
               </div>
             ))}
           </section>
 
           <p style={`margin:0;${mutedStyle}`}>
-            Press a crop below for its dates, or if it is growing already.
+            Press a crop to see its dates, or to say that it is growing already.
           </p>
 
           <section aria-label="Beds" style={soilStyle}>
@@ -381,14 +370,13 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
               />
               weeks
             </span>
-            <label style={choicesStyle}>
-              <cf-checkbox
-                aria-label="Start it in pots indoors"
-                checked={s.pots}
-                oncf-change={choosePots(s)}
-              />
+            <cf-checkbox
+              role="checkbox"
+              checked={s.pots}
+              onClick={() => choosePots(s)({ checked: !s.pots })}
+            >
               Start it in pots indoors
-            </label>
+            </cf-checkbox>
             <cf-button onClick={add(s)}>Add it to the beds</cf-button>
           </form>
         </div>
