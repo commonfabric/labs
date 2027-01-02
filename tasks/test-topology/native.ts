@@ -81,6 +81,7 @@ const PARTS: readonly {
 const WEBKIT = [
   "runtime/client/src/guest/t-client-16.browser.test.ts",
   "runtime/client/src/identity/device-key.browser.test.ts",
+  "runtime/client/test/bindings/controls.browser.test.ts",
   "runtime/shell/test/row-entry.test.ts",
   "runtime/shell/test/row-host-browser.test.ts",
 ];

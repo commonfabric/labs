@@ -213,7 +213,7 @@ impl<'p> Machine<'p, '_, '_> {
                     )?
                 } else if needed {
                     self.charge(1)?;
-                    let lists = (&nodes[..], &depends[..], &before);
+                    let lists = (&nodes[..], &depends[..]);
                     self.query_node(node, &query.nodes, lists, &parameters, calls, &mut whole)?
                 } else {
                     Vec::new()
@@ -326,7 +326,7 @@ impl<'p> Machine<'p, '_, '_> {
         &mut self,
         node: &QueryNode,
         definitions: &[QueryNode],
-        (nodes, depends, before): (&[Vec<QueryRow>], &[[TimedLabel; 2]], &TimedLabel),
+        (nodes, depends): (&[Vec<QueryRow>], &[[TimedLabel; 2]]),
         parameters: &BTreeMap<ParameterId, BoundParameter<'_>>,
         calls: usize,
         whole: &mut TimedLabel,

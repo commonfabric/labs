@@ -172,9 +172,7 @@ async fn an_element_that_a_private_value_brings_is_refused() {
         format!(r#"{{s.note === "" ? <i>none</i> : <div>{BOARD}</div>}}"#),
         format!("{{s.notes.map((note) => <div><i>{{note.text}}</i>{COPY}</div>)}}"),
         format!("{{s.notes.map((note) => <div>{BOARD}</div>)}}"),
-        format!(
-            "{{s.items.filter((item) => s.notes.length > 0).map((item) => <p>{BOARD}</p>)}}"
-        ),
+        format!("{{s.items.filter((item) => s.notes.length > 0).map((item) => <p>{BOARD}</p>)}}"),
     ] {
         // The page shows it once there is a name, which the other person adds.
         let body = format!("{{s.names.length > 0 && <div>{body}</div>}}");
