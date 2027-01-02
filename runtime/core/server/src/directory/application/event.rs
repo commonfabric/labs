@@ -5960,6 +5960,7 @@ impl Execution<'_> {
                         }
                         stored.fields.remove(&field.0);
                         stored.field_labels.remove(&field.0);
+                        stored.reference_labels.remove(&field.0);
                         continue;
                     }
                     if def.scope == Scope::PerSpace
@@ -5968,18 +5969,11 @@ impl Execution<'_> {
                     {
                         // The shared occurrence stores only the declared default.
                         let def = &def.fields[&field];
-                        let constant = def.default.ok_or(ReasonClass::Policy)?;
-                        let Constant::Value { value, .. } = &holder.constants[constant.0 as usize]
-                        else {
-                            return Err(ReasonClass::Invalid);
-                        };
-                        let default =
-                            commonfabric_core_exec::eval::constant_datum(value, &labels.public());
-                        let default = client::encode_field(holder, def.ty.ty, &default)?;
+                        let default = columns::default(holder, def)?;
                         let written = written.contains(&(&k, field));
                         if written || created {
                             let value = commonfabric_core_store::instances::Labeled {
-                                value: client::encode_field(plan, known.fields[&field].ty.ty, v)?,
+                                value: columns::encode(plan, &known.fields[&field], v)?,
                                 label: class(&v.label)?,
                             };
                             // Everyone reads the default, so a new row that has it
@@ -6040,8 +6034,14 @@ impl Execution<'_> {
                                 }
                             }
                         }
-                        stored.fields.insert(field.0, default);
-                        stored.field_labels.insert(field.0, stored.labels.existence);
+                        let existence = stored.labels.existence;
+                        columns::share(
+                            (field, def),
+                            (&mut stored.fields, &mut stored.field_labels),
+                            &mut stored.reference_labels,
+                            default,
+                            existence,
+                        );
                         continue;
                     }
                     // A removed row reads as absent (DATA-15). A stored pattern
@@ -6051,6 +6051,7 @@ impl Execution<'_> {
                         continue;
                     }
                     stored.fields.remove(&field.0);
+                    stored.reference_labels.remove(&field.0);
                     stored.field_labels.insert(field.0, class(&v.label)?);
                     if let Some(original) = originals.get(&(relation, id, field.0)) {
                         stored.fields.insert(field.0, original.clone());
@@ -6106,7 +6107,19 @@ impl Execution<'_> {
                 if columns_only {
                     continue;
                 }
-                super::label_absent(def, &mut stored, |field| elsewhere.contains(&field.0));
+                super::label_absent(def, &mut stored, |field| {
+                    let column = FieldUse {
+                        relation: k.relation,
+                        field,
+                    };
+                    let own = def.scope == Scope::PerSpace
+                        && holder
+                            .interface
+                            .field_scopes
+                            .get(&column)
+                            .is_some_and(|s| *s != def.scope);
+                    elsewhere.contains(&field.0) || own
+                });
                 let layout = match tables.entry(relation) {
                     std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::btree_map::Entry::Vacant(e)
@@ -6254,7 +6267,7 @@ impl Execution<'_> {
                     .reader
                     .borrow_mut()
                     .read(|snapshot| {
-                        crate::exec_core::columns::fits_personal(
+                        columns::fits_personal(
                             snapshot,
                             holder,
                             (destination, configured, actor),
