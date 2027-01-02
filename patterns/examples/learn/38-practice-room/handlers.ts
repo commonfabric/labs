@@ -100,16 +100,23 @@ export const clearEntry = handler<void, State>((_, s) => {
   s.note = "";
 });
 
+/**
+ * The button sends no minutes and no note, and the handler takes them from `s`.
+ * What the page shows can lack the last letter if somebody presses right after
+ * typing it.
+ */
 export const save = handler<
-  { piece: Piece; tempo: number; minutes: string; note: string },
+  { piece: Piece; tempo: number; minutes?: string; note?: string },
   State
 >(
   (e, s, { issuer, utcDay }) => {
     // The second of two quick presses finds the form empty.
-    if (e.minutes === "" && e.note === "") return;
+    const typed = e.minutes ?? s.minutes;
+    const note = (e.note ?? s.note).trim();
+    if (typed === "" && note === "") return;
     const me = s.people.find((p) => p.principal === issuer);
     if (me === undefined) throw new Error("Join the room first.");
-    const minutes = minutesIn(e.minutes);
+    const minutes = minutesIn(typed);
     if (minutes === 0) {
       throw new Error("Enter how many minutes you practiced, such as 15.");
     }
@@ -117,7 +124,6 @@ export const save = handler<
     // These are four entries a day for four years.
     if (s.log.length >= 6000) throw new Error("The log is full.");
     const { piece, tempo } = e;
-    const note = e.note.trim();
     // Days are UTC days: late in the evening in America, it is already tomorrow.
     s.log.push({ piece, by: me, minutes, tempo, note, day: utcDay });
   },
@@ -165,19 +171,16 @@ export const clearPiece = handler<void, State>((_, s) => {
   s.newGoal = "";
 });
 
-export const addPiece = handler<
-  { title: string; goal: string; beats: string; start: number },
-  State
->((e, s) => {
-  const title = e.title.trim();
-  const goal = goalIn(e.goal);
+export const addPiece = handler<{ start: number }, State>((e, s) => {
+  const title = s.newTitle.trim();
+  const goal = goalIn(s.newGoal);
   if (title === "") throw new Error("Enter the title of the piece.");
   if (goal === 0) {
     throw new Error("Enter a goal from 30 to 240 beats in a minute.");
   }
   s.pieces.push({
     title,
-    beats: Number(e.beats),
+    beats: Number(s.newBeats),
     start: Math.min(e.start, goal),
     goal,
   });

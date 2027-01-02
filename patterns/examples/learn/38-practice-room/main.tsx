@@ -266,8 +266,6 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                         store({
                           piece,
                           tempo,
-                          minutes: s.minutes,
-                          note: s.note,
                         })}
                     >
                       Save practice
@@ -344,9 +342,6 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                       style={SUBMIT}
                       onClick={() =>
                         add({
-                          title: s.newTitle,
-                          goal: s.newGoal,
-                          beats: s.newBeats,
                           start: tempo,
                         })}
                     >
