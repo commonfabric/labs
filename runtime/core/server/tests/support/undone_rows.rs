@@ -3,7 +3,6 @@
 
 use super::{
     cross_space_verbs::{described, holds},
-    part_lookups,
     refused_plans::{App, Desk, PAGE},
     *,
 };
@@ -153,7 +152,7 @@ pub(super) async fn shows(
     assert_value(&read, Value::Number(f64::from(number).to_bits()));
 }
 
-async fn press(desk: &mut Desk, target: Space, verb: &str) -> u8 {
+pub(super) async fn press(desk: &mut Desk, target: Space, verb: &str) -> u8 {
     let n = desk.next();
     invoke_unit(&mut desk.owner, target, verb, n).await;
     n
@@ -186,13 +185,17 @@ async fn a_merge_keeps_what_was_done_on_a_page_with_parts_and_cards() {
     shows(&mut desk, page, "count", None, 1).await;
     // The new process has not loaded the plan yet.
     let mut desk = desk.restart().await;
-    merge(&mut desk, branch, 1).await;
+    let n = desk.next();
+    let id = one(branch.to_le_bytes());
+    let merge = event(desk.space, n, SpaceVerbId::Merge, id, None);
+    let merge = invoke(&mut desk.owner, merge).await;
+    assert_merge(result(&merge), &[None]);
     shows(&mut desk, page, "count", None, 2).await;
     desk.server.stop().await;
 }
 
 /// Merges a branch of which every event commits.
-async fn merge(desk: &mut Desk, branch: u64, events: usize) {
+pub(super) async fn merge(desk: &mut Desk, branch: u64, events: usize) {
     let n = desk.next();
     let id = one(branch.to_le_bytes());
     let merge = event(desk.space, n, SpaceVerbId::Merge, id, None);
@@ -284,24 +287,6 @@ async fn a_merge_knows_the_creator_of_an_instance() {
     desk.server.stop().await;
 }
 
-/// Saves the second version of a pattern, which can declare more than the first one.
-async fn save_next(desk: &mut Desk, app: &App, source: String, branch: Option<u64>) -> SaveResult {
-    let save = SourceMessage::SavePattern {
-        request_id: 4,
-        space: desk.space.0.to_vec(),
-        expected_plan_hash: None,
-        lock_mode: LockMode::Update,
-        bundle: SourceBundle {
-            entry: "main.tsx".into(),
-            modules: [("main.tsx".into(), source)].into(),
-            lock: Some(app.lock.to_json().unwrap().into_bytes()),
-        },
-    };
-    let mut options = options(desk.next(), Condition::ExpectedRevision(1));
-    options.branch = branch;
-    save_message(&mut desk.owner, save, options).await.0
-}
-
 const GREET: &str = r#"
 import {pattern,handler,UI,type PatternState,type Default,type Wish} from "@commonfabric/pattern-language";
 type State = {items:Default<{title:string}[],[]>; title?:Wish<string,"home","title">};
@@ -321,9 +306,7 @@ async fn a_merge_reads_nothing_that_only_the_merging_session_was_lent() {
     let (mut desk, _) = Desk::rooted_in(dir, &PAGE.replace("NAME", "root")).await;
     let app = desk.install(GREET).await;
     for owner in [2, 3] {
-        let grant = SpaceVerb::Grant(person(owner), Role::Owner);
-        let n = desk.next();
-        commit(&mut desk.owner, desk.space, n, grant).await;
+        granted(&mut desk, owner, Role::Owner).await;
     }
     part_lookups::home(&desk.server, &mut desk.owner).await;
     let own = part_lookups::HOME.replace(" title:s.title,", "");
@@ -381,10 +364,34 @@ async fn an_undo_and_a_branch_work_on_the_cards_that_a_page_creates() {
             press_on_branch(&mut desk, card, verb, branch).await;
             shows(&mut desk, card, name, Some(branch), merged + 1).await;
             shows(&mut desk, card, name, None, merged).await;
-            merge(&mut desk, branch, 1).await;
+            let n = desk.next();
+            let id = one(branch.to_le_bytes());
+            let merge = event(desk.space, n, SpaceVerbId::Merge, id, None);
+            let merge = invoke(&mut desk.owner, merge).await;
+            assert_merge(result(&merge), &[None]);
             shows(&mut desk, card, name, None, merged + 1).await;
         }
     }
+    desk.server.stop().await;
+}
+
+/// A branch keeps the refusal for a retry and creates no instance.
+#[tokio::test]
+async fn a_branch_reports_instance_creation_as_unsupported() {
+    let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
+    let app = desk.install(&MAKER.replace("NAME", "maker")).await;
+    let branch = desk.branch().await;
+    let n = desk.next();
+    let add = unit_event(&mut desk.owner, app.address, "add", n).await;
+    for _ in 0..2 {
+        let reply = answered(&mut desk, &add, branch).await;
+        assert_eq!(
+            refused(&reply),
+            ReasonClass::Unsupported(Unsupported::Branch)
+        );
+    }
+    assert!(cards(&desk, &[&root, &app]).is_empty());
+    shows(&mut desk, app.address, "count", Some(branch), 0).await;
     desk.server.stop().await;
 }
 
@@ -399,8 +406,20 @@ async fn an_update_of_a_card_keeps_undo_for_every_pattern_of_the_space() {
         "type Notes = {",
         "type Notes = {pinned:Default<boolean,false>; ",
     );
-    let saved = save_next(&mut desk, &app, updated, None).await;
-    assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+    let save = SourceMessage::SavePattern {
+        request_id: 4,
+        space: desk.space.0.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), updated)].into(),
+            lock: Some(app.lock.to_json().unwrap().into_bytes()),
+        },
+    };
+    let condition = options(desk.next(), Condition::ExpectedRevision(1));
+    let saved = save_message(&mut desk.owner, save, condition).await;
+    assert!(matches!(saved.0, SaveResult::Accepted { .. }), "{saved:?}");
     desk.add(&app).await;
     let cards = cards(&desk, &[&root, &app]);
     assert_eq!(cards.len(), 2);
@@ -444,7 +463,7 @@ async fn a_page_with_values_for_the_current_person_opens_on_a_branch() {
 }
 
 /// Continues as a second owner.
-async fn joined(desk: &mut Desk) {
+pub(super) async fn joined(desk: &mut Desk) {
     let n = desk.next();
     let grant = SpaceVerb::Grant(person(2), Role::Owner);
     commit(&mut desk.owner, desk.space, n, grant).await;
@@ -486,7 +505,7 @@ pub(super) async fn answered(desk: &mut Desk, event: &EventMessage, branch: u64)
 }
 
 /// The class of the reason why an event was refused.
-pub(super) fn refused(reply: &FrameMessage) -> ReasonClass {
+fn refused(reply: &FrameMessage) -> ReasonClass {
     let Outcome::Refused { reason } = &reply.outcomes[0].kind else {
         panic!("{reply:?}")
     };
@@ -616,7 +635,7 @@ async fn a_refused_field_of_a_branch_leaves_the_space_running() {
 const GUARDED: &str = r#"
 import {pattern,handler,UI,type PatternState,type Default,type PerSession,type Confidential} from "@commonfabric/pattern-language";
 type Reader = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:"READER"}];
-type State = {/*field*/before:Default<number,0>; items:Default<{text:Confidential<string,Reader>}[],[]>; draft:PerSession<Default<string,"">>};
+type State = {/*field*/before:Default<number,0>; items:Default<{text:Confidential<string,Reader>}[],[]>; draft:PerSession<Default<string,"kept">>};
 const add = handler<void,State>((_,s)=>{s.items.push({text:"yes"});});
 /*verbs*/
 export const Page = pattern((s:PatternState<State>)=>({
@@ -639,13 +658,15 @@ async fn a_refusal_on_a_branch_does_not_tell_what_the_handler_read() {
         let handler = r#"const NAME = handler<void,State>((_,s)=>{if (s.items[0]?.text === "TEXT") s.level = 7;});"#;
         handler.replace("NAME", name).replace("TEXT", text)
     };
-    let verbs = [verb("writes", "yes"), verb("skips", "no")].concat();
+    let press = verb("press", "yes").replace("if (", r#"s.draft="pending"; if ("#);
+    let verbs = [verb("writes", "yes"), verb("skips", "no"), press].concat();
     let source = first
         .replace(
             "/*field*/",
             "level:Confidential<Default<number,0>,Reader>; ",
         )
         .replace("/*verbs*/", &verbs)
+        .replace("</p>", "<button onClick={press(s)}>Press</button></p>")
         .replace("/*exports*/", "writes:writes(s), skips:skips(s), ");
     let version = save_on(&mut desk, &app, source.clone(), branch).await;
     let mut answers = Vec::new();
@@ -668,6 +689,42 @@ async fn a_refusal_on_a_branch_does_not_tell_what_the_handler_read() {
     for answer in &answers[1..] {
         assert_eq!(*answer, answers[0]);
     }
+    // A refusal with an undisclosed outcome leaves the tab's draft alone.
+    let mut tab = desk.tab(OTHER).await;
+    let view = version.1.views.active["entry#Page.[UI]"];
+    let request = subscription(app.address.0, app.address.1, view);
+    let ClientMessage::Subscribe(mut sub) = ClientMessage::decode(&request).unwrap() else {
+        unreachable!()
+    };
+    for id in [1, 2] {
+        sub.sub_id = id;
+        let open = ClientMessage::Subscribe(sub.clone()).encode_scoped(Some(branch));
+        let reply = exchange(&mut tab, open.unwrap()).await;
+        let ServerMessage::First(first) = ServerMessage::decode(&reply).unwrap() else {
+            panic!("Expected the page on the branch")
+        };
+        assert!(holds(&first.rows, "kept"));
+        assert!(!holds(&first.rows, "pending"));
+        if id == 1 {
+            let mut click = event(
+                app.address,
+                desk.next(),
+                SpaceVerbId::Leave,
+                vec![0; 4],
+                None,
+            );
+            click.plan = Some(version.0);
+            click.handler = version.1.handlers.active["entry#press"];
+            let send = ClientMessage::Event(click).encode_scoped(Some(branch));
+            let reply = exchange(&mut tab, send.unwrap()).await;
+            let frame = FrameMessage::decode_batch(&reply).unwrap().0;
+            let Outcome::Receipt(answer) = &frame.outcomes[0].kind else {
+                panic!("{frame:?}")
+            };
+            assert_eq!(answer.disposition, Disposition::Undisclosed);
+        }
+    }
+    drop(tab);
     // The person who may read the text sees that only one of them was refused.
     desk.owner = desk.server.connect(1).await;
     let branch = desk.branch().await;

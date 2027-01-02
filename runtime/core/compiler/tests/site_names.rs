@@ -66,7 +66,12 @@ fn compiled(response: CompileResponse) -> Box<CompiledPlan> {
             executable: Some(plan),
             diagnostics,
             ..
-        } if diagnostics.iter().all(|d| d.rule == "VIEW-11") => plan,
+        } if diagnostics
+            .iter()
+            .all(|d| ["VIEW-11", "DATA-36"].contains(&&*d.rule)) =>
+        {
+            plan
+        }
         response => panic!("{response:?}"),
     }
 }
@@ -1552,7 +1557,7 @@ fn the_comments_in_an_address_count_as_work() {
     let url = lists(|n| format!("l{n}.join(\"\")"), " + ");
     let body = |comments: usize| {
         let send = |n| format!("const f{n} = () => {{ {} }}; f{n}();", post("url"));
-        let calls: String = (0..10).map(send).collect();
+        let calls: String = (0..20).map(send).collect();
         let comments = "/**/".repeat(comments);
         saves(&format!(
             "{declared} l0.push({comments}\"/a\"); const url = {url}; {calls}"

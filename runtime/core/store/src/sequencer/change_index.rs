@@ -1,6 +1,12 @@
 //! Records the old and new visibility-led keys reached by a row write.
+//!
+//! Each write has an entry under the owner of the row. That entry serves undo
+//! and every reader that needs the rows of one collection. The keys of another
+//! index are recorded only after a reader has named the index, because each
+//! entry costs every later write of the relation.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use commonfabric_core_ir::plan::{LineageId, RelationId};
 
@@ -9,14 +15,20 @@ use rusqlite::params;
 use crate::{
     LabelClassId,
     binding::{
-        BLOB_THRESHOLD, BlobCache, Database, Error, Result, Row, Snapshot, Writer, column_hash,
-        column_key, external_hash, load_column, retain_blob, retire_blob,
+        BLOB_THRESHOLD, BlobCache, Database, Error, Result, Row, Snapshot, Store, Writer,
+        column_hash, column_key, external_hash, load_column, retain_blob, retire_blob,
     },
-    log::{encode_index, sql_position},
+    log::{encode_index, meta, recent, sql_position},
     schema::{Access, Column, Index, RelationKey, Schema, Value, index_id, index_name, key},
 };
 
-use super::{RowId, SpacePositions, commit::load_schema};
+use super::{
+    RowId, SpacePositions,
+    commit::{load_schema, read_positions},
+};
+
+/// Visiting this many entries costs about as much as one step in the log.
+const ENTRIES_PER_STEP: u64 = 256;
 
 /// An inclusive window of full keys in the index's declared order.
 pub struct ChangeWindow<'a> {
@@ -29,7 +41,8 @@ pub struct ChangeWindow<'a> {
     pub after: u64,
 }
 
-/// A row's departure from or write into an indexed position.
+/// A row's departure from or write into an indexed position. A row that moves
+/// inside a window gives both from the index, and only the write from the log.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IndexedChange {
     pub id: RowId,
@@ -49,6 +62,8 @@ pub fn read_changes(
 
 /// Seeks a parked window. An empty lower or upper bound denotes the open
 /// end of this lineage's index, including arrivals beyond a short page.
+/// Without bounds, a few missed batches are read from the batch log instead
+/// (VIEW-58).
 pub fn read_change_range(
     snapshot: &Snapshot<'_>,
     relation: RelationKey,
@@ -61,7 +76,8 @@ type Resume = (Vec<u8>, u64, RowId);
 
 impl Snapshot<'_> {
     /// Continue after the last physical key, even when long-value
-    /// disambiguation excluded every entry in this page.
+    /// disambiguation excluded every entry in this page. A page from the batch
+    /// log holds every change, and none follows.
     pub fn change_page(
         &self,
         relation: RelationKey,
@@ -81,7 +97,7 @@ fn read_range(
     mut cursor: Option<&mut Option<Resume>>,
 ) -> Result<Vec<IndexedChange>> {
     let db = snapshot.db();
-    let floor = change_floor(snapshot, window.partition)?;
+    let floor = index_change_floor(snapshot, relation, window.index, window.partition)?;
     if window.after < floor {
         return Err(Error::BelowChangeFloor {
             partition: window.partition,
@@ -126,6 +142,16 @@ fn read_range(
         .ok_or(Error::Format("Change range has no exclusive upper bound"))?;
     upper_exclusive[last] += 1;
     upper_exclusive.truncate(last + 1);
+
+    if prefix.is_some_and(<[_]>::is_empty)
+        && window.lower.is_empty()
+        && window.upper.is_empty()
+        && resume.is_none()
+        && let Some(changes) =
+            read_log(snapshot, relation, &window, lower.seek(), &upper_exclusive)?
+    {
+        return Ok(changes);
+    }
 
     let mut changes = Vec::new();
     let mut boundary = Vec::new();
@@ -183,7 +209,113 @@ fn read_range(
     Ok(changes)
 }
 
+/// Reads the changes of a window without key bounds from the batch log, if its
+/// range holds so many entries that this is less work. The range grows with
+/// every change that the store retains, and the missed batches do not.
+fn read_log(
+    snapshot: &Snapshot<'_>,
+    relation: RelationKey,
+    window: &ChangeWindow<'_>,
+    lower: &[u8],
+    upper: &[u8],
+) -> Result<Option<Vec<IndexedChange>>> {
+    let db = snapshot.db();
+    let head = match window.partition {
+        0 => meta(db, "space_position")?,
+        part => db
+            .query(
+                "SELECT position FROM partitions WHERE part = ?",
+                [part],
+                |row| row.get(0),
+            )?
+            .pop()
+            .unwrap_or(0),
+    };
+    let positions = head.saturating_sub(window.after);
+    if positions == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let worth = |steps: u64| {
+        db.query(
+            "SELECT 1 FROM change_index
+             WHERE relation = ? AND idx = ? AND part = ? AND vis = ?
+               AND key > ? AND key < ?
+             LIMIT 1 OFFSET ?",
+            params![
+                relation.relation.0,
+                encode_index(window.index) as i64,
+                window.partition,
+                window.visibility,
+                lower,
+                upper,
+                sql_position(steps.saturating_mul(ENTRIES_PER_STEP))?,
+            ],
+            |_| Ok(()),
+        )
+        .map(|found| !found.is_empty())
+    };
+    // Every position is a batch of its own, so a short range ends here.
+    if positions > recent::BATCHES || !worth(positions)? {
+        return Ok(None);
+    }
+    // Asking costs up to as much as it saves, so ask once for the whole sum.
+    let Some((batches, steps)) = recent::missed_batches(snapshot, window)? else {
+        return Ok(None);
+    };
+    if !worth(steps)? {
+        return Ok(None);
+    }
+    recent::recent_changes(snapshot, relation, window, batches).map(Some)
+}
+
 impl Snapshot<'_> {
+    /// The rows of one owner that changed after a position in the space
+    /// partition, in any visibility class.
+    pub fn changed_rows(
+        &self,
+        relation: RelationKey,
+        owner: &RowId,
+        after: u64,
+    ) -> Result<BTreeSet<RowId>> {
+        let floor = change_floor(self, 0)?;
+        if after < floor {
+            return Err(Error::BelowChangeFloor {
+                partition: 0,
+                floor,
+            });
+        }
+        let schema = self.change_schema(relation)?;
+        let access = schema
+            .indexes
+            .get(&index_name(Index::Owner))
+            .ok_or(Error::Format("Unknown change index"))?;
+        let key = Bound::new(relation, schema, access, &[Some(Value::Ref(*owner))])?.full;
+        let index = encode_index(Index::Owner) as i64;
+        let after = sql_position(after)?;
+        let mut changed = BTreeSet::new();
+        let mut last = -1i64;
+        while let Some(class) = self
+            .db()
+            .query(
+                "SELECT vis FROM change_index WHERE relation = ? AND idx = ? AND part = 0
+                 AND vis > ? ORDER BY vis LIMIT 1",
+                params![relation.relation.0, index, last],
+                |row| row.get::<_, i64>(0),
+            )?
+            .pop()
+        {
+            crate::binding::check_wanted()?;
+            changed.extend(self.db().query(
+                "SELECT id FROM change_index WHERE relation = ? AND idx = ? AND part = 0
+                 AND vis = ? AND key = ? AND position > ?",
+                params![relation.relation.0, index, class, key, after],
+                |row| row.get::<_, RowId>(0),
+            )?);
+            last = class;
+        }
+        Ok(changed)
+    }
+
     /// Apply the same key ordering to a current or transient row that a
     /// durable change-index seek applies to a stored entry.
     pub fn in_change_window(
@@ -326,17 +458,94 @@ struct Entry {
 #[derive(Default)]
 pub(super) struct Keys(BTreeMap<Entry, BTreeMap<[u8; 32], Vec<u8>>>);
 
+/// Registrations of the indexes whose changes readers follow.
+pub(super) struct NamedIndexes(BTreeSet<String>);
+
+/// The key in `meta` of an index that a reader has named.
+fn named(relation: RelationKey, name: &str) -> String {
+    let mut key = String::from("changes/");
+    for byte in relation.lineage.0 {
+        write!(key, "{byte:02x}").expect("writing to a String");
+    }
+    write!(key, "/{}/{}", relation.relation.0, name).expect("writing to a String");
+    key
+}
+
+/// Ends the record of any index whose keys changed at publication.
+pub(crate) fn forget_redefined_indexes(
+    db: &Database,
+    relation: RelationKey,
+    prior: &Schema,
+    next: &Schema,
+) -> Result<()> {
+    for (name, access) in &prior.indexes {
+        if next.indexes.get(name) != Some(access) {
+            db.execute("DELETE FROM meta WHERE k = ?", [named(relation, name)])?;
+        }
+    }
+    Ok(())
+}
+
+impl NamedIndexes {
+    pub(super) fn load(db: &Database) -> Result<Self> {
+        let names = db.query("SELECT k FROM meta WHERE k GLOB 'changes/*'", [], |row| {
+            row.get::<_, String>(0)
+        })?;
+        Ok(Self(names.into_iter().collect()))
+    }
+
+    fn contains(&self, relation: RelationKey, index: Index) -> bool {
+        index == Index::Owner
+            || !self.0.is_empty() && self.0.contains(&named(relation, &index_name(index)))
+    }
+}
+
+impl Store {
+    /// Records the changes of an index from now on, for a reader that catches
+    /// up by its keys. The entries under the owner need no such call. This is a
+    /// transaction of its own: within a commit, the position would say that the
+    /// commit's own changes are recorded, and they are not.
+    pub fn name_index(&mut self, relation: RelationKey, index: Index) -> Result<()> {
+        self.write(|writer| {
+            let db = writer.db();
+            if NamedIndexes::load(db)?.contains(relation, index) {
+                return Ok(());
+            }
+            let schema = load_schema(db, relation)?;
+            if !schema.indexes.contains_key(&index_name(index)) {
+                return Err(Error::Format("Unknown change index"));
+            }
+            let (head, _) = read_positions(db)?;
+            let mut positions = head.partition_positions;
+            positions.insert(0, head.space_position);
+            let bytes = rmp_serde::to_vec(&positions)
+                .map_err(|_| Error::Format("Invalid positions of a named index"))?;
+            db.execute(
+                "INSERT INTO meta VALUES (?, ?)",
+                params![named(relation, &index_name(index)), bytes],
+            )?;
+            Ok(())
+        })
+    }
+}
+
 /// Builds bounded keys for change tracking. A lineage prefix distinguishes
 /// independently allocated relation IDs in the same space.
-pub(super) fn keys(relation: RelationKey, schema: &Schema, row: Option<&Row>) -> Result<Keys> {
+pub(super) fn keys(
+    relation: RelationKey,
+    schema: &Schema,
+    row: Option<&Row>,
+    read: &NamedIndexes,
+) -> Result<Keys> {
     let Some(row) = row else {
         return Ok(Keys::default());
     };
     schema
         .indexes
         .iter()
-        .map(|(name, access)| {
-            let index = index_id(name);
+        .map(|(name, access)| (index_id(name), access))
+        .filter(|&(index, _)| read.contains(relation, index))
+        .map(|(index, access)| {
             let visibility = row
                 .visibility
                 .get(&index)
@@ -457,6 +666,31 @@ pub fn change_floor(snapshot: &Snapshot<'_>, partition: u32) -> Result<u64> {
         )?
         .pop()
         .unwrap_or(0))
+}
+
+/// Returns the oldest cursor from which a reader of this index can catch up.
+/// No cursor reaches back to a change that was not recorded.
+pub fn index_change_floor(
+    snapshot: &Snapshot<'_>,
+    relation: RelationKey,
+    index: Index,
+    partition: u32,
+) -> Result<u64> {
+    let floor = change_floor(snapshot, partition)?;
+    if index == Index::Owner {
+        return Ok(floor);
+    }
+    let record = snapshot.db().query(
+        "SELECT v FROM meta WHERE k = ?",
+        [named(relation, &index_name(index))],
+        |row| row.get::<_, Vec<u8>>(0),
+    )?;
+    let Some(bytes) = record.first() else {
+        return Ok(u64::MAX);
+    };
+    let positions: BTreeMap<u32, u64> = rmp_serde::from_slice(bytes)
+        .map_err(|_| Error::Format("Invalid positions of a named index"))?;
+    Ok(floor.max(positions.get(&partition).copied().unwrap_or(0)))
 }
 
 /// The last discarded batch supplies the exclusive catch-up cursor. A

@@ -46,7 +46,7 @@ struct Split {
 }
 
 /// The blocks inside an operation, at any depth.
-fn nested(op: &Operation) -> Vec<&Block> {
+pub(super) fn nested(op: &Operation) -> Vec<&Block> {
     let mut found = vec![];
     op.push_blocks(&mut found);
     let mut next = 0;
@@ -197,13 +197,15 @@ impl Lower<'_, '_> {
     /// function of the others, which it returns. That function's results
     /// become `arguments` that precede the last parameter. The instructions
     /// up to `callback` come from the pattern's body, and no row changes
-    /// their collections. The callback is written at `span`.
+    /// their collections. The callback is written at `span`. The new function
+    /// computes first what the `public` columns of a row need.
     pub(super) fn share_row_work(
         &mut self,
         f: &mut Frame,
         span: Span,
         callback: usize,
         arguments: &mut Vec<QueryArgument>,
+        public: &Set<u32>,
     ) -> Result<Option<FunctionId>> {
         let mut size = 0;
         let mut pending = vec![&f.block];
@@ -443,6 +445,13 @@ impl Lower<'_, '_> {
         let functions = &self.plan.functions;
         compact_block(functions, &mut once.block, (0..inputs).map(ValueId))?;
         compact_block(functions, &mut f.block, (0..=inputs + count).map(ValueId))?;
+        // The last column can be a record that private values are packed in.
+        let received = inputs..inputs + columns.len() as u32;
+        let early = first::parameters_of(&mut f.block, public)?;
+        let early = received
+            .zip(0..)
+            .filter(|(slot, _)| early.contains(&ValueId(*slot)));
+        self.compute_first(&mut once, &early.map(|(_, field)| field).collect())?;
         let function = self.finish(once, record, false)?;
         arguments.extend((0..count).map(|field| QueryArgument::Shared { function, field }));
         Ok(Some(function))

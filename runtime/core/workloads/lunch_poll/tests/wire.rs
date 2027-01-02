@@ -168,11 +168,13 @@ impl Service {
             target: None,
             causes: Default::default(),
             session_values: Default::default(),
+            spare_values: Default::default(),
             created_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as f64,
             owning_row: None,
+            provenance: Default::default(),
             arguments: [(
                 0,
                 Datum::new(

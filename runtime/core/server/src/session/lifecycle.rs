@@ -8,6 +8,8 @@ pub mod chain;
 pub(crate) mod interaction;
 #[path = "../exec_core/live_root.rs"]
 pub mod live_root;
+#[path = "statement.rs"]
+pub(crate) mod statement;
 #[cfg(test)]
 #[path = "lifecycle_tests.rs"]
 mod tests;
@@ -19,7 +21,8 @@ use std::{
 };
 
 use commonfabric_core_abi::session::{
-    ClientKind, Closing, Control, FIRST_DRAWING, Limits, Nonce, Open, RELEASE_SESSION, Refused,
+    COMPACT_VIEWS, ClientKind, Closing, Control, FIRST_DRAWING, Limits, Nonce, Open, PARTS,
+    RELEASE_SESSION, Refused, TAB_LIST_CHANGES, UNANSWERED_EVENTS,
 };
 
 use commonfabric_core_identity::{PublicKey, Revocation, SigningKey, verify_cose};
@@ -58,8 +61,8 @@ pub struct SessionConfig {
     pub server_build: String,
     pub events_per_second: u32,
 
-    /// How long a press can name a delivery after the next one replaced it
-    /// (CLIENT-68), and how old an act on a space can be (SPACE-25).
+    /// How long a press can name a replaced delivery (CLIENT-68) and how
+    /// long a person has to confirm a space act (SPACE-25).
     pub render_validity_ms: u64,
 
     /// Allow large signed test frames to finish verification in debug builds.
@@ -113,9 +116,17 @@ impl Requirements {
                     | "live-edits"
                     | "restore-gap"
                     | "mount-reuse"
+                    | "mount-moves"
+                    | "removed-rows"
+                    | "failed-parts"
+                    | "called-values"
+                    | UNANSWERED_EVENTS
+                    | COMPACT_VIEWS
                     | FIRST_DRAWING
                     | "list-reason"
+                    | PARTS
                     | RELEASE_SESSION
+                    | TAB_LIST_CHANGES
             )
         });
         if !unsupported.is_empty() {
@@ -158,10 +169,26 @@ impl Sessions {
     pub(crate) fn detached(
         principal: PrincipalId,
     ) -> HostResult<(Self, chain::Verified, [u8; 32])> {
+        Self::of_server(|redaction| {
+            chain::direct(principal, None, now(), redaction)
+                .map_err(|_| "Invalid principal of a detached session".into())
+        })
+    }
+
+    /// As [`Self::detached`], with the limits that a session had.
+    pub(crate) fn limited(
+        limits: &std::sync::Arc<chain::SessionLimits>,
+        policy: Option<&chain::Policy>,
+    ) -> HostResult<(Self, chain::Verified, [u8; 32])> {
+        Self::of_server(|redaction| chain::limited(limits, policy, redaction))
+    }
+
+    fn of_server(
+        verified: impl FnOnce([u8; 32]) -> HostResult<chain::Verified>,
+    ) -> HostResult<(Self, chain::Verified, [u8; 32])> {
         let random = || random().map_err(|_| "No randomness for a session");
         let token = random()?;
-        let verified = chain::direct(principal, None, now(), random()?)
-            .map_err(|_| "Invalid principal of a detached session")?;
+        let verified = verified(random()?)?;
         let session = Active {
             verified: Arc::new(verified.clone()),
             expires: u64::MAX,
@@ -406,9 +433,9 @@ impl Deployment {
             body["system_patterns"] = json!({
                 "publisher":self.key.did().as_str(),
                 "space":self.key.did().as_str(),
+                "default_roots":crate::directory::system::defaults::description(self.key.did().as_str()),
                 "home_root":HOME_ROOT.compiled.updated_lock.lineage,
                 "profile_root":PROFILE_ROOT.compiled.updated_lock.lineage,
-                "harness_requests_plan":hex(&crate::directory::system::REQUESTS.hash().0),
                 "proposals":PROPOSALS.compiled.updated_lock.lineage,
             });
         }
@@ -461,7 +488,7 @@ impl Deployment {
             now(),
             *self.key.redaction_key(),
         )
-        .map_err(|_| invalid())?;
+        .map_err(|reason| refuse(reason, vec![]))?;
         let verified = Arc::new(verified);
         let signing_key = verified.public_key.clone();
         let interaction = commonfabric_core_protocol::interaction::Session {
@@ -498,9 +525,17 @@ impl Deployment {
         let live_edits = supports("live-edits");
         let restore_gap = supports("restore-gap");
         let mount_reuse = supports("mount-reuse");
+        let mount_moves = mount_reuse && supports("mount-moves");
+        let removed_rows = supports("removed-rows");
+        let compact_views = supports(COMPACT_VIEWS);
+        let failed_parts = supports("failed-parts");
+        let called_values = supports("called-values");
+        let unanswered_events = called_values && supports(UNANSWERED_EVENTS);
         let first_drawing = supports(FIRST_DRAWING);
         let list_reason = supports("list-reason");
         let release_session = supports(RELEASE_SESSION);
+        let parts = supports(PARTS);
+        let tab_list_changes = supports(TAB_LIST_CHANGES);
         let mut requirements = Requirements {
             understands: m.understands,
             requires: m.requires,
@@ -567,7 +602,7 @@ impl Deployment {
                 .features
                 .offers
                 .iter()
-                .filter(|f| *f != FEATURE && *f != RELEASE_SESSION)
+                .filter(|f| *f != FEATURE && *f != RELEASE_SESSION && *f != TAB_LIST_CHANGES)
                 .cloned()
                 .collect(),
             principal: acting,
@@ -598,9 +633,18 @@ impl Deployment {
             live_edits,
             restore_gap,
             mount_reuse,
+            mount_moves,
+            removed_rows,
+            compact_views,
+            failed_parts,
+            called_values,
+            unanswered_events,
             first_drawing,
             list_reason,
+            tab_list_changes,
             release_session,
+            held_plans: Default::default(),
+            parts,
             interaction,
             presence,
             authority: authority.to_owned(),
@@ -616,7 +660,9 @@ impl Deployment {
         };
         // A refresh evicts only the sessions it finds. Check once this one is
         // registered, so that a concurrent revocation reaches it either way.
-        verified.live(now()).map_err(|_| invalid())?;
+        verified
+            .check_live(now())
+            .map_err(|reason| refuse(reason, vec![]))?;
         Ok((lease, welcome))
     }
 }
@@ -793,9 +839,18 @@ impl Deployment {
             live_edits: false,
             restore_gap: false,
             mount_reuse: false,
+            mount_moves: false,
+            removed_rows: false,
+            compact_views: false,
+            failed_parts: false,
+            called_values: false,
+            unanswered_events: false,
             first_drawing: false,
             list_reason: false,
+            tab_list_changes: false,
             release_session: false,
+            held_plans: Default::default(),
+            parts: false,
             interaction,
             presence: None,
             authority: authority.to_owned(),
@@ -822,10 +877,21 @@ pub(crate) struct Lease {
     pub live_edits: bool,
     pub restore_gap: bool,
     pub mount_reuse: bool,
+    pub mount_moves: bool,
+    pub removed_rows: bool,
+    pub compact_views: bool,
+    pub failed_parts: bool,
+    pub called_values: bool,
+    /// An event can name earlier ones that the page has no answer to.
+    pub unanswered_events: bool,
     pub first_drawing: bool,
     /// The page can show why a list has no rows.
     pub list_reason: bool,
+    pub tab_list_changes: bool,
     pub release_session: bool,
+    /// The plans whose bytes the socket leaves out of each `first`.
+    pub held_plans: crate::http::socket::HeldPlans,
+    pub parts: bool,
     pub interaction: commonfabric_core_protocol::interaction::Session,
     pub presence: Option<PresenceLimits>,
     pub authority: String,

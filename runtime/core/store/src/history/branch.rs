@@ -36,6 +36,8 @@ use super::{
 pub struct BranchEvent {
     pub logged: LoggedEvent,
     pub provenance: Option<Provenance>,
+    /// Keys of the store overlay changes, including removals.
+    pub written: Vec<(RelationKey, RowId)>,
 }
 
 impl std::ops::Deref for BranchEvent {
@@ -143,9 +145,9 @@ pub(crate) fn replay_branch_inputs(
         } else if restored.insert(hash) {
             let data = binding::fetch_blob(source.db(), &hash)?.ok_or(missing)?;
             binding::retain_blob(writer.db(), &hash, &data)?;
-            retain_existing(writer.db(), &hash)?;
+            binding::retain_existing(writer.db(), &hash)?;
         } else {
-            retain_existing(writer.db(), &hash)?;
+            binding::retain_existing(writer.db(), &hash)?;
         }
     }
     let Entry::Event { event, .. } = entry else {
@@ -159,20 +161,6 @@ pub(crate) fn replay_branch_inputs(
         }
     }
     Ok(event.ingress)
-}
-
-/// Acquires another reference without copying a known blob into the journal.
-fn retain_existing(db: &binding::Database, hash: &[u8; 32]) -> binding::Result<()> {
-    if db.execute(
-        "UPDATE blobs SET refs = refs + 1 WHERE hash = ? AND refs < 9223372036854775807",
-        [hash],
-    )? != 1
-    {
-        return Err(binding::Error::Format(
-            "Missing branch blob or reference count overflow",
-        ));
-    }
-    Ok(())
 }
 
 // LIFE-21. A tombstone shadows the base even when the main row reappears.
@@ -305,6 +293,7 @@ impl Branch {
             match entry {
                 Ok(Entry::Event {
                     mut event,
+                    changes,
                     external,
                     provenance,
                     ..
@@ -317,6 +306,7 @@ impl Branch {
                     }
                     events.push(BranchEvent {
                         logged: *event,
+                        written: changes.into_iter().map(|c| (c.relation, c.id)).collect(),
                         provenance,
                     });
                 }
@@ -365,7 +355,7 @@ impl Branch {
                 binding::steps::advance_ingress(writer.db(), event.ingress)?;
             }
             for hash in entry.blob_hashes()?.into_iter().collect::<BTreeSet<_>>() {
-                retain_existing(writer.db(), &hash)?;
+                binding::retain_existing(writer.db(), &hash)?;
             }
             writer.append_branch(self.id, self.next, &bytes)?;
             binding::steps::Step::ReferencedBranch(
@@ -394,6 +384,7 @@ impl Branch {
                 external,
                 provenance,
             } => {
+                let mut written = Vec::with_capacity(changes.len());
                 store.reader()?.read(|s| {
                     if external {
                         log::arguments::restore(
@@ -403,6 +394,7 @@ impl Branch {
                     }
                     for change in changes {
                         let (relation, id) = (change.relation, change.id);
+                        written.push((relation, id));
                         let mut rows = BTreeMap::new();
                         log::apply(s.db(), &mut rows, change)?;
                         self.overlay
@@ -414,6 +406,7 @@ impl Branch {
                 })?;
                 self.events.push(BranchEvent {
                     logged: *event,
+                    written,
                     provenance,
                 });
                 self.effects.extend(effects);
@@ -613,7 +606,7 @@ impl Branch {
                 || !overlay.rule_firings.is_empty()
                 || !overlay.version_guards.is_empty()
             {
-                return Err(Error::InvalidBranch);
+                return Err(Error::UnsupportedOverlay);
             }
             for (relation, row) in overlay.upserts {
                 policy.prepare(
@@ -631,7 +624,7 @@ impl Branch {
                     if row.issuer.is_some_and(|issuer| issuer != actor.0) {
                         authorize(store, actor, Role::Owner)?;
                     }
-                    policy.delete(store, relation, row, &[])?;
+                    policy.delete(store, relation, row, None)?;
                 }
                 writes.insert((relation, id), None);
             }
@@ -666,7 +659,6 @@ impl Branch {
             );
         }
         let decision = overlay.commit_decision;
-        let recorded = decision.recorded().unwrap_or_else(|| decision.clone());
         self.append(store, |writer| {
             // A complete prior image against absence is a self-contained overlay
             // entry. Capture retains its blobs under the branch log's ownership.
@@ -674,7 +666,7 @@ impl Branch {
                 .into_iter()
                 .map(|((relation, id), row)| log::capture(writer, relation, id, row, None))
                 .collect::<binding::Result<_>>()?;
-            let mut event = event.into_logged(recorded);
+            let mut event = event.into_logged(decision.clone());
             if let Some(proof) = signed {
                 event.signer_id = Some(crate::signers::intern(writer, &proof.key)?);
                 event.signature = Some(proof.signature);
@@ -853,8 +845,7 @@ impl binding::Writer<'_> {
         outcome: &EventOutcome,
     ) -> binding::Result<()> {
         self.record_space_change(|| {
-            let recorded = outcome.recorded().unwrap_or_else(|| outcome.clone());
-            crate::space::replay::Mutation::Merge(id, step, recorded)
+            crate::space::replay::Mutation::Merge(id, step, outcome.clone())
         });
         self.write_op(|db| {
             if db.execute(

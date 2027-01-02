@@ -66,11 +66,10 @@ A handler body finishes synchronously and returns `void`, `undefined`, plain
 data, or `open(...)`. `Verb<Event>` is callable only when the event type passes
 the stored data check.
 
-When a pattern has one editing tier (alongside any read-only viewers), use
-`handler<Event, State>` even when only one person edits. It admits `writer` and
-`owner` and refuses `reader`. Reserve `handler<RequiresOwner<Event>, State>` for
-a second editing tier with owner-only actions that must also exclude writers,
-such as finalizing a board.
+An ordinary `handler<Event, State>` lets a reader filter a list, change
+`PerSession` state and write their own `PerUser` values. A shared write or
+instance creation needs a writer. Use `handler<RequiresOwner<Event>, State>` for
+actions that only owners may take, such as finalizing a board.
 
 `handler<AdmitsSender<Event>, State>` sets the minimum role to `sender`. It
 admits `sender`, `reader`, `writer`, and `owner`, subject to deployment
@@ -84,10 +83,10 @@ Pass a row or instance reference to `myRole(ref)` to read the role in its space.
 For a reader, writer, or owner the result carries that space's label, so a local
 role can control a button that updates shared state or a guest input. A sender's
 role and a missing role (`refused`) are confidential to the viewer. The
-reference's own label also applies. Show ordinary editing controls when
-`myRole() === "owner" || myRole() === "writer"`. Use `myRole() === "owner"` only
-for controls whose handlers enforce access with `RequiresOwner`. Handlers and
-rules cannot read `myRole`.
+reference's own label also applies. Show controls for ordinary shared writes
+when `myRole() === "owner" || myRole() === "writer"`. Use `myRole() === "owner"`
+only for controls whose handlers enforce access with `RequiresOwner`. Handlers
+and rules cannot read `myRole`.
 
 Use `<cf-space-act act="grant" subject={person} role="writer" verb="record" />`
 to propose a membership change. The shell shows its own confirmation. The
@@ -108,10 +107,14 @@ For `act="create"`, supply the address of an installed instance as `root`, an
 array of `{ id, value }` input bindings using the compiler lock's input IDs, and
 an array of `{ subject, role }` entries as `subjects`. The shell installs the
 same plan from a release or readable source. The result verb receives the new
-root address and the granted subjects as `{ root, subjects }`. The creator's
-Home keeps the unfinished run. A second device can resume it from My Spaces and
-review any remaining grants. The same subject choices apply to initial grants.
-When the list can include `everyone`, declare the result's `subjects` as
+root address and the granted subjects as `{ root, subjects }`. If its event
+declares the optional field `texts?: { id: number; value: string }[]`, the verb
+also receives each text that the run gave an input of the new root, by input ID.
+A run can be resumed after the view that proposed it has changed, so use this to
+tell which proposal it finishes. The creator's Home keeps the unfinished run. A
+second device can resume it from My Spaces and review any remaining grants. The
+same subject choices apply to initial grants. When the list can include
+`everyone`, declare the result's `subjects` as
 `{ role: string; subject: string }[]`. Only named principals receive offers.
 Each destination Home must admit the creator to its offer verb.
 

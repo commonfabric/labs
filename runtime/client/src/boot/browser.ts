@@ -4,7 +4,7 @@ import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
 import { RowClientHost, type RowTransportListener } from "../host/mod.ts";
 import { querySocketOutcome } from "../host/transport.ts";
 import { PendingEventsStore } from "../host/pending-events.ts";
-import { decodeControl } from "../protocol/mod.ts";
+import { decodeControl, viewRefusalMessage } from "../protocol/mod.ts";
 import type { RenderEvent } from "../render/mod.ts";
 import { openWorkerCore } from "../worker/mod.ts";
 import { adoptFirst, firstTransport } from "./mod.ts";
@@ -68,13 +68,16 @@ function startWithWorker<T>(setup: () => T): T {
 const codec = startWithWorker(() => {
   root.replaceChildren();
   registerComponents();
-  selectViewer(root, config.viewers, config.viewer);
+  selectViewer(root, config.viewers, config.viewer, first.sub);
   return editorCodec(browserCoreCodec, first.sub.instance, config.localEditors);
 });
 let submission: PromiseWithResolvers<void> | undefined;
-const actions: string[] = [];
+const gestures = new Set<{ waiting: boolean }>();
 let toolbar: ReturnType<typeof mountHistory> | undefined;
 let subscription = first.sub.subId;
+const unsaved = new Map<HTMLElement, HTMLElement>();
+let closed = false;
+
 let branch: bigint | undefined;
 let baseline: PromiseWithResolvers<void> | undefined;
 let loaded = false;
@@ -100,6 +103,7 @@ async function settled() {
 function show(id?: bigint) {
   listener.connected(false);
   host.unmount(subscription);
+  for (const title of unsaved.values()) title.hidden = false;
   branch = id;
   baseline = Promise.withResolvers<void>();
   loaded = false;
@@ -113,7 +117,7 @@ function show(id?: bigint) {
   return baseline.promise;
 }
 
-/** Captures labels before focus changes, including gestures queued behind a delivery. */
+/** Stops accepting gestures while the page waits to reload. */
 class BrowserHost extends RowClientHost {
   override submit(
     gesture: RenderEvent,
@@ -121,33 +125,17 @@ class BrowserHost extends RowClientHost {
     current?: () => boolean,
   ) {
     if (root.inert) return;
-    const element = document.activeElement;
-    actions.push(
-      element?.getAttribute("aria-label")?.trim() ||
-        element?.closest("button,cf-button")?.textContent?.trim() ||
-        gesture.eventType + " " + gesture.bindingIndex,
-    );
-    submission ??= Promise.withResolvers<void>();
-    super.submit(
-      gesture,
-      evidence,
-      current && (() => {
-        const shown = current();
-        // The host drops this gesture, so the worker gives no answer to it.
-        if (!shown) finishGesture();
-        return shown;
-      }),
-    );
+    super.submit(gesture, evidence, current);
   }
 }
 
-/** The host processes submissions in order, even across asynchronous worker calls. */
-function finishGesture() {
-  actions.shift();
-  if (!actions.length) {
-    submission?.resolve();
-    submission = undefined;
+/** An update waits for worker replies. The closing server sends no more answers. */
+function checkSubmitted() {
+  if (gestures.size && !(root.inert && [...gestures].every((g) => g.waiting))) {
+    return;
   }
+  submission?.resolve();
+  submission = undefined;
 }
 
 let retry: ReturnType<typeof setTimeout> | undefined;
@@ -168,6 +156,7 @@ function replay() {
 let listener: RowTransportListener;
 let socket: WebSocket | undefined;
 let ready = false;
+let mountReuse = config.mountReuse === true;
 const queue: Uint8Array<ArrayBuffer>[] = [];
 const counts = { deliver: 0, tick: 0, submit: 0, unsubscribe: 0 };
 const mounted = new MutationObserver(() => {
@@ -189,31 +178,41 @@ export const host = createHost({
   root,
   document: first.document,
   sessionId: config.session,
+  get mountReuse() {
+    return mountReuse;
+  },
   // A relay reset replaces the signing session while the browser socket stays open.
   recoverSaves: () => socket?.readyState === WebSocket.OPEN,
+  onGesture(gesture) {
+    const element = document.activeElement;
+    const label = element?.getAttribute("aria-label")?.trim() ||
+      element?.closest("button,cf-button")?.textContent?.trim() ||
+      gesture.eventType + " " + gesture.bindingIndex;
+    const press = { waiting: false };
+    gestures.add(press);
+    submission ??= Promise.withResolvers<void>();
+    return {
+      waiting(held) {
+        press.waiting = held;
+        checkSubmitted();
+      },
+      finish(result) {
+        if (result?.event) {
+          const { event, independentOf, unanswered } = result;
+          events.track(event, label, undefined, independentOf, unanswered);
+        }
+        gestures.delete(press);
+        checkSubmitted();
+      },
+    };
+  },
   codec: {
     ...codec,
-    encodeGesture(gesture, behind) {
-      try {
-        return codec.encodeGesture(gesture, behind);
-      } catch (error) {
-        finishGesture();
-        throw error;
-      }
-    },
     decodeSubmit(bytes) {
       const decoded = codec.decodeSubmit(bytes);
-      const result = decoded.event && branch !== undefined
+      return decoded.event && branch !== undefined
         ? { ...decoded, event: { ...decoded.event, branch } }
         : decoded;
-      if (result.event) {
-        if (result.subId !== subscription) {
-          throw new Error("Retired event binding");
-        }
-        events.track(result.event, actions[0]);
-      }
-      finishGesture();
-      return result;
     },
   },
   onTextEdit(event) {
@@ -225,12 +224,36 @@ export const host = createHost({
       }
     });
   },
+  onRestated(event) {
+    // A page that closes waits for this write too.
+    const restated = events.restate(event).catch((error) =>
+      console.error("Cannot update saved actions", error)
+    );
+    saving = Promise.all([saving, restated]).then(() => {});
+  },
   onOutcome(outcome) {
     events.settle(outcome).catch((error) =>
       console.error("Cannot update saved actions", error)
     );
     if (outcome.kind === "busy") replay();
     checkDrained();
+  },
+  onUnsavedText(notice, subId) {
+    if (closed) return;
+    const alert = document.createElement("section");
+    alert.setAttribute("role", "alert");
+    const dismiss = document.createElement("button");
+    dismiss.textContent = "Dismiss";
+    dismiss.onclick = () => {
+      unsaved.delete(alert);
+      alert.remove();
+    };
+    const title = document.createElement("strong");
+    title.textContent = "Unsaved text from a previous view";
+    title.hidden = subId === subscription;
+    alert.append(title, notice, dismiss);
+    unsaved.set(alert, title);
+    root.before(alert);
   },
   renderer: { components: first.components },
   entryCounter: {
@@ -256,8 +279,8 @@ export const host = createHost({
   onLoadingChange(id, loading) {
     if (id === subscription) loaded = !loading;
   },
-  onSubscriptionRefused() {
-    baseline?.reject(new Error("View unavailable at this position"));
+  onSubscriptionRefused(_, _request, bound, code) {
+    baseline?.reject(new Error(viewRefusalMessage(bound, code)));
   },
   onTick(changes) {
     if (counts.tick !== 1) {
@@ -312,7 +335,12 @@ export const host = createHost({
     };
     live.onmessage = async (event) => {
       if (typeof event.data === "string") {
-        if (JSON.parse(event.data).reset) {
+        const control = JSON.parse(event.data);
+        // Both a reset and a history switch can replace the signed session.
+        if (typeof control.mountReuse === "boolean") {
+          mountReuse = control.mountReuse;
+        }
+        if (control.reset) {
           listener.connected(false);
           listener.connected(true);
         } else toolbar?.receive(event.data);
@@ -327,6 +355,7 @@ export const host = createHost({
         !(end.kind === "closing" && end.reason === "features")
       ) return;
       root.inert = true;
+      checkSubmitted();
       clearTimeout(retry);
       // A submitted gesture may still be in the worker when closing arrives.
       if (submission) await submission.promise;
@@ -360,6 +389,9 @@ export const host = createHost({
     };
   },
   releaseCore() {
+    closed = true;
+    for (const notice of unsaved.keys()) notice.remove();
+    unsaved.clear();
     events.stopRecovery();
     clearTimeout(retry);
     mounted.disconnect();

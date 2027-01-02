@@ -107,31 +107,29 @@ impl SessionReason {
 #[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 #[repr(u8)]
 pub enum Unsupported {
-    /// A change that a rehearsal branch cannot hold (changes 4a and 9 of plan
+    /// A change that a rehearsal branch cannot hold (changes 4c and 9 of plan
     /// 5).
     Branch = 0,
-    /// A call to another instance from a rule, a response or a called handler, or
-    /// together with other changes (change 4a of plan 5, and changes 2 and 3 of
-    /// plan 9 across spaces).
+    /// A call to another space from a rule or a called handler, or together with
+    /// other changes (changes 2 and 3 of plan 9). Also a call from the handler of a
+    /// response, or to an instance that the same event creates.
     Call = 1,
-    /// An argument of a call that is a reference, a file or a vector, or that has
-    /// declared readers (change 4a of plan 5, and changes 4 and 5 of plan 9).
+    /// An argument the runtime cannot carry, such as a row reference
+    /// or a file in a call to another space (XSPACE-70).
     Argument = 2,
     /// A value of a tab in an event that no page of this instance sent (change
     /// 4b of plan 5).
     TabValue = 3,
     /// A file that belongs to another space (change 5 of plan 9).
     File = 4,
-    /// A change to a field that shows a value of another instance (change 4a of
-    /// plan 5), or a link to a field in the user or the session scope. No plan
-    /// changes such a link.
+    /// A change to a field that shows a value of another instance, or a link to a
+    /// field in the user or the session scope. No plan changes such a link.
     Linked = 5,
-    /// A new instance from a rule or a response, or more than one in an event
-    /// (change 4a of plan 5).
+    /// A new instance from a rule or a response.
     Instance = 6,
-    /// A new instance of a pattern whose tables the space holds in an earlier
-    /// layout, or a row that does not fit its table. No plan changes the
-    /// tables.
+    /// A new instance whose plan has a field that the space's table lacks or
+    /// stores with another type, or a row that does not fit its table. No plan
+    /// changes this.
     Tables = 7,
     /// A request to a service that this server does not offer (change 2a of plan
     /// 6).
@@ -227,21 +225,6 @@ impl ReasonClass {
         }
     }
 
-    /// The class that a durable record states for this one.
-    ///
-    /// A release reads all stored refusals when it opens a space, and a class
-    /// that it does not know keeps the space closed. If a deployed release does
-    /// not start, the release before it runs again on the same data. A class can
-    /// therefore enter a record only after a release that reads it has run. The
-    /// plan `docs/plans/runtime-layers/01-reasons.md` says when these three can.
-    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-    pub fn recorded(self) -> Self {
-        match self {
-            Self::Role(_) | Self::Session(_) | Self::Unsupported(_) => Self::Policy,
-            known => known,
-        }
-    }
-
     /// Why a person who has `role` may not do an act that needs `required`.
     /// Only a person who may read the space learns that it has such an act
     /// (DATA-61).
@@ -324,10 +307,14 @@ pub enum Limit {
     Hops = 6,
     CallDepth = 7,
     ValueDepth = 8,
+    /// Paid requests of a space in a day (EFFECT-87).
+    DailyCalls = 9,
+    /// Maximum lifetime of this kind of delegation, in milliseconds (IDENT-8).
+    DelegationLifetimeMs = 10,
 }
 
 impl Limit {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::EventBytes,
         Self::Fuel,
         Self::CommitPages,
@@ -337,6 +324,8 @@ impl Limit {
         Self::Hops,
         Self::CallDepth,
         Self::ValueDepth,
+        Self::DailyCalls,
+        Self::DelegationLifetimeMs,
     ];
 
     /// The static identifier used by text presentation surfaces.
@@ -351,6 +340,8 @@ impl Limit {
             Self::Hops => "hops",
             Self::CallDepth => "call-depth",
             Self::ValueDepth => "value-depth",
+            Self::DailyCalls => "daily-calls",
+            Self::DelegationLifetimeMs => "delegation-lifetime-ms",
         }
     }
 }
@@ -459,13 +450,104 @@ pub enum Disposition {
     Undisclosed,
 }
 
-/// A single session dictionary entry. Durable receipts retain the shape
-/// with identifier zero until the delivery check assigns a session ID.
+/// A single session dictionary entry. The log uses the same two fields
+/// before the session assigns its own ID.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 pub struct ObservationLabel {
     pub id: u32,
     pub label: commonfabric_core_kernel::Label,
+}
+
+impl ObservationLabel {
+    // A durable entry has ID zero for a single label. For a split label
+    // the low bits count the disposition clauses at the front of the
+    // kernel join. The full label still protects the result on rollback.
+    // Session entries start at 0x8000_0000 and never use this range.
+    const SPLIT: u32 = 0x4000_0000;
+
+    /// The disposition and result carry only their common hereditary
+    /// evidence. The result also carries every limit of the disposition.
+    pub fn with_result(&mut self, result: &commonfabric_core_kernel::Label) {
+        let mut joined = commonfabric_core_kernel::join_labels(&self.label, result);
+        // The kernel join starts with the disposition. Keep that prefix
+        // intact and omit repeated limits so a retry gets the same entry.
+        let prefix = &self.label.confidentiality;
+        let mut index = 0;
+        joined.confidentiality.retain(|clause| {
+            index += 1;
+            index <= prefix.len() || !prefix.contains(clause)
+        });
+        if joined.confidentiality.len() > prefix.len()
+            && let Ok(count) = u32::try_from(prefix.len())
+            && count < Self::SPLIT
+        {
+            self.id = Self::SPLIT | count;
+        }
+        self.label = joined;
+    }
+
+    /// Adds what a called verb read to the disposition. Its result is not part
+    /// of the outcome, so the label of that result is left out.
+    pub fn with_call(&mut self, called: &Self) {
+        let whole = self.label.clone();
+        let split = self.disposition_label();
+        let mut own = Self {
+            id: 0,
+            label: split.clone().unwrap_or_else(|| whole.clone()),
+        };
+        let called = called
+            .disposition_label()
+            .unwrap_or_else(|| called.label.clone());
+        own.with_result(&called);
+        own.id = 0;
+        if split.is_some() {
+            own.with_result(&whole);
+        }
+        *self = own;
+    }
+
+    /// Restricts a stored observation to the disposition (CALL-15). An
+    /// unrecognized boundary leaves all the limits in place.
+    pub fn disposition_label(&self) -> Option<commonfabric_core_kernel::Label> {
+        let count = self.id.checked_sub(Self::SPLIT)?;
+        if count >= Self::SPLIT {
+            return None;
+        }
+        Some(commonfabric_core_kernel::Label {
+            confidentiality: self.label.confidentiality.get(..count as usize)?.to_vec(),
+            integrity: self.label.integrity.clone(),
+        })
+    }
+
+    /// A late refusal delivers no part of the provisional result.
+    pub fn discard_result(&mut self) {
+        if let Some(label) = self.disposition_label() {
+            self.label = label;
+            self.id = 0;
+        }
+    }
+}
+
+/// The most names that one reply gives for the fields whose value it lost.
+pub const MAX_LOST_NAMES: usize = 8;
+/// The most UTF-8 bytes in one of them.
+pub const MAX_LOST_NAME_BYTES: usize = 128;
+
+/// A value that a commit did not keep (CALL-31).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NotKept {
+    /// The place that the event wrote, under the plan of its instance. A
+    /// server has it until it knows whether the receiver may have the name,
+    /// and a reply says nothing of it.
+    Field {
+        plan: [u8; 32],
+        relation: u32,
+        field: u32,
+        row: [u8; 32],
+    },
+    Named(String),
+    Unnamed,
 }
 
 /// System installations have no client retry key. Request IDs are transport
@@ -477,10 +559,86 @@ pub struct Outcome {
     pub request: Option<u32>,
     pub generation: u64,
     pub disposition: Disposition,
-    /// The visible committed value or the visible refusal detail (CALL-28).
+    /// The values that the event wrote and the commit dropped, because the
+    /// installed version has no field for them (LIFE-15). The log does not keep
+    /// this. Its outcomes are read by position, and a new part would make them
+    /// unreadable for a server of the release before.
+    #[cfg_attr(feature = "server", serde(skip))]
+    pub not_kept: Vec<NotKept>,
+    /// The disposition and any value or refusal detail shown with it (CALL-28).
     #[cfg_attr(
         feature = "server",
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub observation: Option<Box<ObservationLabel>>,
+}
+
+impl Outcome {
+    /// Tells the receiver only that the event has an outcome (CALL-16).
+    pub fn withhold(&mut self) {
+        self.disposition = Disposition::Undisclosed;
+        self.not_kept.clear();
+        self.observation = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_names_only_the_cases_the_reader_knows() {
+        assert_eq!(
+            SessionReason::ALL.map(|reason| ReasonClass::Session(reason).case()),
+            ["ended", "scope"].map(Some)
+        );
+        assert_eq!(
+            Unsupported::ALL.map(|act| ReasonClass::Unsupported(act).case()),
+            [
+                "branch",
+                "call",
+                "argument",
+                "tab-value",
+                "file",
+                "linked",
+                "instance",
+                "tables",
+                "service",
+                "agent-queue",
+                "proposal"
+            ]
+            .map(Some)
+        );
+        assert_eq!(ReasonClass::Session(SessionReason::Other).case(), None);
+        assert_eq!(ReasonClass::Unsupported(Unsupported::Other).case(), None);
+    }
+
+    #[test]
+    fn a_refusal_without_detail_keeps_its_wire_code_and_display_name() {
+        use ReasonClass::*;
+        for (code, (class, name)) in [
+            (Invalid, "invalid"),
+            (NotFound, "not-found"),
+            (Expired, "expired"),
+            (Dependency, "dependency"),
+            (Handler, "handler"),
+            (Policy, "policy"),
+            (Guard, "guard"),
+            (Evidence, "evidence"),
+            (Budget, "budget"),
+            (Unavailable, "unavailable"),
+            (StaleRender, "stale-render"),
+            (Role(super::Role::Reader), "role"),
+            (Session(SessionReason::Ended), "session"),
+            (Unsupported(super::Unsupported::Call), "unsupported"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let reason = Reason::new(class);
+            assert_eq!(reason.class().code() as usize, code);
+            assert_eq!(reason.class().name(), name);
+            assert!(reason.detail().is_none());
+        }
+    }
 }

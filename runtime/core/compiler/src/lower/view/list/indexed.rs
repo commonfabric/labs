@@ -60,6 +60,7 @@ fn maps<'a>(stages: &[Stage<'a>]) -> Vec<Stage<'a>> {
 /// The parts of the plan that a failed attempt to use an index has to restore.
 struct Checkpoint {
     plan: ExecutablePlan,
+    pending: Map<SubPlanUseId, PendingUse>,
     sinks: usize,
     notices: usize,
     active: Set<Key>,
@@ -304,6 +305,7 @@ impl<'a> Lower<'a, '_> {
             .charge(&file, 64 * (1 + self.plan.functions.len()))?;
         let before = Checkpoint {
             plan: self.plan.clone(),
+            pending: self.pending.clone(),
             sinks: self.sinks.len(),
             notices: self.notices.len(),
             active: self.active.clone(),
@@ -317,6 +319,7 @@ impl<'a> Lower<'a, '_> {
             let types = std::mem::take(&mut self.plan.types);
             self.plan = before.plan;
             self.plan.types = types;
+            self.pending = before.pending;
             let functions = self.plan.functions.len();
             self.operations.retain(|id, _| (id.0 as usize) < functions);
             self.sinks.truncate(before.sinks);

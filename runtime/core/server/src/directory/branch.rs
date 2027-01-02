@@ -4,8 +4,7 @@
 
 use super::create::Live;
 use commonfabric_core_exec::space_instance::{
-    AdminError, BranchView, PrincipalId, PrivatePlan, Saved, SpaceInstance,
-    decode_branch_installation,
+    AdminError, BranchView, PrincipalId, PrivatePlan, Saved, decode_branch_installation,
 };
 use commonfabric_core_ir::{
     identity::Id,
@@ -16,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// The owner identifies the instance and, for per-user rows, the principal.
-pub(super) type Candidate = ([u8; 32], u32, [u8; 32]);
+type Candidate = ([u8; 32], u32, [u8; 32]);
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub(super) struct Version {
@@ -77,12 +76,7 @@ impl Image {
             } else {
                 None
             };
-            let mut succession = vec![];
-            for s in v.succession {
-                succession.extend(s.predecessor.0);
-                succession.extend(s.successor.0);
-                succession.push(s.same_bundle.into());
-            }
+            let succession = v.succession.iter().flat_map(|s| s.encode()).collect();
             versions.push(Version {
                 lineage: v.lineage.0,
                 hash: v.plan_hash.0,
@@ -104,8 +98,8 @@ impl Image {
     }
 
     /// Whether the branch has this top-level instance.
-    pub fn holds(&self, core: &SpaceInstance, branch: &BranchView, id: Id) -> bool {
-        !self.removed.contains(id.as_bytes()) && core.instance_at(id, branch.base_batch)
+    pub fn holds(&self, live: &Live, branch: &BranchView, id: Id) -> bool {
+        !self.removed.contains(id.as_bytes()) && live.core.instance_at(id, branch.base_batch)
     }
 
     pub fn version(&self, lineage: LineageId) -> Option<&Version> {
@@ -154,9 +148,11 @@ impl Image {
                         }
                         let keys: Vec<Candidate> =
                             crate::persistence::decode(&arg.value).map_err(|_| INVALID)?;
-                        image.edits.supersede(&keys);
                         image.candidates.extend(keys);
                     }
+                    // The candidate list carries owners for enumeration. Only the
+                    // journal also names every removal and the exact lineage.
+                    image.edits.supersede(&event.written);
                     image.position += 1;
                 }
             }

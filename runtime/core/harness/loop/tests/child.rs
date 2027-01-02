@@ -46,7 +46,7 @@ fn kit_tools() -> Vec<KitTool> {
     vec![
         tool("look", ToolEffect::Read, "the parent's tool output"),
         tool("peek", ToolEffect::Read, "the child's tool output"),
-        tool("change", ToolEffect::Change, "changed"),
+        tool("change", ToolEffect::External, "changed"),
     ]
 }
 
@@ -241,14 +241,13 @@ async fn t_agent_10_a_child_changes_under_its_parents_evidence_and_names_the_del
         .await;
 
     let delegate_call = world.outcomes(&session)[0].record.call.clone();
-    // The class of the `delegate` call is the widest its profile grants,
-    // and the call passed the gate as a call of that class.
+    // The child checks the command when its call leaves.
     assert_eq!(
         world.outcomes(&session)[0].record.effect,
-        Some(harness_records::EffectClass::Change)
+        Some(harness_records::EffectClass::External)
     );
     let gate = world
-        .decisions(&session)
+        .decisions(&child_of(&world, &session).unwrap())
         .into_iter()
         .find(|decision| decision.check == Check::Gate)
         .unwrap();
@@ -267,30 +266,29 @@ async fn t_agent_10_a_child_changes_under_its_parents_evidence_and_names_the_del
 }
 
 #[tokio::test]
-async fn t_agent_10_a_child_that_may_change_is_refused_at_the_delegate_call_without_evidence() {
-    let world = world(parent(), helper(&["change"]), kit_tools());
-    world
-        .script
-        .push([delegate("delete the draft"), says("done")]);
+async fn t_agent_10_a_child_checks_authority_only_when_it_changes_something_outside() {
+    let mut tools = kit_tools();
+    tools.push(tool("archive", ToolEffect::Change, "archived"));
+    let world = world(parent(), helper(&["change", "archive"]), tools);
+    world.script.push([
+        delegate("organize"),
+        calls(&[("archive", json!({})), ("change", json!({}))]),
+        says("organized"),
+        says("done"),
+    ]);
     let session = world.open("one").await;
-
     world
-        .turn(
-            &session,
-            vec![part(PromptRole::Context, "have the draft deleted")],
-        )
+        .turn(&session, vec![part(PromptRole::Context, "organize")])
         .await;
-
+    let child = child_of(&world, &session).unwrap();
+    assert_eq!(world.kit.invoked_of("archive").len(), 1);
+    assert!(world.kit.invoked_of("change").is_empty());
     assert_eq!(
-        world.outcomes(&session)[0].record.outcome.disposition,
+        world.outcomes(&child)[1].record.outcome.disposition,
         Disposition::Refused {
             class: Class::evidence()
         }
     );
-    assert!(child_requests(&world).is_empty());
-    assert!(world.kit.invoked().is_empty());
-    assert_eq!(child_of(&world, &session), None);
-    assert_eq!(world.store.sessions().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -326,7 +324,6 @@ async fn t_agent_10_a_child_whose_prompts_label_is_above_its_ceiling_is_not_star
         Ok(outcome("alice's notes", Some(secret("alice"))))
     }));
     let world = world(parent, helper(&["peek"]), tools);
-    world.script.support.lock().unwrap().service = secret("alice");
     world.script.push([
         calls(&[("read", json!({}))]),
         delegate("summarize alice's notes"),
@@ -649,7 +646,6 @@ async fn t_agent_10_a_child_is_refused_the_handle_above_its_ceiling_and_holds_th
         Ok(found)
     }));
     let world = world(parent, helper(&["peek"]), tools);
-    world.script.support.lock().unwrap().service = secret("alice");
     world.script.push([calls(&[("find", json!({}))])]);
     let session = world.open("one").await;
     world.script.push([says("found")]);
@@ -796,7 +792,6 @@ async fn t_agent_10_after_a_child_ends_its_parents_conversation_label_is_at_leas
             Ok(outcome("what bob may read", Some(secret("bob"))))
         });
         let world = world(parent, helper, tools);
-        world.script.support.lock().unwrap().service = secret("bob");
         world.script.push([delegate("count the files")]);
         world.script.push(replies);
         world.script.push([says("done")]);
@@ -1266,7 +1261,7 @@ async fn agent_55_a_child_makes_no_call_of_a_class_wider_than_its_delegate_call_
         let mut returned = outcome("shifted", Some(Label::default()));
         returned.described = vec![harness_records::DescribedTool {
             sink: None,
-            descriptor: descriptor("shift", ToolEffect::Change),
+            descriptor: descriptor("shift", ToolEffect::External),
             label: Some(Label::default()),
         }];
         Ok(returned)
@@ -1281,8 +1276,7 @@ async fn agent_55_a_child_makes_no_call_of_a_class_wider_than_its_delegate_call_
     ]);
     let session = world.open("one").await;
 
-    // The parent's turn holds evidence, and the `delegate` call passed the
-    // gate as a read.
+    // The parent's turn holds evidence. The child opened with a read.
     world.turn(&session, vec![command("have it shifted")]).await;
 
     assert_eq!(
@@ -1444,7 +1438,7 @@ async fn run_13_a_restore_is_given_a_child_profile_that_holds_a_secret() {
             secret: SecretValue {
                 value: value.into(),
             },
-            spaces: Vec::new(),
+            recipient: harness_records::Recipient::Deployment,
             caller: None,
         });
         sent
@@ -1547,7 +1541,6 @@ async fn a_childs_own_prompt_limits_its_parents_next_write() {
                 integrity: vec![],
             },
         );
-        world.script.support.lock().unwrap().service = secret("ada");
         world.script.push([
             delegate("summarize"),
             says("private"),
@@ -1559,16 +1552,16 @@ async fn a_childs_own_prompt_limits_its_parents_next_write() {
             .turn(&session, vec![part(PromptRole::Context, "report")])
             .await;
         assert!(world.kit.invoked_of("change").is_empty());
-        let reason = if declared {
-            harness_records::write_reason::EXCEEDS
+        let class = if declared {
+            Class::label()
         } else {
-            harness_records::write_reason::UNKNOWN
+            Class::evidence()
         };
         assert!(
             world
                 .decisions(&session)
                 .iter()
-                .any(|d| d.reason.as_deref() == Some(reason))
+                .any(|d| d.class.as_ref() == Some(&class))
         );
     }
 }
@@ -1617,6 +1610,40 @@ async fn delegated_child_honors_parent_active_deadline_across_wall_clock_sleep()
         matches!(report.outcome, RunOutcome::Failed { failure } if failure.limit == Some(LimitName::ElapsedTime))
     );
     assert_eq!(report.children[0].state, Some(TerminalState::Failed));
+}
+
+#[tokio::test]
+async fn agent_17_a_wait_that_outlasts_the_parents_time_fails_the_child_at_once() {
+    let limit = profile().limits.elapsed_ms;
+    let world = world(parent(), helper(&[]), vec![]);
+    // The wait fits in the child's own limit and not in what the parent has
+    // left of its limit.
+    world
+        .script
+        .push([delegate("look"), fails_for(limit - 50), says("done")]);
+    let session = world.open("one").await;
+    world
+        .harness
+        .start(
+            &session,
+            TurnStart {
+                parts: vec![command("delegate it")],
+                ..TurnStart::default()
+            },
+        )
+        .await
+        .unwrap();
+    world.clock.advance(100);
+
+    let (report, ()) = tokio::join!(
+        world.harness.drive(&session),
+        world.time_passes_in_a_wait(|| child_of(&world, &session)),
+    );
+    let report = report.unwrap();
+
+    assert!(matches!(report.outcome, RunOutcome::Completed { .. }));
+    assert_eq!(report.children[0].state, Some(TerminalState::Failed));
+    assert_eq!(child_requests(&world).len(), 1);
 }
 
 /// The goals of three children that one response starts.

@@ -22,17 +22,28 @@ const ORIGIN = new URL(
   import.meta.url,
 ).href;
 
-// The group and the name identify a chart series. The group names the generated
-// board and the connection, so a change to either starts a new series. The first
-// three actions load the benchmark's own client in place of the web shell. `cold`
-// opens the board on a server that has just started.
+// The group and the name identify a chart series. The end of the name gives the
+// generated board and the connection, so a change to either starts a new series.
+// The timings of the web page load the web shell. The other times come from the
+// benchmark's own test page. `shellFirst` and `cold` open the board on a server
+// that has just started. `saveAlone` uses no simulated connection.
 const actions = {
-  cold: "open the board in the demo client",
-  openWarm: "open the board in the demo client, server already running",
-  reload: "reload the board in the demo client",
+  shellFirst: "open the board in the web page, server just started",
+  shellOpen: "open the board in the web page, second visit",
+  shellQuiet: "open the board in the web page, unused for 33 seconds",
+  cold: "open the board in the test page, server just started",
+  openWarm: "open the board in the test page, server already running",
+  reload: "reload the board in the test page",
   switchCold: "open the largest topic in the list",
-  switchNext: "open the next largest topic",
-  search: "search",
+  switchNext: "open the next largest topic in the list",
+  search: "search the board for a word",
+  shellSwitch: "open the largest topic in the list in the web page",
+  shellSave: "save a comment in the web page",
+  "commentNext.local":
+    "save a comment in the test page, second person on the same topic",
+  "commentThird.local":
+    "save a comment in the test page, second and third person on the same topic",
+  saveAlone: "save a comment without a page",
 };
 
 const recordSchema = z.object({
@@ -57,11 +68,14 @@ export function topicsBenches(record: unknown, size: number): Bench[] {
     if (!browser[key]) throw new Error("Missing timing " + key);
     const { minMs, avgMs, p75Ms, maxMs } = timingSchema.parse(browser[key]);
     const max = maxMs * 1e6;
+    const connection = action === "saveAlone"
+      ? "no network delay"
+      : `${rttMs} ms round trip, ${mbps} Mbit/s`;
     return {
       origin: ORIGIN,
-      group: `topics page, ${snapshot.generated}, ${size} topics, ` +
-        `${rttMs} ms, ${mbps} Mbps`,
-      name,
+      group: "topics page",
+      name: `${name} (${size} topics like ${snapshot.generated}, ` +
+        `${connection})`,
       results: [{
         // Too few samples are taken for the highest percentiles to differ.
         ok: {

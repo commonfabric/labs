@@ -935,7 +935,7 @@ export default pattern((s:PatternState<State>)=>({
     {s.entries.length === 0 && <cf-empty-state message="Nothing here" />}
     <button className={s.entries.length === 0 ? "empty" : "full"}
       style={{backgroundColor:s.entries.length === 0 ? "gray" : "blue", opacity:0.5}}>Status</button>
-    {s.entries.map(x=><cf-link-preview url={`https://example.org/${x.title}`} />)}
+    {s.entries.map(x=><cf-badge>{x.title}</cf-badge>)}
   </section>
 }));"#;
 
@@ -947,7 +947,7 @@ export const checks=test("rendered controls", t=>{
   const board=Board({});
   return [
     ada.sees(control("cf-empty-state","").message,"Nothing here"),
-    ada.sees(control("cf-link-preview","").count,0),
+    ada.sees(control("cf-badge","").count,0),
     ada.sees(field("New item")["aria-label"],"New item"),
     ada.sees(button("Status").className,"empty"),
     ada.sees(button("Status").style.backgroundColor,"gray"),
@@ -962,13 +962,11 @@ export const checks=test("rendered controls", t=>{
     ada.sees(button("Status").className,"full"),
     ada.sees(button("Status").style,"background-color:blue;opacity:0.5;"),
     ada.sees(button("Status").style.backgroundColor,"blue"),
-    ada.sees(control("cf-link-preview","").url,"https://example.org/Tea"),
+    ada.sees(control("cf-badge","").textContent,"Tea"),
     other.presses(field("New item")),
     ada.presses(field("Another")),
-    ada.sees(control("cf-link-preview","").count,3),
-    ada.sees(control("cf-link-preview","").all.url,[
-      "https://example.org/Tea","https://example.org/Milk","https://example.org/Jam"
-    ]),
+    ada.sees(control("cf-badge","").count,3),
+    ada.sees(control("cf-badge","").all.textContent,["Tea","Milk","Jam"]),
   ];
 });"#;
 
@@ -1065,7 +1063,7 @@ export const parts=test("parts",t=>{{const ada=t.owner("Ada");const app=App({{}}
 fn rejects_inaccessible_ambiguous_or_missing_properties_and_consumed_drafts() {
     for (step, detail) in [
         (
-            r#"ada.sees(control("cf-link-preview","").url,"x")"#,
+            r#"ada.sees(control("cf-badge","").textContent,"x")"#,
             "ambiguous control",
         ),
         (
@@ -1081,7 +1079,7 @@ fn rejects_inaccessible_ambiguous_or_missing_properties_and_consumed_drafts() {
             "received \"full\"",
         ),
         (
-            r#"ada.lacks(control("cf-link-preview",""))"#,
+            r#"ada.lacks(control("cf-badge",""))"#,
             "unexpected or ambiguous control",
         ),
         (r#"ada.presses(field("New item"))"#, "missing field message"),
@@ -1195,6 +1193,48 @@ export const fill = test("a fill sends both events", (t) => {
     }
 }
 
+/// LABEL-103. The part reads the saved title and writes its own title.
+/// Only the page's save handler writes the saved title.
+#[test]
+fn a_page_with_a_named_writer_has_parts_with_handlers_of_their_own() {
+    let dir = scenario(
+        r#"
+        import {handler,pattern,UI,type Default,type PatternState,type PerSession,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+        type Both = {saved:string;title:PerSession<Default<string,"">>;n:number};
+        const add = handler<{},{n:number}>((_,s)=>{s.n = s.n + 1;});
+        const write = handler<{},Pick<Both,"title">>((_,s)=>{s.title = "part";});
+        const Shows = pattern((s:PatternState<Both>)=>({
+            [UI]:<section><cf-button onClick={add(s)}>Add here</cf-button><cf-button onClick={write(s)}>Write here</cf-button>{s.saved}{s.title}</section>
+        }));
+        const Counts = pattern((s:PatternState<{n:number}>)=>({
+            [UI]:<section><cf-button onClick={add(s)}>Add there</cf-button></section>
+        }));
+        type State = {n:Default<number,0>;title:WriteAuthorizedBy<Default<string,"">,typeof save>};
+        const save = handler<{},Pick<State,"title">>((_,s)=>{s.title = "saved";});
+        export default pattern((s:PatternState<State>)=>({
+            title:s.title, n:s.n,
+            [UI]:<div><cf-button onClick={save(s)}>Save</cf-button><Shows saved={s.title} n={s.n}/><Counts n={s.n}/></div>
+        }));
+        "#,
+        r#"
+        import {button,test} from "@commonfabric/pattern-language/test";
+        import Page from "./main.tsx";
+        export const presses = test("the page writes its title",t=>{
+            const ada = t.owner("Ada");
+            const page = Page({});
+            return [
+                ada.presses(button("Save")),
+                ada.sees(page.title,"saved"),
+            ];
+        });
+        "#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS the page writes its title\n"
+    );
+}
+
 #[test]
 fn a_press_submits_the_paired_input_and_its_current_text() {
     let app = r#"import {pattern,handler,type PatternState,type TrustedActionWrite,type Default,UI} from "@commonfabric/pattern-language";
@@ -1286,56 +1326,27 @@ fn a_review_signs_only_the_selected_enabled_button_for_the_acting_principal() {
 }
 
 #[test]
-fn projected_authorship_rejects_literal_and_unsigned_descendants() {
-    let app = r#"import {pattern,handler,type PatternState,type Principal,type AuthoredByCurrentUser,type WriteAuthorizedBy,type Default,UI} from "@commonfabric/pattern-language";
-    type State={alice:Principal;body:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"">,typeof sign>>;copy:Default<string,"hello">};
-    const sign=handler<void,State>((_,s)=>{s.body="hello";});
-    export default pattern((s:PatternState<State>)=>({sign:sign(s),[UI]:
-      <cf-cfc-authorship $value={s.body} author={s.alice} verifyTextIntegrity allowLiteralText={false}
-        requiredTextIntegrity={{kind:"authored-by", subject:s.alice}}><span>{s.body}</span></cf-cfc-authorship>}));"#;
-    let test = r#"import {test,control} from "@commonfabric/pattern-language/test";
-    import Chat from "./main.tsx";
-    export const claims=test("a name cannot certify text",t=>{
-        const alice=t.owner("Alice");const chat=Chat({alice});
-        return [
-          alice.sees(control("cf-cfc-authorship","").authorshipState,"unknown"),
-          alice.sends(chat.sign,undefined),
-          alice.sees(control("cf-cfc-authorship","").authorshipState,"verified")
-        ];
-    });"#;
-    for (child, state) in [
-        ("{s.body}", "verified"),
-        ("hello", "unverified"),
-        ("{s.copy}", "unverified"),
-    ] {
-        let dir = scenario(
-            &app.replace(">{s.body}<", &format!(">{child}<")),
-            &test.replace("verified", state),
-        );
-        run(dir.path(), &["main.test.ts"], 0);
-    }
-    for (options, state) in [
-        ("verifyTextIntegrity", "verified"),
-        ("", "verified"),
-        ("verifyTextIntegrity allowLiteralText", "verified"),
-    ] {
-        let source = app.replace("verifyTextIntegrity allowLiteralText={false}", options);
-        let source = if options.contains("allowLiteralText") {
-            source.replace(">{s.body}<", ">hello<")
-        } else {
-            source
-        };
-        let dir = scenario(&source, &test.replace("verified", state));
-        run(dir.path(), &["main.test.ts"], 0);
-    }
-    let claim = r#"requiredTextIntegrity={{kind:"authored-by", subject:s.alice}}"#;
-    for (options, state) in [("verifyTextIntegrity", "unverified"), ("", "verified")] {
-        let source = app
-            .replace("verifyTextIntegrity allowLiteralText={false}", options)
-            .replace(claim, "");
-        let dir = scenario(&source, &test.replace("verified", state));
-        run(dir.path(), &["main.test.ts"], 0);
-    }
+fn projected_authorship_uses_the_label_even_for_identical_text() {
+    let dir = scenario(
+        r#"import {pattern,handler,type PatternState,type AuthoredByCurrentUser,type WriteAuthorizedBy,type Default,UI} from "@commonfabric/pattern-language";
+        type State={body:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"">,typeof sign>>;copy:Default<string,"hello">};
+        const sign=handler<void,State>((_,s)=>{s.body="hello";});
+        export default pattern((s:PatternState<State>)=>({sign:sign(s),[UI]: <div>
+          <cf-author role="note" aria-label="signed" $value={s.body}/>
+          <cf-author role="note" aria-label="copy" $value={s.copy}/>
+        </div>}));"#,
+        r#"import {test,control} from "@commonfabric/pattern-language/test";
+        import Chat from "./main.tsx";
+        export const claims=test("a name cannot certify text",t=>{
+            const alice=t.owner("Alice");const chat=Chat({});
+            return [
+              alice.sends(chat.sign,undefined),
+              alice.sees(control("note","signed").textContent,"You"),
+              alice.sees(control("note","copy").textContent,"Unknown author")
+            ];
+        });"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
 }
 
 #[test]
@@ -2750,7 +2761,7 @@ export const access = test("optional field access", t => {
 }
 
 #[test]
-fn direct_exports_refuse_unresolved_absent_fields_on_shared_rows() {
+fn direct_exports_resolve_absent_scoped_fields_on_shared_rows() {
     for scope in ["PerUser", "PerSession"] {
         let dir = scenario(
             &r#"import { pattern, PatternState, SCOPE } from "@commonfabric/pattern-language";
@@ -2759,23 +2770,20 @@ export default pattern((s: PatternState<State>) => ({ items: s.items, count: s.i
                 .replace("SCOPE", scope),
             r#"import { test } from "@commonfabric/pattern-language/test";
 import List from "./main.tsx";
-export const access = test("unresolved notes", t => {
+export const access = test("absent notes", t => {
   const ada = t.owner("Ada");
+  const ben = t.reader("Ben");
   const app = List({ items: [{ title: "shared" }] });
   return [
     ada.sees(app.count, 1),
     ada.sees(app.items, [{ title: "shared" }]),
+    ben.sees(app.items, [{ title: "shared" }]),
   ];
 });"#,
         );
         let report: Value =
-            serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
-        let failure = &report["tests"][0]["failure"];
-        assert_eq!(failure["detail"], "Refused", "{scope}: {report}");
-        assert_eq!(
-            failure["step"],
-            r#"ada.sees(app.items, [{ title: "shared" }])"#
-        );
+            serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 0)).unwrap();
+        assert_eq!(report["kind"], "Passed", "{scope}: {report}");
     }
 }
 

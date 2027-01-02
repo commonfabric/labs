@@ -3,11 +3,9 @@
 import {
   type Bytes,
   type FrameMessage,
-  FrameReader,
   FrameWriter,
-  type ResultValue,
 } from "../src/protocol/mod.ts";
-import { readValue } from "../src/protocol/outcome.ts";
+import { projectionEdits } from "../src/protocol/rows.ts";
 
 /** Matches the handler's one-element rows argument, including typed references. */
 export function topicRows(
@@ -61,75 +59,31 @@ export function citeTopic(number: number, relation: number, target: string) {
   return w.finish();
 }
 
-/**
- * Reads the leading multi-view projection in a root delta. Its label table
- * spans lists, so every edit consumes labels even for an unrelated list.
- */
+/** Reads the fields of the row that a root delta changes in a view. */
 function projectedRow(
   bytes: Bytes,
   view: number,
   id: string,
   inserted: boolean,
 ) {
-  const r = new FrameReader(bytes, "payload");
-  if (!bytes.length || !r.u32() || r.u8() !== 3) {
-    throw new Error("Missing Topics projection");
-  }
-  let labels = 0;
-  const label = () => {
-    const index = r.u32();
-    if (index > labels) throw new Error("Invalid projection label");
-    if (index === labels) {
-      labels++;
-      r.blob();
-    }
-  };
-  let placed = false, updated = false;
-  const fields = new Map<number, ResultValue | undefined>();
-  r.list(() => {
-    const list = r.u32();
-    const slot = r.u32();
-    r.list(() => {
-      const tag = r.u8();
-      if (tag === 3) return label();
-      const row = r.bytes(32).toHex();
-      const match = list === view && slot === 1 && row === id;
-      if (tag === 0) {
-        if (match) throw new Error("Expected Topics row was removed");
-        return;
-      }
-      if (tag === 1) {
-        r.u32();
-        if (match && placed) throw new Error("Duplicate Topics placement");
-        if (match) placed = true;
-        return;
-      }
-      if (tag === 4) r.u32();
-      else if (tag !== 2) throw new Error("Invalid projection edit");
-      const capture = tag === 2 && match;
-      if (capture && updated) throw new Error("Duplicate Topics update");
-      if (capture) updated = true;
-      if (r.bool()) label();
-      r.list(() => {
-        const key = r.u32();
-        let value;
-        if (r.bool()) {
-          r.bool();
-          if (r.bool()) value = readValue(r);
-          r.list(label);
-          r.list(() => r.bytes(36));
-        }
-        if (capture) {
-          if (fields.has(key)) throw new Error("Duplicate Topics field");
-          fields.set(key, value);
-        }
-      });
-    });
-  });
-  if (!updated || (inserted && !placed)) {
+  const edits = projectionEdits(bytes, true, "review")
+    .filter((window) => window.view === view && window.template === 1)
+    .flatMap((window) => window.edits);
+  const of = (kind: "remove" | "place") =>
+    edits.filter((edit) => edit.kind === kind && edit.id === id).length;
+  if (of("remove")) throw new Error("Expected Topics row was removed");
+  if (of("place") > 1) throw new Error("Duplicate Topics placement");
+  const updates = edits.flatMap((edit) =>
+    // An edit with `support` is of a row that the list does not show itself.
+    edit.kind === "update" && edit.support === undefined && edit.id === id
+      ? [edit.fields]
+      : []
+  );
+  if (updates.length > 1) throw new Error("Duplicate Topics update");
+  if (!updates.length || (inserted && !of("place"))) {
     throw new Error("Missing Topics row in view " + view);
   }
-  return fields;
+  return updates[0];
 }
 
 /** Requires the row and its expected cells in the named UI list. */
@@ -144,7 +98,7 @@ export function checkTopic(
   if (!delta) throw new Error("Missing Topics subscription delta");
   const fields = projectedRow(delta.delta, view, id, operation === "insert");
   for (const [key, value] of Object.entries(expected)) {
-    const cell = fields.get(Number(key));
+    const cell = fields.get(Number(key))?.value;
     if (
       (cell?.kind !== "number" && cell?.kind !== "text") || cell.value !== value
     ) {

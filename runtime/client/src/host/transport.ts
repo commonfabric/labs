@@ -50,6 +50,8 @@ import {
   encodeResolution,
   type EndSession,
   type EventMessage,
+  eventProvenance,
+  invitesBack,
   openKeys,
   outcomeQuery,
   type Positions,
@@ -65,7 +67,10 @@ import {
 export function decodeRowDelivery(bytes: Bytes) {
   if (bytes[5] === 43) {
     const failure = decodeFailure(bytes);
-    if (failure.reason !== "stale-render") throw new Error(failure.reason);
+    const { reason } = failure;
+    if (reason !== "stale-render" && reason !== "unknown") {
+      throw new Error(reason);
+    }
     return {
       kind: "frame" as const,
       seq: failure.seq,
@@ -76,7 +81,7 @@ export function decodeRowDelivery(bytes: Bytes) {
       outcomes: [{
         clientEventId: failure.clientEventId.toHex(),
         kind: "rejected" as const,
-        reason: { class: "stale-render" as const },
+        reason: { class: reason },
       }],
     };
   }
@@ -107,7 +112,8 @@ export interface SessionOptions {
   onEnd?: (message: EndSession) => void;
 }
 
-type Invocation = EventMessage | SavePattern;
+/** A write that the session signs for its space. */
+export type Invocation = EventMessage | SavePattern;
 
 interface Write {
   invocation: Invocation;
@@ -117,6 +123,13 @@ interface Write {
 interface Lookup {
   space: string;
   ready: PromiseWithResolvers<void>;
+}
+
+/** The server cannot open the space of a write now, so its key is not known. */
+class SpaceClosed extends Error {
+  constructor(readonly retryAfterMs: number) {
+    super("The space cannot be opened now");
+  }
 }
 
 /** Checks a SPACE-1 key against the digest used for routing. */
@@ -138,6 +151,9 @@ class SocketSigner {
   #request = 0xffff_ffff;
   readonly queue = new SigningQueue();
   skipped?: (seq: bigint) => void;
+
+  /** The number of events and saves that wait for signing coordinates. */
+  held = 0;
 
   constructor(
     readonly socket: WebSocket,
@@ -177,12 +193,15 @@ class SocketSigner {
         if (reply.reservedPlan) this.#plans.set(space, reply.reservedPlan);
       }
       if (!pending) return;
-      if (!reply.spaceKey) {
+      const { result } = reply;
+      if (!reply.spaceKey && result.kind !== "unavailable") {
         throw new Error("Space signing coordinates unavailable");
       }
       this.#pending.delete(reply.requestId);
       this.skipped?.(reply.seq);
-      pending.ready.resolve();
+      if (!reply.spaceKey && result.kind === "unavailable") {
+        pending.ready.reject(new SpaceClosed(result.retryAfterMs));
+      } else pending.ready.resolve();
       return true;
     } else if (bytes[5] === 6) {
       const reply = decodeServerMessage(bytes);
@@ -315,9 +334,13 @@ class SocketSigner {
         send,
       );
     }
-    const event = request.planHash
-      ? request
-      : { ...request, planHash: this.#plans.get(request.space) };
+    // A server without the feature computes another signature.
+    const states = welcomes.get(this.socket)?.offers?.includes(eventProvenance);
+    const event = {
+      ...request,
+      planHash: request.planHash ?? this.#plans.get(request.space),
+      statement: states ? request.statement : undefined,
+    };
     return this.queue.next(
       (sequence) =>
         signInvocation(
@@ -357,6 +380,15 @@ const authorities = new WeakMap<WebSocket, string>();
 /** Returns the deployment authority associated with a socket, if pinned. */
 export function socketAuthority(socket: WebSocket) {
   return authorities.get(socket);
+}
+
+/**
+ * Whether an event or a save that a transport of `socket` has accepted waits for
+ * signing coordinates, or a message for its signature. The server does not have
+ * it yet.
+ */
+export function holdsWrites(socket: WebSocket): boolean {
+  return !!signers.get(socket)?.held || !!signingQueue(socket)?.pending;
 }
 
 /** Sends `bytes` on an open socket after the messages it is still signing. */
@@ -508,6 +540,9 @@ export async function querySocketOutcome(
               reason: { class: "not-found" },
             });
           }
+          if (message.reason === "refused" && message.code === "unknown") {
+            return reply.resolve({ kind: "unknown" });
+          }
           throw new Error("Outcome query refused");
         }
         if (
@@ -545,6 +580,10 @@ export function socketWelcome(socket: WebSocket) {
   return welcomes.get(socket);
 }
 
+/** Publication to follow for a named root. The server binds its inputs. */
+export type RootSource = { space: string; publisher: string };
+export type DefaultRoots = { home: RootSource; profile: RootSource };
+
 /** Resolves the signed endpoint and system lineages for one deployment. */
 export async function directoryEndpoint(
   origin: URL,
@@ -577,25 +616,38 @@ export async function directoryEndpoint(
   }
   if (socket.protocol === "https:") socket.protocol = "wss:";
   else if (socket.protocol === "http:") socket.protocol = "ws:";
-  const homeRoot: unknown = description.system_patterns?.home_root;
-  if (
-    homeRoot !== undefined &&
-    (typeof homeRoot !== "string" || !/^[0-9a-f]{64}$/.test(homeRoot))
-  ) {
-    throw new Error("Invalid Home lineage");
-  }
-  const profileRoot: unknown = description.system_patterns?.profile_root;
-  if (
-    profileRoot !== undefined &&
-    (typeof profileRoot !== "string" || !/^[0-9a-f]{64}$/.test(profileRoot))
-  ) {
-    throw new Error("Invalid Profile lineage");
-  }
+  const listing = description.system_patterns;
+  const roots = listing?.default_roots;
+  const root = (declaration: typeof roots, fallback: unknown) => {
+    const { source, inputs, lineage } = declaration ?? {};
+    if (
+      roots !== undefined && (
+        typeof source?.space !== "string" || !parseDid(source.space) ||
+        source.publisher !== description.identity ||
+        !inputs || typeof inputs !== "object" || Array.isArray(inputs)
+      )
+    ) throw new Error("Invalid default root");
+    const id: unknown = roots === undefined ? fallback : lineage;
+    if (id === undefined && roots === undefined) return;
+    if (typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id)) {
+      throw new Error("Invalid root lineage");
+    }
+    return id;
+  };
+  const homeRoot = root(roots?.home, listing?.home_root);
+  const profileRoot = root(roots?.profile, listing?.profile_root);
+  const defaultRoots: DefaultRoots | undefined = roots === undefined
+    ? undefined
+    : {
+      home: roots.home.source,
+      profile: roots.profile.source,
+    };
   return {
     socket,
     identity: description.identity as string,
     homeRoot,
     profileRoot,
+    defaultRoots,
     received,
     date,
   };
@@ -604,13 +656,14 @@ export async function directoryEndpoint(
 /** Opens a standalone directory socket after checking the pinned deployment. */
 export async function directorySocket(base: string, identity: string) {
   const origin = new URL(base);
-  const { socket, homeRoot, profileRoot } = await directoryEndpoint(
-    origin,
-    identity,
-  );
+  const { socket, homeRoot, profileRoot, defaultRoots } =
+    await directoryEndpoint(
+      origin,
+      identity,
+    );
   const ws = new WebSocket(socket, "cf-row-v1");
   authorities.set(ws, origin.host);
-  return { socket: ws, homeRoot, profileRoot };
+  return { socket: ws, homeRoot, profileRoot, defaultRoots };
 }
 
 /** Opens the session endpoint from a verified deployment description. */
@@ -798,10 +851,19 @@ export interface RowTransportListener {
 
   receive(bytes: Bytes): void;
   fail(error: Error): void;
+
+  /**
+   * Reports a write that was not sent, because its space cannot be opened now.
+   * The host sends it again after `retryAfterMs`, as after a `busy` answer.
+   */
+  busy?(request: Invocation, retryAfterMs: number): void;
 }
 
 /** A reconnectable, binary, ordered connection owned by one host. */
 export interface RowTransport {
+  /** The transport needs the server's row ID to address a press on an item. */
+  readonly requiresStoredOwner?: boolean;
+
   /** Authenticated limits for this connection. */
   readonly welcome?: Welcome;
 
@@ -811,8 +873,18 @@ export interface RowTransport {
   /** Registers the listener and reports the initial connection state inline. */
   listen(listener: RowTransportListener): () => void;
 
-  /** Sends one message if connected and returns whether it was accepted. */
-  send(bytes: Bytes, createdAtMs?: bigint): boolean;
+  /**
+   * Sends one message if connected and returns whether it was accepted. For
+   * an event, `independentOf` names the earlier ones that it can run before,
+   * and `unanswered` says that the core can still replace the message. A
+   * transport that keeps the events itself needs both to order them.
+   */
+  send(
+    bytes: Bytes,
+    createdAtMs?: bigint,
+    independentOf?: readonly string[],
+    unanswered?: boolean,
+  ): boolean;
 
   /** Releases the connection permanently. */
   close(): void;
@@ -844,6 +916,11 @@ export class WebSocketRowTransport implements RowTransport {
   #deployment?: string;
   #retry?: ReturnType<typeof setTimeout>;
   #attempt = 0;
+
+  /** @inheritDoc */
+  get requiresStoredOwner() {
+    return true;
+  }
 
   /** @inheritDoc */
   get welcome() {
@@ -882,7 +959,7 @@ export class WebSocketRowTransport implements RowTransport {
           options.onEnd?.(message);
           if (
             message.reason === "unavailable" || message.reason === "restart" ||
-            message.reason === "expired"
+            message.reason === "expired" || invitesBack(message)
           ) {
             retry(message.retryAfterMs ?? 0);
           } else if (message.kind === "closing") {
@@ -894,7 +971,8 @@ export class WebSocketRowTransport implements RowTransport {
       });
     } catch (error) {
       if (
-        terminal?.reason !== "unavailable" && !this.#closed &&
+        terminal?.reason !== "unavailable" &&
+        !(terminal && invitesBack(terminal)) && !this.#closed &&
         attempt === this.#attempt
       ) throw error;
       return;
@@ -1031,6 +1109,7 @@ export class WebSocketRowTransport implements RowTransport {
           });
         }
       } else if (request.kind === "unsubscribe") {
+        this.#view?.forget(request.subId);
         this.#subscriptions.delete(request.subId);
         this.#lastRequest.delete(request.subId);
         this.#positions.delete(request.subId);
@@ -1074,12 +1153,14 @@ export class WebSocketRowTransport implements RowTransport {
         const queued = this.#writes.get(space);
         if (queued) {
           queued.push({ invocation, createdAtMs });
+          signer.held++;
           return true;
         }
         const pending = signer.prepare(invocation);
         if (pending) {
           const writes = [{ invocation, createdAtMs }];
           this.#writes.set(space, writes);
+          signer.held++;
           this.#drain(signer, writes, pending).catch((error) => {
             if (socket === this.#socket) this.#listener?.fail(error);
           });
@@ -1118,23 +1199,46 @@ export class WebSocketRowTransport implements RowTransport {
   async #drain(signer: SocketSigner, writes: Write[], first: Promise<void>) {
     const { socket } = signer;
     const { space } = writes[0].invocation;
+    const view = this.#view;
+    let sent = 0;
     try {
       for (const [index, { invocation, createdAtMs }] of writes.entries()) {
         const ready = index === 0 ? first : signer.prepare(invocation);
         if (ready) await ready;
-        if (socket !== this.#socket || socket.readyState !== WebSocket.OPEN) {
-          return;
-        }
-        const sent = signer.sign(
+        // A closed view can leave its connection open for the session.
+        if (socket.readyState !== WebSocket.OPEN) return;
+        const signed = signer.sign(
           invocation,
-          (signed) => this.#sendSigned(socket, signed),
+          (bytes) => this.#sendSigned(socket, bytes),
           false,
           createdAtMs,
         );
-        if (sent instanceof Promise) await sent;
+        if (signed instanceof Promise) await signed;
+        sent = index + 1;
+      }
+    } catch (error) {
+      if (!(error instanceof SpaceClosed)) throw error;
+      if (this.#closed && socket.readyState === WebSocket.OPEN) {
+        // The view is gone, and its journal sends the events again.
+        for (const { invocation } of writes.slice(sent)) {
+          if (invocation.kind !== "event") continue;
+          const { clientEventId } = invocation;
+          const { retryAfterMs } = error;
+          view?.settleDetached({ kind: "busy", clientEventId, retryAfterMs });
+        }
+        return;
+      }
+      const listener = this.#listener;
+      if (!listener?.busy) throw error;
+      if (socket !== this.#socket) return;
+      // The host can send a write again while it handles the report.
+      this.#writes.delete(space);
+      for (const { invocation } of writes.slice(sent)) {
+        listener.busy(invocation, error.retryAfterMs);
       }
     } finally {
       if (this.#writes.get(space) === writes) this.#writes.delete(space);
+      signer.held -= writes.length;
     }
   }
 

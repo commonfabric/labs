@@ -77,7 +77,7 @@ describe("add-topics-engine-benchmarks", () => {
         "search, 10000 topics",
         "edit a topic and read the activity list",
         "file a topic and read the activity list",
-        "edit 100 topics in one batch and read the activity list",
+        "save 100 topic edits in one batch and read the activity list",
         "join topics, comments and mentions, 20 of each",
         "join topics, comments and mentions, 200 of each",
         "join topics, comments and mentions, 2000 of each",

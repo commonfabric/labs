@@ -49,13 +49,13 @@ mod usage;
 pub use child::workspace;
 #[cfg(feature = "faults")]
 pub use config::Defect;
-pub use config::{Capture, Destinations, Notices, Options, Profiles, Setup, Surfaces};
+pub use config::{Capture, Notices, Options, Profiles, Setup, Surfaces};
 pub use gateway::{
     Attachments, ContextCall, ContextItem, Gateway, GatewayFailure, Gateways, ModelRequest,
     ModelResponse, ModelSupport, NativeTool, OfferedTool, Parts, Purpose, RequestedCall,
 };
 pub use handles::without_addresses;
-pub use labels::{include_inputs, same_prompt};
+pub use labels::{include_inputs, ingest, same_prompt};
 pub use provider::{
     Call, Fault, Files, Observation, Observations, Opening, Progress, Provider, Providers,
     Reference,

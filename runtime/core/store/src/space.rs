@@ -29,7 +29,33 @@ use crate::{
 
 pub use crate::schema::outcome::Outcome as RecordedOutcome;
 
+use crate::schema::admin::SpaceVerb;
 pub use crate::schema::admin::Surface;
+use commonfabric_core_kernel::trusted::interaction::{Act, ActRefusal, permits};
+
+/// Only the verb compared with the signed terms can supply a mutation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Permitted<'a> {
+    space: SpaceId,
+    verb: SpaceVerb<'a>,
+}
+
+impl<'a> Permitted<'a> {
+    pub fn check(
+        space: SpaceId,
+        verb: SpaceVerb<'a>,
+        role: Option<Role>,
+        shown: &[Act],
+    ) -> std::result::Result<Self, ActRefusal> {
+        let change = Act {
+            space,
+            verb: verb.id() as u32,
+            terms: verb.arguments(),
+        };
+        permits(&change, role == Some(Role::Owner), shown)?;
+        Ok(Self { space, verb })
+    }
+}
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS event_provenance(
@@ -189,6 +215,7 @@ impl Sequencer<'_> {
                 bytes.extend_from_slice(&review.evidence.digest);
                 bytes
             }),
+            provenance: None,
         };
         attach_provenance(&mut options, admission.ingress(), event.provenance.cloned());
         self.submit_one(
@@ -229,6 +256,7 @@ impl Sequencer<'_> {
                 };
                 logged.outcome = EventOutcome::Invocation {
                     receipt: Box::new(RecordedOutcome {
+                        not_kept: vec![],
                         observation: None,
                         event: Some(key.clone()),
                         request: None,
@@ -285,6 +313,15 @@ impl Store {
 
     /// Persists a challenge after the host checks the session and verb.
     pub fn issue_review_nonce(&mut self, nonce: ReviewNonce, now_ms: i64) -> Result<()> {
+        self.register_nonce(nonce, now_ms, false)
+    }
+
+    /// An authenticated act can arrive again. Keep its original consumption.
+    pub fn register_act(&mut self, nonce: ReviewNonce, now_ms: i64) -> Result<()> {
+        self.register_nonce(nonce, now_ms, true)
+    }
+
+    fn register_nonce(&mut self, nonce: ReviewNonce, now_ms: i64, retry: bool) -> Result<()> {
         if nonce.expires_at_ms < now_ms {
             return Err(Error::Format("Expired review nonce"));
         }
@@ -292,9 +329,9 @@ impl Store {
             w.write_op(|db| {
                 genesis::check_space(db, nonce.space)?;
                 db.execute("DELETE FROM review_nonces WHERE expires<?", [now_ms])?;
-                db.execute(
+                let inserted = db.execute(
                     "INSERT INTO review_nonces(nonce,space,principal,verb,expires)
-                 VALUES(?,?,?,?,?)",
+                 VALUES(?,?,?,?,?) ON CONFLICT(nonce) DO NOTHING",
                     params![
                         nonce.nonce,
                         nonce.space,
@@ -303,6 +340,9 @@ impl Store {
                         nonce.expires_at_ms
                     ],
                 )?;
+                if inserted == 0 && !retry {
+                    return Err(Error::Format("Duplicate review nonce"));
+                }
                 Ok(())
             })
         })
@@ -344,6 +384,17 @@ impl Writer<'_> {
             END;",
             )?;
             db.execute("INSERT INTO reviewed_origins VALUES(?)", [ingress as i64])?;
+            Ok(())
+        })
+    }
+
+    /// Records the limits with which the scan `ingress` runs.
+    pub fn record_scan_limits(&self, ingress: u64, name: &[u8; 32], limits: &[u8]) -> Result<()> {
+        self.write_op(|db| {
+            db.execute(
+                "INSERT OR REPLACE INTO scan_limits VALUES(?,?,?)",
+                params![ingress as i64, name, limits],
+            )?;
             Ok(())
         })
     }
@@ -407,7 +458,12 @@ impl SpaceTransaction<'_, '_> {
         })
     }
 
-    fn reviewed(&self) -> Result<Evidence> {
+    fn reviewed(&self, allowed: Permitted<'_>) -> Result<Evidence> {
+        if allowed.space != self.event.space
+            || allowed.verb.id() as u32 != self.event.admission.target().handler
+        {
+            return Err(Error::Format("Act does not match event"));
+        }
         self.event
             .review
             .map(|r| r.evidence)
@@ -415,51 +471,56 @@ impl SpaceTransaction<'_, '_> {
     }
 
     /// Grants or revokes a role on behalf of a reviewed owner.
-    pub fn set_member(&self, subject: Subject, role: Option<Role>) -> Result<()> {
-        let evidence = self.reviewed()?;
-        if invitations::records::own_role(self.writer.db(), self.actor())? != Some(Role::Owner) {
-            return Err(Error::Format("Owner required"));
-        }
-        self.writer.change_member(
-            Some(self.actor()),
-            subject,
-            role,
-            if role.is_some() {
-                Cause::Grant
-            } else {
-                Cause::Revoke
-            },
-            Some(evidence),
-            None,
-        )
+    pub fn set_member(&self, allowed: Permitted<'_>) -> Result<()> {
+        let evidence = self.reviewed(allowed)?;
+        self.writer.require_owner(self.actor())?;
+        self.writer
+            .set_reviewed_member(self.actor(), allowed, evidence, None)
     }
 
     /// Removes only the caller's own grant.
     pub fn leave(&self) -> Result<()> {
-        self.direct()?;
-        if invitations::records::own_role(self.writer.db(), self.actor())?.is_none() {
-            return Err(Error::Format("Missing personal entry"));
-        }
-        self.writer.change_member(
-            Some(self.actor()),
-            Subject::Principal(self.actor()),
-            None,
-            Cause::Leave,
-            None,
-            None,
-        )
+        self.writer.leave(self.actor(), None)
     }
 
     /// Issues reviewed terms with the client's digest for an open invitation.
-    pub fn invite(&self, terms: Issue, digest: Option<[u8; 32]>, settings: Settings) -> Result<()> {
-        self.reviewed()?;
-        if terms.issuer != self.actor() {
-            return Err(Error::Format("Invalid invitation issuer"));
+    pub fn invite(&self, allowed: Permitted<'_>, settings: Settings) -> Result<()> {
+        self.reviewed(allowed)?;
+        let SpaceVerb::Invite(args) = allowed.verb else {
+            return Err(Error::Format("Invitation required"));
+        };
+        let issue = Issue {
+            issuer: self.actor(),
+            acts_for: false,
+            id: args.id,
+            role: args.role,
+            addressee: args.addressee,
+            max_uses: args.max_uses,
+            expires_at_ms: args.expires_at_ms,
+            note: args.note.to_owned(),
+            space_name: args.space_name.map(str::to_owned),
+            inviter_name: args.inviter_name.map(str::to_owned),
+            reviewed: Some(invitations::Review {
+                role: args.role,
+                addressee: args.addressee,
+                max_uses: args.max_uses,
+                expires_at_ms: args.expires_at_ms,
+                space_name: args.space_name.map(str::to_owned),
+                inviter_name: args.inviter_name.map(str::to_owned),
+                shows_member_access: true,
+            }),
+        };
+
+        if args.secret.is_some_and(|s| !issue.accepts_secret(s)) {
+            return Err(Error::Format("Invalid invitation secret"));
         }
+        let digest = args
+            .secret
+            .map(|s| invitations::digest(self.event.space, args.id, s));
         invitations::issue(
             self.writer,
             self.event.space,
-            terms,
+            issue,
             digest,
             settings,
             self.event.now_ms,
@@ -473,7 +534,6 @@ impl SpaceTransaction<'_, '_> {
 
     /// Redeems the authenticated principal's first use or returns its original grant.
     pub fn redeem(&self, id: InvitationId, digest: Option<PresentedDigest>) -> Result<Redeemed> {
-        self.direct()?;
         invitations::redeem(
             self.writer,
             self.event.space,
@@ -523,6 +583,99 @@ impl SpaceTransaction<'_, '_> {
     pub fn record_admin(&self, change: AdminChange) -> Result<()> {
         self.writer
             .record_admin(self.positions.batch, self.actor(), change)
+    }
+}
+
+/// Membership effects of an application event. The template's consumed
+/// claim and the changes share the event's transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HandlerChange {
+    Reviewed(Permitted<'static>, Evidence),
+    Leave,
+}
+
+impl Writer<'_> {
+    /// Applies an admitted space call in the batch that wrote the handler's rows.
+    pub fn apply_membership(
+        &self,
+        actor: PrincipalId,
+        batch: u64,
+        changes: &[(commonfabric_core_ir::plan::PlanHash, HandlerChange)],
+    ) -> Result<()> {
+        // The caller acts under the role held before any of this event's
+        // writes, even when one of them changes the caller's own role.
+        if changes
+            .iter()
+            .any(|(_, c)| matches!(c, HandlerChange::Reviewed(..)))
+        {
+            self.require_owner(actor)?;
+        }
+        for &(plan, change) in changes {
+            let plan = plan.0;
+            match change {
+                HandlerChange::Leave => self.leave(actor, Some(plan)),
+                HandlerChange::Reviewed(allowed, evidence) => {
+                    genesis::check_space(self.db(), allowed.space)?;
+                    match allowed.verb {
+                        SpaceVerb::Delete(_) => {
+                            self.record_admin(batch, actor, AdminChange::Delete)
+                        }
+                        _ => self.set_reviewed_member(actor, allowed, evidence, Some(plan)),
+                    }
+                }
+            }?;
+        }
+        Ok(())
+    }
+
+    fn require_owner(&self, actor: PrincipalId) -> Result<()> {
+        if invitations::records::own_role(self.db(), actor)? != Some(Role::Owner) {
+            return Err(Error::Format("Owner required"));
+        }
+        Ok(())
+    }
+
+    fn set_reviewed_member(
+        &self,
+        actor: PrincipalId,
+        allowed: Permitted<'_>,
+        evidence: Evidence,
+        pattern: Option<[u8; 32]>,
+    ) -> Result<()> {
+        let (subject, role) = match allowed.verb {
+            SpaceVerb::Grant(subject, role) => (subject, Some(role)),
+            SpaceVerb::Revoke(subject) => (subject, None),
+            _ => return Err(Error::Format("Membership change required")),
+        };
+        self.change_member(
+            Some(actor),
+            subject,
+            role,
+            if role.is_some() {
+                Cause::Grant
+            } else {
+                Cause::Revoke
+            },
+            Some(evidence),
+            None,
+            pattern,
+        )
+    }
+
+    /// Removes only the caller's own grant.
+    fn leave(&self, actor: PrincipalId, pattern: Option<[u8; 32]>) -> Result<()> {
+        if invitations::records::own_role(self.db(), actor)?.is_none() {
+            return Err(Error::Format("Missing personal entry"));
+        }
+        self.change_member(
+            Some(actor),
+            Subject::Principal(actor),
+            None,
+            Cause::Leave,
+            None,
+            None,
+            pattern,
+        )
     }
 }
 

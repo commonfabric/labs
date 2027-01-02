@@ -168,6 +168,38 @@ impl<'a> Body<'a> {
         }
     }
 
+    /// The value of each `return` in the body, without those of the functions
+    /// inside it.
+    pub fn return_values(self) -> Vec<&'a Expression<'a>> {
+        let mut values = vec![];
+        let mut pending: Vec<_> = self.body.statements.iter().collect();
+        while let Some(statement) = pending.pop() {
+            match statement {
+                Statement::ReturnStatement(st) => values.extend(&st.argument),
+                Statement::BlockStatement(st) => pending.extend(&st.body),
+                Statement::IfStatement(st) => {
+                    pending.push(&st.consequent);
+                    pending.extend(&st.alternate);
+                }
+                Statement::SwitchStatement(st) => {
+                    pending.extend(st.cases.iter().flat_map(|case| &case.consequent));
+                }
+                Statement::ForStatement(st) => pending.push(&st.body),
+                Statement::ForOfStatement(st) => pending.push(&st.body),
+                Statement::WhileStatement(st) => pending.push(&st.body),
+                Statement::DoWhileStatement(st) => pending.push(&st.body),
+                _ => {}
+            }
+        }
+        values
+    }
+
+    /// The source of the parameters, whose defaults the function computes, and
+    /// of the body.
+    pub fn span(self) -> Span {
+        Span::new(self.params.span.start, self.body.span.end)
+    }
+
     /// The value of the `return` that ends the body, also inside a block.
     pub fn last_returned(self) -> Option<&'a Expression<'a>> {
         let mut statements = &self.body.statements;
@@ -178,6 +210,34 @@ impl<'a> Body<'a> {
             Statement::ReturnStatement(st) => st.argument.as_ref(),
             _ => self.returned(),
         }
+    }
+
+    /// Every value that the body can return, and the number of statements in it.
+    pub fn results(self) -> (Vec<&'a Expression<'a>>, usize) {
+        let mut found = vec![];
+        let mut count = 0;
+        let mut rest: Vec<&'a Statement<'a>> = self.body.statements.iter().collect();
+        while let Some(statement) = rest.pop() {
+            count += 1;
+            match statement {
+                Statement::ExpressionStatement(st) if self.expression => found.push(&st.expression),
+                Statement::ReturnStatement(st) => found.extend(&st.argument),
+                Statement::BlockStatement(st) => rest.extend(&st.body),
+                Statement::IfStatement(st) => {
+                    rest.push(&st.consequent);
+                    rest.extend(&st.alternate);
+                }
+                Statement::SwitchStatement(st) => {
+                    rest.extend(st.cases.iter().flat_map(|case| &case.consequent))
+                }
+                Statement::ForStatement(st) => rest.push(&st.body),
+                Statement::ForOfStatement(st) => rest.push(&st.body),
+                Statement::WhileStatement(st) => rest.push(&st.body),
+                Statement::DoWhileStatement(st) => rest.push(&st.body),
+                _ => {}
+            }
+        }
+        (found, count)
     }
 
     /// The value of a body that has only an expression or ends in a `return`.
@@ -206,13 +266,7 @@ impl<'a> Graph<'a, '_> {
         rule: &str,
         message: impl Into<String>,
     ) -> Diagnostic {
-        Diagnostic::at(
-            file,
-            self.sources[file].program.source_text,
-            span.start as usize,
-            rule,
-            message,
-        )
+        self.sources[file].error(file, span, rule, message)
     }
 
     pub fn symbol(&self, file: &str, id: &IdentifierReference) -> Option<Key> {
@@ -273,7 +327,7 @@ impl<'a> Graph<'a, '_> {
                 // handlers can still be explained as standalone declarations.
                 continue;
             };
-            let mut pending = vec![(file, body.body.span)];
+            let mut pending = vec![(file, body.span())];
             while let Some((file, span)) = pending.pop() {
                 let source = &self.sources[file.as_str()];
                 for (_, symbol) in source.refs.range(span.start..span.end) {
@@ -366,7 +420,7 @@ impl<'a> Graph<'a, '_> {
             if !visited.insert(state.clone()) {
                 continue;
             }
-            let span = body.body.span;
+            let span = body.span();
             let source = &self.sources[file.as_str()];
             for (_, (owner, name)) in self
                 .facts
@@ -428,6 +482,38 @@ impl<'a> Graph<'a, '_> {
         self.free(&key.0, span, BTreeSet::from([key.clone()]))
     }
 
+    /// Whether each use of a parameter in `body` reads one of its fields, or
+    /// all of them for `principalOf`. The tests other than `isUnavailable` need
+    /// the row that holds the field.
+    pub fn reads_only_fields(&self, file: &str, body: &Body) -> bool {
+        let source = &self.sources[file];
+        let span = body.span();
+        let calls = (file.to_owned(), span.start, 0)..(file.to_owned(), span.end, 0);
+        let calls = self.facts.calls.range(calls);
+        let principals = calls.clone().filter_map(|(_, (call, callee, _))| {
+            let value = call.arguments.first()?.as_expression()?;
+            let named = matches!(callee, Ty::Author(name) if name == "principalOf");
+            named.then(|| value.get_inner_expression().span().start)
+        });
+        let principals = BTreeSet::from_iter(principals);
+        if calls.clone().any(|(_, (_, callee, _))| {
+            matches!(callee, Ty::Author(name)
+                if matches!(name.as_str(), "isReady" | "isRefused" | "isSyncing"))
+        }) {
+            return false;
+        }
+        let parameters = body.params.items.iter().filter_map(|p| {
+            let name = p.pattern.get_binding_identifier()?;
+            name.symbol_id.get()
+        });
+        let parameters = BTreeSet::from_iter(parameters);
+        source
+            .refs
+            .range(span.start..span.end)
+            .filter(|(_, symbol)| parameters.contains(symbol))
+            .all(|(at, _)| source.accesses.contains_key(at) || principals.contains(at))
+    }
+
     /// Finds each symbol that a callback, or a helper it calls, refers to.
     pub fn callback_symbols(&mut self, file: &str, span: Span) -> Result<BTreeSet<Key>> {
         self.free(file, span, BTreeSet::new())
@@ -444,12 +530,29 @@ impl<'a> Graph<'a, '_> {
                 if let Some(f) = self.helper(&k)
                     && seen.insert(k.clone())
                 {
-                    todo.push((file.clone(), f.body.span))
+                    todo.push((file.clone(), f.span()))
                 }
                 free.insert(k);
             }
         }
         Ok(free)
+    }
+
+    /// The function that a call receives as its only argument. The options of a
+    /// pattern can follow its function.
+    fn callback_argument(
+        &self,
+        file: &str,
+        call: &'a CallExpression<'a>,
+    ) -> Option<&'a Expression<'a>> {
+        let arg = match call.arguments.as_slice() {
+            [arg] => arg,
+            [arg, _] if matches!(self.operation(file, call), Ok(Ty::Author(n)) if n == "pattern") => {
+                arg
+            }
+            _ => return None,
+        };
+        arg.as_expression().map(Expression::get_inner_expression)
     }
 
     /// Resolves a callback in its defining module, including a named re-export.
@@ -458,9 +561,7 @@ impl<'a> Graph<'a, '_> {
         file: &str,
         call: &'a CallExpression<'a>,
     ) -> Result<(String, Body<'a>)> {
-        if let [arg] = call.arguments.as_slice()
-            && let Some(Expression::Identifier(id)) =
-                arg.as_expression().map(Expression::get_inner_expression)
+        if let Some(Expression::Identifier(id)) = self.callback_argument(file, call)
             && let Some(key) = self.target(file, id)
             && let Some(body) = self.helper(&key)
         {
@@ -470,18 +571,14 @@ impl<'a> Graph<'a, '_> {
     }
 
     pub fn callback(&self, file: &str, call: &'a CallExpression<'a>) -> Result<Body<'a>> {
-        if let [arg] = call.arguments.as_slice()
-            && let Some(e) = arg.as_expression()
-        {
-            match e.get_inner_expression() {
-                Expression::ArrowFunctionExpression(f) => return Ok(Body::arrow(f)),
-                Expression::FunctionExpression(f) => {
-                    if let Some(body) = Body::function(f) {
-                        return Ok(body);
-                    }
+        match self.callback_argument(file, call) {
+            Some(Expression::ArrowFunctionExpression(f)) => return Ok(Body::arrow(f)),
+            Some(Expression::FunctionExpression(f)) => {
+                if let Some(body) = Body::function(f) {
+                    return Ok(body);
                 }
-                _ => {}
             }
+            _ => {}
         }
         Err(self.error(file, call.span, "PLAN-4", "use a single function callback"))
     }

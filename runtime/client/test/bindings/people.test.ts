@@ -330,6 +330,29 @@ describe("a face", () => {
 });
 
 describe("the faces of a mount", () => {
+  it("follows a space without a face, ignores late names and bounds the label", async () => {
+    const { provider, change, listeners } = host(() => ({}));
+    const first = Promise.withResolvers<string>();
+    let reply = first.promise;
+    const people = new People({ ...provider, space: () => reply });
+    const names: (string | undefined)[] = [];
+    const stop = people.watchSpace(did, (name) => names.push(name));
+    await settled();
+    expect(listeners.size).toBe(1);
+    reply = Promise.resolve("a".repeat(300));
+    change();
+    first.resolve("old");
+    await settled();
+    expect(names).toEqual(["a".repeat(200)]);
+    reply = Promise.resolve(7 as unknown as string);
+    change();
+    await settled();
+    expect(names.at(-1)).toBeUndefined();
+    stop();
+    await settled();
+    expect(listeners.size).toBe(0);
+  });
+
   it("asks for the references of one task in one batch", async () => {
     const { provider, batches } = host((reference) =>
       "address" in reference

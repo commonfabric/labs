@@ -163,7 +163,7 @@ impl Lower<'_, '_> {
     }
 
     /// Finds the relation of a row, or of a row that can be absent.
-    fn row_relation(&self, ty: TypeId) -> Option<RelationId> {
+    pub(super) fn row_relation(&self, ty: TypeId) -> Option<RelationId> {
         let ty = match self.plan.types[ty.0 as usize] {
             TypeDef::Optional { value } => value,
             _ => ty,
@@ -171,15 +171,110 @@ impl Lower<'_, '_> {
         self.relation(ty).ok()
     }
 
+    /// Whether a value of the type can be a row whose list the type does not name. The
+    /// state can have several lists of the type, or the type is written at the list.
+    pub(super) fn unlinked_row(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Optional(inner) | Ty::Nullable(inner) => self.unlinked_row(inner),
+            Ty::Row(key, _) => !self.row_types.contains_key(key),
+            Ty::Record(_) => true,
+            _ => false,
+        }
+    }
+
+    /// The reference to a row in a type that can also be absent or `null`.
+    pub(super) fn row_reference(&self, ty: TypeId) -> Option<TypeId> {
+        match self.plan.types[ty.0 as usize] {
+            TypeDef::Optional { value } => self.row_reference(value),
+            _ => match self.nullable_payload(ty) {
+                Some(value) => self.row_reference(value),
+                None => self.relation(ty).ok().map(|_| ty),
+            },
+        }
+    }
+
+    /// Lets a value be missing or `null` as the checked type does.
+    pub(super) fn with_absence(&mut self, checked: &Ty, value: TypeId) -> TypeId {
+        match checked {
+            Ty::Optional(inner) => {
+                let value = self.with_absence(inner, value);
+                self.optional(value)
+            }
+            Ty::Nullable(inner) => {
+                let value = self.with_absence(inner, value);
+                self.nullable(value)
+            }
+            _ => value,
+        }
+    }
+
+    /// The type of an expression at `span` that gives `row` or nothing.
+    pub(super) fn row_or_nothing(
+        &mut self,
+        f: &Frame,
+        span: Span,
+        row: Option<TypeId>,
+    ) -> Result<TypeId> {
+        let checked = self.graph.checked(&f.file, span)?.clone();
+        match row {
+            Some(row) if self.unlinked_row(&checked) => Ok(self.with_absence(&checked, row)),
+            _ => self.scalar(&checked),
+        }
+    }
+
     pub(super) fn row_place(&self, f: &Frame, e: &Expression) -> Option<RowPlace> {
         Some(match self.binding(f, e)? {
             Binding::Local(value) => RowPlace::Value(value.id),
-            Binding::Row(_, id) => RowPlace::Value(id),
             Binding::Mutable(local, ..) => RowPlace::Local(local),
             Binding::EventField(name) => RowPlace::Event(name, vec![]),
             Binding::EventPath(name, path) => RowPlace::Event(name, path),
             _ => return None,
         })
+    }
+
+    /// LABEL-103. A removal writes every field. Only the executor knows
+    /// whether this invocation carries the press, so this is a notice.
+    pub(super) fn notice_removal(&mut self, f: &Frame, at: Span, list: &str) -> Result<()> {
+        let relation = self.state[list].relation;
+        let row = &self.plan.relations[&relation];
+        let names = &self.lock.fields[&relation.0].active;
+        self.graph.budget.charge(&f.file, 64 * (1 + names.len()))?;
+        let membership = std::iter::once((None, row.policies.authorized_writers));
+        let fields = names.iter().map(|(name, &id)| {
+            let ceiling = row
+                .fields
+                .get(&FieldId(id))
+                .and_then(|field| field.write_ceiling);
+            (Some(name.as_str()), ceiling)
+        });
+        for (name, policy) in membership.chain(fields) {
+            let Some(writers) =
+                policy.and_then(|id| self.plan.policies[&id].authorized_writers.as_ref())
+            else {
+                continue;
+            };
+            for clause in &writers.clauses {
+                self.graph
+                    .budget
+                    .charge(&f.file, 128 * clause.alternatives.len())?;
+                let Some(presses) = clause
+                    .alternatives
+                    .iter()
+                    .map(|atom| atom.ui_contract().or_else(|| atom.writer()?.1))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    continue;
+                };
+                if !presses.is_empty() {
+                    let message = crate::advice::removal(list, name, &presses);
+                    self.graph.budget.charge(&f.file, message.len())?;
+                    let mut notice = self.graph.error(&f.file, at, "LABEL-103", message);
+                    notice.severity = Severity::Notice;
+                    self.notices.push(notice);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn remove_row(&self, f: &mut Frame, e: &Expression, relation: RelationId) {

@@ -11,7 +11,7 @@ fn private() -> Label {
     }
 }
 
-fn agent_credentials() -> (Delegation, Scope) {
+pub(super) fn agent_credentials() -> (Delegation, Scope) {
     let start = now() - 1000;
     let link = Delegation::issue(
         &key(1),
@@ -98,6 +98,10 @@ async fn t_ident_16() {
     .await;
     let mut bounded = agent(&server, true).await;
     let refused = invoke(&mut bounded, title(&app, 10, "publish")).await;
+    assert_eq!(
+        receipt(&refused).observation.as_ref().unwrap().label,
+        private()
+    );
     assert!(
         matches!(&receipt(&refused).disposition,Disposition::Refused{reason} if reason.class()==ReasonClass::Policy),
         "{refused:?}"
@@ -215,13 +219,7 @@ async fn t_call_15() {
     let SettledState::Found(hidden) = Settled::decode(&bytes).unwrap().state else {
         panic!()
     };
-    assert!(matches!(
-        hidden.disposition,
-        Disposition::Committed {
-            result: Shown::Withheld,
-            ..
-        }
-    ));
+    assert!(matches!(hidden.disposition, Disposition::Undisclosed));
     assert!(hidden.observation.is_none());
     let bytes = exchange(&mut viewer, query).await;
     assert!(!bytes.windows(atom.len()).any(|b| b == atom));
@@ -229,7 +227,7 @@ async fn t_call_15() {
         panic!()
     };
     assert!(hidden.observation.is_none());
-    assert!(matches!(hidden.disposition,Disposition::Refused{reason} if reason.detail().is_none()));
+    assert!(matches!(hidden.disposition, Disposition::Undisclosed));
     server.stop().await;
 }
 
@@ -1211,18 +1209,32 @@ export const Threads=pattern((s:PatternState<State>)=>({
 
 /// Lets the second person read `space` for the first.
 pub(super) fn read_grant(space: u8, restricted: bool) -> Vec<u8> {
+    read_grant_for(&[space], restricted)
+}
+
+/// Lets the second person read `spaces` for the first.
+pub(super) fn read_grant_for(spaces: &[u8], restricted: bool) -> Vec<u8> {
+    read_grant_to(2, spaces, restricted.then(Vec::new))
+}
+
+/// Lets `reader` read `spaces` for the first person.
+pub(super) fn read_grant_to(
+    reader: u8,
+    spaces: &[u8],
+    reads: Option<Vec<commonfabric_core_identity::MlDsa65Did>>,
+) -> Vec<u8> {
     use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor};
     ReadDelegation::issue(
         &key(1),
-        key(2).did().clone(),
+        key(reader).did().clone(),
         Some(key(99).did().clone()),
         ReadsFor,
         Scope {
-            spaces: Covered::Only(vec![key(space).did().clone()]),
+            spaces: Covered::Only(spaces.iter().map(|&n| key(n).did().clone()).collect()),
             role: Ceiling::Reader,
             further: false,
             verbs: Covered::Only(vec![]),
-            reads: restricted.then(Vec::new),
+            reads,
         },
         now() - 1000,
         Some(now() + 60000),
@@ -1420,21 +1432,36 @@ async fn a_press_reads_what_the_session_may_read_for_a_person() {
     let event = ClientMessage::Event(press(10)).encode().unwrap();
     let reply = multiplex::routed(&mut owner, session, event).await;
     let frame = FrameMessage::decode_batch(&reply).unwrap().0;
-    // The handler read the note. That its result is withheld is a known fault: the
-    // session may read it (IDENT-24, CALL-17), but the receipt filter asks for a
-    // grant that also covers the person's Home.
-    // TODO(read-grants): Expect `one` here once the filter asks for the grant's own scope.
+    // The receipt goes to the sender. The comparison depends on the private
+    // note, so the receipt discloses neither its outcome nor the count (CALL-16).
     assert!(
-        matches!(
-            receipt(&frame).disposition,
-            Disposition::Committed {
-                result: Shown::Withheld,
-                ..
-            }
-        ),
+        matches!(receipt(&frame).disposition, Disposition::Undisclosed),
         "{frame:?}"
     );
     server.stop().await;
+
+    // The grant lets the handler read the note. Check what it actually counted
+    // in the labeled receipt before delivery to the sender (IDENT-24).
+    let store = Store::open(instance_bindings::database(dir.path(), app.0)).unwrap();
+    let batch = store
+        .read(|s| {
+            let head = s.image_positions()?;
+            commonfabric_core_store::log::read_batch(s, head.generation, head.batch)
+        })
+        .unwrap()
+        .unwrap();
+    let [event] = batch.events.as_slice() else {
+        panic!("Expected one press")
+    };
+    assert_eq!(event.principal, id(2));
+    let commonfabric_core_store::log::EventOutcome::Invocation { receipt, .. } = &event.outcome
+    else {
+        panic!("{:?}", event.outcome)
+    };
+    assert!(
+        matches!(&receipt.disposition, Disposition::Committed { result: Shown::Value(n), .. } if *n == one),
+        "{receipt:?}"
+    );
 }
 
 #[tokio::test]
@@ -1508,11 +1535,12 @@ export const List=pattern((s:PatternState<State>)=>({seed:seed(s),edit:edit(s),c
                 .values()
                 .find(|v| v.name.current.index_key() == name.as_bytes())
                 .unwrap();
-            let seeks = commonfabric_core_exec::eval::indexed::handler_seeks(
+            let seeks = commonfabric_core_exec::eval::indexed::handler_reads(
                 &plan,
                 &plan.handlers[&verb.handler],
             )
-            .unwrap();
+            .unwrap()
+            .seeks;
             assert!(seeks.iter().any(|(r, _)| *r == relation.relation), "{name}");
         }
         let key = lock.fields[&number].active["key"];
@@ -1571,12 +1599,294 @@ export const List=pattern((s:PatternState<State>)=>({seed:seed(s),edit:edit(s),c
         "{hidden:?}"
     );
     let count = unit_event(&mut bounded, app, "count", 10).await;
-    let denied = invoke(&mut bounded, count).await;
+    let hidden = invoke(&mut bounded, count).await;
     assert!(
-        matches!(&denied.replies[0].kind,
-        Outcome::Rejected { reason } if reason.class() == ReasonClass::NotFound),
-        "{denied:?}"
+        matches!(receipt(&hidden).disposition, Disposition::Undisclosed),
+        "{hidden:?}"
     );
+    server.stop().await;
+}
+
+/// A private connector list keeps its source caveat through a sorted page.
+#[tokio::test]
+async fn a_sorted_window_delivers_caveated_rows_only_to_their_reader() {
+    use commonfabric_core_kernel::{
+        Access, Clearance, LabelDictionary, PROMPT_RISK, Recipient, make_principal,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Default,type PerSpace,
+    type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Readers = readonly [
+    {type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal},
+    {type:"https://commonfabric.org/cfc/atom/Caveat";kind:"prompt-injection-risk-unscreened";
+     source:"cfrow1:2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"}
+];
+type Item = {until:number;at:number;title:string};
+type State = {items:PerSpace<Confidential<Default<Item[],[]>,Readers>>};
+const seed = handler<void,State>((_,s)=>{
+    s.items.push({until:0,at:1,title:"old"});
+    s.items.push({until:0,at:3,title:"newest"});
+    s.items.push({until:1,at:4,title:"other"});
+    s.items.push({until:0,at:2,title:"second"});
+});
+export const List = pattern((s:PatternState<State>)=>({
+    seed:seed(s),
+    recent:s.items.filter(r=>r.until===0).toSorted((a,b)=>b.at-a.at).slice(0,2)
+}));
+"#;
+    let (frame, lock, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let app = (target.0, created(&frame));
+    let view = lock.views.active["entry#List.recent"];
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, app, "seed", 7).await;
+    let request = Describe {
+        request_id: 1,
+        space: app.0,
+        instance: app.1,
+    };
+    let description =
+        Described::decode(&exchange(&mut owner, request.encode().unwrap()).await).unwrap();
+    assert!(
+        description
+            .indexes
+            .iter()
+            .any(|i| i.expression.starts_with("recent filter(")
+                && i.keys.iter().any(|key| key.ends_with(" desc")))
+    );
+
+    let user = Atom::User(did(&id(1)));
+    let reader = |person| {
+        Clearance::new(
+            &make_principal(0, &[Atom::User(did(&id(person)))]),
+            &[],
+            Default::default(),
+            None,
+        )
+    };
+    let check = |page: &[u8], reader: Clearance| {
+        let display = reader.clone().for_labeled_delivery();
+        let mut list = super::older_indexes::Lists::default();
+        list.apply(page, false);
+        assert_eq!(list.texts(), ["newest", "second"]);
+        let edits = commonfabric_core_abi::decode_projection(page, false).unwrap();
+        let mut labels = LabelDictionary::new();
+        let mut titles = 0;
+        for edit in edits.values().flatten() {
+            let Edit::Update { fields, .. } = edit else {
+                continue;
+            };
+            for field in fields.values().flatten() {
+                if matches!(&field.value, Some(Value::Text(_))) {
+                    titles += 1;
+                    let label = &field.labels[0];
+                    assert!(label.confidentiality.contains(&vec![user.clone()]));
+                    assert!(label.confidentiality.contains(&vec![Atom::Caveat {
+                        kind: PROMPT_RISK.into(),
+                        source: [42; 32],
+                    }]));
+                    assert!(!label.fits_unlabeled_action());
+                    let stored = labels.intern(label.clone()).unwrap();
+                    assert!(
+                        labels.can_access_id(&display, &stored).unwrap(),
+                        "{label:?}"
+                    );
+                    assert!(!labels.can_access_id(&reader, &stored).unwrap());
+                    assert!(matches!(
+                        labels.may_send(&display, &stored, Recipient::Service),
+                        Ok(Access::Refused(_))
+                    ));
+                }
+            }
+        }
+        assert_eq!(titles, 2);
+    };
+    check(&rows(&mut owner, app, view, None).await, reader(1));
+    let mut other = server.connect(2).await;
+    assert_hidden(&mut other, app, view).await;
+    for restricted in [false, true] {
+        let session = read_session(&server, &mut owner, 10, restricted).await;
+        let reply = multiplex::routed(&mut owner, session, subscription(app.0, app.1, view)).await;
+        match ServerMessage::decode(&reply).unwrap() {
+            ServerMessage::First(first) if !restricted => {
+                check(
+                    &first.rows,
+                    reader(2).or_as(std::slice::from_ref(&user), None),
+                );
+            }
+            ServerMessage::Refusal(_) if restricted => (),
+            other => panic!("unexpected delegated read {other:?}"),
+        }
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn personal_windows_and_handler_seeks_use_only_the_callers_rows() {
+    use commonfabric_core_exec::eval::indexed::{handler_reads, sorted_window};
+    use commonfabric_core_ir::plan::{LineageId, RelationId, ViewId};
+    use commonfabric_core_store::{
+        binding::{RowScope, Window},
+        schema::{Index, RelationKey, Value as Column},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Default,type PerUser} from "@commonfabric/pattern-language";
+type Item={key:string,n:number,body:string};
+type State={items:PerUser<Default<Item[],[]>>};
+const seed=handler<{n:number},State>(({n},s)=>{s.items.push({key:"hit",n,body:""});});
+const find=handler<void,State>((_,s)=>{const item=s.items.find(r=>r.key==="hit"); if(item===undefined) throw new Error("absent"); const before=item.n; item.n=before+10; return before;});
+export const List=pattern((s:PatternState<State>)=>({
+    seed:seed(s), find:find(s),
+    recent:s.items.filter(r=>r.key==="hit").toSorted((a,b)=>b.n-a.n).slice(0,3)
+}));
+"#;
+    let (frame, lock, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let app = (target.0, created(&frame));
+    let view = lock.views.active["entry#List.recent"];
+    for viewer in [1, 2] {
+        let mut socket = server.connect(viewer).await;
+        super::part_lookups::call(
+            &mut socket,
+            app,
+            "seed",
+            7,
+            vec![(
+                "n",
+                commonfabric_core_protocol::argument::Argument::Number(
+                    commonfabric_core_ir::plan::Number::new(f64::from(viewer)),
+                ),
+            )],
+        )
+        .await;
+    }
+    server.stop().await;
+    {
+        let mut store = Store::open(
+            sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite"),
+        )
+        .unwrap();
+        let number = lock.relations.active["entry#List.items"];
+        let key = RelationKey {
+            lineage: LineageId(hex::decode(&lock.lineage).unwrap().try_into().unwrap()),
+            relation: RelationId(number),
+        };
+        let plan = store
+            .retained_plans()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.header.lineage == key.lineage)
+            .unwrap();
+        let recent = sorted_window(&plan, plan.views[&ViewId(view)].query).unwrap();
+        let verb = plan
+            .interface
+            .verbs
+            .values()
+            .find(|v| v.name.current.index_key() == b"find")
+            .unwrap();
+        let reads = handler_reads(&plan, &plan.handlers[&verb.handler]).unwrap();
+        let (_, index) = reads
+            .seeks
+            .iter()
+            .find(|(r, _)| *r == key.relation)
+            .unwrap();
+        let key_field = lock.fields[&number].active["key"];
+        let number_field = lock.fields[&number].active["n"];
+        let seeds = store.read(|s| s.scan_relation(key)).unwrap();
+        assert_eq!(seeds.len(), 2);
+        assert_ne!(seeds[0].owner, seeds[1].owner);
+        let mut item = seeds[0].clone();
+        let scope = RowScope {
+            owner: item.owner,
+            partition: item.partition,
+        };
+        assert_ne!(scope.partition, 0);
+        item.fields.insert(key_field, Column::text(&"miss".into()));
+        // The bodies alone exceed 32 MiB. Neither the window nor the
+        // handler needs to materialize any of the nonmatching rows.
+        let body = "x".repeat(3_500);
+        item.fields.insert(
+            lock.fields[&number].active["body"],
+            Column::text(&body.as_str().into()),
+        );
+        for start in (1..=10_000u64).step_by(100) {
+            store
+                .write(|writer| {
+                    for n in start..start + 100 {
+                        item.id[..8].copy_from_slice(&n.to_be_bytes());
+                        item.occurrence = Some(n.to_be_bytes().to_vec());
+                        item.fields.insert(number_field, Column::number(n as f64));
+                        writer.upsert(key, &item)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let prefix = [Some(Column::text(&"hit".into()))];
+        let (page, cost) = store
+            .read_counted(|s| recent.seek(s, key, scope, 0, &prefix, |_| true))
+            .unwrap();
+        assert_eq!(page.unwrap(), [seeds[0].clone()]);
+        eprintln!("10,001 personal rows, filtered window {cost:?}");
+        assert!(
+            cost.rows_read < 32 && cost.read_sorts == 0 && cost.read_steps < 1000,
+            "{cost:?}"
+        );
+        let index = Index::Declared(index.0);
+        let (matches, cost) = store
+            .read_counted(|s| {
+                let classes = s.projection_classes(key, index, 0, scope)?;
+                assert_eq!(classes.len(), 1);
+                s.scoped_window(
+                    key,
+                    Window {
+                        index,
+                        class: classes[0],
+                        prefix: &prefix,
+                        reverse: false,
+                        limit: 1,
+                    },
+                    Some((scope, 0)),
+                )
+            })
+            .unwrap();
+        assert_eq!(matches, [seeds[0].clone()]);
+        eprintln!("10,001 personal rows, handler index {cost:?}");
+        assert!(
+            cost.rows_read < 16 && cost.read_sorts == 0 && cost.read_steps < 500,
+            "{cost:?}"
+        );
+    }
+    let server = Server::start(dir.path(), 99).await;
+    for (viewer, nonce, number) in [(1, 8, 1.), (2, 9, 2.), (1, 10, 11.)] {
+        let mut socket = server.connect(viewer).await;
+        let expected = Value::Number(f64::to_bits(number));
+        let page = rows(&mut socket, app, view, None).await;
+        assert_eq!(ids(&page).len(), 1);
+        assert_value(&page, expected.clone());
+        let find = unit_event(&mut socket, app, "find", nonce).await;
+        assert_eq!(result(&invoke(&mut socket, find).await), &expected);
+    }
     server.stop().await;
 }
 
@@ -1657,7 +1967,16 @@ export const List=pattern((s:PatternState<State>)=>{
         assert!(recent.first.is_some() && !recent.sorted && recent.rows.is_none());
         let seek = |store: &Store| {
             store
-                .read(|s| recent.seek(s, key, &app.1, 0, &[], |_| true))
+                .read(|s| {
+                    recent.seek(
+                        s,
+                        key,
+                        commonfabric_core_store::binding::RowScope::space(app.1),
+                        0,
+                        &[],
+                        |_| true,
+                    )
+                })
                 .unwrap()
         };
         assert_eq!(seek(&store).unwrap().len(), 1);
