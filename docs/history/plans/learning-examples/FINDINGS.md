@@ -1267,7 +1267,7 @@ documents only.
 | A private value shows as the middle of a slider, which looks like a value (38) | none | once | [private-profiles](notes/private-profiles.md) |
 | A press shows only after the answer of the server if a part of the page gets the list, or names from `nameOf` (`find-a-date`) | draw the list in the page | twice | [find-a-date](notes/find-a-date.md) |
 | A button that becomes `disabled` after its press loses the focus of the keyboard (`four-in-a-row`) | refuse in the handler instead | once | [four-in-a-row](notes/four-in-a-row.md) |
-| "This action is not allowed by the space's policy." for a field that sends its row in the event (`quiz-night`), while `cf test` passes. The cause is not known | find the row in the handler | once | [keep-in-touch](notes/keep-in-touch.md) |
+| "This action is not allowed by the space's policy." for a field that sends its row in the event (`quiz-night`), while `cf test` passes. The cause is not known | take the row from `filter(…).map(…)`, or find it in the handler | once | [keep-in-touch](notes/keep-in-touch.md) |
 
 ### Styles
 
