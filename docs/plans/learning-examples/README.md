@@ -45,7 +45,7 @@ policy, and have no order. They stay as they are.
 | --- | --- | --- | --- |
 | 06 | `grocery-list` | Shop from one list | Rows, `push`, `remove`, changing a field of a row, a count |
 | 07 | `packing-list` | Pack for a trip, by bag | Starting rows, groups, progress, an empty state |
-| 08 | `book-shelf` | Books to read, reading and finished | Filter, sort, a selected row kept by reference, editing a row |
+| 08 | `book-shelf` | Books to read, reading and finished | Filter, sort, a selected row kept by reference, editing a row, a second file |
 | 09 | `plant-care` | Which plant needs water today | Dates, `utcDay`, a value computed for each row |
 | 10 | `workout-log` | Log sets and see personal records | Two linked lists, a maximum, a small chart |
 
@@ -63,7 +63,7 @@ policy, and have no order. They stay as they are.
 
 | Number | Pattern | Use | New |
 | --- | --- | --- | --- |
-| 16 | `recipe-box` | Cook from a recipe and change the servings | Markdown, taking a text apart, one pattern split into modules |
+| 16 | `recipe-box` | Cook from a recipe and change the servings | Markdown, taking a text apart, building a text from its parts |
 | 17 | `pocket-journal` | Write a few lines a day and find them again | `searchText`, highlighted results, a collaborative text |
 | 18 | `flash-cards` | Learn vocabulary with spaced repetition | Progress through a tagged union, keys, scheduling |
 | 19 | `bank-import` | Paste a statement and see where the money went | Reading CSV and JSON, reporting bad lines, a preview before saving |
@@ -144,14 +144,14 @@ read.
 | --- | --- | --- |
 | 01 to 04 | yes | yes |
 | 05 to 07 | yes | yes |
-| 08 to 10 | yes | |
-| 11 to 13 | | |
-| 14 and 15 | | |
-| 16 to 18 | | |
+| 08 to 10 | yes | yes |
+| 11 to 13 | yes | |
+| 14 and 15 | yes | |
+| 16 to 18 | yes | |
 | 19 and 20 | | |
 | 21 and 22 | yes | |
 | 23 to 25 | | |
-| 26 and 27 | yes | |
+| 26 and 27 | yes | yes |
 | 28 to 30 | | |
 | 31 to 33 | yes | |
 | 34 and 35 | yes | |
