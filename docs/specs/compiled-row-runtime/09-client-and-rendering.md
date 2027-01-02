@@ -1792,13 +1792,13 @@ the server and in the browser.
     every other component.
   - The page leaves out a guest or a map if the labels do not allow its place,
     and a guest also if they do not allow a value that it gets. Its place stays
-    empty and says nothing, and the rest of the page is shown. The answer comes from labels alone, never from a value. The server
-    and the browser ask the same question, and the page draws the element once
-    the labels allow it. The compiler gives each of them a condition of its
-    own, as well as each `cf-copy-button`, and also a list with a guest or a
-    map in its rows. In a plan without
-    them, the page leaves out what the nearest condition around the element
-    shows. The view is refused if there is none, or if the element is in a list
+    empty and says nothing, and the rest of the page is shown. The answer comes
+    from labels alone, never from a value. The server and the browser ask the
+    same question, and the page draws the element once the labels allow it. The
+    compiler gives each of them a condition of its own, as well as each
+    `cf-copy-button`, and also a list with a guest or a map in its rows. In a
+    plan without them, the page leaves out what the nearest condition around the
+    element shows. The view is refused if there is none, or if the element is in a list
     below that condition and may not show why its row is there. A list that is
     empty or has failed gets the same answer by the label of the whole list.
 - **CLIENT-63.** A sink check that cannot parse its input refuses. A value
