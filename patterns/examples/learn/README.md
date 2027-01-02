@@ -106,6 +106,7 @@ A name without a number is a practice pattern.
 | Keep a value for one tab, or one for each person     | 03, 18                                                   |
 | Read a number, a price or a date that somebody types | 03, 15, 20                                               |
 | Refuse an action and say why                         | 05, 15                                                   |
+| Send a form with one field, or with several          | 06, 11                                                   |
 | Add, change, remove and group rows                   | 06, 07, 08                                               |
 | Show all groups with their rows at once              | `day-plan`                                               |
 | Show rows inside rows that people add                | `moving-boxes`, 26                                       |

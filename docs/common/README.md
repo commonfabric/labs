@@ -6,6 +6,10 @@ Patterns in `patterns/` import `@commonfabric/pattern-language`. A pattern
 describes views over typed rows and binds handlers to the events that can
 change them. A client subscribes to a projection for its viewer.
 
+- [Learn by example](../../patterns/examples/learn/README.md) has forty small
+  patterns in reading order, more of them for practice, and a list of
+  [compiler messages](../../patterns/examples/learn/REFUSALS.md) with what to
+  write instead.
 - [Authoring types](../../base/pattern-language/README.md) covers state, roles,
   references and effects.
 - [Pattern tests](../development/pattern-tests.md) covers actors, rendered
