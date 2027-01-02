@@ -55,7 +55,6 @@ export const typed = test("cooks under a typed name beside a profile", (t) => {
   const kitchen = CookingTogether({ profile: card });
   return [
     ada.sends(card.rename, { displayName: "Ada Lovelace" }),
-    ada.sees(button("Cook as Ada Lovelace", kitchen).count, 1),
 
     // Without a name, a cook can read the steps and has no mark.
     ben.presses(button("Mix the filling", kitchen)),

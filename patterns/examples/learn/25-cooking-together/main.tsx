@@ -22,7 +22,8 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import { join, nameIn, type People } from "../people.ts";
+import { Join } from "../join.tsx";
+import { join, type People } from "../people.ts";
 
 /** One step of the recipe. Whether it is done is stored for everybody. */
 interface Step {
@@ -149,7 +150,6 @@ export default pattern((s: PatternState<Kitchen>, { viewer }) => {
   const role = myRole();
   const canCook = role === "owner" || role === "writer";
   const me = s.people.find((p) => p.principal === viewer);
-  const ownName = nameIn(s.profile, viewer);
   const name = me === undefined ? "" : me.name;
   const left = s.steps.filter((step) => !step.done).length;
   const open = s.open;
@@ -210,29 +210,12 @@ export default pattern((s: PatternState<Kitchen>, { viewer }) => {
             </p>
           </header>
 
-          {me === undefined && canCook && (
-            <div style="display:grid;gap:0.5rem">
-              {ownName !== "" && (
-                <cf-button
-                  color="primary"
-                  variant="solid"
-                  size="lg"
-                  onClick={() => joinHere({})}
-                >
-                  Cook as {ownName}
-                </cf-button>
-              )}
-              <cf-message-input
-                aria-label="Your name"
-                placeholder={ownName === ""
-                  ? "Who is cooking? Your name"
-                  : "Or under another name"}
-                buttonText="Join"
-                oncf-send={(e) =>
-                  joinHere({ name: e.message })}
-              />
-            </div>
-          )}
+          <Join
+            why="Who is cooking? Join, and the others see your name at your step."
+            people={s.people}
+            profile={s.profile}
+            join={joinHere}
+          />
 
           <section
             aria-label="Your step"
