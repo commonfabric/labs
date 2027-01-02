@@ -18,6 +18,9 @@ export interface Entry {
 }
 
 export interface State {
+  /** Where the home is, because a day begins there at another time. */
+  zone: Default<string, "Europe/London">;
+
   /** A new household starts with one thing for each day of the week. */
   entries: Default<Entry[], [
     { title: "Paper and glass go out"; time: "07:00"; weekday: "Monday" },
@@ -78,12 +81,43 @@ export function dayIn(zone: string, now: number): number {
   return new Temporal.PlainDate(1970, 1, 1).until(time.toPlainDate()).days;
 }
 
-/** Takes the time off the front of a line such as "9:30 Dentist". */
+/**
+ * Takes the time off the front of a line such as "9:30 Dentist" or "3pm Choir".
+ * A line without a time is for the whole day.
+ */
 function readEntry(line: string): { time: string; title: string } {
-  const title = line.trim();
-  const found = title.match(/^([01]?\d|2[0-3]):([0-5]\d)\s+(.+)$/);
-  if (found === null) return { time: "", title };
-  return { time: `${found[1].padStart(2, "0")}:${found[2]}`, title: found[3] };
+  const all = { time: "", title: line.trim() };
+  const found = all.title.match(
+    /^(\d{1,2})(?:[:.]([0-5]\d))?\s*([ap]m)?(?:\s+(.*))?$/i,
+  );
+  if (found === null) return all;
+  const half = (found[3] ?? "").toLowerCase();
+  const minutes = found[2] ?? "";
+  // "3 friends for lunch" begins with a number and not with a time.
+  if (minutes === "" && half === "") return all;
+  const hour = Number(found[1]);
+  if (half === "" ? hour > 23 : hour < 1 || hour > 12) return all;
+  const hours = half === "" ? hour : half === "am" ? hour % 12 : hour % 12 + 12;
+  return {
+    time: `${`${hours}`.padStart(2, "0")}:${minutes === "" ? "00" : minutes}`,
+    title: (found[4] ?? "").trim(),
+  };
+}
+
+/**
+ * Asks for the date there first. For a place that does not exist this fails, so
+ * nothing is stored. Otherwise the page would fail, for everybody.
+ */
+export const moveHome = handler<{ zone: string }, State>(
+  ({ zone }, s, { time }) => {
+    dayIn(zone, time);
+    s.zone = zone;
+  },
+);
+
+/** Sorts entries by time, those for the whole day first. */
+export function byTime(a: Entry, b: Entry): number {
+  return a.time < b.time ? -1 : a.time > b.time ? 1 : 0;
 }
 
 export const addEntry = handler<

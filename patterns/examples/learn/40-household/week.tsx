@@ -18,6 +18,7 @@ import {
 
 import type { Dinner, Evening } from "../14-week-of-meals/dinners.ts";
 import {
+  byTime,
   dateOf,
   type Entry,
   happensOn,
@@ -91,8 +92,9 @@ function dayStyle(isOpen: boolean): string {
 const Day = pattern((p: PatternState<DayInput>) => {
   const evening = weekdayOf(p.day);
   const dinner = p.dinners.find((one) => one.evening === evening);
-  const entries = p.entries.filter((entry) => happensOn(entry, p.day))
-    .toSorted((a, b) => a.time < b.time ? -1 : a.time > b.time ? 1 : 0);
+  const entries = p.entries.filter((entry) => happensOn(entry, p.day)).toSorted(
+    byTime,
+  );
   return {
     [UI]: (
       <section style={dayStyle(p.isOpen)}>
@@ -112,7 +114,10 @@ const Day = pattern((p: PatternState<DayInput>) => {
             </button>
           )}
         </div>
-        {/* The dinners are a plan for seven days and not for later weeks. */}
+        {
+          /* A dinner keeps its evening until somebody changes it, and nobody has
+          looked at a later week yet. */
+        }
         {p.day < p.today + 7 && (
           <div style="display:flex;align-items:center;gap:0.75rem">
             <span
@@ -129,13 +134,20 @@ const Day = pattern((p: PatternState<DayInput>) => {
             <span style={`${quiet};width:3.25rem`}>
               {entry.time === "" ? "All day" : entry.time}
             </span>
-            <span style={grow}>{entry.title}</span>
+            <span style={grow}>
+              {entry.title}
+              {p.isOpen && entry.weekday !== undefined && (
+                <span style={`${quiet};display:block`}>every {evening}</span>
+              )}
+            </span>
             {p.isOpen && (
               <cf-button
                 variant="ghost"
                 color="neutral"
                 size="md"
-                aria-label={`Remove ${entry.title}`}
+                aria-label={entry.weekday === undefined
+                  ? `Remove ${entry.title}`
+                  : `Remove ${entry.title} from every ${evening}`}
                 onClick={() => p.removeEntry({ entry })}
               >
                 ×
@@ -175,7 +187,7 @@ const Day = pattern((p: PatternState<DayInput>) => {
         )}
         {p.isOpen && p.day < p.today + 7 && (
           <div style="display:grid;grid-template-columns:minmax(0,1fr);gap:0.5rem">
-            <strong>Dinner</strong>
+            <strong>Dinner every {evening}, until you change it</strong>
             <div style={wrap}>
               {p.dinners.map((one) => (
                 <button
@@ -189,6 +201,9 @@ const Day = pattern((p: PatternState<DayInput>) => {
                     })}
                 >
                   {one.picture} {one.name}
+                  {one.evening !== undefined && one.evening !== evening
+                    ? `, ${one.evening}`
+                    : ""}
                 </button>
               ))}
             </div>

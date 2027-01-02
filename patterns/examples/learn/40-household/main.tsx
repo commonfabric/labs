@@ -8,7 +8,9 @@
  * New here: an application made of parts that exist already. The chores of 21,
  * the dinners of 14 and the grocery list of 06 come from their own modules, with
  * their rows and their handlers. This page keeps all rows together, so one press
- * can change two parts at once, and it draws them in its own way.
+ * can change two parts at once, and it draws them in its own way. What does not
+ * fit is replaced: 21 counts its days in UTC, and `jobs.ts` counts them on the
+ * clock of the home, like the rest of this page.
  *
  * A pattern with starting rows can be installed but not imported. That is why
  * each of the three keeps its rows and handlers in a file beside `main.tsx`.
@@ -30,32 +32,33 @@ import { add as addDinner, plan } from "../14-week-of-meals/dinners.ts";
 import {
   addChore,
   chooseEvery,
-  finish,
   removeChore,
-  type State as ChoreState,
   undo,
 } from "../21-family-chores/chores.ts";
-import {
-  dayOf,
-  daysLeft,
-  latest,
-  rhythm,
-  turnText,
-  whoseTurn,
-} from "../21-family-chores/turns.ts";
+import { rhythm, turnText } from "../21-family-chores/turns.ts";
 import { Join } from "../join.tsx";
 import { join, nameOf } from "../people.ts";
 import {
   addEntry,
+  byTime,
   dayIn,
   happensOn,
+  moveHome,
   removeEntry,
-  type State as CalendarState,
   weekdayOf,
 } from "./calendar.ts";
 import { Chores } from "./chores.tsx";
-import { Family, Front, type Tab, Tabs } from "./front.tsx";
-import { Groceries } from "./groceries.tsx";
+import {
+  Clock,
+  Family,
+  Front,
+  greeting,
+  summary,
+  type Tab,
+  Tabs,
+} from "./front.tsx";
+import { Groceries, ToBuy } from "./groceries.tsx";
+import { finish, jobOf, setAway, type State as JobState } from "./jobs.ts";
 import {
   cook,
   forget,
@@ -72,48 +75,18 @@ import { openDay, repeat, turnPage, Week, type WeekState } from "./week.tsx";
  * with a part asks only for the fields that it uses, so it works on this state
  * too. The list of people exists once, and every part that needs it reads it.
  */
-interface State extends ChoreState, KitchenState, CalendarState, WeekState {
+interface State extends JobState, KitchenState, WeekState {
   tab: PerSession<Default<Tab, "today">>;
-
-  /** Where the home is, because a day begins there at another time. */
-  zone: Default<string, "Europe/London">;
 }
 
 const show = handler<{ tab: Tab }, State>(({ tab }, s) => {
   s.tab = tab;
 });
 
-const moveHome = handler<{ zone: string }, State>(({ zone }, s) => {
-  s.zone = zone;
-});
-
-function greeting(zone: string, now: number): string {
-  const { hour } = Temporal.Instant.fromEpochMilliseconds(now * 1000)
-    .toZonedDateTimeISO(zone).toPlainDateTime();
-  if (hour < 5 || hour >= 18) return "Good evening";
-  return hour < 12 ? "Good morning" : "Good afternoon";
-}
-
-/** The day in one sentence. */
-function summary(chores: number, dinner: string, groceries: number): string {
-  const work = chores === 0
-    ? "All chores are done"
-    : chores === 1
-    ? "One chore is left"
-    : `${chores} chores are left`;
-  const food = dinner === "" ? "no dinner is planned" : `${dinner} tonight`;
-  const shop = groceries === 0
-    ? "nothing"
-    : groceries === 1
-    ? "one thing"
-    : `${groceries} things`;
-  return `${work}, ${food}, and ${shop} to buy.`;
-}
-
 const COLUMN =
   "flex:1 1 19rem;min-width:0;display:grid;grid-template-columns:minmax(0,1fr);align-items:start;gap:1rem";
 
-export default pattern((s: PatternState<State>, { viewer, utcDay, time }) => {
+export default pattern((s: PatternState<State>, { viewer, time }) => {
   const now = time({ minutes: 30 });
   const today = dayIn(s.zone, now);
   const evening = weekdayOf(today);
@@ -123,29 +96,36 @@ export default pattern((s: PatternState<State>, { viewer, utcDay, time }) => {
   const isMember = canChange && me !== undefined;
 
   const chores = s.chores.map((chore) => {
-    const turns = s.turns.filter((t) => t.chore === chore);
-    const last = latest(turns);
-    const next = whoseTurn(s.people, turns, s.chores.indexOf(chore));
-    const doer = last === undefined || dayOf(last) !== utcDay
-      ? undefined
-      : s.people.find((p) => p.principal === last.by);
+    const { left, next, doneBy } = jobOf(
+      chore,
+      s.chores,
+      s.turns,
+      s.people,
+      s.away,
+      s.zone,
+      today,
+    );
+    const person = s.people.find((p) => p.principal === next);
+    const doer = s.people.find((p) => p.principal === doneBy);
     return {
       chore,
-      due: daysLeft(chore, turns, utcDay) === 0,
-      who: next === undefined ? "" : nameOf(next),
-      mine: next !== undefined && next.principal === viewer,
+      due: left === 0,
+      who: person === undefined ? "" : nameOf(person),
+      mine: next === viewer,
       doneBy: doer === undefined ? "" : nameOf(doer),
-      undoable: doer !== undefined && doer.principal === viewer,
+      undoable: doneBy === viewer,
     };
   });
+
   const due = chores.filter((c) => c.due).length;
 
   const dinner = s.dinners.find((d) => d.evening === evening);
   const cooking = s.cooks.find((one) => one.day === today);
 
-  const entries = s.entries.filter((entry) => happensOn(entry, today))
-    .toSorted((a, b) => a.time < b.time ? -1 : a.time > b.time ? 1 : 0);
-  const open = s.items.filter((item) => !item.got);
+  const entries = s.entries.filter((entry) => happensOn(entry, today)).toSorted(
+    byTime,
+  );
+  const toBuy = s.items.filter((item) => !item.got).length;
 
   // Each part keeps the tint that it has in its own example.
   const orange = { accentColor: { light: "#a8480b", dark: "#f6b26b" } };
@@ -162,7 +142,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay, time }) => {
   const cookToday = cook(s);
 
   return {
-    people: s.people.map((p) => ({ name: nameOf(p) })),
+    people: s.people,
     chores: chores.map((c) => ({
       chore: c.chore,
       title: c.chore.title,
@@ -175,6 +155,8 @@ export default pattern((s: PatternState<State>, { viewer, utcDay, time }) => {
     entries: entries.map((e) => ({ title: e.title, time: e.time })),
     join: joinHere,
     finish: done,
+    undo: takeBack,
+    setAway: setAway(s),
     buy,
     tick: tickItem,
     putAway: putAway(s),
@@ -182,6 +164,8 @@ export default pattern((s: PatternState<State>, { viewer, utcDay, time }) => {
     shopFor: shop,
     cook: cookToday,
     addEntry: addEntry(s),
+    writeNeeds: writeNeeds(s),
+    moveHome: moveHome(s),
     [TITLE]: "Home",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#2b5d7d", dark: "#9ccbe8" } }}>
@@ -189,15 +173,21 @@ export default pattern((s: PatternState<State>, { viewer, utcDay, time }) => {
           <Front
             today={today}
             hello={greeting(s.zone, now)}
-            summary={summary(due, dinner?.name ?? "", open.length)}
+            summary={summary(due, dinner?.name ?? "", toBuy)}
             chores={s.chores}
             turns={s.turns}
+            people={s.people}
+            away={s.away}
+            zone={s.zone}
           />
 
           <Family
             people={s.people}
             chores={s.chores}
             turns={s.turns}
+            away={s.away}
+            zone={s.zone}
+            today={today}
             cooking={cooking?.by}
           />
           {!canChange && (
@@ -302,28 +292,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay, time }) => {
                 />
 
                 <cf-theme theme={green}>
-                  <section style={card}>
-                    <h2 style={heading}>To buy</h2>
-                    {open.length === 0
-                      ? <p style={quiet}>Nothing. The list is empty.</p>
-                      : (
-                        <div style="display:flex;flex-wrap:wrap;gap:0.375rem">
-                          {open.map((item) => (
-                            <span style="padding:0.25rem 0.75rem;border-radius:1rem;background-color:var(--cf-theme-color-primary-soft);overflow-wrap:anywhere">
-                              {item.name}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    {canChange && (
-                      <cf-message-input
-                        aria-label="What is missing"
-                        placeholder="What is missing?"
-                        buttonText="Add"
-                        oncf-send={(e) => buy({ name: e.message })}
-                      />
-                    )}
-                  </section>
+                  <ToBuy items={s.items} canChange={canChange} add={buy} />
                 </cf-theme>
               </div>
             </div>
@@ -373,39 +342,21 @@ export default pattern((s: PatternState<State>, { viewer, utcDay, time }) => {
                 chores={s.chores}
                 turns={s.turns}
                 people={s.people}
+                away={s.away}
+                zone={s.zone}
+                today={today}
                 every={s.newEvery}
                 isOwner={role === "owner"}
+                canChange={canChange}
                 add={addChore(s)}
                 remove={removeChore(s)}
                 choose={chooseEvery(s)}
+                setAway={setAway(s)}
               />
             </cf-theme>
           )}
 
-          {canChange && (
-            <label
-              style={`${quiet};display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem`}
-            >
-              Our clock
-              <select
-                aria-label="Time zone"
-                value={s.zone}
-                onChange={(e) => moveHome(s)({ zone: e.value })}
-              >
-                <option value="America/Los_Angeles">Los Angeles</option>
-                <option value="America/Denver">Denver</option>
-                <option value="America/Chicago">Chicago</option>
-                <option value="America/New_York">New York</option>
-                <option value="America/Sao_Paulo">São Paulo</option>
-                <option value="Europe/London">London</option>
-                <option value="Europe/Berlin">Berlin</option>
-                <option value="Africa/Lagos">Lagos</option>
-                <option value="Asia/Kolkata">Delhi</option>
-                <option value="Asia/Tokyo">Tokyo</option>
-                <option value="Australia/Sydney">Sydney</option>
-              </select>
-            </label>
-          )}
+          {canChange && <Clock zone={s.zone} move={moveHome(s)} />}
         </main>
       </cf-theme>
     ),

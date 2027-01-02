@@ -11,15 +11,38 @@ import {
   type Verb,
 } from "@commonfabric/pattern-language";
 
-import {
-  type Chore,
-  daysLeft,
-  type Turn,
-  whoseTurn,
-} from "../21-family-chores/turns.ts";
+import type { Chore, Turn } from "../21-family-chores/turns.ts";
 import { nameOf, type Person, pictureOf } from "../people.ts";
 import { dateOf, monthOf, weekdayOf } from "./calendar.ts";
+import { type Away, jobOf } from "./jobs.ts";
 import { quiet } from "./styles.ts";
+
+export function greeting(zone: string, now: number): string {
+  const { hour } = Temporal.Instant.fromEpochMilliseconds(now * 1000)
+    .toZonedDateTimeISO(zone).toPlainDateTime();
+  if (hour < 5 || hour >= 18) return "Good evening";
+  return hour < 12 ? "Good morning" : "Good afternoon";
+}
+
+/** The day in one sentence, under the greeting. */
+export function summary(
+  chores: number,
+  dinner: string,
+  groceries: number,
+): string {
+  const work = chores === 0
+    ? "All chores are done"
+    : chores === 1
+    ? "One chore is left"
+    : `${chores} chores are left`;
+  const food = dinner === "" ? "no dinner is planned" : `${dinner} tonight`;
+  const shop = groceries === 0
+    ? "nothing"
+    : groceries === 1
+    ? "one thing"
+    : `${groceries} things`;
+  return `${work}, ${food}, and ${shop} to buy.`;
+}
 
 /** The windows of the house are in two rows of three. */
 function windowX(index: number): number {
@@ -30,15 +53,22 @@ function windowY(index: number): number {
   return index < 3 ? 48 : 69;
 }
 
-interface FrontInput {
-  today: number;
-  hello: string;
-  summary: string;
+/** The chores, and what it takes to know whose turn they are today. */
+interface ChoresInput {
   chores: Chore[];
   turns: Turn[];
+  people: Person[];
+  away: Away[];
+  zone: string;
+  today: number;
 }
 
-export const Front = pattern((p: PatternState<FrontInput>, { utcDay }) => ({
+interface FrontInput extends ChoresInput {
+  hello: string;
+  summary: string;
+}
+
+export const Front = pattern((p: PatternState<FrontInput>) => ({
   [UI]: (
     <header style="display:flex;flex-wrap:wrap;align-items:center;gap:0.75rem 1rem">
       {/* A leaf of a calendar. */}
@@ -71,24 +101,29 @@ export const Front = pattern((p: PatternState<FrontInput>, { utcDay }) => ({
             fill="currentColor"
             fill-opacity="0.16"
           />
-          {p.chores.slice(0, 6).map((chore) => (
-            <rect
-              x={windowX(p.chores.indexOf(chore))}
-              y={windowY(p.chores.indexOf(chore))}
-              width="14"
-              height="14"
-              rx="2"
-              stroke="currentColor"
-              stroke-width="2"
-              fill={daysLeft(
-                  chore,
-                  p.turns.filter((t) => t.chore === chore),
-                  utcDay,
-                ) === 0
-                ? "none"
-                : "#f6c445"}
-            />
-          ))}
+          {p.chores.slice(0, 6).map((chore) => {
+            const { left } = jobOf(
+              chore,
+              p.chores,
+              p.turns,
+              p.people,
+              p.away,
+              p.zone,
+              p.today,
+            );
+            return (
+              <rect
+                x={windowX(p.chores.indexOf(chore))}
+                y={windowY(p.chores.indexOf(chore))}
+                width="14"
+                height="14"
+                rx="2"
+                stroke="currentColor"
+                stroke-width="2"
+                fill={left === 0 ? "none" : "#f6c445"}
+              />
+            );
+          })}
         </svg>
       </div>
       <p role="status" style="margin:0;width:100%;font-size:1.0625rem">
@@ -100,34 +135,31 @@ export const Front = pattern((p: PatternState<FrontInput>, { utcDay }) => ({
 
 /** What a person has to do today, from the chores and from the kitchen. */
 function dutiesOf(
-  person: Person,
-  people: Person[],
+  person: Principal,
+  cooking: Principal | undefined,
   chores: Chore[],
   turns: Turn[],
+  people: Person[],
+  away: Away[],
+  zone: string,
   today: number,
-  cooking: Principal | undefined,
 ): string {
+  if (away.some((a) => a.person.principal === person)) return "away";
   const duties: string[] = [];
   for (const chore of chores) {
-    const done = turns.filter((t) => t.chore === chore);
-    if (daysLeft(chore, done, today) > 0) continue;
-    const next = whoseTurn(people, done, chores.indexOf(chore));
-    if (next?.principal === person.principal) duties.push(chore.icon);
+    const job = jobOf(chore, chores, turns, people, away, zone, today);
+    if (job.left === 0 && job.next === person) duties.push(chore.icon);
   }
-  if (cooking === person.principal) duties.push("🧑‍🍳");
+  if (cooking === person) duties.push("🧑‍🍳");
   return duties.length === 0 ? "free today" : duties.join(" ");
 }
 
-interface FamilyInput {
-  people: Person[];
-  chores: Chore[];
-  turns: Turn[];
-
+interface FamilyInput extends ChoresInput {
   /** Who cooks today. */
   cooking: Principal | undefined;
 }
 
-export const Family = pattern((p: PatternState<FamilyInput>, { utcDay }) => ({
+export const Family = pattern((p: PatternState<FamilyInput>) => ({
   [UI]: (
     <div style="display:flex;flex-wrap:wrap;gap:0.75rem 1.5rem">
       {p.people.map((person) => {
@@ -147,12 +179,14 @@ export const Family = pattern((p: PatternState<FamilyInput>, { utcDay }) => ({
               <strong>{nameOf(person)}</strong>
               <div style={quiet}>
                 {dutiesOf(
-                  person,
-                  p.people,
+                  person.principal,
+                  p.cooking,
                   p.chores,
                   p.turns,
-                  utcDay,
-                  p.cooking,
+                  p.people,
+                  p.away,
+                  p.zone,
+                  p.today,
                 )}
               </div>
             </div>
@@ -188,7 +222,7 @@ export const Tabs = pattern((p: PatternState<TabsInput>) => {
     [UI]: (
       <nav
         aria-label="Parts of the page"
-        style="position:sticky;top:0;z-index:1;display:flex;gap:0.25rem;padding:0.25rem;border:1px solid var(--cf-theme-color-border);border-radius:1rem;background-color:var(--cf-theme-color-surface)"
+        style="display:flex;gap:0.25rem;padding:0.25rem;border:1px solid var(--cf-theme-color-border);border-radius:1rem;background-color:var(--cf-theme-color-surface)"
       >
         {tabs.map((one) => (
           <button
@@ -204,3 +238,41 @@ export const Tabs = pattern((p: PatternState<TabsInput>) => {
     ),
   };
 });
+
+interface ClockInput {
+  zone: string;
+  move: Verb<{ zone: string }>;
+}
+
+/** Nothing can tell a page where its home is, so somebody has to choose. */
+export const Clock = pattern((p: PatternState<ClockInput>) => ({
+  [UI]: (
+    <label
+      style={`${quiet};display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem`}
+    >
+      A day here begins at midnight in
+      <select
+        aria-label="Time zone"
+        value={p.zone}
+        onChange={(e) => p.move({ zone: e.value })}
+      >
+        <option value="Pacific/Honolulu">Honolulu</option>
+        <option value="America/Los_Angeles">Los Angeles</option>
+        <option value="America/Denver">Denver</option>
+        <option value="America/Chicago">Chicago</option>
+        <option value="America/New_York">New York</option>
+        <option value="America/Sao_Paulo">São Paulo</option>
+        <option value="Europe/London">London</option>
+        <option value="Europe/Berlin">Berlin</option>
+        <option value="Africa/Lagos">Lagos</option>
+        <option value="Africa/Nairobi">Nairobi</option>
+        <option value="Asia/Dubai">Dubai</option>
+        <option value="Asia/Kolkata">Delhi</option>
+        <option value="Asia/Singapore">Singapore</option>
+        <option value="Asia/Tokyo">Tokyo</option>
+        <option value="Australia/Sydney">Sydney</option>
+        <option value="Pacific/Auckland">Auckland</option>
+      </select>
+    </label>
+  ),
+}));

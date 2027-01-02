@@ -15,13 +15,13 @@ import {
 
 import type { Item } from "../06-grocery-list/list.ts";
 import type { Dinner } from "../14-week-of-meals/dinners.ts";
+import { weekdayOf } from "./calendar.ts";
 import {
-  dinnersWith,
-  isShopped,
-  needsOf,
   nextDay,
+  reasonFor,
   type Recipe,
   type Shopped,
+  toList,
 } from "./kitchen.ts";
 import { card, chip, grow, heading, quiet, row, wrap } from "./styles.ts";
 
@@ -49,22 +49,59 @@ function nameStyle(got: boolean): string {
     : "font-weight:500;color:var(--cf-theme-color-text)";
 }
 
-/** The planned dinners whose ingredients nobody has put on the list. */
-function isWaiting(
-  dinner: Dinner,
-  recipes: Recipe[],
-  shopped: Shopped[],
-  today: number,
-): boolean {
-  const { evening } = dinner;
-  return evening !== undefined && needsOf(dinner, recipes) !== "" &&
-    !isShopped(dinner, nextDay(evening, today), shopped);
+/** The next day with this dinner. Without an evening it is not planned. */
+function dayOfDinner(dinner: Dinner, today: number): number {
+  return nextDay(dinner.evening ?? weekdayOf(today), today);
 }
+
+interface ToBuyInput {
+  items: Item[];
+  canChange: boolean;
+  add: Verb<{ name: string }>;
+}
+
+/** The short list for the first page. */
+export const ToBuy = pattern((p: PatternState<ToBuyInput>) => {
+  const open = p.items.filter((item) => !item.got);
+  return {
+    [UI]: (
+      <section style={card}>
+        <h2 style={heading}>To buy</h2>
+        {open.length === 0
+          ? <p style={quiet}>Nothing. The list is empty.</p>
+          : (
+            <div style="display:flex;flex-wrap:wrap;gap:0.375rem">
+              {open.map((item) => (
+                <span style="padding:0.25rem 0.75rem;border-radius:1rem;background-color:var(--cf-theme-color-primary-soft);overflow-wrap:anywhere">
+                  {item.name}
+                </span>
+              ))}
+            </div>
+          )}
+        {p.canChange && (
+          <cf-message-input
+            aria-label="What is missing"
+            placeholder="What is missing?"
+            buttonText="Add"
+            oncf-send={(e) => p.add({ name: e.message })}
+          />
+        )}
+      </section>
+    ),
+  };
+});
 
 export const Groceries = pattern((p: PatternState<Input>) => {
   const inBasket = p.items.filter((item) => item.got).length;
   const waiting = p.dinners.filter((dinner) =>
-    isWaiting(dinner, p.recipes, p.shopped, p.today)
+    dinner.evening !== undefined &&
+    toList(
+        dinner,
+        dayOfDinner(dinner, p.today),
+        p.recipes,
+        p.items,
+        p.shopped,
+      ).length > 0
   );
   return {
     [UI]: (
@@ -88,7 +125,7 @@ export const Groceries = pattern((p: PatternState<Input>) => {
                 onClick={() =>
                   p.shopFor({
                     dinner,
-                    day: nextDay(dinner.evening ?? "Monday", p.today),
+                    day: dayOfDinner(dinner, p.today),
                   })}
               >
                 {dinner.picture} {dinner.name}, {dinner.evening}
@@ -99,7 +136,13 @@ export const Groceries = pattern((p: PatternState<Input>) => {
         {p.items.length === 0 && <p style={quiet}>There is nothing to get.</p>}
         <div>
           {p.items.map((item) => {
-            const reason = dinnersWith(item.name, p.dinners, p.recipes);
+            const reason = reasonFor(
+              item.name,
+              p.today,
+              p.dinners,
+              p.recipes,
+              p.shopped,
+            );
             return (
               <div
                 style={`${row};border-top:1px solid var(--cf-theme-color-border)`}
@@ -134,7 +177,7 @@ export const Groceries = pattern((p: PatternState<Input>) => {
                   <span style={grow}>
                     <span style={nameStyle(item.got)}>{item.name}</span>
                     {reason !== "" && (
-                      <span style={`${quiet};display:block`}>for {reason}</span>
+                      <span style={`${quiet};display:block`}>{reason}</span>
                     )}
                   </span>
                 </button>

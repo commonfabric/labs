@@ -19,12 +19,11 @@ import type { Dinner, Evening } from "../14-week-of-meals/dinners.ts";
 import { nameOf, type Person } from "../people.ts";
 import { weekdayOf } from "./calendar.ts";
 import {
-  isShopped,
   needsOf,
-  notListed,
   type Recipe,
   type Shopped,
   stillToGet,
+  toList,
 } from "./kitchen.ts";
 import { card, chip, grow, heading, quiet, wrap } from "./styles.ts";
 
@@ -51,9 +50,10 @@ export const Tonight = pattern((p: PatternState<Input>, { viewer }) => {
   const evening = weekdayOf(p.today);
   const dinner = p.dinners.find((one) => one.evening === evening);
   const needs = dinner === undefined ? "" : needsOf(dinner, p.recipes);
-  const missing = notListed(needs, p.items).length;
+  const missing = dinner === undefined
+    ? []
+    : toList(dinner, p.today, p.recipes, p.items, p.shopped);
   const toGet = stillToGet(needs, p.items);
-  const shopped = dinner !== undefined && isShopped(dinner, p.today, p.shopped);
   const chef = p.people.find((one) => one.principal === p.cooking);
   return {
     [UI]: (
@@ -104,15 +104,15 @@ export const Tonight = pattern((p: PatternState<Input>, { viewer }) => {
                 <p style={quiet}>
                   {needs === ""
                     ? "Write down in Week what it needs."
+                    : missing.length > 0
+                    ? `Not on the list yet: ${missing.join(", ")}`
                     : toGet.length > 0
                     ? `Still to buy: ${toGet.join(", ")}`
-                    : shopped
-                    ? "Everything for it is at home."
-                    : `It needs ${needs}.`}
+                    : "Nothing is left to buy for it."}
                 </p>
                 {p.isMember && (
                   <div style={wrap}>
-                    {!shopped && missing > 0 && (
+                    {missing.length > 0 && (
                       <cf-button
                         color="primary"
                         variant="solid"

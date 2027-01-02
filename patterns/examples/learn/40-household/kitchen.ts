@@ -23,10 +23,15 @@ export interface Recipe {
   needs: string;
 }
 
-/** The ingredients of a dinner went on the list for a certain day. */
+/** When the ingredients of a dinner last went on the list. */
 export interface Shopped {
   dinner: Dinner;
+
+  /** The day of the dinner that they were for. */
   day: number;
+
+  /** What the recipe said then. */
+  needs: string;
 }
 
 /** Somebody cooks on a day. */
@@ -74,9 +79,36 @@ function isListed(name: string, items: Item[]): boolean {
   return items.some((item) => item.name.toLowerCase() === name.toLowerCase());
 }
 
-/** The ingredients that are not on the list yet. */
-export function notListed(needs: string, items: Item[]): string[] {
-  return ingredients(needs).filter((name) => !isListed(name, items));
+function contains(needs: string, name: string): boolean {
+  return ingredients(needs).some((one) =>
+    one.toLowerCase() === name.toLowerCase()
+  );
+}
+
+/** What went on the list for this dinner in the week up to this day. */
+function shoppedFor(
+  dinner: Dinner,
+  day: number,
+  shopped: Shopped[],
+): Shopped | undefined {
+  return shopped.find((one) => one.dinner === dinner && day - one.day < 7);
+}
+
+/**
+ * The ingredients that somebody still has to put on the list. Those that went
+ * there this week do not count, because they may be at home by now.
+ */
+export function toList(
+  dinner: Dinner,
+  day: number,
+  recipes: Recipe[],
+  items: Item[],
+  shopped: Shopped[],
+): string[] {
+  const before = shoppedFor(dinner, day, shopped)?.needs ?? "";
+  return ingredients(needsOf(dinner, recipes)).filter((name) =>
+    !contains(before, name) && !isListed(name, items)
+  );
 }
 
 /** The ingredients that are on the list and not yet in the basket. */
@@ -86,15 +118,6 @@ export function stillToGet(needs: string, items: Item[]): string[] {
   );
 }
 
-/** Whether the ingredients for this dinner went on the list this week. */
-export function isShopped(
-  dinner: Dinner,
-  day: number,
-  shopped: Shopped[],
-): boolean {
-  return shopped.some((one) => one.dinner === dinner && day - one.day < 7);
-}
-
 /** The next day that has this evening, from today on. */
 export function nextDay(evening: Evening, today: number): number {
   let day = today;
@@ -102,20 +125,32 @@ export function nextDay(evening: Evening, today: number): number {
   return day;
 }
 
-/** The planned dinners that need something on the list, such as "Fish tacos". */
-export function dinnersWith(
+/**
+ * Why something is on the list, such as "for Fish tacos". If the plan changes
+ * after the shopping, this says that the ingredient is for no dinner now.
+ */
+export function reasonFor(
   name: string,
+  today: number,
   dinners: Dinner[],
   recipes: Recipe[],
+  shopped: Shopped[],
 ): string {
-  const found: string[] = [];
-  for (const dinner of dinners.filter((d) => d.evening !== undefined)) {
-    const needs = ingredients(needsOf(dinner, recipes));
-    if (needs.some((one) => one.toLowerCase() === name.toLowerCase())) {
-      found.push(dinner.name);
+  const planned: string[] = [];
+  const dropped: string[] = [];
+  for (const dinner of dinners) {
+    const isPlanned = dinner.evening !== undefined;
+    if (!isPlanned && shoppedFor(dinner, today, shopped) === undefined) {
+      continue;
     }
+    if (!contains(needsOf(dinner, recipes), name)) continue;
+    if (isPlanned) planned.push(dinner.name);
+    else dropped.push(dinner.name);
   }
-  return found.join(" and ");
+  if (planned.length > 0) return `for ${planned.join(" and ")}`;
+  return dropped.length > 0
+    ? `for ${dropped.join(" and ")}, which is not planned now`
+    : "";
 }
 
 /**
@@ -127,15 +162,24 @@ export const shopFor = handler<{ dinner: Dinner; day: number }, State>(
   ({ dinner, day }, s) => {
     const needs = needsOf(dinner, s.recipes);
     if (needs === "") throw new Error("Write down what this dinner needs.");
-    for (const name of notListed(needs, s.items)) {
+    for (const name of toList(dinner, day, s.recipes, s.items, s.shopped)) {
       s.items.push({ name, got: false });
     }
-    if (!isShopped(dinner, day, s.shopped)) s.shopped.push({ dinner, day });
+    const before = s.shopped.find((one) => one.dinner === dinner);
+    if (before === undefined) {
+      s.shopped.push({ dinner, day, needs });
+    } else {
+      before.day = day;
+      before.needs = needs;
+    }
   },
 );
 
 export const writeNeeds = handler<{ dinner: Dinner; needs: string }, State>(
   ({ dinner, needs }, s) => {
+    // The page compares each ingredient with the whole list, and it can only do a
+    // limited amount of work.
+    if (needs.length > 300) throw new Error("Write at most 300 letters.");
     const recipe = s.recipes.find((r) => r.dinner === dinner.name);
     if (recipe === undefined) {
       s.recipes.push({ dinner: dinner.name, needs: needs.trim() });

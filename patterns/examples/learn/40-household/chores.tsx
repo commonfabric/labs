@@ -12,14 +12,13 @@ import {
 
 import {
   type Chore,
-  daysLeft,
   inDays,
   rhythm,
   type Turn,
   turnText,
-  whoseTurn,
 } from "../21-family-chores/turns.ts";
 import { nameOf, type Person } from "../people.ts";
+import { type Away, jobOf } from "./jobs.ts";
 import {
   card,
   chip,
@@ -35,24 +34,36 @@ interface Input {
   chores: Chore[];
   turns: Turn[];
   people: Person[];
+  away: Away[];
+  zone: string;
+  today: number;
 
   /** The days from one time to the next that a new chore gets. */
   every: number;
   isOwner: boolean;
+  canChange: boolean;
   add: Verb<{ title: string }>;
   remove: Verb<{ chore: Chore }>;
   choose: Verb<{ days: number }>;
+  setAway: Verb<{ person: Person; away: boolean }>;
 }
 
-export const Chores = pattern((p: PatternState<Input>, { viewer, utcDay }) => ({
+export const Chores = pattern((p: PatternState<Input>, { viewer }) => ({
   [UI]: (
     <section style={card}>
       <h2 style={heading}>All chores</h2>
       <div>
         {p.chores.map((chore) => {
-          const turns = p.turns.filter((t) => t.chore === chore);
-          const next = whoseTurn(p.people, turns, p.chores.indexOf(chore));
-          const left = daysLeft(chore, turns, utcDay);
+          const { left, next } = jobOf(
+            chore,
+            p.chores,
+            p.turns,
+            p.people,
+            p.away,
+            p.zone,
+            p.today,
+          );
+          const person = p.people.find((one) => one.principal === next);
           return (
             <div
               style={`${row};border-top:1px solid var(--cf-theme-color-border)`}
@@ -62,8 +73,8 @@ export const Chores = pattern((p: PatternState<Input>, { viewer, utcDay }) => ({
                 {chore.title}
                 <div style={quiet}>
                   {turnText(
-                    next === undefined ? "" : nameOf(next),
-                    next !== undefined && next.principal === viewer,
+                    person === undefined ? "" : nameOf(person),
+                    next === viewer,
                   )} {left === 0 ? "today" : inDays(left)}, {rhythm(
                     chore.every,
                   )}
@@ -83,9 +94,28 @@ export const Chores = pattern((p: PatternState<Input>, { viewer, utcDay }) => ({
           );
         })}
       </div>
+      {p.canChange && p.people.length > 1 && (
+        <div style={wrap}>
+          <span style={quiet}>Who is at home?</span>
+          {p.people.map((person) => {
+            const here = !p.away.some((a) => a.person === person);
+            return (
+              <button
+                type="button"
+                style={chip(here)}
+                aria-pressed={here}
+                onClick={() => p.setAway({ person, away: here })}
+              >
+                {nameOf(person)}
+              </button>
+            );
+          })}
+        </div>
+      )}
       {p.isOwner && (
         <div style="display:grid;gap:0.5rem">
           <div style={wrap}>
+            <span style={quiet}>A new chore comes</span>
             {[1, 3, 7, 14].map((days) => (
               <button
                 type="button"
