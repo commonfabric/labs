@@ -137,9 +137,13 @@ export function isOver(day: number, utcDay: number): boolean {
   return day < utcDay - 1;
 }
 
-/** Such as "Thursday, January 7". */
-export function inWords(day: number): string {
-  const date = new Temporal.PlainDate(1970, 1, 1).add({ days: day });
+/** Such as "Thursday, January 7", with the year if it is not the present one. */
+export function inWords(day: number, utcDay: number): string {
+  const first = new Temporal.PlainDate(1970, 1, 1);
+  const date = first.add({ days: day });
+  const year = date.year === first.add({ days: utcDay }).year
+    ? ""
+    : `, ${date.year}`;
   const days = ["Mon", "Tues", "Wednes", "Thurs", "Fri", "Satur", "Sun"];
   const months = [
     "January",
@@ -157,7 +161,7 @@ export function inWords(day: number): string {
   ];
   return `${days[date.dayOfWeek - 1] ?? ""}day, ${
     months[date.month - 1] ?? ""
-  } ${date.day}`;
+  } ${date.day}${year}`;
 }
 
 /** The singers with this voice who have said that they come. */

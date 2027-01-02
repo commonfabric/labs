@@ -16,6 +16,8 @@
  * What is not protected:
  * - An owner can install a version that sends the next note somewhere else.
  *   Whoever writes here has to trust the owners with what they type.
+ * - An owner can take the space back to an earlier state with `cf recover`. The
+ *   notes go back with it, and the owner still cannot read them.
  * - An owner sees in `cf history` when something changed in the space, but not
  *   who changed what.
  * - Everybody in the space sees who sings what, and who comes.
@@ -91,10 +93,20 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
     .map((rehearsal) => ({ rehearsal, day: dayOf(rehearsal, utcDay) }))
     .filter((c) => !isOver(c.day, utcDay))
     .toSorted((a, b) =>
-      a.day - b.day || (a.rehearsal.time < b.rehearsal.time ? -1 : 1)
+      a.day - b.day ||
+      (a.rehearsal.time < b.rehearsal.time
+        ? -1
+        : a.rehearsal.time > b.rehearsal.time
+        ? 1
+        : 0)
     );
   const songs = s.songs.filter((song) => song.resting !== true);
   const resting = s.songs.filter((song) => song.resting === true);
+
+  // There is one draft, and opening a second note would replace what is in it.
+  // So the other buttons go until this note is closed. A song that rests shows
+  // no field, and then its note does not count as open.
+  const writing = songs.some((song) => song.number === s.editing);
 
   const joinHere = join(s);
   const choose = chooseVoice(s);
@@ -113,7 +125,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
     songs: s.songs,
     rehearsals: coming.map(({ rehearsal, day }) => ({
       rehearsal,
-      when: `${inWords(day)}, ${rehearsal.time}`,
+      when: `${inWords(day, utcDay)}, ${rehearsal.time}`,
       voices: voices.map((one) =>
         `${one} ${comers(s.singers, s.answers, rehearsal.number, one).length}`
       ).join(", "),
@@ -175,7 +187,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
               <p style={quiet}>No rehearsal is planned.</p>
             )}
             {coming.map(({ rehearsal, day }) => {
-              const words = inWords(day);
+              const words = inWords(day, utcDay);
               const off = rehearsal.cancelled === true;
               const mine = s.answers.find((a) =>
                 a.rehearsal === rehearsal.number && a.by === viewer
@@ -257,7 +269,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                     {song.title}
                   </strong>
                   <span style={quiet}>{song.voices}</span>
-                  {joined && s.editing !== song.number && (
+                  {joined && !writing && (
                     // One press sends two events: the button loads the note, and
                     // the form opens the field. See `loadNote`.
                     <form
@@ -286,8 +298,14 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                     onSubmit={closeNote(s)}
                     style={column}
                   >
+                    {
+                      /* `oncf-change` comes once, when the person leaves the
+                      field. The server has to confirm each change of a private
+                      draft, and with an event for each key that is too slow. */
+                    }
                     <cf-textarea
                       aria-label="My note"
+                      autofocus
                       placeholder="Breathe after bar 12"
                       rows={3}
                       value={s.draft}

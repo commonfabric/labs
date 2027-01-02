@@ -79,6 +79,23 @@ export const changes = test("a note can change and go", (t) => {
   ];
 });
 
+export const one = test("only one note is open at a time", (t) => {
+  const ada = t.owner("Ada");
+  const choir = Choir({});
+  return [
+    ada.sends(choir.join, { name: "Ada" }),
+    ada.presses(button("My note: Shenandoah")),
+    ada.presses(control("form", "Open my note: Shenandoah")),
+    ada.fills(field("My note"), "Slower."),
+    // A press on another song would replace what is in the draft.
+    ada.lacks(button("My note: The Blue Bird, Stanford")),
+    // A song that rests takes its field along, and the other notes can open.
+    ada.presses(button("Let it rest: Shenandoah")),
+    ada.lacks(field("My note")),
+    ada.sees(button("My note: The Blue Bird, Stanford").count, 1),
+  ];
+});
+
 export const comes = test("the page counts who comes", (t) => {
   const ada = t.owner("Ada");
   const ben = t.writer("Ben");
@@ -189,6 +206,13 @@ export const plans = test("only the leader plans", (t) => {
       (r) =>
         r.length === 4 && r[1].when === "Monday, November 20, 19:30" &&
         r[1].missing === "Soprano, Alto, Tenor",
+    ),
+    ada.fills(field("Day"), "2024-01-15"),
+    ada.fills(field("Place"), "School"),
+    ada.presses(button("Plan the rehearsal")),
+    ada.sees(
+      choir.rehearsals,
+      (r) => r[4].when === "Monday, January 15, 2024, 19:30",
     ),
     ada.fills(field("Day"), "2023-11-02"),
     ada.fills(field("Place"), "School"),
