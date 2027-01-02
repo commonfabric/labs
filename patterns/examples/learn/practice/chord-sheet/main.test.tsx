@@ -171,6 +171,29 @@ export const writes = test("writes a song and changes its key", (t) => {
   ];
 });
 
+export const twice = test("writes the key down once for two people", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const folder = ChordSheet({
+    songs: [{ text: "{title: Test}\n{key: C}\n[C]La [G7]la" }],
+  });
+  return [
+    ada.presses(button("Key of D")),
+    ben.presses(button("Key of D")),
+    // Ben's page still shows the song in C when he presses.
+    ada.sends(folder.keepKey, ({ read }) => ({
+      song: read(folder.songs)[0],
+      key: "D",
+    })),
+    ben.sends(folder.keepKey, ({ read }) => ({
+      song: read(folder.songs)[0],
+      key: "D",
+    })),
+    ada.sees(folder.chords, "D  A7\n"),
+    ben.sees(folder.chords, "D  A7\n"),
+  ];
+});
+
 export const long = test("keeps no song that is too long", (t) => {
   const ada = t.owner("Ada");
   const folder = ChordSheet({ songs: [] });
@@ -203,6 +226,8 @@ export const removes = test("keeps a text while others remove it", (t) => {
   });
   return [
     ada.presses(button("Two")),
+    // A song that is saved begins in the key that it is written in.
+    ada.presses(button("Half a step up")),
     ada.presses(button("Change the song")),
     ben.presses(button("Two")),
     ben.presses(button("Take it out")),

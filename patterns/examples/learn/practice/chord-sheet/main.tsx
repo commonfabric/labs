@@ -73,9 +73,13 @@ const moveTo = handler<{ steps: number }, State>(({ steps }, s) => {
   s.steps = steps;
 });
 
-/** Writes the song down in the key on the page, for everybody. */
-const keepKey = handler<{ song: Song; steps: number }, State>((e, s) => {
-  e.song.text = moved(e.song.text, e.steps);
+/**
+ * Writes the song down in the key on the page, for everybody. The event holds
+ * the key and not the steps. So two people who do this at once do not move the
+ * song twice.
+ */
+const keepKey = handler<{ song: Song; key: string }, State>((e, s) => {
+  e.song.text = moved(e.song.text, e.key);
   s.steps = 0;
 });
 
@@ -103,6 +107,8 @@ const save = handler<{ text: string }, State>(({ text }, s) => {
   // Somebody else can remove the song meanwhile. Then the field is undefined
   // too, and the text becomes a new song.
   if (song === undefined) {
+    // The page reads the title of each song, and its work has a limit.
+    if (s.songs.length >= 100) throw new Error("A folder holds 100 songs.");
     s.songs.push({ text });
     s.open = s.songs.at(-1);
   } else {
@@ -140,10 +146,10 @@ function distance(steps: number): string {
 export default pattern((s: PatternState<State>) => {
   const song = s.open ?? s.songs.at(0);
   const written = song?.text ?? "";
-  const text = moved(written, s.steps);
-  const sheet = sheetOf(text);
-  const key = keyOf(text);
   const home = keyOf(written);
+  const key = keyAfter(home, s.steps);
+  const text = moved(written, key);
+  const sheet = sheetOf(text);
   const used = placesOf(text);
   const draft = s.draft ?? "";
   const problem = problemWith(draft);
@@ -153,7 +159,9 @@ export default pattern((s: PatternState<State>) => {
     key,
     chords: sheet.chords,
     words: sheet.words,
+    songs: s.songs,
     move: move(s),
+    keepKey: keepKey(s),
     save: save(s),
     [TITLE]: song === undefined ? "Chord sheet" : titleOf(written),
     [UI]: (
@@ -316,8 +324,7 @@ export default pattern((s: PatternState<State>) => {
                             <cf-button
                               color="primary"
                               variant="solid"
-                              onClick={() =>
-                                keepKey(s)({ song, steps: s.steps })}
+                              onClick={() => keepKey(s)({ song, key })}
                             >
                               Write it down in this key
                             </cf-button>

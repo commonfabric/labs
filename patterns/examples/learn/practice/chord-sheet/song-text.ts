@@ -3,7 +3,7 @@
  * stands in brackets before its syllable, and facts about the song in braces.
  */
 
-import { chordAfter, keyAfter, keyOfChord, placeOf } from "./chords.ts";
+import { chordAfter, keyOfChord, placeOf } from "./chords.ts";
 
 /** The characters in a line. A phone shows 40 of them side by side. */
 const WIDTH = 40;
@@ -12,28 +12,35 @@ const WIDTH = 40;
 const MAX_LETTERS = 2500;
 const MAX_CHORDS = 200;
 
+/**
+ * Title, subtitle and key stand at the top of a song. A search through a whole
+ * song takes much work, and the page needs the title of each one.
+ */
+function topOf(text: string): string {
+  return text.slice(0, 300);
+}
+
 /** What is written as "{title: Amazing Grace}", or an empty text. */
 export function titleOf(text: string): string {
-  const found = text.match(/^\{(?:title|t):([^}\n]*)\}/m);
+  const found = topOf(text).match(/^\{(?:title|t):([^}\n]*)\}/m);
   return found ? found[1].trim() : "";
 }
 
 /** Such as "traditional", from "{subtitle: traditional}". */
 export function subtitleOf(text: string): string {
-  const found = text.match(/^\{(?:subtitle|st):([^}\n]*)\}/m);
+  const found = topOf(text).match(/^\{(?:subtitle|st):([^}\n]*)\}/m);
   return found ? found[1].trim() : "";
 }
 
 /** The key, such as "G" or "F#m", or an empty text. */
 export function keyOf(text: string): string {
-  return text.match(/^\{key: *([A-G][#b]?m?) *\}/m)?.[1] ?? "";
+  return topOf(text).match(/^\{key: *([A-G][#b]?m?) *\}/m)?.[1] ?? "";
 }
 
-/** The song with all its chords moved up by that many half steps. */
-export function moved(text: string, steps: number): string {
+/** The song with all its chords moved to the key `to`. */
+export function moved(text: string, to: string): string {
   const from = keyOf(text);
-  if (from === "" || steps % 12 === 0) return text;
-  const to = keyAfter(from, steps);
+  if (from === "" || from === to) return text;
   // A song repeats a few chords many times, and reading one is slow. So each
   // chord is moved once and then looked up.
   const known = new Map<string, string>();
@@ -155,8 +162,12 @@ export function placesOf(text: string): string {
 
 /** What is missing before the text can be kept as a song, or "". */
 export function problemWith(text: string): string {
-  if (titleOf(text) === "") return "Name the song, as in {title: My song}.";
-  if (keyOf(text) === "") return "Name its key, as in {key: G} or {key: Am}.";
+  if (titleOf(text) === "") {
+    return "Name the song at the top, as in {title: My song}.";
+  }
+  if (keyOf(text) === "") {
+    return "Name its key at the top, as in {key: G} or {key: Am}.";
+  }
   if (!text.includes("[")) return "Put a chord in brackets, as in [G]Hello.";
   if (text.length > MAX_LETTERS || text.split("[").length > MAX_CHORDS) {
     return "This is too long for one sheet. Leave out a part that repeats.";
