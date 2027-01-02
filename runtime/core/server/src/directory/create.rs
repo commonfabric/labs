@@ -61,6 +61,9 @@ fn ignore_invitation_by_secret<'de, D: serde::Deserializer<'de>>(
     Ok(true)
 }
 
+#[cfg(test)]
+type EventHook = Arc<dyn Fn(&crate::protocol::EventMessage) + Send + Sync>;
+
 /// Per-creator limits keyed by canonical principal DID. A named limit takes precedence over the default.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,7 +71,7 @@ pub struct CreationPolicy {
     /// Runs before each try to evaluate an event of a session.
     #[cfg(test)]
     #[serde(skip)]
-    pub(crate) before_event: Option<Arc<dyn Fn(&crate::protocol::EventMessage) + Send + Sync>>,
+    pub(crate) before_event: Option<EventHook>,
     /// Changes what an event would write, before it commits.
     #[cfg(test)]
     #[serde(skip)]

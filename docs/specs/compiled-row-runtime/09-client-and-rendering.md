@@ -1135,8 +1135,11 @@ prediction and dependency tracking still follow CLIENT-42 through CLIENT-51.
 - **CLIENT-83.** An editor draws a highlight for each range its host
   passes, between the offsets the core gives for the range's anchors,
   mapped over the editor's unconfirmed edits. It never decides where an
-  anchor is and never writes one. Elements the host places beside the text
-  name a range and are laid out beside its first line.
+  anchor is and never writes one. Until new offsets arrive, the editor maps
+  the offsets that it has over each edit that arrives. So the server sends an
+  edit to a session before the view that holds the offsets after that edit.
+  Elements the host places beside the text name a range and are laid out
+  beside its first line.
 - **CLIENT-84.** A selection event from an editor carries its offsets, the
   version they are stated against, and whether unconfirmed edits lie
   before them. A handler makes anchors from it (DATA-85).
