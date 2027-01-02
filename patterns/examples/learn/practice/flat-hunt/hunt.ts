@@ -21,7 +21,6 @@ import { type Flat, isComplete, type Vote } from "./flat.ts";
  */
 interface Sealed {
   flat: Flat;
-  round: number;
   by: Principal;
   stars: number;
 }
@@ -33,8 +32,12 @@ export interface State extends People {
   flats: Default<Flat[], []>;
   sealed: Default<Sealed[], []>;
 
-  /** Counts what can complete the ratings of a flat. `main.tsx` says why. */
-  changes: Default<number, 0>;
+  /**
+   * Another number after each event that can complete the ratings of a flat.
+   * `main.tsx` says why. A counter would come to a number that it has had before
+   * if an owner takes the space back with History.
+   */
+  change: Default<number, 0>;
   currency: Default<string, "€">;
 
   /** The advertisement that this person has pasted. */
@@ -74,7 +77,7 @@ function checkJoined(people: readonly Person[], sender: Principal): void {
  * second rating of the same person becomes a second row. The last one counts.
  */
 export const rate = handler<{ flat: Flat; stars: number }, State>(
-  ({ flat, stars }, s, { issuer }) => {
+  ({ flat, stars }, s, { issuer, random }) => {
     checkJoined(s.people, issuer);
     if (!Number.isInteger(stars) || stars < 1 || stars > 5) {
       throw new Error("Give 1 to 5.");
@@ -82,35 +85,37 @@ export const rate = handler<{ flat: Flat; stars: number }, State>(
     if (flat.votes.length > 0) {
       throw new Error("The ratings of this flat are open already.");
     }
-    s.sealed.push({ flat, round: flat.round, by: issuer, stars });
+    s.sealed.push({ flat, by: issuer, stars });
     flat.mine = stars;
     if (!flat.rated.includes(issuer)) flat.rated = [...flat.rated, issuer];
-    s.changes += 1;
+    s.change = random();
   },
 );
 
 /**
- * Opens the ratings of a flat. No button sends this event. `once` does. Anybody
- * can send it with a command, so it checks for itself that nobody is missing.
+ * Opens the ratings of a flat. No button sends this event. `once` does, as the
+ * person who installed the page. A friend cannot send it with a command. Then
+ * they could also undo it, and the ratings would close again after they have
+ * read them. An owner can send it too early, so it checks that nobody is missing.
  */
-export const open = handler<{ flat: Flat }, State>(({ flat }, s) => {
-  if (!isComplete(flat, s.people, s.everybody)) return;
-  const closed = s.sealed.filter((r) => r.flat === flat);
-  const votes: Vote[] = [];
-  for (const person of s.people) {
-    const last = closed.filter((r) =>
-      r.round === flat.round && r.by === person.principal
-    ).at(-1);
-    if (last === undefined) {
-      // Somebody took their rating back with `cf undo`. Ask them again.
-      flat.rated = flat.rated.filter((by) => by !== person.principal);
-      return;
+export const open = handler<RequiresOwner<{ flat: Flat }>, State>(
+  ({ flat }, s) => {
+    if (!isComplete(flat, s.people, s.everybody)) return;
+    const closed = s.sealed.filter((r) => r.flat === flat);
+    const votes: Vote[] = [];
+    for (const person of s.people) {
+      const last = closed.filter((r) => r.by === person.principal).at(-1);
+      if (last === undefined) {
+        // Somebody took their rating back with `cf undo`. Ask them again.
+        flat.rated = flat.rated.filter((by) => by !== person.principal);
+        return;
+      }
+      votes.push({ by: last.by, name: person.name, stars: last.stars });
     }
-    votes.push({ by: last.by, name: person.name, stars: last.stars });
-  }
-  flat.votes = votes;
-  for (const rating of closed) s.sealed.remove(rating);
-});
+    flat.votes = votes;
+    for (const rating of closed) s.sealed.remove(rating);
+  },
+);
 
 /**
  * Everybody rates again, for example after a visit or when somebody has joined.
@@ -124,15 +129,14 @@ export const startAgain = handler<{ flat: Flat }, State>(
     flat.before = flat.votes;
     flat.votes = [];
     flat.rated = [];
-    flat.round += 1;
   },
 );
 
-export const allHere = handler<void, State>((_, s, { issuer }) => {
+export const allHere = handler<void, State>((_, s, { issuer, random }) => {
   checkJoined(s.people, issuer);
   if (s.people.length < 2) throw new Error("Wait for a second person.");
   s.everybody = true;
-  s.changes += 1;
+  s.change = random();
 });
 
 export const askLeaving = handler<{ person: Person }, State>(
@@ -146,17 +150,17 @@ export const stay = handler<void, State>((_, s) => {
 });
 
 /** Somebody who joins again is waited for again, and their ratings count. */
-export const leave = handler<void, State>((_, s, { issuer }) => {
+export const leave = handler<void, State>((_, s, { issuer, random }) => {
   const me = s.people.find((p) => p.principal === issuer);
   if (me !== undefined) s.people.remove(me);
-  s.changes += 1;
+  s.change = random();
 });
 
 /** For somebody who does not rate any more and does not leave either. */
 export const goOnWithout = handler<RequiresOwner<{ person: Person }>, State>(
-  ({ person }, s) => {
+  ({ person }, s, { random }) => {
     s.people.remove(person);
-    s.changes += 1;
+    s.change = random();
   },
 );
 
@@ -217,8 +221,9 @@ export const setBad = handler<Typed, State>((e, s) => {
 });
 
 /**
- * Saves what the person had in front of them: the press sends the four fields
- * along. So an answer that arrives at the same moment changes nothing.
+ * The press sends the four fields as the page showed them, so an answer that
+ * arrives at the same moment changes nothing. What the person has typed is stored
+ * already, and the page may not show its last letters yet. So that comes first.
  */
 export const save = handler<
   { address: string; rent: string; good: string; bad: string },
@@ -230,19 +235,20 @@ export const save = handler<
   if (s.flats.length >= FULL) {
     throw new Error("This list is full. Remove a flat that is gone.");
   }
-  const address = e.address.replace(/\s+/g, " ").trim();
+  const address = (s.address ?? e.address).replace(/\s+/g, " ").trim();
   if (address === "") throw new Error("Where is the flat?");
   if (address.length > 120) throw new Error("Use a shorter address.");
   const same = address.toLowerCase();
   if (s.flats.some((f) => !f.gone && f.address.toLowerCase() === same)) {
     throw new Error("This address is on the list. Add the floor.");
   }
-  const rent = rentIn(e.rent);
-  if (rent === undefined && e.rent.trim() !== "") {
+  const typed = s.rent ?? e.rent;
+  const rent = rentIn(typed);
+  if (rent === undefined && typed.trim() !== "") {
     throw new Error("Write the rent as one whole number, such as 1,480.");
   }
-  const good = pointsIn(e.good);
-  const bad = pointsIn(e.bad);
+  const good = pointsIn(s.good ?? e.good);
+  const bad = pointsIn(s.bad ?? e.bad);
   if (good.length > POINTS || bad.length > POINTS) {
     throw new Error("Keep at most six points on each side.");
   }
@@ -256,7 +262,6 @@ export const save = handler<
     bad,
     advert: s.asked,
     gone: false,
-    round: 1,
     rated: [],
     votes: [],
     before: [],

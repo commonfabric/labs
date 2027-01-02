@@ -30,9 +30,6 @@ export interface Flat {
   /** Somebody else has it, or nobody here wants it. */
   gone: boolean;
 
-  /** Goes up by one each time the friends rate the flat anew. */
-  round: number;
-
   /** Who has rated the flat in this round, but not how. */
   rated: Principal[];
 

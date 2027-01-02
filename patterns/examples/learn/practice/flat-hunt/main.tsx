@@ -9,30 +9,29 @@
  *
  * Practice for level 8. Uses what 21, 24, 33, 34 and 37 show.
  *
- * In 24 and in the quiz night, a label on the secret names its readers, and the
- * server refuses everybody else. The label names an input of the instance, so
- * here each flat would need an instance of its own, and whoever saved the flat
- * could name themself as a reader with `cf bind`. This page keeps the closed
- * ratings in a list that it shows to nobody, and copies them to the flat when they
- * open. That is shorter, and it protects more against the other friends.
+ * In 24 and in the quiz night, a label on the secret names its readers. Such a
+ * label names an input of the instance. Here each flat would need an instance of
+ * its own, and whoever saved the flat could name themself as a reader with
+ * `cf bind`. So this page keeps the closed ratings in a list that it shows to
+ * nobody, and copies them to the flat when they open.
  *
- * What holds, for the friends, the owners and everybody who can open the page:
+ * What holds for the friends and for everybody who can only read:
  * - Nobody receives a closed rating of somebody else: not on the page, not in
  *   what the server sends to the browser, and not with `cf read`.
- * - A friend cannot read the others and then rate in the same round. An open flat
- *   takes no rating, and `cf undo` of a rating does not close it again.
+ * - Nobody can read the others and then rate in the same round. An open flat takes
+ *   no rating, and `cf undo` of a rating does not close it again.
  *
  * What does not hold:
+ * - The owners can read everything. They can install a version that shows the
+ *   list, also on a branch, and nothing on the page tells. With History they can
+ *   take the space back to a time before the ratings opened, and rate again.
+ * - No label protects the list. Somebody who changes this program can show it by
+ *   mistake. And everybody here can read a closed rating if they know the address
+ *   of its row. The server gives that address only to the person who rated.
  * - Everybody can see who has rated and who has not.
- * - The program keeps the secret, and no label does. An owner can install a
- *   version that shows the list, and nothing on the page would tell. Somebody who
- *   changes this program can show it by mistake.
- * - An owner can close open ratings again with `cf recover`, which takes the whole
- *   space back to an earlier state.
  * - "Everybody" is whoever is on the list of friends when the ratings open. An
  *   owner can take somebody off. A friend can also leave after all others have
  *   rated, and read the ratings without having given one.
- * - Once they are open, everybody who can open the page can read the ratings.
  * - Whoever runs the server can read its files.
  *
  * Advertisements are not private. The text goes to the language model of the
@@ -56,7 +55,6 @@ import {
   asRent,
   doubts,
   explain,
-  grouped,
   instructions,
   LONGEST,
   POINTS,
@@ -136,13 +134,13 @@ export default pattern((s: PatternState<State>, { viewer }) => {
   // The last rating does not open the ratings itself. Its sender could read the
   // others, take the rating back with `cf undo` and give another one. The server
   // sends this event, so an undo of the rating leaves the open ratings alone.
-  // `s.changes` is the key: after each change the server looks at the flat again.
+  // `s.change` is the key: after each change the server looks at the flat again.
   const openFlat = open(s);
   const opening = s.flats.map((flat) =>
     once(
       openFlat,
       isComplete(flat, s.people, s.everybody) ? { flat } : undefined,
-      s.changes,
+      s.change,
     ).pending
   );
 
@@ -254,9 +252,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                 {s.asked !== undefined
                   ? "Reading the advertisement…"
                   : s.text.length >= LONGEST
-                  ? `The text ends here after ${
-                    grouped(LONGEST)
-                  } characters. Is the rent still in it?`
+                  ? "The text is too long, and its end is cut off. Is the rent still in it?"
                   : "The text goes to the language model of this server. You check the answer before anything is saved."}
               </p>
             </section>
@@ -376,7 +372,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                         <p style={quiet}>
                           Ratings that wait only for {own ? "you" : person.name}
                           {" "}
-                          open at once. Nobody can close them again.
+                          open at once. You cannot close them again.
                         </p>
                         {own && (
                           <cf-button size="sm" onClick={leave(s)}>

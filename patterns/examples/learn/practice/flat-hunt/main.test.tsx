@@ -24,11 +24,11 @@ export const checks = test("a person checks what the model found", (t) => {
   return [
     mock("model", {
       ok:
-        '{"address":"14 Linden Row","rent":1840,"good":["Balcony","Oak\\nfloors"],"bad":["No lift"]}',
+        '{"address":"14 Linden Row\\n2nd floor","rent":1840,"good":["Balcony","Oak\\nfloors"],"bad":["No lift"]}',
     }),
     ada.sends(hunt.join, { name: "Ada" }),
     ben.sends(hunt.join, { name: "Ben" }),
-    ada.fills(field("Advertisement"), "Flat, 14 Linden Row. 1,480 a month."),
+    ada.fills(field("Advertisement"), "Flat, 14 Linden\nRow. 1,480 a month."),
     ada.presses(button("Read it")),
     ada.sees(hunt.waiting, true),
     wait(1),
@@ -37,16 +37,19 @@ export const checks = test("a person checks what the model found", (t) => {
     // Nothing is saved, and Ben does not see what Ada is checking.
     ada.sees(hunt.flats, []),
     ben.lacks(button("Save this flat")),
+    // 148 is only a part of a number in the text.
+    ada.fills(field("Rent"), "148"),
+    ada.sees(hunt.doubt, "This rent does not stand in the text. Is it a sum?"),
     ada.fills(field("Rent"), "1,480"),
     ada.fills(field("Bad"), "- No lift\n\n- 4th floor"),
     ada.sees(hunt.doubt, ""),
     ada.presses(button("Save this flat")),
     ben.sees(hunt.flats, [{
-      address: "14 Linden Row",
+      address: "14 Linden Row 2nd floor",
       rent: 1480,
       good: ["Balcony", "Oak floors"],
       bad: ["No lift", "4th floor"],
-      advert: "Flat, 14 Linden Row. 1,480 a month.",
+      advert: "Flat, 14 Linden\nRow. 1,480 a month.",
     }]),
     // A second press from an old page saves nothing.
     ada.sends(hunt.save, { address: "X", rent: "1", good: "", bad: "" })
@@ -72,14 +75,15 @@ export const alone = test("fills in the fields without a model", (t) => {
     ada.sees(hunt.doubt, "The rent has to be one number."),
     ada.sends(hunt.save, { address: "A", rent: "1480 + 30", good: "", bad: "" })
       .refused("handler"),
+    ada.fills(field("Rent"), "€ 1.510"),
     ada.sends(hunt.save, {
       address: "A",
       rent: "",
       good: "1\n2\n3\n4\n5\n6\n7",
       bad: "",
     }).refused("handler"),
-    ada.fills(field("Rent"), "€ 1.510"),
-    ada.presses(button("Save this flat")),
+    // The fields that Ada has typed count, also if the event has older ones.
+    ada.sends(hunt.save, { address: "14 Lind", rent: "1", good: "", bad: "" }),
     ada.sees(hunt.flats, [{ address: "14 Linden Row", rent: 1510 }]),
     // Alone there is nobody to keep a rating from.
     ada.sees(hunt.toRate, 0),
@@ -98,7 +102,6 @@ export const opens = test("the last rating opens all of them", (t) => {
       bad: [],
       advert: "",
       gone: false,
-      round: 1,
       rated: [],
       votes: [],
       before: [],
@@ -119,6 +122,7 @@ export const opens = test("the last rating opens all of them", (t) => {
     wait(1),
     // Cleo is still missing, and only the friends can know that.
     ben.sees(hunt.flats, (f) => f[0].rated.length === 2),
+    ada.sends(hunt.open, ({ read }) => ({ flat: read(hunt.flats)[0] })),
     ben.sees(hunt.flats, [{ votes: [] }]),
     cleo.sends(hunt.join, { name: "Cleo" }),
     ada.presses(button("Everybody is here")),
@@ -127,6 +131,8 @@ export const opens = test("the last rating opens all of them", (t) => {
     ada.sees(hunt.flats, [{ votes: [] }]),
     ada.sends(hunt.open, ({ read }) => ({ flat: read(hunt.flats)[0] })),
     ada.sees(hunt.flats, [{ votes: [] }]),
+    ben.sends(hunt.open, ({ read }) => ({ flat: read(hunt.flats)[0] }))
+      .refused("role"),
     ben.sees(hunt.toRate, 0),
     cleo.sees(hunt.toRate, 1),
     // Ben rates again. That is still one rating, and the last one counts.
@@ -158,7 +164,7 @@ export const opens = test("the last rating opens all of them", (t) => {
       hunt.startAgain,
       ({ read }) => ({ flat: read(hunt.flats)[0] }),
     ),
-    ben.sees(hunt.flats, [{ votes: [], rated: [], round: 2 }]),
+    ben.sees(hunt.flats, [{ votes: [], rated: [] }]),
     ada.sees(hunt.toRate, 1),
     ada.sends(
       hunt.rate,
@@ -195,7 +201,6 @@ export const leaves = test("somebody leaves, and somebody never rates", (t) => {
       bad: [],
       advert: "",
       gone: false,
-      round: 1,
       rated: [],
       votes: [],
       before: [],
@@ -261,7 +266,6 @@ export const strangers =
         bad: [],
         advert: "",
         gone: false,
-        round: 1,
         rated: [],
         votes: [],
         before: [],
@@ -278,6 +282,16 @@ export const strangers =
         flat: read(hunt.flats)[0],
         stars: 4.5,
       })).refused("handler"),
+      // Ben leaves, and Ada is alone. Her own rating alone does not open.
+      ben.sends(hunt.join, { name: "Ben" }),
+      ada.sends(hunt.allHere, undefined),
+      ada.sends(
+        hunt.rate,
+        ({ read }) => ({ flat: read(hunt.flats)[0], stars: 4 }),
+      ),
+      ben.sends(hunt.leave, undefined),
+      wait(1),
+      ada.sees(hunt.flats, [{ votes: [] }]),
       kim.lacks(button("Leave the hunt")),
       kim.sees(hunt.flats, [{ address: "14 Linden Row" }]),
       ada.sends(

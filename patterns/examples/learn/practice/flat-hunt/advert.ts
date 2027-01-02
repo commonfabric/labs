@@ -83,13 +83,13 @@ export function rentIn(text: string): number | undefined {
  */
 export function doubts(text: string, address: string, rent: string): string {
   const open: string[] = [];
-  const street = (address.split(",")[0] ?? "").trim().toLowerCase();
+  const street = (address.trim().split(/[,\n]/)[0] ?? "").trim().toLowerCase();
   if (street === "") open.push("The address is missing.");
-  else if (!text.toLowerCase().includes(street)) {
+  else if (!text.toLowerCase().replace(/\s+/g, " ").includes(street)) {
     open.push("This address does not stand in the text.");
   }
   const found = rentIn(rent);
-  const numbers = text.replace(/(\d)[.,](\d{3})/g, "$1$2");
+  const numbers = text.replace(/(\d)[.,](\d{3})/g, "$1$2").split(/\D+/);
   if (rent.trim() === "") open.push("The rent is missing.");
   else if (found === undefined) open.push("The rent has to be one number.");
   else if (!numbers.includes(String(found))) {

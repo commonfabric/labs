@@ -4,7 +4,7 @@
 /**
  * One flat: what is known about it, the five windows on which a person rates it,
  * and the friends beside their doorbells. It is a pattern of its own, because a
- * page cannot put a list into the row of another list.
+ * list inside another list cannot use the row around it.
  */
 
 import {
@@ -202,6 +202,7 @@ export const House = pattern((s: PatternState<Input>, { viewer }) => {
                 <cf-button
                   size="sm"
                   variant="outline"
+                  aria-label={flat.gone ? "It is free again" : "It is gone"}
                   onClick={() =>
                     s.setGone({ flat, gone: !flat.gone })}
                 >
