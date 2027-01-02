@@ -598,6 +598,7 @@ pub(super) struct Library<'a> {
     minimum: PlanTable<(InterfaceId, Id), (ExportFieldId, Datum)>,
     pages: Vec<Page>,
     count: Cell<usize>,
+    public: TimedLabel,
 }
 
 type MemberText = ((InterfaceId, Id), (ExportFieldId, Datum));
@@ -800,6 +801,7 @@ impl<'a> Library<'a> {
             minimum: crate::table(minimum),
             pages: crate::map_vec(0..256, |_| OnceCell::new()),
             count: Cell::new(0),
+            public: labels.public(),
         })
     }
     fn into_contexts(self) -> Vec<Rc<Context>> {
@@ -1049,6 +1051,7 @@ impl render::Snapshot for Library<'_> {
             }
         }
         if let ChildKey::Application { named, .. } = key {
+            world.own_created_instances(plan, collection, &self.public);
             let passed = |id: &InputId| inputs.contains_key(id) || world.inputs.contains_key(id);
             let left_out = crate::eval::left_out(plan, *named, passed).map(|id| (id, collection));
             world.left_out = left_out.collect();
