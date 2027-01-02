@@ -491,7 +491,10 @@ export interface Prepared {
 export const urlOf = (local: string, path: string) =>
   `http://${local}` + rowPath("cf://" + local + path, false, local);
 
-/** Runs `step`. When it fails, prints what each open page showed. */
+/**
+ * Runs `step`. When it fails, prints what each open page showed. The server has
+ * to run around this call: a page without its server shows a lost connection.
+ */
 export async function explained(browser: Browser, step: () => Promise<void>) {
   try {
     await step();
@@ -734,8 +737,8 @@ export async function timeApps(
         await tab.page.addInitScript(arm, shown);
         return tab;
       };
-      await explained(browser, () =>
-        serve(version, copy, async (local) => {
+      await serve(version, copy, (local) =>
+        explained(browser, async () => {
           for (const [name, app] of appList) {
             const { path, personal } = installed[name];
             const url = urlOf(local, path);

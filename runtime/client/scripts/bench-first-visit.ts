@@ -264,16 +264,23 @@ async function visit(
   await page.locator('cf-input[aria-label="New group"] input').fill(title);
   await tab.settled();
   await tab.quiet();
-  const created = total([
+  const waits = [
     await tab.press(() => button("Prepare group").click(), {
       selector: "cf-space-act",
     }),
-    await tab.press(propose, createSpace),
-    await tab.press(confirm, {
-      selector: "a",
-      expected: "Open conversation",
-    }),
-  ]);
+    // The link to the room, or the dialog of a version that asks first. The
+    // person's list has no other link.
+    await tab.press(propose, { selector: "dialog button, main section a" }),
+  ];
+  if (await button("Confirm").isVisible()) {
+    waits.push(
+      await tab.press(confirm, {
+        selector: "a",
+        expected: "Open conversation",
+      }),
+    );
+  }
+  const created = total(waits);
   await page.addInitScript(arm, { selector: "footer cf-textarea" });
   const link = page.getByRole("link", { name: "Open conversation" });
   const manager = page.url();
@@ -312,10 +319,11 @@ export async function timeVisits(
         connection.mbps,
         true,
       );
-      await explained(
-        browser,
-        () =>
-          serve(prepared.version, copy, async (local) => {
+      await serve(
+        prepared.version,
+        copy,
+        (local) =>
+          explained(browser, async () => {
             for (let n = 0; n <= iterations; n++) {
               // A new context has no stored data and no cached files.
               const page = await browser.newPage();
