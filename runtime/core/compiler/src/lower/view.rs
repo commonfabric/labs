@@ -413,9 +413,11 @@ impl<'a> Lower<'a, '_> {
                 .find(|slot| slot.writable == Some(*input))
         };
         let writes = &effects.writes_through_parameters;
-        // The page can lack a field of another instance, and then only the server can
-        // run the handler.
+        // The page can lack what a wish finds or a field of another instance, and then
+        // only the server can run the handler.
+        let mut inputs = h.state.values().map(|id| &self.plan.inputs[id]);
         let local = !external
+            && inputs.all(|input| input.wish.is_none())
             && !self.uses(h.function, |op| op.member_parts().is_some())
             && !effects.context.contains(&ContextValue::SessionKey)
             && !effects.context.contains(&ContextValue::Time)

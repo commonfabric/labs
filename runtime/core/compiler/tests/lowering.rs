@@ -9368,6 +9368,36 @@ fn a_handler_that_uses_a_member_of_an_instance_is_predicted() {
     }
 }
 
+/// CLIENT-50. The lookup of a wish can fail or still run. So the server always runs
+/// such a handler too, also if it changes only the tab.
+#[test]
+fn a_handler_that_uses_a_wish_is_predicted() {
+    use commonfabric_core_ir::plan::{Prediction, TemplateNode};
+    let source = r#"
+    import {handler,pattern,UI,type Default,type PatternState,type PerSession,type Wish} from '@commonfabric/pattern-language';
+    type S={name?:Wish<string,'home','title'>; draft:PerSession<Default<string,''>>};
+    const set=handler<void,S>((_,s)=>{BODY});
+    export const App=pattern((s:PatternState<S>)=>({[UI]:<button onClick={set(s)}>Set</button>}));
+    "#;
+    for (body, local) in [
+        ("s.draft='';", true),
+        ("s.draft=s.name??'';", false),
+        ("if(s.name===undefined) s.draft='';", false),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("BODY", body)));
+        let TemplateNode::Element { events, .. } = &plan.templates.values().next().unwrap().root
+        else {
+            panic!()
+        };
+        let prediction = &events.values().next().unwrap().prediction;
+        let expected = match local {
+            true => matches!(prediction, Prediction::SessionLocal),
+            false => matches!(prediction, Prediction::Predict { .. }),
+        };
+        assert!(expected, "{body}: {prediction:?}");
+    }
+}
+
 #[test]
 fn a_handler_that_converts_json_runs_in_the_browser() {
     use commonfabric_core_ir::plan::{Prediction, TemplateNode};
