@@ -188,7 +188,5 @@ export const Shelf = pattern((s: PatternState<State>) => ({
   ),
 }));
 
-export default Shelf;
-
 /** With a default export, the shelf can also be installed without a club. */
 export default Shelf;

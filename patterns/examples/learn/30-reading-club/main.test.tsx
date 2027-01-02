@@ -1,4 +1,4 @@
-import { button, test } from "@commonfabric/pattern-language/test";
+import { button, field, test } from "@commonfabric/pattern-language/test";
 import ReadingClub from "./main.tsx";
 import { Shelf } from "./shelf.tsx";
 
@@ -16,6 +16,10 @@ export const start = test("starts shelves with the book of the month", (t) => {
     ben.presses(button("Start a shelf with this book")),
     ada.sees(club.places, ["Does not have it yet", "Not begun"]),
     ben.sends(club.startShelf, undefined).refused("handler"),
+    ada.sees(club.names, ["Someone", "Someone"]),
+    ben.fills(field("Your name in the club"), "Benny"),
+    ben.presses(field("Your name in the club")),
+    ada.sees(club.names, ["Someone", "Benny"]),
   ];
 });
 
@@ -43,5 +47,9 @@ export const bring = test("asks a shelf that somebody brings", (t) => {
     ada.sees(club.places, ["Finished"]),
     ada.presses(button("Leave the club", club)),
     ada.sees(club.places, []),
+    // The shelf was not lost, so the page is still on it.
+    ada.presses(button("Come back with your shelf", club)),
+    ada.sees(club.places, ["Finished"]),
+    ada.lacks(button("Come back with your shelf", club)),
   ];
 });

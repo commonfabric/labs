@@ -16,17 +16,25 @@ import {
   isUnavailable,
   pattern,
   type PatternState,
+  type PerUser,
   type Principal,
   TITLE,
   UI,
   type Wish,
 } from "@commonfabric/pattern-language";
 
-import { nameIn, type ProfileView } from "../people.ts";
+import {
+  join,
+  nameIn,
+  nameOf,
+  type People,
+  type Person,
+  type ProfileView,
+} from "../people.ts";
 import { Shelf, type ShelfRef } from "./shelf.tsx";
 
-/** A book that the club reads, has read or could read. */
-interface Pick {
+/** A book that the club reads or could read. */
+interface ClubBook {
   title: string;
   author: string;
   pages: number;
@@ -40,8 +48,9 @@ interface Member {
   shelf: ShelfRef;
 }
 
-interface State {
-  picks: Default<Pick[], [
+/** `People` gives the viewer's own profile, and names that people typed. */
+interface State extends People {
+  picks: Default<ClubBook[], [
     {
       title: "The Summer Book";
       author: "Tove Jansson";
@@ -63,9 +72,11 @@ interface State {
   ]>;
 
   /** The book of the month. Without a choice it is the first one. */
-  chosen?: Pick;
+  chosen?: ClubBook;
   members: Default<Member[], []>;
-  profile?: Wish<InstanceRef<ProfileView>, "home", "profile">;
+
+  /** The shelf of somebody who left. It goes on existing, for a return. */
+  left?: PerUser<ShelfRef>;
 
   /** The shelf that the viewer chose under "Pieces for sharing" at home. */
   fromHome?: Wish<ShelfRef, "home", "shareablePiece">;
@@ -98,16 +109,31 @@ const bringShelf = handler<{ shelf: ShelfRef }, State>(
 
 const leave = handler<void, State>((_, s, { issuer }) => {
   const me = s.members.find((member) => member.person === issuer);
-  if (me !== undefined) s.members.remove(me);
+  if (me === undefined) return;
+  s.left = me.shelf;
+  s.members.remove(me);
 });
 
-const choose = handler<{ pick: Pick }, State>(({ pick }, s) => {
+const comeBack = handler<void, State>((_, s, { issuer }) => {
+  const shelf = s.left;
+  if (shelf === undefined) return;
+  if (!s.members.some((member) => member.person === issuer)) {
+    s.members.push({ person: issuer, profile: s.profile, shelf });
+  }
+  s.left = undefined;
+});
+
+const choose = handler<{ pick: ClubBook }, State>(({ pick }, s) => {
   s.chosen = pick;
 });
 
-function nameOf(member: Member): string {
-  const name = nameIn(member.profile, member.person);
-  return name === "" ? "Someone without a profile" : name;
+/** A profile can be private. Then the name is the one that the person typed. */
+function memberName(member: Member, people: Person[]): string {
+  const signed = people.find((person) => person.principal === member.person);
+  const name = signed === undefined
+    ? nameIn(member.profile, member.person)
+    : nameOf(signed);
+  return name === "" ? "Someone" : name;
 }
 
 type Place = { owned: boolean; page: number; pages: number };
@@ -161,10 +187,10 @@ const Progress = pattern(
  * query that is refused takes everything away from the pattern that calls it.
  */
 const MemberCard = pattern(
-  (s: PatternState<{ member: Member; shelf: ShelfRef; title: string }>) => ({
+  (s: PatternState<{ name: string; shelf: ShelfRef; title: string }>) => ({
     [UI]: (
-      <article style="display:grid;gap:0.625rem;padding:1rem;border:1px solid var(--cf-theme-color-border);border-radius:0.75rem;background-color:var(--cf-theme-color-surface)">
-        <h3 style="margin:0;font-size:1rem">{nameOf(s.member)}</h3>
+      <article style="display:grid;grid-template-rows:auto 1fr;gap:0.625rem;padding:1rem;border:1px solid var(--cf-theme-color-border);border-radius:0.75rem;background-color:var(--cf-theme-color-surface)">
+        <h3 style="margin:0;font-size:1rem">{s.name}</h3>
         {isUnavailable(s.shelf.reading)
           ? (
             <p style="margin:0;color:var(--cf-theme-color-text-muted)">
@@ -185,10 +211,11 @@ const MemberCard = pattern(
 export default pattern((s: PatternState<State>, { viewer }) => {
   const book = s.chosen ?? s.picks.at(0);
   const title = book?.title ?? "";
-  const { fromHome } = s;
+  const { fromHome, left } = s;
   const joined = s.members.some((member) => member.person === viewer);
   return {
     title,
+    names: s.members.map((member) => memberName(member, s.people)),
     places: s.members.map((member) =>
       isUnavailable(member.shelf.reading)
         ? "Closed"
@@ -235,7 +262,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
             <div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(15rem, 1fr));gap:1rem">
               {s.members.map((member) => (
                 <MemberCard
-                  member={member}
+                  name={memberName(member, s.people)}
                   shelf={member.shelf}
                   title={title}
                 />
@@ -248,6 +275,16 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     Leave the club
                   </cf-button>
                 )
+                : left !== undefined
+                ? (
+                  <cf-button
+                    color="primary"
+                    variant="solid"
+                    onClick={comeBack(s)}
+                  >
+                    Come back with your shelf
+                  </cf-button>
+                )
                 : (
                   <cf-button
                     color="primary"
@@ -258,16 +295,28 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                   </cf-button>
                 )}
               {/* What was chosen at home may be no shelf. Then it has no `reading`. */}
-              {fromHome !== undefined && !isUnavailable(fromHome.reading) && (
+              {fromHome !== undefined && !isUnavailable(fromHome.reading) &&
+                !s.members.some((member) =>
+                  member.shelf === fromHome
+                ) && (
                 <cf-button
                   variant="outline"
-                  onClick={() =>
-                    bringShelf(s)({ shelf: fromHome })}
+                  onClick={() => bringShelf(s)({ shelf: fromHome })}
                 >
                   Use the shelf I chose at home
                 </cf-button>
               )}
             </div>
+            {!s.people.some((person) => person.principal === viewer) && (
+              <div style="width:100%;max-width:28rem">
+                <cf-message-input
+                  aria-label="Your name in the club"
+                  placeholder="Name, if your profile is private"
+                  buttonText="Use it"
+                  oncf-send={(e) => join(s)({ name: e.message })}
+                />
+              </div>
+            )}
           </section>
 
           <section style="display:grid;gap:0.5rem">
