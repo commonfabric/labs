@@ -114,6 +114,21 @@ export default pattern((s: PatternState<State>, { time }) => {
       <cf-theme theme={{ accentColor: { light: "#1d6b62", dark: "#7fd3c6" } }}>
         <div style={PAGE}>
           <section aria-label="Today" style={`flex:3 1 21rem;${COLUMN}`}>
+            {
+              /* At the top, because everything moves up when it goes. Further
+              down, the second of two quick presses would mark a dose. */
+            }
+            {examples > 0 && (
+              <div style={NOTICE}>
+                <span style="flex:1 1 12rem">
+                  {examples} of these medicines are examples and not advice.
+                </span>
+                <cf-button variant="outline" onClick={clearExamples(s)}>
+                  Remove the examples
+                </cf-button>
+              </div>
+            )}
+
             <header style="display:grid;gap:0.375rem">
               <h1 style="margin:0;font-size:1.75rem;line-height:1.2">
                 {inWords(today)}
@@ -152,17 +167,6 @@ export default pattern((s: PatternState<State>, { time }) => {
               <p role="status" style={WARNING}>
                 <strong>Running low.</strong> {low.join(", ")}
               </p>
-            )}
-
-            {examples > 0 && (
-              <div style={NOTICE}>
-                <span style="flex:1 1 12rem">
-                  {examples} of these are examples and not advice.
-                </span>
-                <cf-button variant="outline" onClick={clearExamples(s)}>
-                  Remove the examples
-                </cf-button>
-              </div>
             )}
 
             <div>
