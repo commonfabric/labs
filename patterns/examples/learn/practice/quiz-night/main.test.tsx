@@ -105,6 +105,10 @@ export const odd = test("an answer is one number from a player", (t) => {
       text: "many",
     })).refused("handler"),
     ada.sends(quiz.answer, ({ read }) => ({
+      question: read(quiz.questions)[0],
+      text: "1e13",
+    })).refused("handler"),
+    ada.sends(quiz.answer, ({ read }) => ({
       question: read(quiz.questions)[3],
       text: "204",
     })).refused("handler"),
@@ -210,6 +214,12 @@ export const waiting = test("going on without the last one opens", (t) => {
       question: read(quiz.questions)[0],
       text: "1600",
     })),
+    // Ben has answered, so this does nothing.
+    ada.sends(
+      quiz.goOnWithout,
+      ({ read }) => ({ person: read(quiz.players)[1].person }),
+    ),
+    ada.sees(quiz.players, (p) => p.length === 3),
     ada.presses(button("Go on without Cleo")),
     ben.sees(control("group", "Ada: 1,700, closest").count, 1),
     cleo.lacks(control("group", "Ada: 1,700, closest")),
@@ -275,5 +285,41 @@ export const cheat = test("everybody sees that somebody reads early", (t) => {
       question: read(quiz.questions)[0],
       text: "1665",
     })).refused("handler"),
+  ];
+});
+
+export const tie = test("two equally close answers both get the point", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const cleo = t.writer("Cleo");
+  const quiz = QuizNight({
+    readers: [],
+    questions: [{
+      text: "How many liters are in the glass?",
+      unit: "liters",
+      number: 0.2,
+    }],
+  });
+  return [
+    ada.sends(quiz.join, { name: "Ada" }),
+    ben.sends(quiz.join, { name: "Ben" }),
+    cleo.sends(quiz.join, { name: "Cleo" }),
+    ada.sends(quiz.answer, ({ read }) => ({
+      question: read(quiz.questions)[0],
+      text: "0.1",
+    })),
+    ben.sends(quiz.answer, ({ read }) => ({
+      question: read(quiz.questions)[0],
+      text: "0.3",
+    })),
+    cleo.sends(quiz.answer, ({ read }) => ({
+      question: read(quiz.questions)[0],
+      text: "0.5",
+    })),
+    ada.sees(control("group", "Ada: 0.1, closest").count, 1),
+    ada.sees(control("group", "Ben: 0.3, closest").count, 1),
+    ada.sees(control("group", "Points of Ada").textContent, "Ada1"),
+    ada.sees(control("group", "Points of Ben").textContent, "Ben1"),
+    ada.sees(control("group", "Points of Cleo").textContent, "Cleo0"),
   ];
 });

@@ -64,15 +64,15 @@ export interface State extends People {
 }
 
 /**
- * After so many answers there is no next question. In a trial, the server no
- * longer opened the page with 4,200 answers, and did with 3,600. For six
- * players, this is more than a year of weekly evenings.
+ * After so many answers there is no next question. An array holds at most 4,096
+ * elements, and a page with more answers opens for nobody who may read them. For
+ * six players, this is more than a year of weekly evenings.
  */
 export const FULL = 3500;
 
 /**
- * Stores an answer where nobody can read it yet. It cannot be changed later:
- * this handler cannot read `answers` either, so it cannot find the old one.
+ * Stores an answer where nobody can read it yet. A player answers once, because
+ * this handler cannot read `answers` either and could not replace the old one.
  */
 export const answer = handler<{ question: Question; text: string }, State>(
   ({ question, text }, s, { issuer }) => {

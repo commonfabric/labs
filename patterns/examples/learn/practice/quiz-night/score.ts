@@ -29,12 +29,20 @@ function truthOf(round: Answer[]): number {
   return right?.number ?? round.at(0)?.question.number ?? 0;
 }
 
+/**
+ * How far an answer is from the right number. Rounded, because 0.3 - 0.2 is a
+ * little less than 0.2 - 0.1 in a computer, and two players would not be equal.
+ */
+export function offBy(answer: Answer, truth: number): number {
+  return Math.round(Math.abs(answer.number - truth) * 1000) / 1000;
+}
+
 /** The smallest distance from the right number among those who guessed. */
 function closest(round: Answer[], truth: number): number {
   let best: number | undefined = undefined;
   for (const answer of round) {
     if (answer.right === true) continue;
-    const off = Math.abs(answer.number - truth);
+    const off = offBy(answer, truth);
     if (best === undefined || off < best) best = off;
   }
   return best ?? 0;
@@ -45,7 +53,7 @@ function winners(round: Answer[]): Principal[] {
   const truth = truthOf(round);
   const best = closest(round, truth);
   return round
-    .filter((a) => a.right !== true && Math.abs(a.number - truth) === best)
+    .filter((a) => a.right !== true && offBy(a, truth) === best)
     .map((a) => a.by);
 }
 

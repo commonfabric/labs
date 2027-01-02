@@ -14,6 +14,8 @@
  *
  * What is not protected:
  *
+ * - A player can take back their own answer with `cf undo`. If it was the last
+ *   one, this closes the answers that they have seen, and they can answer again.
  * - Everybody can see who has answered and who reads the answers.
  * - An owner can cheat on purpose and make themself a reader with `cf bind`.
  *   The page then warns everybody, until the owner changes it back.
@@ -46,7 +48,7 @@ import {
   writeQuestion,
 } from "./game.ts";
 import { numberIn, written } from "./numbers.ts";
-import { EVENING, placeOf, resultOf, TABLE } from "./score.ts";
+import { EVENING, offBy, placeOf, resultOf, TABLE } from "./score.ts";
 import {
   card,
   cards,
@@ -68,7 +70,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
   const question = s.current ?? s.questions.at(0);
   const answered = s.given.includes(viewer);
   const opened = question?.opened === true;
-  const more = s.questions.some((q) => q.opened !== true);
+  const left = s.questions.filter((q) => q.opened !== true).length;
   const full = s.stored >= FULL;
   const draft = numberIn(s.draft);
 
@@ -104,24 +106,30 @@ export default pattern((s: PatternState<State>, { viewer }) => {
         <div style="display:grid;gap:1.5rem;width:100%;max-width:42rem;margin:0 auto;padding:1rem;box-sizing:border-box">
           {question !== undefined && (
             <section aria-label="Question" style={stage}>
-              <span>Question {s.questions.indexOf(question) + 1}</span>
+              <span>
+                Question {s.questions.length - left + (opened ? 0 : 1)}
+              </span>
               <h1 style="margin:0;font-size:1.75rem;line-height:1.25;overflow-wrap:anywhere">
                 {question.text}
               </h1>
 
               {!opened && me !== undefined && !answered && (
                 <div style={column}>
+                  {/* `oncf-submit` is the Enter key. */}
                   <cf-input
                     aria-label="Your answer"
                     inputmode="decimal"
                     placeholder="A number"
                     value={s.draft}
                     oncf-input={write(s)}
+                    oncf-submit={() => lockIn({ question, text: s.draft })}
                   />
                   <p role="status" style="margin:0">
                     {draft === undefined
                       ? "Only numbers count. The closest one gets the point."
-                      : `You say ${written(draft)} ${question.unit}.`}
+                      : `You say ${
+                        `${written(draft)} ${question.unit}`.trim()
+                      }.`}
                   </p>
                   {s.people.length < 2
                     ? <p style="margin:0">Wait for a second player.</p>
@@ -224,11 +232,9 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                   by: a.by,
                   number: a.number,
                   right: a.right === true,
-                  off: Math.abs(a.number - result.truth),
+                  off: offBy(a, result.truth),
                 }))
-                .toSorted((a, b) =>
-                  a.off - b.off
-                )
+                .toSorted((a, b) => a.off - b.off)
                 .map((a) => {
                   const person = s.people.find((p) => p.principal === a.by);
                   const name = person === undefined ? "Gone" : nameOf(person);
@@ -281,7 +287,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
           )}
 
           {opened && !full && me !== undefined && question !== undefined &&
-            more && (
+            left > 0 && (
             <div>
               <cf-button
                 size="lg"
@@ -301,7 +307,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
           {opened && !full && me !== undefined && (
             <section aria-label="Your own question" style={column}>
               <h2 style={heading}>
-                {more ? "Or ask one yourself" : "Now ask one yourself"}
+                {left > 0 ? "Or ask one yourself" : "Now ask one yourself"}
               </h2>
               <cf-input
                 aria-label="Your question"
@@ -315,6 +321,8 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                 placeholder="The right number"
                 value={s.newNumber}
                 oncf-input={writeNumber(s)}
+                oncf-submit={() =>
+                  askHere({ question: s.newQuestion, text: s.newNumber })}
               />
               <div>
                 <cf-button
