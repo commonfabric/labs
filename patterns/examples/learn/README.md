@@ -82,6 +82,7 @@ another part of life. Write your own version first and then compare.
 | 4     | [phrase-book](practice/phrase-book/main.tsx)                 | Phrases for a trip, by situation, with search                                            |
 | 4     | [family-tree](practice/family-tree/main.tsx)                 | Who belongs to whom, drawn from a list                                                   |
 | 4     | [word-of-the-day](practice/word-of-the-day/main.tsx)         | A word puzzle with six tries                                                             |
+| 4     | [medicines](practice/medicines/main.tsx)                     | What to take today and how long it lasts, with the day where the person lives            |
 | 5     | [pixel-canvas](practice/pixel-canvas/main.tsx)               | Draw one small picture together                                                          |
 | 5     | [potluck](practice/potluck/main.tsx)                         | Who brings what, and what is still missing                                               |
 | 5     | [tool-library](practice/tool-library/main.tsx)               | Neighbors lend each other tools                                                          |
@@ -110,6 +111,7 @@ A name without a number is a practice pattern.
 | Link rows to each other                              | 10, 23             |
 | Filter, sort or search                               | 08, 17             |
 | Work with days and clocks                            | 09, 11, 13, 20     |
+| Use the day where the person lives, not the UTC day  | `medicines`, 40    |
 | Draw a picture or a chart from data                  | 01, 10, 12, 20     |
 | Undo a removal                                       | 13                 |
 | Drag and drop                                        | 14                 |
