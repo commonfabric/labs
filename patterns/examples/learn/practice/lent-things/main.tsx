@@ -64,12 +64,15 @@ const typeTo = handler<{ value: string }, State>((e, s) => {
 });
 
 /**
+ * The button sends no values. What the page shows can lack the last letter if
+ * somebody presses right after typing it, and the fields in `s` have it.
+ *
  * `utcDay` is the day in UTC. In the evening in America, it is the next day
  * already. The card shows the day, and the field on it changes it.
  */
-const lend = handler<{ what: string; to: string }, State>((e, s, ctx) => {
-  const what = e.what.trim();
-  const to = e.to.trim();
+const lend = handler<void, State>((_, s, ctx) => {
+  const what = s.what.trim();
+  const to = s.to.trim();
   // The second of two quick presses finds the sentence empty.
   if (what === "" && to === "") return;
   if (what === "") throw new Error("Write what you lent.");
@@ -174,8 +177,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
             <button
               type="submit"
               style={submitStyle}
-              onClick={() =>
-                lend(s)({ what: s.what, to: s.to })}
+              onClick={lend(s)}
             >
               Make a card
             </button>
