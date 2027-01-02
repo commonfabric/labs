@@ -27,7 +27,8 @@ export interface State {
 
 /**
  * The page sends the day that it showed. Without this, a press just after four
- * in the morning would mark a dose of the new day, which the person did not see.
+ * in the morning would mark a dose of the new day, which the person did not
+ * see.
  */
 export const mark = handler<
   { medicine: Medicine; time: TimeOfDay; day: number; taken: boolean },
@@ -88,13 +89,12 @@ export const add = handler<{ name: string }, State>((e, s) => {
   s.selected = s.medicines.at(-1);
 });
 
-export const select = handler<{ medicine: Medicine }, State>((e, s) => {
-  s.selected = e.medicine;
-});
-
-export const close = handler<void, State>((_, s) => {
-  s.selected = undefined;
-});
+/** Opens the fields of a medicine. `undefined` closes them. */
+export const select = handler<{ medicine: Medicine | undefined }, State>(
+  (e, s) => {
+    s.selected = e.medicine;
+  },
+);
 
 /** Each field sends only its own text, when the person leaves it. */
 export const change = handler<
@@ -106,7 +106,7 @@ export const change = handler<
     left?: string;
   },
   State
->((e) => {
+>((e, s) => {
   const medicine = e.medicine;
   if (e.name !== undefined) {
     const name = e.name.trim();
@@ -137,6 +137,11 @@ export const change = handler<
     }
     // An empty field means that nobody has counted them.
     medicine.left = e.left.trim() === "" ? undefined : left;
+    // Somebody has just counted them. So when a mark from before is taken back,
+    // nothing may be added to this count.
+    for (const one of s.taken.filter((one) => one.medicine === medicine)) {
+      one.used = 0;
+    }
   }
   medicine.example = false;
 });

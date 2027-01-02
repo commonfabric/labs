@@ -92,6 +92,36 @@ export const twice = test("counts two quick presses once", (t) => {
   ];
 });
 
+export const recount = test("keeps a count from after the mark", (t) => {
+  const ada = t.owner("Ada");
+  const box = Medicines({
+    medicines: [{
+      name: "Ibuprofen",
+      strength: "400 mg",
+      morning: true,
+      noon: false,
+      evening: false,
+      bedtime: false,
+      each: 1,
+      left: 9,
+    }],
+  });
+  return [
+    ada.presses(control("checkbox", "Ibuprofen, Morning")),
+    ada.presses(button("Change Ibuprofen")),
+    // The dose was marked as one tablet, so one comes back.
+    ada.fills(field("How many each time"), "2"),
+    ada.presses(control("checkbox", "Ibuprofen, Morning")),
+    ada.sees(box.medicines, [{ left: 9 }]),
+    ada.presses(control("checkbox", "Ibuprofen, Morning")),
+    ada.sees(box.medicines, [{ left: 7 }]),
+    // Nine are in the box now. The mark was wrong, but the count is right.
+    ada.fills(field("How many are left"), "9"),
+    ada.presses(control("checkbox", "Ibuprofen, Morning")),
+    ada.sees(box.medicines, [{ left: 9 }]),
+  ];
+});
+
 export const empty = test("does not count below zero", (t) => {
   const ada = t.owner("Ada");
   const box = Medicines({
@@ -169,6 +199,24 @@ export const clocks = test("is right when the clocks change", (t) => {
   ];
 });
 
+export const south = test("is right when the clocks change in Sydney", (t) => {
+  const ada = t.owner("Ada");
+  const box = Medicines({});
+  return [
+    ada.fills(control("combobox", "Where you are"), "Australia/Sydney"),
+    // On April 7, 2024, the clocks go from three to two. It is 3:13 then.
+    wait({ days: 143, hours: 19 }),
+    ada.sees(box.now, { day: 19819, time: "Bedtime" }),
+    wait({ hours: 1 }),
+    ada.sees(box.now, { day: 19820, time: "Morning" }),
+    // On October 6, they go from two to three.
+    wait({ days: 181, hours: 22 }),
+    ada.sees(box.now, { day: 20001, time: "Bedtime" }),
+    wait({ hours: 1 }),
+    ada.sees(box.now, { day: 20002, time: "Morning" }),
+  ];
+});
+
 export const moves = test("uses the clock of another place", (t) => {
   const ada = t.owner("Ada");
   const box = Medicines({});
@@ -177,6 +225,9 @@ export const moves = test("uses the clock of another place", (t) => {
     ada.fills(control("combobox", "Where you are"), "Australia/Sydney"),
     ada.sees(box.now, { day: 19676, time: "Morning" }),
     ada.sees(box.summary, "0 of 5 taken"),
+    // In UTC this day has not begun.
+    ada.presses(control("checkbox", "Iron, Morning")),
+    ada.sees(box.summary, "1 of 5 taken"),
     // A page that failed for a stored zone could not be repaired.
     ada.sends(box.move, { zone: "Nowhere/Town" }).refused("handler"),
     ada.sees(box.now, { day: 19676, time: "Morning" }),
@@ -217,8 +268,8 @@ export const adds = test("adds a medicine by its name", (t) => {
     ada.fills(field("How many each time"), "0.5"),
     ada.sees(box.medicines, [{ name: "Zinc", each: 0.5, left: undefined }]),
     // The dose of this morning stays when its time changes.
-    ada.presses(button("Take it: Morning")),
-    ada.presses(button("Take it: Bedtime")),
+    ada.presses(button("Planned: Morning")),
+    ada.presses(button("Planned: Bedtime")),
     ada.sees(box.summary, "1 of 2 taken"),
     ada.presses(button("Done")),
     ada.lacks(field("How many are left")),

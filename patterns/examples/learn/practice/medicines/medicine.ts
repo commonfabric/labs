@@ -45,7 +45,7 @@ export interface Taken {
 export type StartingMedicines = [
   {
     name: "Iron";
-    strength: "50 mg";
+    strength: "14 mg";
     morning: true;
     noon: false;
     evening: true;
@@ -145,10 +145,18 @@ export function lasts(medicine: Medicine): string {
   return days === 1 ? "1 more day" : `${days} more days`;
 }
 
-/** The part of four weeks that the supply lasts, from 0 to 1. */
-export function supplyShare(medicine: Medicine): number {
-  const need = 28 * perDay(medicine);
-  return need === 0 ? 0 : Math.min(1, (medicine.left ?? 0) / need);
+/** Such as "9 left, 4 more days". */
+export function supply(medicine: Medicine): string {
+  return medicine.left === undefined
+    ? lasts(medicine)
+    : `${medicine.left} left, ${lasts(medicine)}`;
+}
+
+/** How many of the doses of today are taken. */
+export function progress(taken: number, planned: number): string {
+  if (planned === 0) return "Nothing is planned for today";
+  if (taken === planned) return "All taken for today";
+  return `${taken} of ${planned} taken`;
 }
 
 /** Such as "2 × 150 mg". */
