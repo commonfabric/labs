@@ -161,6 +161,9 @@ const GIVEN_UP = 60;
 /** What is further away than this waits under "Later". */
 const SOON = 7;
 
+/** One that was found today is near the top: its fields are still to fill in. */
+export const NEW = 1.5;
+
 /** How many days nothing has happened, neither from them nor from here. */
 function silence(one: Application, today: number): number {
   const last = Math.max(one.applied ?? 0, one.talked ?? 0, one.asked ?? 0);
@@ -182,10 +185,9 @@ export function orderOf(one: Application, today: number): number {
     case "Offer":
       return 2;
     case "Found": {
-      // One of today is near the top, because its fields are still to fill in.
-      // The others are between 6 and 7, with the newest one first.
+      // Older ones are between 6 and 7, with the newest one first.
       const age = todayOf(one, today) - one.found;
-      return age === 0 ? 1.5 : 6 + Math.min(1, age / 1000);
+      return age === 0 ? NEW : 6 + Math.min(1, age / 1000);
     }
     case "Applied":
     case "Talked": {
@@ -440,23 +442,37 @@ export function doneText(action: Action): string {
 /** A day that a person can correct. */
 export type Field = "found" | "applied" | "talked" | "offer" | "due";
 
-function dayOf(one: Application, field: Field): number | undefined {
+/** The days of an application that a person can correct. */
+export type Days = {
+  found: number;
+  applied?: number;
+  talked?: number;
+  offer?: number;
+  due?: number;
+};
+
+function dayOf(days: Days, field: Field): number | undefined {
   switch (field) {
     case "found":
-      return one.found;
+      return days.found;
     case "applied":
-      return one.applied;
+      return days.applied;
     case "talked":
-      return one.talked;
+      return days.talked;
     case "offer":
-      return one.offer;
+      return days.offer;
     case "due":
-      return one.due;
+      return days.due;
   }
 }
 
 /** What the date field shows for it, such as "2027-01-02". */
-export function dayText(one: Application, field: Field, today: number): string {
-  const day = dayOf(one, field);
+export function dayText(
+  one: Application,
+  days: Days | undefined,
+  field: Field,
+  today: number,
+): string {
+  const day = days === undefined ? undefined : dayOf(days, field);
   return day === undefined ? "" : storedDate(one, day, today).toString();
 }

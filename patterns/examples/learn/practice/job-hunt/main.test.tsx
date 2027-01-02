@@ -250,6 +250,66 @@ export const order = test("puts the latest first where no day decides", (t) => {
   ];
 });
 
+export const typing = test("moves a row only after it is closed", (t) => {
+  const ada = t.owner("Ada");
+  const page = JobHunt({
+    applications: [
+      { company: "A", position: "", link: "", notes: "", found: 1, due: 19676 },
+      { company: "B", position: "", link: "", notes: "", found: 1, due: 19682 },
+    ],
+  });
+  return [
+    ada.presses(button("A: Apply. Closes tomorrow")),
+    // While somebody types November 29, the field sends November 22 first, which
+    // is one day too far away for the things to do.
+    ada.fills(field("Closes on"), "2023-11-22"),
+    ada.sees(page.open, [
+      { company: "A", advice: "Apply. Closes on November 22", soon: false },
+      { company: "B", soon: true },
+    ]),
+    // The page writes no day back into the field, so the next digits are safe.
+    ada.sees(field("Closes on").value, "2023-11-15"),
+    ada.sees(page.title, "One thing to do"),
+    ada.fills(field("Closes on"), "2023-11-29"),
+    ada.sees(page.open, [{ company: "A" }, { company: "B" }]),
+    ada.presses(button("A: Apply. Closes on November 29")),
+    ada.sees(page.open, [{ company: "B" }, { company: "A" }]),
+  ];
+});
+
+export const undoes = test("takes back each step with Undo", (t) => {
+  const ada = t.owner("Ada");
+  const page = JobHunt({
+    applications: [{
+      company: "A",
+      position: "",
+      link: "",
+      notes: "",
+      found: 19650,
+      applied: 19651,
+      talked: 19652,
+    }],
+  });
+  return [
+    ada.presses(button("A: No answer for 23 days. Ask again?")),
+    ada.presses(button("I asked again")),
+    ada.presses(button("Undo")),
+    ada.presses(button("A: No answer for 23 days. Ask again?")),
+    ada.presses(button("We talked")),
+    ada.presses(button("Undo")),
+    ada.presses(button("A: No answer for 23 days. Ask again?")),
+    ada.presses(button("They made an offer")),
+    ada.presses(button("Undo")),
+    ada.presses(button("A: No answer for 23 days. Ask again?")),
+    ada.presses(button("They made an offer")),
+    ada.presses(button("A: You have an offer")),
+    ada.presses(button("I said yes")),
+    ada.presses(button("Undo")),
+    ada.sees(page.applications, (all) => all[0].yes === undefined),
+    ada.sees(page.open, [{ advice: "You have an offer" }]),
+  ];
+});
+
 export const zone = test("knows the day where the person lives", (t) => {
   const ada = t.owner("Ada");
   const page = JobHunt({
@@ -344,6 +404,7 @@ export const earlier = test("writes down a step that is over already", (t) => {
     ada.fills(field("Applied on"), "2023-11-12"),
     // Thursday was the last day to apply, and is no interview.
     ada.sees(page.open, [{ advice: "Waiting for an answer" }]),
+    ada.sees(field("Next interview on").value, ""),
     ada.fills(field("Next interview on"), "2024-02-29"),
     ada.sees(page.open, [
       { advice: "Interview on February 29, 2024", soon: false },
@@ -467,7 +528,7 @@ export const others = test("a helper can write, and a reader cannot", (t) => {
   ];
 });
 
-export const removes = test("removes one after a question", (t) => {
+export const removes = test("removes one for good", (t) => {
   const ada = t.owner("Ada");
   const page = JobHunt({
     applications: [
@@ -479,12 +540,8 @@ export const removes = test("removes one after a question", (t) => {
     ada.presses(button("A: Ready to apply")),
     ada.presses(button("I applied")),
     ada.presses(button("A: Waiting for an answer")),
-    ada.presses(button("Remove")),
-    ada.presses(button("Keep it")),
-    ada.presses(button("Remove")),
-    ada.presses(button("Yes, remove it")),
+    ada.presses(button("Remove it, also from the picture")),
     ada.sees(page.open, [{ company: "B" }]),
     ada.lacks(button("Undo")),
-    ada.lacks(button("Yes, remove it")),
   ];
 });

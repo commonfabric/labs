@@ -12,15 +12,17 @@ import {
   canDo,
   dateOf,
   dayIn,
+  type Days,
   type Field,
   hostOf,
+  NEW,
   stageOf,
   type Starters,
   todayOf,
 } from "./hunt.ts";
 
 /** What `undo` needs: the application, and how it was before the last press. */
-type Before = {
+type Last = {
   application: Application;
   action: Action;
   applied?: number;
@@ -33,9 +35,17 @@ type Before = {
   time?: string;
 };
 
+/**
+ * The place and the days of a row at the moment when somebody opens it. The row
+ * and its date fields show these until it is closed. If a new day came back into
+ * its field while somebody types, or moved the row, the field would take the next
+ * digits for another part of the date.
+ */
+type Before = Days & { place: number };
+
 export interface State {
   applications: Default<Application[], Starters>;
-  last?: Before;
+  last?: Last;
 
   /**
    * Where the person lives. The page cannot find this out, so it starts with a
@@ -45,9 +55,11 @@ export interface State {
 
   // What this tab shows.
   selected: PerSession<Application | undefined>;
+
+  /** The open row as it was when it was opened. */
+  before: PerSession<Before | undefined>;
   closed: PerSession<Default<boolean, false>>;
   most: PerSession<Default<number, 20>>;
-  asking: PerSession<Default<boolean, false>>;
 }
 
 /**
@@ -66,16 +78,17 @@ export const add = handler<{ company: string }, State>((e, s, ctx) => {
   for (const one of s.applications.filter((one) => one.example === true)) {
     s.applications.remove(one);
   }
+  const found = dayIn(s.zone, ctx.time);
   s.applications.push({
     company,
     position: "",
     link: "",
     notes: "",
-    found: dayIn(s.zone, ctx.time),
+    found,
   });
   s.selected = s.applications.at(-1);
+  s.before = { place: NEW, found };
   s.closed = false;
-  s.asking = false;
 });
 
 /**
@@ -259,31 +272,30 @@ export const setDay = handler<
   if (stageOf(application) !== stage) {
     application.due = undefined;
     application.time = undefined;
+    if (s.before !== undefined) s.before = { ...s.before, due: undefined };
   }
   // "Undo" would bring back the day from before this correction.
   s.last = undefined;
 });
 
-export const select = handler<{ application: Application | undefined }, State>(
-  ({ application }, s) => {
-    s.selected = application;
-    s.asking = false;
-  },
-);
+export const select = handler<
+  { application: Application | undefined; place: number },
+  State
+>(({ application, place }, s) => {
+  s.selected = application;
+  if (application === undefined) return;
+  const { found, applied, talked, offer, due } = application;
+  s.before = { place, found, applied, talked, offer, due };
+});
 
 export const show = handler<{ closed: boolean }, State>(({ closed }, s) => {
   s.closed = closed;
   s.most = 20;
   s.selected = undefined;
-  s.asking = false;
 });
 
 export const showMore = handler<void, State>((_, s) => {
   s.most += 20;
-});
-
-export const ask = handler<{ asking: boolean }, State>(({ asking }, s) => {
-  s.asking = asking;
 });
 
 export const remove = handler<{ application: Application }, State>(
@@ -292,7 +304,6 @@ export const remove = handler<{ application: Application }, State>(
       s.last = undefined;
     }
     s.selected = undefined;
-    s.asking = false;
     s.applications.remove(application);
   },
 );

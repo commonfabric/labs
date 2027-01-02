@@ -51,10 +51,35 @@ is always day 100, and a row says day 101 for tomorrow. The same functions then
 serve examples and real rows, and the buttons work on the examples too. 12 and 13
 draw a separate example instead.
 
-### A date field lost digits while its row moved in the list
+### A date field can store a wrong day, and how a pattern prevents it
 
-Kind: bug, probably finding 15. Checked: seen once, and not in 52 further tries.
+Kind: bug, more about finding 15, and a form that works. Severity: medium. Checked:
+run with real keys in Chrome on a busy computer.
 
-The list is sorted by the date, and the field is in the row. After `01042027` was
-typed over 01/15/2027, 80 ms between keys, the row moved and the field showed the
-year 0027. The stored day was January 4, 2027, which was right.
+A date field sends an event for each part of the date, and each of them is a good
+day. If the handler stores them and the field shows the stored day, two things go
+wrong:
+
+- The page writes the day back while the person types the year. The field begins
+  the year again and ends as 0027, which the handler ignores. The month and the day
+  are new, and the year is the old one. With a change of the year, 6 of 38 dates
+  were stored wrong, and 4 of 10 in a second run at 80 ms between keys. With the
+  same year, the stored day was right and the field showed 0027.
+- If the list is sorted by this date, the row moves, and the field takes the next
+  digit for the day. `01032027` was stored as January 31 once. A row that moved
+  behind the last one that the page shows went away in the middle of the date, three
+  times of three.
+
+`meter-readings.md` found no way to prevent the first one in a pattern. This one
+works: when the row is opened, a value of the tab keeps its days and its place. The
+fields and the sorting use these until the row is closed.
+
+```text
+before: PerSession<Before | undefined>;   // set by the handler that opens the row
+<input type="date" value={dayText(one, s.before, "due", today)} onChange={…} />
+```
+
+The page then writes nothing into the field while somebody types. 64 of 64 dates
+were right, 16 of them with the page slowed four times. A day that the handler
+refuses stays in the field beside the message, and is gone when the row is opened
+again.

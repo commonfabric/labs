@@ -15,7 +15,10 @@ export const FIELDS =
   "display:grid;grid-template-columns:repeat(auto-fit, minmax(11rem, 1fr));gap:0.75rem";
 export const FIELD =
   "box-sizing:border-box;width:100%;min-width:0;min-height:2.5rem;padding:0.5rem;border:1px solid var(--cf-theme-color-border);border-radius:0.5rem;background-color:var(--cf-theme-color-background);color:var(--cf-theme-color-text);font-family:inherit;font-size:1rem";
-/** It is always in sight, because the row that it is about can be anywhere. */
+/**
+ * It is always in sight, because the row that it is about can be anywhere. So the
+ * page shows it only while no row is open: it would cover the fields.
+ */
 export const NOTICE =
   "position:sticky;bottom:1rem;display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem 1rem;padding:0.5rem 1rem;border:1px solid var(--cf-theme-color-border);border-radius:0.75rem;background-color:var(--cf-theme-color-surface)";
 export const MAP =

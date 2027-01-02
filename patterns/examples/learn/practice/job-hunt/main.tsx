@@ -27,7 +27,6 @@ import {
 import {
   act,
   add,
-  ask,
   change,
   hide,
   move,
@@ -57,7 +56,6 @@ import {
   isSoon,
   leaf,
   orderOf,
-  stepsOf,
   summary,
 } from "./hunt.ts";
 import { pictureOf, pictureText } from "./picture.ts";
@@ -84,18 +82,22 @@ export default pattern((s: PatternState<State>, { time }) => {
   // the new day while it is open.
   const now = time({ minutes: 15 });
   const today = dayIn(s.zone, now);
-  // Of two that are equally urgent, the one that was added last comes first.
-  const open = s.applications
-    .filter((one) => one.closed === undefined)
+  // Of two that are equally urgent, the one that was added last comes first. The
+  // open row keeps its place, also while its date changes.
+  const sorted = s.applications
     .toReversed()
-    .map((one) => ({ one, order: orderOf(one, today) }))
-    .toSorted((a, b) => a.order - b.order);
-  const closed = s.applications
-    .filter((one) => one.closed !== undefined)
-    .map((one) => ({ one, order: orderOf(one, today) }))
-    .toSorted((a, b) => a.order - b.order);
+    .map((one) => ({
+      one,
+      order: orderOf(one, today),
+      place: one === s.selected && s.before !== undefined
+        ? s.before.place
+        : orderOf(one, today),
+    }))
+    .toSorted((a, b) => a.place - b.place);
+  const open = sorted.filter((row) => row.one.closed === undefined);
+  const closed = sorted.filter((row) => row.one.closed !== undefined);
   const tasks = open.filter((row) => isSoon(row.order)).length;
-  const later = open[tasks];
+  const later = open.find((row) => !isSoon(row.place));
   const rows = s.closed ? closed.slice(0, s.most) : open.slice(0, s.most);
   const all = s.closed ? closed.length : open.length;
   const title = headline(
@@ -209,6 +211,7 @@ export default pattern((s: PatternState<State>, { time }) => {
                       onClick={() =>
                         select(s)({
                           application: one === s.selected ? undefined : one,
+                          place: order,
                         })}
                     >
                       <span style={leafStyle(isSoon(order))}>
@@ -224,22 +227,6 @@ export default pattern((s: PatternState<State>, { time }) => {
                           {advice(one, today)}
                         </span>
                       </span>
-                      <svg
-                        viewBox="0 0 52 12"
-                        width="52"
-                        height="12"
-                        aria-hidden="true"
-                      >
-                        {[1, 2, 3, 4].map((step) => (
-                          <circle
-                            cx={step * 13 - 6}
-                            cy="6"
-                            r={step === stepsOf(one) ? 4.5 : 2.5}
-                            fill="currentColor"
-                            fill-opacity={step <= stepsOf(one) ? 1 : 0.3}
-                          />
-                        ))}
-                      </svg>
                     </button>
                     {one === s.selected && (
                       <div style={BODY}>
@@ -273,7 +260,7 @@ export default pattern((s: PatternState<State>, { time }) => {
                                 aria-label={dueLabel(one)}
                                 type="date"
                                 style={FIELD}
-                                value={dayText(one, "due", today)}
+                                value={dayText(one, s.before, "due", today)}
                                 onChange={(e) =>
                                   setDay(s)({
                                     application: one,
@@ -364,7 +351,12 @@ export default pattern((s: PatternState<State>, { time }) => {
                                   aria-label={step.label}
                                   type="date"
                                   style={FIELD}
-                                  value={dayText(one, step.field, today)}
+                                  value={dayText(
+                                    one,
+                                    s.before,
+                                    step.field,
+                                    today,
+                                  )}
                                   onChange={(e) =>
                                     setDay(s)({
                                       application: one,
@@ -384,33 +376,16 @@ export default pattern((s: PatternState<State>, { time }) => {
                               Take back the last step
                             </cf-button>
                           )}
-                          {s.asking
-                            ? (
-                              <div style={BUTTONS}>
-                                Remove it, also from the picture?
-                                <cf-button
-                                  variant="outline"
-                                  onClick={() => ask(s)({ asking: false })}
-                                >
-                                  Keep it
-                                </cf-button>
-                                <cf-button
-                                  onClick={() =>
-                                    remove(s)({ application: one })}
-                                >
-                                  Yes, remove it
-                                </cf-button>
-                              </div>
-                            )
-                            : (
-                              <cf-button
-                                variant="ghost"
-                                color="neutral"
-                                onClick={() => ask(s)({ asking: true })}
-                              >
-                                Remove
-                              </cf-button>
-                            )}
+                          <details>
+                            <summary style="cursor:pointer;padding:0.5rem 0">
+                              Remove
+                            </summary>
+                            <cf-button
+                              onClick={() => remove(s)({ application: one })}
+                            >
+                              Remove it, also from the picture
+                            </cf-button>
+                          </details>
                         </details>
                       </div>
                     )}
@@ -428,10 +403,6 @@ export default pattern((s: PatternState<State>, { time }) => {
                 Show more
               </cf-button>
             )}
-            {
-              /* It stays in sight, and it would cover the fields of an open
-                row. */
-            }
             {s.last !== undefined && s.selected === undefined && (
               <div role="status" style={NOTICE}>
                 <span style="flex:1;min-width:0;overflow-wrap:anywhere">
