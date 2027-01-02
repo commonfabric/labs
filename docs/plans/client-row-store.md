@@ -53,20 +53,20 @@ pages on a server. It reaches 932 presses:
 
 | What the page shows before the answer | Presses |
 | --- | ---: |
-| Everything that the answer changes | 511 |
-| A part of it | 46 |
-| Nothing | 308 |
+| Everything that the answer changes | 515 |
+| A part of it | 48 |
+| Nothing | 302 |
 | The answer changes nothing on the page either | 67 |
 | Something that the answer then changes | 0 |
 
-For the 354 presses with a missing part it names what the browser lacked:
+For the 350 presses with a missing part it names what the browser lacked:
 
 | Missing | Presses |
 | --- | ---: |
 | A view that comes finished | 151 |
 | Inputs of the handler | 41 |
-| Work that only the server does | 129 |
-| Rows or labels | 33 |
+| Work that only the server does | 124 |
+| Rows or labels | 34 |
 
 36 of the 41 presses without an input of the handler come from tests that give the
 pattern a profile as an input. The server then keeps the state row of each person,
