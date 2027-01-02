@@ -38,12 +38,15 @@ export const corrects = test("takes another day for a loan", (t) => {
   });
   return [
     ada.sees(page.longest, "Drill"),
+    ada.presses(button("Nov 4, 2023, change the day when Tent left")),
     ada.fills(field("Day when Tent left"), "2023-10-31"),
     ada.sees(page.longest, "Tent"),
     ada.sees(page.away, [{ what: "Drill", days: 13 }, {
       what: "Tent",
       days: 14,
     }]),
+    // The page writes no day into the field while somebody types there.
+    ada.sees(field("Day when Tent left").value, "2023-11-04"),
     // The browser sends this date while a person types the year 2023.
     ada.fills(field("Day when Tent left"), "0202-10-31"),
     // And this while the day does not exist yet.
@@ -56,7 +59,10 @@ export const corrects = test("takes another day for a loan", (t) => {
       date: "2023-11-16",
     })).refused("handler"),
     // In the east, November 15 has begun. That counts as today.
+    ada.presses(button("Nov 1, 2023, change the day when Drill left")),
+    ada.lacks(field("Day when Tent left")),
     ada.fills(field("Day when Drill left"), "2023-11-15"),
+    ada.sees(field("Day when Drill left").value, "2023-11-01"),
     ada.sees(page.away, [{ what: "Drill", days: 0 }, {
       what: "Tent",
       days: 14,
