@@ -857,6 +857,8 @@ impl Machine<'_, '_, '_> {
         for (index, entry) in changes.iter_mut().enumerate() {
             entry.label = self.joined(admission.as_ref(), &entry.label)?;
             self.charge(1)?;
+            // RULING-PENDING(LABEL-131)
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/173
             if let Some(place) = known.get(&index)
                 && place.owned
                 && !self.labels.can_write_ids(&entry.label, &place.label)?

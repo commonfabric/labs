@@ -3417,6 +3417,139 @@ fn a_value_keeps_the_acting_person_as_the_reader_of_its_place() {
     assert_eq!(labels.collect::<Vec<_>>(), [owner, public]);
 }
 
+/// Two people know a row. What only one of them may read does not decide that the
+/// row goes or that its value changes, unless only that person can notice it.
+#[test]
+fn a_private_reason_does_not_change_what_another_person_knows() {
+    const OWN: PolicyId = PolicyId(0);
+    const BOTH: PolicyId = PolicyId(1);
+    let mut fixture = Fixture::new();
+    let people = ["owner", "other"].map(|name| Atom::User(name.into()));
+    let both = Label {
+        confidentiality: vec![people.into()],
+        ..Label::default()
+    };
+    let both = fixture.labels.intern(both).unwrap();
+    let (owner, public) = (fixture.secret.clone(), fixture.public.clone());
+    let mut plan = plan();
+    for (id, parameter) in [
+        (
+            OWN,
+            AtomParameter::Context {
+                value: ContextValue::Principal,
+            },
+        ),
+        (BOTH, AtomParameter::Int { value: 1 }),
+    ] {
+        let readers = PolicyAtom {
+            kind: atom_kind::USER,
+            parameters: vec![parameter],
+            guards: BTreeMap::new(),
+            evidence: BTreeMap::new(),
+        };
+        let clause = PolicyClause {
+            alternatives: BTreeSet::from([readers]),
+        };
+        let policy = PolicyDef {
+            integrity: IntegrityExpr::None,
+            confidentiality: Confidentiality {
+                clauses: BTreeSet::from([clause]),
+            },
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: None,
+        };
+        plan.policies.insert(id, policy);
+    }
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.policies.existence = Some(OWN);
+    relation.policies.declared_floor = Some(OWN);
+    relation.fields.get_mut(&FIELD).unwrap().floor = Some(BOTH);
+
+    let world = &mut fixture.world;
+    world.policies = [(OWN, owner.clone()), (BOTH, both.clone())].into();
+    world.existence.insert(RELATION, owner.clone());
+    world.field_labels.insert((RELATION, FIELD), owner.clone());
+    world.common_labels = [
+        ((RELATION, None), public.clone()),
+        ((RELATION, Some(FIELD)), both.clone()),
+    ]
+    .into();
+    for place in [
+        Destination::Membership(RELATION),
+        Destination::Field(RELATION, FIELD),
+    ] {
+        world.destinations.get_mut(&place).unwrap().ceiling = owner.clone();
+    }
+
+    let mut body = Body::new(&[OTHER]);
+    body.add(Operation::RowRemove { row: v(0) }, None);
+    let remove = handler(&mut plan, body.finish(Exit::Return { value: None }), &[]);
+    let mut body = Body::new(&[OTHER]);
+    let value = body.add(constant(0), Some(INT));
+    let set = Operation::RowSet {
+        row: v(0),
+        field: FIELD,
+        value,
+    };
+    body.add(set, None);
+    let set = handler(&mut plan, body.finish(Exit::Return { value: None }), &[]);
+    let mut body = Body::new(&[OTHER]);
+    let get = Operation::RowGet {
+        row: v(0),
+        field: FIELD,
+    };
+    let value = body.add(get, Some(INT));
+    let get = handler(&mut plan, body.finish(ret(value.0)), &[]);
+
+    // The reference to the row is where the private reason comes in.
+    let known = fixture.link();
+    let mut found = fixture.link();
+    found.label = owner.clone();
+    for (row, value, reason, removes, sets) in [
+        (&both, &both, &known, true, true),
+        (&both, &both, &found, false, false),
+        (&owner, &both, &found, true, true),
+        // Only the owner can read the value, and so notice that it is replaced.
+        (&both, &owner, &found, false, true),
+        // Nobody stored a label that names the readers of these.
+        (&public, &public, &found, true, true),
+        (&public, &both, &found, true, false),
+    ] {
+        let stored = Row {
+            existence: row.clone(),
+            fields: [(FIELD, Datum::new(Value::Int(9), value.clone()))].into(),
+        };
+        fixture.world.rows.insert(fixture.row.clone(), stored);
+        for (change, commits) in [(remove, removes), (set, sets)] {
+            let run = fixture.run(&plan, change, vec![reason.clone()], 256);
+            match run.result {
+                Ok(_) => assert!(commits, "{row:?} {value:?} {reason:?}"),
+                Err(failure) => {
+                    let refused = matches!(failure.fault, RunFault::WriteRefused(_));
+                    assert!(refused && !commits, "{failure:?}");
+                }
+            }
+            assert_eq!(run.changes.len(), usize::from(commits));
+        }
+        let run = fixture.run(&plan, get, vec![known.clone()], 256);
+        let read = run.result.unwrap();
+        assert_eq!(*read.value, Value::Int(9));
+        // Where the store names both people, a read does not add its own reader.
+        let shared = row == &both && value == &both;
+        assert_eq!(&read.label, if shared { &both } else { &owner });
+    }
+
+    // A public row without the value does not say whose it is either.
+    let row = fixture.world.rows.get_mut(&fixture.row).unwrap();
+    row.fields.clear();
+    let read = fixture.run(&plan, get, vec![known], 256).result.unwrap();
+    assert_eq!(*read.value, Value::Undefined);
+    assert_eq!(read.label, owner);
+    let run = fixture.run(&plan, set, vec![found], 256);
+    assert!(run.result.is_ok(), "{:?}", run.result);
+}
+
 #[test]
 fn a_statement_overrides_a_supplied_issuer_and_keeps_it_immutable() {
     let mut fixture = Fixture::new();

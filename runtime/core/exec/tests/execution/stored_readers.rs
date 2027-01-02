@@ -466,6 +466,10 @@ fn a_private_fact_does_not_decide_that_a_row_of_two_people_changes() {
         let body = format!("for (const item of s.pair) {change}");
         let stored = run_with_rows(&body, Label::default(), Some(both.clone()));
         assert!(stored.is_some(), "{body}");
+        // The list names Bob beside whoever acts. He may not read what Alice has.
+        let body = format!("if (s.own > 0) {body}");
+        let stored = run_with_rows(&body, user(ACTOR), Some(both.clone()));
+        assert!(stored.is_none(), "{body}");
     }
 }
 
