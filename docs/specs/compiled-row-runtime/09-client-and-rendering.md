@@ -202,8 +202,8 @@ dedicated worker.
     signed in as the same person and persona, and removes what has expired.
     Nothing of the page is visible before that. Then it shows what it showed, at
     the same place, and connects at once. If that takes longer than a second, it
-    says that the connection is interrupted. A page that had ended, and one for
-    another person, is loaded again.
+    says that the connection is interrupted. A page that had ended, one for
+    another person, and one whose history was opened are loaded again.
 
 Behavior is claimed for this module only where a browser test exercises it
 against the registered components (T-CLIENT-1).

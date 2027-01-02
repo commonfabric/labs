@@ -3395,6 +3395,25 @@ describe("row-shell-browser: going back", { ignore: unavailable }, () => {
     });
   });
 
+  it("loads a page again whose history was open", async () => {
+    await exerciseInstance(draftPage, async (page) => {
+      const history = page.getByRole("link", { name: "History" });
+      const back = page.getByRole("button", { name: "Step back" });
+      const kept = await drawDraft(page);
+      await history.click();
+      await back.waitFor();
+      await history.click();
+      await back.waitFor({ state: "hidden" });
+      await leave(page);
+      await goBack(page);
+      await kept.waitFor({ state: "detached" });
+      await history.click();
+      await back.click();
+      await page.locator('fieldset[aria-busy="false"]').getByText(/Preview #/)
+        .waitFor();
+    });
+  });
+
   it("shows nothing of the page once the browser is signed in as nobody", async () => {
     await exerciseInstance(draftPage, async (page) => {
       const kept = await drawDraft(page);

@@ -68,7 +68,7 @@ async function checkAssets(origin: string, manifest: BuildManifest) {
       expect(response.headers.get("content-encoding")).toBe("gzip");
       expect(response.headers.get("content-type")).toBe(file.contentType);
       expect(response.headers.get("cache-control")).toContain(
-        path === file.path ? "immutable" : "no-store",
+        path === file.path ? "immutable" : "no-cache",
       );
       expect(sha256(await response.bytes()).toHex()).toBe(file.sha256);
     }
@@ -1878,9 +1878,10 @@ it("discards an untouched preview on exit after opening History from a live view
       // Where each document gets a frame host of its own, as Chrome does by
       // default, neither Playwright nor DevTools reports what the document
       // being left sends once the navigation commits, though a server still
-      // receives it. This test watches the page's frames, so it keeps the
-      // document in the host it was loaded in.
-      "--disable-features=RenderDocument",
+      // receives it. That also holds for a document that Chrome keeps for a
+      // person who goes back. This test watches the page's frames, so it keeps
+      // the document in the host it was loaded in, and lets it end.
+      "--disable-features=RenderDocument,BackForwardCache",
     ],
   ));
 
