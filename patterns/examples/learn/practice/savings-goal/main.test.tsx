@@ -1,4 +1,7 @@
-/** The clock of a test starts on November 14, 2023, and only `wait` moves it. */
+/**
+ * The clock of a test starts on November 14, 2023, which is the day 19675, and
+ * only `wait` moves it.
+ */
 
 import {
   button,
@@ -89,7 +92,7 @@ export const refuses = test("refuses what cannot be right", (t) => {
     ada.fills(field("Day"), "2023-11-15"),
     ada.presses(button("Take out")).refused("handler"),
     ada.presses(control("form", "Put money in")),
-    ada.sees(page.payments, [{ day: "November 15, 2023", amount: "€40.00" }]),
+    ada.sees(page.payments, [{ day: 19676, cents: 4000 }]),
   ];
 });
 
@@ -109,8 +112,42 @@ export const removes = test("removes a payment and takes it back", (t) => {
     ada.presses(button("Undo")),
     ada.sees(page.balance, "€10.00"),
     ada.sees(page.payments, [
-      { day: "November 1, 2023", amount: "€40.00", note: "Birthday" },
-      { day: "November 14, 2023", amount: "−€30.00" },
+      { day: 19662, cents: 4000, note: "Birthday" },
+      { day: 19675, cents: -3000 },
     ]),
+  ];
+});
+
+export const many = test("shows many payments in parts", (t) => {
+  const ada = t.owner("Ada");
+  const page = SavingsGoal({
+    payments: [
+      { day: 19601, cents: 101, note: "" },
+      { day: 19602, cents: 102, note: "" },
+      { day: 19603, cents: 103, note: "" },
+      { day: 19604, cents: 104, note: "" },
+      { day: 19605, cents: 105, note: "" },
+      { day: 19606, cents: 106, note: "" },
+      { day: 19607, cents: 107, note: "" },
+      { day: 19608, cents: 108, note: "" },
+      { day: 19609, cents: 109, note: "" },
+      { day: 19610, cents: 110, note: "" },
+      { day: 19611, cents: 111, note: "" },
+      { day: 19612, cents: 112, note: "" },
+      { day: 19613, cents: 113, note: "" },
+    ],
+  });
+  return [
+    ada.sees(button("Remove €1.13 of Sep 13, 2023").count, 1),
+    ada.sees(button("Remove €1.02 of Sep 2, 2023").count, 1),
+    ada.lacks(button("Remove €1.01 of Sep 1, 2023")),
+    ada.lacks(button("Newer")),
+    ada.presses(button("Older")),
+    ada.lacks(button("Older")),
+    ada.lacks(button("Remove €1.02 of Sep 2, 2023")),
+    ada.presses(button("Remove €1.01 of Sep 1, 2023")),
+    // Nothing is left here, and the way back stays.
+    ada.presses(button("Newer")),
+    ada.sees(button("Remove €1.13 of Sep 13, 2023").count, 1),
   ];
 });

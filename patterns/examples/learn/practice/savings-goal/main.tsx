@@ -38,7 +38,8 @@ import { dateOf, dayNumber, longDate, shortDate } from "./dates.ts";
 import { centsStyle, FIELD, LABEL, MUTED, PUT_IN, TAKE_OUT } from "./styles.ts";
 
 interface Payment {
-  day: Temporal.PlainDate;
+  /** Counted from January 1, 1970, as `utcDay` counts. */
+  day: number;
 
   /** Whole cents. Money that was taken out is below zero. */
   cents: number;
@@ -57,9 +58,18 @@ interface State {
   amount: PerSession<Default<string, "">>;
   note: PerSession<Default<string, "">>;
   day: PerSession<string | undefined>;
+
+  /** How many of the newest payments this tab has turned past. */
+  passed: PerSession<Default<number, 0>>;
 }
 
-type Removed = { day: Temporal.PlainDate; cents: number; note: string };
+/**
+ * How many payments the list shows at once. A page that showed 70 of them would
+ * be more work than a page may do, and nobody could open it any more.
+ */
+const AT_ONCE = 12;
+
+type Removed = { day: number; cents: number; note: string };
 
 const typeAmount = handler<{ value: string }, State>((e, s) => {
   s.amount = e.value;
@@ -84,27 +94,28 @@ const pay = handler<{ out: boolean; day: string }, State>(
       throw new Error("Write an amount such as 40 or 12.50.");
     }
     if (e.day === "") throw new Error("Choose the day.");
-    const day = Temporal.PlainDate.from(e.day);
+    const date = Temporal.PlainDate.from(e.day);
     // `utcDay` is the day in UTC. In Sydney the next day has already begun for
     // half of that day, so the handler takes that day as well.
-    if (Temporal.PlainDate.compare(day, dateOf(utcDay + 1)) > 0) {
+    if (dayNumber(date) > utcDay + 1) {
       throw new Error("This day is still to come.");
     }
     // A date field takes "27" as the year 27.
-    if (day.year < 1900) {
+    if (date.year < 1900) {
       throw new Error("Write all four digits of the year.");
     }
     if (e.out && sum(s.payments) < cents) {
       throw new Error("There is less money than that.");
     }
     s.payments.push({
-      day,
+      day: dayNumber(date),
       cents: e.out ? -cents : cents,
       note: s.note.trim(),
     });
     s.amount = "";
     s.note = "";
     s.day = undefined;
+    s.passed = 0;
   },
 );
 
@@ -128,6 +139,13 @@ const undo = handler<void, State>((_, s) => {
   s.last = undefined;
 });
 
+const turn = handler<{ by: number }, State>(({ by }, s) => {
+  const to = s.passed + by;
+  // A quick second press on "Older" must not leave the list empty.
+  if (by > 0 && to >= s.payments.length) return;
+  s.passed = Math.max(0, to);
+});
+
 const rename = handler<{ value: string }, State>(({ value }, s) => {
   if (value.trim() === "") throw new Error("Write what you save for.");
   s.thing = value.trim();
@@ -143,17 +161,11 @@ const setGoal = handler<{ value: string }, State>(({ value }, s) => {
 
 export default pattern((s: PatternState<State>, { utcDay }) => {
   const isExample = s.payments.length === 0;
-  const stored = s.payments
-    .map((payment) => ({
-      payment,
-      day: dayNumber(payment.day),
-      cents: payment.cents,
-      note: payment.note,
-    }))
-    .toSorted((a, b) => a.day - b.day);
+  const sorted = s.payments.toSorted((a, b) => a.day - b.day);
   const steps = isExample
     ? exampleSteps(utcDay)
-    : stored.map(({ day, cents }) => ({ day, cents }));
+    : sorted.map(({ day, cents }) => ({ day, cents }));
+  const listed = sorted.toReversed().slice(s.passed).slice(0, AT_ONCE);
   // The day changes at midnight in UTC, so an evening in America already counts
   // as the next day. A payment from Sydney can be one day ahead.
   const today = Math.max(utcDay, steps.at(-1)?.day ?? utcDay);
@@ -173,17 +185,14 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
   const line = balanceLine(steps, today, frame);
   const payment = pay(s);
   const removePayment = remove(s);
+  const turnBy = turn(s);
   const day = s.day ?? dateOf(utcDay).toString();
   return {
     isExample,
     balance: money(balance),
     forecast: headline(result),
     pace: explain(result),
-    payments: stored.map(({ day, cents, note }) => ({
-      day: longDate(day),
-      amount: money(cents),
-      note,
-    })),
+    payments: sorted,
     [TITLE]: `Savings: ${s.thing}`,
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#0f6e84", dark: "#7fd0e3" } }}>
@@ -324,7 +333,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
           </form>
 
           <section aria-label="Payments" style="display:grid">
-            {stored.toReversed().map((row) => (
+            {listed.map((row) => (
               <div style="display:flex;align-items:center;gap:0.75rem;padding:0.5rem 0;border-top:1px solid var(--cf-theme-color-border)">
                 <span style={`flex:0 0 5.5rem;${MUTED}`}>
                   {shortDate(row.day)}
@@ -342,12 +351,35 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                   aria-label={`Remove ${money(row.cents)} of ${
                     shortDate(row.day)
                   }`}
-                  onClick={() => removePayment({ payment: row.payment })}
+                  onClick={() => removePayment({ payment: row })}
                 >
                   ×
                 </cf-button>
               </div>
             ))}
+            {(s.passed > 0 || sorted.length > AT_ONCE) && (
+              <div style="display:flex;align-items:center;gap:0.5rem;padding:0.5rem 0;border-top:1px solid var(--cf-theme-color-border)">
+                <span style={`flex:1;${MUTED}`}>
+                  {sorted.length} payments
+                </span>
+                {s.passed > 0 && (
+                  <cf-button
+                    variant="outline"
+                    onClick={() => turnBy({ by: -AT_ONCE })}
+                  >
+                    Newer
+                  </cf-button>
+                )}
+                {s.passed + AT_ONCE < sorted.length && (
+                  <cf-button
+                    variant="outline"
+                    onClick={() => turnBy({ by: AT_ONCE })}
+                  >
+                    Older
+                  </cf-button>
+                )}
+              </div>
+            )}
             {s.last !== undefined && (
               <div
                 role="status"
