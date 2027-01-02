@@ -139,7 +139,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
     [TITLE]: "Practice room",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#8a4b1f", dark: "#eab07c" } }}>
-        <main style="display:grid;gap:1rem;max-width:62rem;margin:0 auto;padding:1.25rem 1rem 3rem">
+        <main style="display:grid;gap:1rem;box-sizing:border-box;width:100%;max-width:62rem;margin:0 auto;padding:1.25rem 1rem 3rem">
           <header style="display:flex;flex-wrap:wrap;gap:0.75rem;align-items:center;justify-content:space-between">
             <h1 style="margin:0;font-size:1.6rem">Practice room</h1>
             {me === undefined && own !== "" && (
