@@ -231,28 +231,32 @@ export default pattern((s: PatternState<State>, { viewer }) => {
               {forMe.length > 0 && (
                 <section aria-label="For you" style={stack}>
                   <h2 style={heading}>Washed up for you</h2>
-                  {forMe.map((find) => (
-                    <div style={stack}>
-                      <div style={row}>
-                        <span style="flex:1 1 10rem;min-width:0;overflow-wrap:anywhere">
-                          {find.opened ? "" : "New: "}From {nameOf(find.from)}
-                        </span>
-                        <cf-button
-                          aria-label={`${
-                            s.open === find ? "Roll up" : "Open"
-                          } the letter from ${nameOf(find.from)}`}
-                          color="primary"
-                          variant={s.open === find ? "outline" : "solid"}
-                          onClick={() => look(s)({ find })}
-                        >
-                          {s.open === find
-                            ? "Roll it up again"
-                            : "Pull the cork"}
-                        </cf-button>
+                  {forMe.map((find) => {
+                    // Computed before `nameOf()` reads the profile. A component
+                    // takes no value that depends on a private one.
+                    const isOpen = s.open === find;
+                    const label = `${
+                      isOpen ? "Roll up" : "Open"
+                    } the letter from ${find.from.name}`;
+                    return (
+                      <div style={stack}>
+                        <div style={row}>
+                          <span style="flex:1 1 10rem;min-width:0;overflow-wrap:anywhere">
+                            {find.opened ? "" : "New: "}From {nameOf(find.from)}
+                          </span>
+                          <cf-button
+                            aria-label={label}
+                            color="primary"
+                            variant={isOpen ? "outline" : "solid"}
+                            onClick={() => look(s)({ find })}
+                          >
+                            {isOpen ? "Roll it up again" : "Pull the cork"}
+                          </cf-button>
+                        </div>
+                        {isOpen && <Letter bottle={find.bottle} />}
                       </div>
-                      {s.open === find && <Letter bottle={find.bottle} />}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </section>
               )}
 
@@ -271,7 +275,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     ).map(
                       (person) => (
                         <cf-button
-                          aria-label={`For ${nameOf(person)}`}
+                          aria-label={`For ${person.name}`}
                           variant="outline"
                           size="lg"
                           onClick={() => take(s)({ to: person })}

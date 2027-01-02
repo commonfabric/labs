@@ -6,6 +6,7 @@
 
 import { button, field, test } from "@commonfabric/pattern-language/test";
 
+import Profile from "../../testing/profile.tsx";
 import Shore from "./main.tsx";
 
 export const floats = test("a bottle goes from the hand to the sea", (t) => {
@@ -71,5 +72,29 @@ export const visitor = test("a reader only walks along", (t) => {
   return [
     ada.sends(shore.join, { name: "Ada" }),
     kim.sees(button("For Ada").count, 0),
+  ];
+});
+
+export const shared = test("a name that only some may read", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.owner("Ben");
+  const profile = Profile({ friends: [ada] });
+  const shore = Shore({
+    people: [
+      { principal: ada, name: "Ada" },
+      { principal: ben, name: "Ben", profile },
+    ],
+  });
+  return [
+    ben.sends(profile.rename, { displayName: "Benno" }),
+    ben.sends(profile.hide, undefined),
+    // The server would refuse Ada the page if a button took the private name.
+    ada.sees(button("For Ben", shore).count, 1),
+    ben.presses(button("For Ada", shore)),
+    ben.sends(shore.throwIn, ({ read }) => ({ find: read(shore.finds)[0] })),
+    ada.presses(button("Open the letter from Ben", shore)),
+    ada.sees(button("Roll up the letter from Ben", shore).count, 1),
+    ada.presses(button("For Ben", shore)),
+    ada.sees(button("Put the bottle back", shore).count, 1),
   ];
 });
