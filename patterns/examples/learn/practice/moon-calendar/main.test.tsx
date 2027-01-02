@@ -17,7 +17,7 @@ export const tonight = test("counts to the next full moon", (t) => {
   const ada = t.owner("Ada");
   const page = MoonCalendar({});
   return [
-    ada.sees(page.moon, "Waxing crescent, 4% lit"),
+    ada.sees(page.moon, "Waxing crescent, 3% lit"),
     ada.sees(page.nextFull, "Monday, November 27, in 13 days"),
     ada.sees(page.nextNew, "Tuesday, December 12, in 28 days"),
     wait({ days: 13 }),
@@ -28,8 +28,8 @@ export const tonight = test("counts to the next full moon", (t) => {
   ];
 });
 
-// NASA has February 1, August 28 and October 26 for 2026, and February 20,
-// April 20 and November 14 for 2027. The other 19 days are the same.
+// These are the dates of NASA. On June 29, 2026, the moon is full three minutes
+// before midnight.
 export const years = test("finds the full moons of 2026 and 2027", (t) => {
   const ada = t.owner("Ada");
   const page = MoonCalendar({});
@@ -40,31 +40,31 @@ export const years = test("finds the full moons of 2026 and 2027", (t) => {
     ada.sees(page.year, 2026),
     ada.sees(page.fullMoons, [
       "3",
-      "2",
+      "1",
       "3",
       "2",
       "1, 31",
       "29",
       "29",
-      "27",
+      "28",
       "26",
-      "25",
+      "26",
       "24",
       "24",
     ]),
     ada.presses(button("Year after")),
     ada.sees(page.fullMoons, [
       "22",
-      "21",
+      "20",
       "22",
-      "21",
+      "20",
       "20",
       "19",
       "18",
       "17",
       "15",
       "15",
-      "13",
+      "14",
       "13",
     ]),
   ];
@@ -96,11 +96,11 @@ export const nights = test("shows the moon of other nights in order", (t) => {
         moon: "Full moon, 100% lit",
         when: "Monday, October 18, 1948",
       },
-      { moon: "Waxing crescent, 35% lit", when: "Sunday, July 20, 1969" },
+      { moon: "Waxing crescent, 30% lit", when: "Sunday, July 20, 1969" },
       { name: "Mila was born", moon: "Full moon, 100% lit" },
       {
         name: "Camping by the lake",
-        moon: "Waxing gibbous, 98% lit",
+        moon: "Waxing gibbous, 99% lit",
         when: "Saturday, July 17, 2027 · in 1341 days",
       },
       { name: "Total eclipse of the moon", moon: "Full moon, 100% lit" },

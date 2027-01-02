@@ -86,3 +86,34 @@ A module had `interface Step { day: number; cents: number }` and a function
 `interface Frame` with `Record is not assignable to Row`. With `type` in place of
 `interface` both compile. This is the rule of "A record in the state must have a
 `type` and not an `interface`" in `b11-13.md`, for the arguments of functions.
+
+### A computed list in the body costs a view far more than the same work in its rows
+
+Kind: surprise, documentation. Severity: costs time. Checked: run.
+
+This adds numbers to "A time in a zone is expensive, and a derived list is
+calculated again" in `b19-20.md`. moon-calendar computes about 10,000 units of
+work for each night that it lists. With this form, 20 nights had room to spare
+and 40 gave `projection refused: Limit`:
+
+```text
+const nights = s.nights.map((night) => describe(night, today)).toSorted((a, b) => a.day - b.day);
+… {nights.map((row) => <p>{row.name} {row.moon}</p>)}
+```
+
+With this one, 90 nights left as much room as 20:
+
+```text
+const nights = s.nights.toSorted((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
+… {nights.map((night) => { const row = describe(night, today); return <p>{row.name} {row.moon}</p>; })}
+```
+
+The same happened with a fixed list of twelve months whose rows held computed
+texts: eight months worked, and nine did not, although one month took only 50,000
+of the 1,048,576 units. I did not find out which step repeats the work. The guide
+should say: sort by stored fields, and compute in the row. The
+message names neither the limit nor the expression.
+
+Costs, measured in a loop in a handler: 400 for a function with five
+multiplications, a `Math.round` and a `Math.abs`, 440 for a template text with
+four numbers, 3,500 for a sum of eight such functions.

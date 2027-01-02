@@ -23,9 +23,9 @@ import {
   bigMoon,
   dayOf,
   disks,
-  fullDays,
-  litDisks,
-  nextTime,
+  fullMoons,
+  litParts,
+  nextDay,
   noonOf,
   percentLit,
   phaseAt,
@@ -116,9 +116,7 @@ function describe(night: Night, today: number) {
   const day = dayNumber(date);
   const phase = phaseAt(noonOf(day));
   return {
-    night,
     name: night.name,
-    day,
     phase,
     moon: `${phaseName(phase)}, ${percentLit(phase)}% lit`,
     when: `${inWords(date)}, ${date.year}${
@@ -138,14 +136,15 @@ export default pattern((s: PatternState<State>, { time }) => {
   const today = dayOf(now);
   const phase = phaseAt(now);
   // From the start of today on, so that a full moon stays here until midnight.
-  const full = dayOf(nextTime(0.5, today * 86400));
-  const dark = dayOf(nextTime(0, today * 86400));
+  const full = nextDay(0.5, today);
+  const dark = nextDay(0, today);
   const date = dateOf(today);
   const year = s.year ?? date.year;
   const months = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-  const nights = s.nights
-    .map((night) => describe(night, today))
-    .toSorted((a, b) => a.day - b.day);
+  // Dates written like "2027-07-17" are in order when their texts are.
+  const nights = s.nights.toSorted((a, b) =>
+    a.date < b.date ? -1 : a.date > b.date ? 1 : 0
+  );
   const turnBy = turn(s);
   const removeNight = remove(s);
   return {
@@ -155,9 +154,12 @@ export default pattern((s: PatternState<State>, { time }) => {
     year,
     fullMoons: months.map((month) => {
       const first = new Temporal.PlainDate(year, month, 1);
-      return fullDays(dayNumber(first), first.daysInMonth);
+      return fullMoons(dayNumber(first), first.daysInMonth).days;
     }),
-    nights: nights.map(({ name, moon, when }) => ({ name, moon, when })),
+    nights: nights.map((night) => {
+      const { name, moon, when } = describe(night, today);
+      return { name, moon, when };
+    }),
     turn: turnBy,
     [TITLE]: "Moon calendar",
     [UI]: (
@@ -169,16 +171,16 @@ export default pattern((s: PatternState<State>, { time }) => {
           >
             <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:1.5rem 3rem">
               <svg
-                viewBox="0 0 200 200"
+                viewBox="0.5 0.5 9 9"
                 width="220"
                 height="220"
                 aria-hidden="true"
               >
-                <circle cx="100" cy="100" r="90" fill="#232a50" />
+                <circle cx="5" cy="5" r="4" fill="#232a50" />
                 <path d={bigMoon(phase, s.south)} fill="#f6f0da" />
                 <path
                   d={SEAS}
-                  transform={s.south ? "rotate(180 100 100)" : "rotate(0)"}
+                  transform={s.south ? "rotate(180 5 5)" : "rotate(0)"}
                   fill="#000000"
                   fill-opacity="0.16"
                 />
@@ -233,28 +235,24 @@ export default pattern((s: PatternState<State>, { time }) => {
               </div>
               {months.map((month) => {
                 const first = new Temporal.PlainDate(year, month, 1);
-                const start = dayNumber(first);
                 const days = first.daysInMonth;
+                const start = dayNumber(first);
+                const full = fullMoons(start, days);
                 const isNow = year === date.year && month === date.month;
+                const name = monthName(month);
                 return (
                   <div style="display:grid;grid-template-columns:1.75rem minmax(0, 1fr) 2.25rem;align-items:center;gap:0.5rem;font-size:0.8125rem">
-                    <span>{monthName(month).slice(0, 3)}</span>
+                    <span>{name.slice(0, 3)}</span>
                     <svg
                       viewBox="0 0 310 10"
                       role="img"
-                      aria-label={`Full moon on ${monthName(month)} ${
-                        fullDays(start, days)
-                      }`}
+                      aria-label={full.days === ""
+                        ? `No full moon in ${name}`
+                        : `Full moon on ${name} ${full.days}`}
                     >
                       <path d={disks(days)} fill="#232a50" />
-                      <path
-                        d={litDisks(start, days, s.south, false)}
-                        fill="#cfd5ec"
-                      />
-                      <path
-                        d={litDisks(start, days, s.south, true)}
-                        fill="#ffc93c"
-                      />
+                      <path d={litParts(start, days, s.south)} fill="#cfd5ec" />
+                      <path d={full.path} fill="#ffc93c" />
                       {isNow && (
                         <circle
                           cx={date.day * 10 - 5}
@@ -270,15 +268,16 @@ export default pattern((s: PatternState<State>, { time }) => {
                       aria-hidden="true"
                       style="color:#ffd873;font-variant-numeric:tabular-nums"
                     >
-                      {fullDays(start, days)}
+                      {full.days}
                     </span>
                   </div>
                 );
               })}
               <p style="margin:0.75rem 0 0;padding:0 0.25rem;font-size:0.8125rem;color:#b9c1e0">
                 Full moons are yellow, with their days beside them, and a ring
-                marks today. This calendar counts with moons of equal length, so
-                one date in four is a day early or late.
+                marks today. From 1901 to 2100, the times behind them are at
+                most 23 minutes off, so a day can be wrong only for a moon that
+                is full around midnight in UTC.
               </p>
             </div>
           </section>
@@ -297,33 +296,36 @@ export default pattern((s: PatternState<State>, { time }) => {
             style="display:grid;grid-template-columns:minmax(0, 1fr);gap:1rem"
           >
             <h2 style="margin:0;font-size:1.25rem">The moon on other nights</h2>
-            {nights.map((row) => (
-              <div style="display:flex;align-items:center;gap:1rem">
-                <svg
-                  viewBox="0 0 200 200"
-                  width="44"
-                  height="44"
-                  aria-hidden="true"
-                >
-                  <circle cx="100" cy="100" r="98" fill="#232a50" />
-                  <path d={bigMoon(row.phase, s.south)} fill="#f6f0da" />
-                </svg>
-                <div style="flex:1;min-width:0">
-                  <strong>{row.name}</strong>
-                  <div>{row.moon}</div>
-                  <div style={MUTED}>{row.when}</div>
+            {nights.map((night) => {
+              const row = describe(night, today);
+              return (
+                <div style="display:flex;align-items:center;gap:1rem">
+                  <svg
+                    viewBox="0.5 0.5 9 9"
+                    width="44"
+                    height="44"
+                    aria-hidden="true"
+                  >
+                    <circle cx="5" cy="5" r="4.3" fill="#232a50" />
+                    <path d={bigMoon(row.phase, s.south)} fill="#f6f0da" />
+                  </svg>
+                  <div style="flex:1;min-width:0">
+                    <strong>{row.name}</strong>
+                    <div>{row.moon}</div>
+                    <div style={MUTED}>{row.when}</div>
+                  </div>
+                  <cf-button
+                    color="neutral"
+                    variant="ghost"
+                    size="lg"
+                    aria-label={`Remove ${row.name}`}
+                    onClick={() => removeNight({ night })}
+                  >
+                    ×
+                  </cf-button>
                 </div>
-                <cf-button
-                  color="neutral"
-                  variant="ghost"
-                  size="lg"
-                  aria-label={`Remove ${row.name}`}
-                  onClick={() => removeNight({ night: row.night })}
-                >
-                  ×
-                </cf-button>
-              </div>
-            ))}
+              );
+            })}
             {s.last !== undefined && (
               <div
                 role="status"
