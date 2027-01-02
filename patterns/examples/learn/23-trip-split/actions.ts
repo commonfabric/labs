@@ -4,9 +4,10 @@ import {
   type Default,
   handler,
   type PerSession,
+  type Principal,
 } from "@commonfabric/pattern-language";
 
-import type { People } from "../people.ts";
+import type { People, Person } from "../people.ts";
 import { centsIn } from "./money.ts";
 import {
   type Absence,
@@ -43,6 +44,13 @@ export interface State extends People {
   newAmount: PerSession<Default<string, "">>;
 }
 
+/** The sender's own row, without which nobody can change the trip. */
+function member(people: readonly Person[], issuer: Principal): Person {
+  const me = people.find((p) => p.principal === issuer);
+  if (me === undefined) throw new Error("Join the trip first.");
+  return me;
+}
+
 /** The page shows this many expenses at once. */
 export const SHOWN = 30;
 
@@ -55,8 +63,7 @@ export const turn = handler<{ by: number }, State>(({ by }, s) => {
 /** "I paid this." Nobody can say it for somebody else. */
 export const claim = handler<{ expense: Expense }, State>(
   ({ expense }, s, { issuer }) => {
-    const me = s.people.find((p) => p.principal === issuer);
-    if (me === undefined) throw new Error("Join the trip first.");
+    const me = member(s.people, issuer);
     const payment = s.payments.find((p) => p.expense === expense);
     if (payment !== undefined) {
       // The second of two quick presses finds the sender's own payment.
@@ -84,7 +91,8 @@ export const unclaim = handler<{ expense: Expense }, State>(
  * `putBack` is for that one.
  */
 export const removeExpense = handler<{ expense: Expense }, State>(
-  ({ expense }, s) => {
+  ({ expense }, s, { issuer }) => {
+    member(s.people, issuer);
     if (s.payments.some((p) => p.expense === expense)) {
       throw new Error("Somebody has paid this.");
     }
@@ -97,7 +105,8 @@ export const removeExpense = handler<{ expense: Expense }, State>(
   },
 );
 
-export const putBack = handler<void, State>((_, s) => {
+export const putBack = handler<void, State>((_, s, { issuer }) => {
+  member(s.people, issuer);
   if (s.dropped === undefined) return;
   const { title, icon, cents } = s.dropped;
   s.expenses.push({ title, icon, cents });
@@ -108,8 +117,7 @@ export const putBack = handler<void, State>((_, s) => {
 /** Says whether the sender takes a share of an expense. */
 export const takePart = handler<{ expense: Expense; part: boolean }, State>(
   ({ expense, part }, s, { issuer }) => {
-    const me = s.people.find((p) => p.principal === issuer);
-    if (me === undefined) throw new Error("Join the trip first.");
+    const me = member(s.people, issuer);
     const absence = s.absences.find((a) =>
       a.expense === expense && a.person === me
     );
@@ -135,8 +143,7 @@ export const editAmount = handler<{ value: string }, State>(({ value }, s) => {
  */
 export const add = handler<{ title?: string; amount?: string }, State>(
   ({ title, amount }, s, { issuer }) => {
-    const me = s.people.find((p) => p.principal === issuer);
-    if (me === undefined) throw new Error("Join the trip first.");
+    const me = member(s.people, issuer);
     const name = (title ?? s.newTitle).trim();
     const cents = centsIn(amount ?? s.newAmount);
     if (name === "") throw new Error("What did you pay for?");

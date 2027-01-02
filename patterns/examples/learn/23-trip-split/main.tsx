@@ -137,7 +137,10 @@ export default pattern((s: PatternState<State>, { viewer }) => {
     takePart: part,
     add: added,
     removeExpense: removed,
+    putBack: undo,
+    transfers: s.transfers,
     record: recorded,
+    takeBack: back,
     turn: go,
     [TITLE]: "Lake weekend",
     [UI]: (

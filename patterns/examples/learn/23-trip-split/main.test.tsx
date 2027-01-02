@@ -200,6 +200,34 @@ export const ownWord = test("nobody speaks for somebody else", (t) => {
       cents: 2615,
     })).refused("handler"),
     ada.sees(trip.people, (p) => p[0].cents === 0),
+
+    // Cleo cannot take it back either.
+    cleo.lacks(button("Take back")),
+    cleo.sends(
+      trip.takeBack,
+      ({ read }) => ({ transfer: read(trip.transfers)[0] }),
+    ).refused("handler"),
+    ada.presses(button("Take back")),
+    ada.sees(trip.transfers, []),
+  ];
+});
+
+export const members = test("only who has joined changes the list", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const trip = TripSplit({});
+  return [
+    ada.sends(trip.join, { name: "Ada" }),
+    ben.lacks(button("Remove: Gas for the car")),
+    ben.sends(
+      trip.removeExpense,
+      ({ read }) => ({ expense: read(trip.expenses)[2] }),
+    ).refused("handler"),
+    ada.presses(button("Remove: Gas for the car")),
+    ben.sends(trip.putBack, undefined).refused("handler"),
+    ada.sees(trip.expenses, (e) => e.length === 3),
+    ada.presses(button("Undo")),
+    ada.sees(trip.expenses, (e) => e.length === 4),
   ];
 });
 
