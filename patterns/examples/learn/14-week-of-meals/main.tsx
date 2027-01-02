@@ -56,6 +56,8 @@ function progress(open: number): string {
 }
 
 export default pattern((s: PatternState<State>) => {
+  // The compiler repeats the view of an evening for each entry of this list.
+  // With more controls in each, store the days, as `practice/day-plan` does.
   const evenings: Evening[] = [
     "Monday",
     "Tuesday",
