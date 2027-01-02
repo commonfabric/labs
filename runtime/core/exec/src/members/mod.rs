@@ -37,18 +37,14 @@ pub fn member_argument(
     }
     for (id, field) in fields {
         if field.optional && !record.contains_key(&id.0) {
-            let by = labels
-                .observed(&event.label)
-                .map_err(|_| Refusal::Refused)?;
+            let by = labels.observed(&event.label)?;
             record.insert(id.0, Datum::new(Value::Undefined, labels.computed(&by)));
         }
     }
     if &record == values {
         return Ok(event.clone());
     }
-    let inputs = labels
-        .observed(&event.label)
-        .map_err(|_| Refusal::Refused)?;
+    let inputs = labels.observed(&event.label)?;
     Ok(Datum::new(Value::Record(record), labels.computed(&inputs)))
 }
 
@@ -72,12 +68,12 @@ impl Member {
         write: bool,
     ) -> Result<crate::runtime::collaborative::Address, Refusal> {
         if self.plan != provider.hash() {
-            return Err(Refusal::Refused);
+            return Err(Refusal::InvalidInput);
         }
         let input = reader
             .member_text(interface, field, provider, write)
-            .map_err(|_| Refusal::Refused)?;
-        world.inputs.get(&input).cloned().ok_or(Refusal::Refused)
+            .map_err(|_| Refusal::InvalidInput)?;
+        world.inputs.get(&input).cloned().ok_or(Refusal::Evidence)
     }
 
     /// Resolves an admitted send against the host's current instance binding.
@@ -98,13 +94,13 @@ impl Member {
             || !matches!(&*target.value, crate::Value::Reference(crate::Reference::Handle(id)) if *id == self.instance)
             || send.destination != Destination::Member(*interface, *verb)
         {
-            return Err(Refusal::Refused);
+            return Err(Refusal::InvalidInput);
         }
         let handler = reader
             .member_verb(*interface, *verb, provider)
-            .map_err(|_| Refusal::Refused)?;
-        let sent = Arguments::required(reader, *interface, *verb).ok_or(Refusal::Refused)?;
-        let received = Arguments::received(provider, handler).ok_or(Refusal::Refused)?;
+            .map_err(|_| Refusal::InvalidInput)?;
+        let sent = Arguments::required(reader, *interface, *verb).ok_or(Refusal::InvalidInput)?;
+        let received = Arguments::received(provider, handler).ok_or(Refusal::InvalidInput)?;
         let mut argument = member_argument(provider, sent, received, event, labels)?;
         let selection = crate::cfc::join(labels, &send.label, &target.label)?;
         argument.label = crate::cfc::observe(labels, &argument.label, &selection)?;

@@ -6,7 +6,7 @@ use commonfabric_core_exec::{
     render::{Command, RenderBatch},
 };
 use commonfabric_core_ir::identity::Id;
-use commonfabric_core_store::schema::outcome::{Reason, ReasonClass};
+use commonfabric_core_store::schema::outcome::{ReasonClass, ReceivedReason as Reason};
 use commonfabric_core_verify::verify_plan_with_imports;
 
 const SESSION_LIST: &str = include_str!("../../../../shell/test/session-list.fixture.tsx");
@@ -1109,7 +1109,7 @@ fn stated(event: &Event) -> Option<String> {
 
 /// The server lacks a value that the event `id` reads.
 fn lacking(sequence: u64, id: &[u8]) -> Frame {
-    let reason = Reason::new(ReasonClass::Dependency);
+    let reason = Reason::plain(ReasonClass::Dependency);
     settled(sequence, id.to_vec(), Outcome::NotRun(reason))
 }
 
@@ -1163,7 +1163,7 @@ fn a_press_names_the_earlier_one_that_it_has_no_answer_to() {
             if saved {
                 beside.leaves(sequence, &first.id, "left")
             } else {
-                let refused = Outcome::Refused(Reason::new(ReasonClass::Handler));
+                let refused = Outcome::Refused(Reason::plain(ReasonClass::Handler));
                 settled(sequence, first.id.clone(), refused)
             }
         };
@@ -1201,7 +1201,7 @@ fn a_press_names_the_earlier_one_that_it_has_no_answer_to() {
 /// committed. The next press must not use the draft from before it (CLIENT-53).
 #[test]
 fn a_press_does_not_state_a_draft_that_a_press_without_values_has_used() {
-    let refused = Outcome::Refused(Reason::new(ReasonClass::Handler));
+    let refused = Outcome::Refused(Reason::plain(ReasonClass::Handler));
     let beside = BesideBoard::new();
     for (what, outcome, asked, draft) in [
         ("asked", Outcome::Committed, true, None),
@@ -1780,7 +1780,7 @@ fn a_saved_plan_with_an_unused_input_types_locally_only_when_the_input_has_a_pub
         }]>>"#,
     ] {
         assert!(
-            matches!(submit_with_kept_counter(ty), Err(Refusal::Refused)),
+            matches!(submit_with_kept_counter(ty), Err(Refusal::Unavailable)),
             "{ty}"
         );
     }
@@ -1823,7 +1823,12 @@ fn a_lost_session_answer_is_checked_with_current_access() {
             policy: &first.policy,
             session: &first.session,
         };
-        assert_eq!(release.may_hold(&result).unwrap(), viewer && display);
+        let decision = release.may_hold(&result);
+        if viewer && display {
+            decision.unwrap();
+        } else {
+            assert!(matches!(decision, Err(Refusal::Denied(_))));
+        }
     }
 }
 
@@ -1991,7 +1996,7 @@ export const ListView = pattern((s: PatternState<State>) => ({
     for field in SELECTION {
         assert!(matches!(
             core.submit(select(field), 2.),
-            Err(Refusal::Refused)
+            Err(Refusal::Unavailable)
         ));
     }
     let event = core.submit(select(""), 3.).unwrap().event.unwrap();

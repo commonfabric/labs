@@ -693,7 +693,7 @@ async fn home_names_the_lifetime_limit_for_each_kind_of_delegation() {
             None,
         );
         let reply = invoke(&mut owner, request.clone()).await;
-        let expected = call::Reason::detailed(call::Detail::Limit {
+        let expected = call::ReceivedReason::detailed(call::Detail::Limit {
             limit: call::Limit::DelegationLifetimeMs,
             value,
         });
@@ -6596,7 +6596,7 @@ async fn instance_arguments_check_each_provider_as_the_current_reader() {
         .call(&join, args.clone(), [27; 32], &mut confirm)
         .await
         .unwrap();
-    assert_eq!(denied["class"], "policy", "{denied}");
+    assert_eq!(denied["class"], "label", "{denied}");
     commit(
         &mut owner,
         other,
@@ -6851,7 +6851,7 @@ async fn instance_exports_protect_private_reads_and_public_writes() {
     ));
     let denied = invoke(&mut owner, book.call("copy", 5, book.external())).await;
     assert!(
-        matches!(&denied.outcomes[0].kind, Outcome::Refused{reason} if reason.class()==ReasonClass::Policy),
+        matches!(&denied.outcomes[0].kind, Outcome::Refused{reason} if reason.class()==ReasonClass::Label),
         "{denied:?}"
     );
     assert_value(
@@ -6988,7 +6988,7 @@ async fn instance_arguments_require_session_delivery_and_respect_the_acts_for_fl
     ));
     let denied = invoke(&mut agent, book.call("append", 8, book.external())).await;
     assert!(
-        matches!(&denied.outcomes[0].kind, Outcome::Refused{reason} if reason.class()==ReasonClass::Policy),
+        matches!(&denied.outcomes[0].kind, Outcome::Refused{reason} if reason.class()==ReasonClass::Label),
         "{denied:?}"
     );
     let kept = invoke(&mut agent, book.call("keep", 9, book.external())).await;
@@ -8158,7 +8158,7 @@ async fn an_agent_of_an_owner_forbids_runtime_relaxations_unless_its_reads_are_b
         let reply = invoke(&mut agent, state).await;
         if refused {
             let refusal = cross_space_verbs::refused(&reply.replies[0].kind);
-            assert_eq!(refusal, Some(ReasonClass::Policy), "{reply:?}");
+            assert_eq!(refusal, Some(ReasonClass::Label), "{reply:?}");
         } else {
             assert_eq!(result(&reply), &Value::Unit);
         }
@@ -8505,7 +8505,7 @@ async fn a_value_written_back_before_the_runtime_opens_a_field_stays_closed() {
     assert!(
         matches!(
             &receipt.disposition,
-            Disposition::Refused { reason } if reason.class() == ReasonClass::Policy
+            Disposition::Refused { reason } if reason.class() == ReasonClass::Label
         ),
         "{receipt:?}"
     );

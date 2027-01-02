@@ -225,7 +225,7 @@ async function setup(options: {
         calls.push(seen);
         return Promise.resolve(
           seen & 2
-            ? { kind: "refused", class: "policy", reason: "private" }
+            ? { kind: "refused", class: "label", reason: "private" }
             : { kind: "committed" },
         );
       },
@@ -694,7 +694,7 @@ describe("T-CLIENT-16", { ignore: unitOnly }, () => {
           // The verb reply follows the presence request on the same port.
           return await guest.verbs.save("a");
         }),
-      ).toMatchObject({ kind: "refused", class: "policy" });
+      ).toMatchObject({ kind: "refused", class: "label" });
       expect(await page.evaluate(() => self.state.presenceLabels)).toEqual([
         1,
         2,

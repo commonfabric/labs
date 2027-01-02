@@ -246,7 +246,7 @@ pub(super) fn observation(entry: &outcome::ObservationLabel) -> Json {
 }
 
 /// A class that states a case beside its name gives it as the detail.
-fn refused(status: &str, reason: &outcome::Reason) -> Json {
+fn refused(status: &str, reason: &outcome::ReceivedReason) -> Json {
     let class = reason.class();
     let detail = match class.case() {
         Some(case) => json!(case),
@@ -255,7 +255,7 @@ fn refused(status: &str, reason: &outcome::Reason) -> Json {
     json!({"status":status,"class":class.name(),"detail":detail})
 }
 
-pub fn receipt(r: &outcome::Outcome, address: &Address) -> Result<Json> {
+pub fn receipt(r: &outcome::ReceivedOutcome, address: &Address) -> Result<Json> {
     let mut reply = match &r.disposition {
         Disposition::Committed {
             positions,

@@ -873,7 +873,7 @@ impl BrowserBindings {
         limit: Option<&ReadLimit>,
     ) -> BrowserPolicy {
         BrowserPolicy {
-            access: commonfabric_core_exec::cfc::Access {
+            access: commonfabric_core_exec::cfc::Stored {
                 limit: limit.cloned(),
                 ..Default::default()
             },
@@ -1225,8 +1225,9 @@ fn missing_role(
 }
 
 fn refused(class: ReasonClass) -> Disposition {
-    Disposition::Refused {
-        reason: Reason::new(class),
+    match Reason::from_class(class) {
+        Some(reason) => Disposition::Refused { reason },
+        None => Disposition::Fault,
     }
 }
 
@@ -1561,11 +1562,8 @@ impl BrowserBindings {
                     return decline(ReasonClass::NotFound);
                 };
                 part = found;
-                if !part
-                    .world
-                    .may_receive_presence(dictionary, &actor_display, input)
-                {
-                    return decline(ReasonClass::Policy);
+                if let Err(refusal) = part.world.check_presence(dictionary, &actor_display, input) {
+                    return finish(refusal.disposition());
                 }
                 disclose = part.world.may_receive_presence(dictionary, &viewer, input);
                 owned = Some(part.seed_editor(
@@ -1585,8 +1583,8 @@ impl BrowserBindings {
                 }) {
                     return decline(ReasonClass::Unsupported(Unsupported::Linked));
                 }
-                if !world.may_receive_presence(dictionary, &actor_display, input) {
-                    return decline(ReasonClass::Policy);
+                if let Err(refusal) = world.check_presence(dictionary, &actor_display, input) {
+                    return finish(refusal.disposition());
                 }
                 disclose = world.may_receive_presence(dictionary, &viewer, input);
                 dispatch::Edits::seed_text(
@@ -1634,7 +1632,14 @@ impl BrowserBindings {
                 }
                 Ok(Err(_)) => return declined(ReasonClass::Invalid),
                 Err(error) if error.is::<binding::Error>() => return Err(error),
-                Err(_) => return declined(ReasonClass::Policy),
+                Err(error) => {
+                    self.report_event(verified.hash(), request, &*error);
+                    return finish(if disclose {
+                        Disposition::Fault
+                    } else {
+                        Disposition::Undisclosed
+                    });
+                }
             };
             let partition = result.upserts.last().ok_or("Missing text row")?.1.partition;
             if let Some(mut edit) = owned {
@@ -1825,8 +1830,7 @@ impl BrowserBindings {
                     return decline(ReasonClass::Unavailable);
                 }
                 Err(error) => {
-                    self.report_event(verified.hash(), request, &Failure::new("rule_query", error));
-                    return decline(ReasonClass::Policy);
+                    return finish(error.disposition());
                 }
             };
             fuel = fuel.saturating_sub(counters.fuel_used);
@@ -1855,7 +1859,7 @@ impl BrowserBindings {
                 value => match (evaluator.wish_refusal(input), value) {
                     (Some(refusal), _) => return finish(refusal),
                     (None, Ok(value)) => args.push(value),
-                    (None, Err(_)) => return decline(ReasonClass::NotFound),
+                    (None, Err(error)) => return finish(error.disposition()),
                 },
             }
         }
@@ -1880,6 +1884,13 @@ impl BrowserBindings {
             Ok(execution) => execution,
             Err(disposition) => return settle(disposition, observation),
         };
+        if run
+            .changes
+            .iter()
+            .any(|entry| matches!(&entry.change, Change::CreateInstance { .. }))
+        {
+            return decline(ReasonClass::Unsupported(Unsupported::Instance));
+        }
         if run.changes.iter().any(|entry| matches!(&entry.change,
             Change::Set(row, field, _) if self.installations[&policy.instance].external(row.relation, *field)
         )) {
@@ -2014,18 +2025,32 @@ impl BrowserBindings {
                 let left = self.left_in_tab(actor, instance, verified, &tab, world, dictionary)?;
                 let persisted = edits.persist(&tx, plan, projection, &mut result);
                 drop(guard);
-                persisted.map(|()| left.map(|left| vec![left]).map_err(refused))
+                persisted.map(|()| match left {
+                    Ok(values) => dispatch::Delivery::Applied {
+                        hidden: false,
+                        left: vec![values],
+                    },
+                    Err(class) => dispatch::Delivery::Stopped(refused(class)),
+                })
             }
         };
-        let mut left = vec![];
-        let refusal = match staged {
-            Ok(Ok(all)) => {
-                left = all;
-                // The results begin with the one of the event's own instance.
-                left.sort_by_key(|left| left.instance != policy.instance);
-                None
+        let mut left = match staged {
+            Ok(dispatch::Delivery::Applied { hidden, left }) => {
+                if hidden {
+                    disposition = Disposition::Undisclosed;
+                    observation = None;
+                }
+                left
             }
-            Ok(Err(refusal)) => Some(refusal),
+            Ok(dispatch::Delivery::Stopped(failure)) => {
+                worlds.invalidate_instance(request.target.instance);
+                if matches!(disposition, Disposition::Undisclosed)
+                    || matches!(failure, Disposition::Undisclosed)
+                {
+                    return finish(Disposition::Undisclosed);
+                }
+                return settle(failure, observation);
+            }
             Err(error) if error.is::<binding::Error>() => return Err(error),
             Err(error) if error.is::<dispatch::NewClasses>() || error.is::<dispatch::Decided>() => {
                 worlds.batch.decide(false);
@@ -2037,15 +2062,12 @@ impl BrowserBindings {
             }
             Err(error) => {
                 self.report_event(verified.hash(), request, &*error);
-                Some(refused(ReasonClass::Policy))
+                worlds.invalidate_instance(request.target.instance);
+                return finish(Disposition::Fault);
             }
         };
-        if let Some(disposition) = refusal {
-            // The other events of the batch must neither fail with this one
-            // nor read the changes it had already applied to the projection.
-            worlds.invalidate_instance(request.target.instance);
-            return settle(disposition, observation);
-        }
+        // The results begin with the one of the event's own instance.
+        left.sort_by_key(|left| left.instance != policy.instance);
         if observation.is_none() {
             disposition = Disposition::Undisclosed;
             // Nothing else says that the event had an effect (CALL-16).
@@ -3096,7 +3118,7 @@ impl BrowserBindings {
                         policy: &policy,
                         session: &peer.session,
                     };
-                    session.retain(|result| matches!(release.may_hold(result), Ok(true)));
+                    session.retain(|result| release.may_hold(result).is_ok());
                 }
                 // A local wish observes the root position even when an
                 // optional export remains absent at the new cut.
@@ -3768,9 +3790,9 @@ impl Bindings for BrowserBindings {
         let verified = self.assets.entries[&hash].installed.verified();
         let plan = verified.executable();
         let Some(handler) = verified.session_handler(HandlerId(request.target.handler)) else {
-            return Ok(Some(Reason::new(ReasonClass::NotFound)));
+            return Ok(Some(Reason::not_found()));
         };
-        let invalid = Some(Reason::new(ReasonClass::Invalid));
+        let invalid = Some(Reason::invalid());
         let event = if let Some(event) = commonfabric_core_abi::event_arguments(
             &message.arguments,
             &read.labels.dictionary().public(),
@@ -3893,7 +3915,7 @@ impl Bindings for BrowserBindings {
                 .as_ref()
                 .is_some_and(|id| !evaluator.may_name_owner(id, labels))
         {
-            return Ok(Some(Reason::new(ReasonClass::NotFound)));
+            return Ok(Some(Reason::not_found()));
         }
         Ok(None)
     }
@@ -4789,18 +4811,21 @@ pub trait Bindings {
     }
     fn redeliver(outcome: EventOutcome) -> HostResult<Outcome> {
         let disposition = match outcome {
-            EventOutcome::Invocation { receipt, .. } => return Ok(Outcome::Receipt(receipt)),
+            EventOutcome::Invocation { receipt, .. } => return Ok(Outcome::receipt(*receipt)),
             EventOutcome::Accepted(_) => return Err("Missing invocation receipt".into()),
             EventOutcome::Refused(reason) => reason.disposition(),
         };
-        Ok(Outcome::Receipt(Box::new(call::Outcome {
-            not_kept: vec![],
-            observation: None,
-            event: None,
-            request: None,
-            generation: 0,
-            disposition,
-        })))
+        Ok(Outcome::Receipt(Box::new(
+            call::Outcome {
+                not_kept: vec![],
+                observation: None,
+                event: None,
+                request: None,
+                generation: 0,
+                disposition,
+            }
+            .into(),
+        )))
     }
 }
 
@@ -5652,7 +5677,7 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                     worlds: resources.worlds,
                 };
                 if let Some(reason) = self.bindings.rejection(image, read, event)? {
-                    rejected.insert(event.ingress(), Outcome::Rejected { reason });
+                    rejected.insert(event.ingress(), Outcome::rejected(reason));
                 }
             }
             self.bindings.publish(image.sequenced());
@@ -5785,9 +5810,8 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                 }
                 if runs == 3 {
                     resources.worlds.new_classes.clear();
-                    let refused = refused(ReasonClass::Policy);
                     break EventOverlay::new(EventOutcome::Invocation {
-                        receipt: Box::new(receipt(request, generation, refused)),
+                        receipt: Box::new(receipt(request, generation, Disposition::Fault)),
                         applied: false,
                     });
                 }
@@ -6137,7 +6161,7 @@ impl Receipts {
                 return Err(binding::Error::Format("Missing invocation receipt").into());
             };
             self.deliver_snapshot(s, key, authority, &event.target, &mut receipt)?;
-            return Ok(SettledState::Found(*receipt));
+            return Ok(SettledState::Found((*receipt).into()));
         }
         Ok(if pending {
             SettledState::Admitted
@@ -6179,13 +6203,13 @@ impl Receipts {
         }
     }
 
-    pub(crate) fn deliver_snapshot(
+    pub(crate) fn deliver_snapshot<R: call::Redact>(
         &self,
         s: &binding::Snapshot<'_>,
         key: Retry,
         authority: &crate::lifecycle::chain::Verified,
         target_bytes: &[u8],
-        receipt: &mut call::Outcome,
+        receipt: &mut call::Outcome<R>,
     ) -> HostResult<std::ops::RangeInclusive<u64>> {
         let instance = target_bytes
             .first_chunk()
@@ -6211,11 +6235,11 @@ impl Receipts {
         )
     }
 
-    pub(crate) fn deliver(
+    pub(crate) fn deliver<R: call::Redact>(
         &mut self,
         authority: &crate::lifecycle::chain::Verified,
         instance: [u8; 32],
-        receipt: &mut call::Outcome,
+        receipt: &mut call::Outcome<R>,
     ) -> HostResult<()> {
         let reader = self
             .reader
@@ -6245,12 +6269,12 @@ impl Receipts {
         instance_always_shown(store, Id::from_bytes(instance))
     }
 
-    pub(crate) fn deliver_in(
+    pub(crate) fn deliver_in<R: call::Redact>(
         &self,
         store: &Store,
         authority: &crate::lifecycle::chain::Verified,
         instance: [u8; 32],
-        receipt: &mut call::Outcome,
+        receipt: &mut call::Outcome<R>,
         plans: Option<&SpacePlans>,
     ) -> HostResult<()> {
         store
@@ -6269,12 +6293,12 @@ impl Receipts {
 
     /// Filters a receipt for a person whose event ran without their session, or for
     /// a limited session that made the event.
-    pub(crate) fn deliver_to(
+    pub(crate) fn deliver_to<R: call::Redact>(
         &self,
         store: &Store,
         (actor, session): (PrincipalId, Option<&crate::lifecycle::chain::Verified>),
         target: &[u8],
-        receipt: &mut call::Outcome,
+        receipt: &mut call::Outcome<R>,
     ) -> HostResult<()> {
         let instance = *target
             .first_chunk()
@@ -6296,7 +6320,7 @@ impl Receipts {
 
 /// Only the checked field stream may disclose a text version. The logged
 /// receipt retains it for reconnecting authors.
-pub(crate) fn hide_version(receipt: &mut call::Outcome) {
+pub(crate) fn hide_version<R: call::Redact>(receipt: &mut call::Outcome<R>) {
     if let Disposition::Committed { result, .. } = &mut receipt.disposition {
         *result = Shown::Value(Stored::Unit);
     }
@@ -6512,12 +6536,12 @@ fn instance_always_shown(store: &Store, instance: Id) -> HostResult<bool> {
 
 /// Applies the current instance and row ceilings to the observations that
 /// survived execution. A removed reference cannot confer a name on a session.
-fn check_delivery(
+fn check_delivery<R: call::Redact>(
     snapshot: &binding::Snapshot<'_>,
     roles: &SpaceRoles,
     (actor, authority): (PrincipalId, Option<&crate::lifecycle::chain::Verified>),
     instance: [u8; 32],
-    receipt: &mut call::Outcome,
+    receipt: &mut call::Outcome<R>,
     plans: Option<&SpacePlans>,
 ) -> HostResult<std::ops::RangeInclusive<u64>> {
     let observation = receipt.observation.take();
@@ -6539,7 +6563,7 @@ fn check_delivery(
         }
     };
     let policy = BrowserPolicy {
-        access: commonfabric_core_exec::cfc::Access {
+        access: commonfabric_core_exec::cfc::Stored {
             limit: authority.and_then(|authority| authority.limit_as(actor)),
             ..Default::default()
         },
@@ -6681,7 +6705,7 @@ fn check_delivery(
         }
         Disposition::Refused { reason } if matches!(reason.detail(), Some(call::Detail::Row(id)) if !visible(id)?) =>
         {
-            *reason = Reason::new(reason.class());
+            *reason = reason.without_detail();
         }
         _ => {}
     }

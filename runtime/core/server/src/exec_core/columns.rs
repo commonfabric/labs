@@ -317,7 +317,7 @@ pub fn encode(plan: &ExecutablePlan, field: &FieldDef, value: &Datum) -> Encoded
     // default nobody can give it a value.
     let presence = field.storage == StorageClass::Presence;
     if presence && field.default.is_none() {
-        return Err(commonfabric_core_exec::Refusal::Refused);
+        return Err(commonfabric_core_exec::Refusal::Unsupported);
     }
     if !presence && field.ty.optional && matches!(*value.value, Value::Undefined) {
         return Ok(ABSENT);

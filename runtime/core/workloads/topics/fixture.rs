@@ -444,7 +444,12 @@ impl Engine {
                 Ok(run) => run,
                 Err(error) => {
                     return Ok(EventOverlay::new(EventOutcome::Refused(
-                        RefusalReason::class(error.into()),
+                        match error.disposition() {
+                            commonfabric_core_store::schema::outcome::Disposition::Refused {
+                                reason,
+                            } => RefusalReason::Denied(reason),
+                            _ => RefusalReason::Fault,
+                        },
                     )));
                 }
             };

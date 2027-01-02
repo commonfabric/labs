@@ -6,6 +6,22 @@ use commonfabric_core_store::{
     instances::{Binding, Instance, InstanceSource, Labeled, Source, VerbSource},
 };
 
+/// A stored reference can outlive the pattern or one of its providers.
+/// An error reading the store says nothing about either of them.
+#[derive(Debug)]
+pub enum CaptureError {
+    Gone,
+    Unavailable,
+    Invalid,
+    Fault(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl CaptureError {
+    pub(crate) fn fault(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::Fault(error.into())
+    }
+}
+
 pub struct Captured {
     pub instance: Instance,
     pub inputs: PlanTable<InputId, Binding>,
@@ -29,31 +45,31 @@ impl Frame {
         endpoints: &BTreeMap<Id, PlanHash>,
         labels: &mut LabelDictionary,
         mut class: impl FnMut(&commonfabric_core_kernel::FactoredLabel) -> HostResult<u32>,
-    ) -> HostResult<Captured> {
+    ) -> Result<Captured, CaptureError> {
         let Change::CreateInstance { target, instance } = &entry.change else {
-            return Err("Expected creation".into());
+            return Err(CaptureError::fault("Expected creation"));
         };
         let (
             Value::Reference(Reference::Pattern { bindings, .. }),
             Value::Reference(Reference::Handle(id)),
         ) = (&*target.value, &*instance.value)
         else {
-            return Err("Invalid creation".into());
+            return Err(CaptureError::fault("Invalid creation"));
         };
         let Destination::Instance(site) = entry.destination else {
-            return Err("Missing site".into());
+            return Err(CaptureError::fault("Missing site"));
         };
         if self.hash != host.plan.hash() {
-            return Err("Unknown configured plan".into());
+            return Err(CaptureError::Invalid);
         }
         let Some(SubPlanTarget::Reference { interface }) =
             host.plan.sub_plans.get(&site).map(|s| &s.target)
         else {
-            return Err("Missing contract".into());
+            return Err(CaptureError::Invalid);
         };
         // The pattern can have changed since it was bound (DATA-74, DATA-78).
         if !host.plan.accepts_slot(*interface, &child.plan) {
-            return Err("Wrong pattern interface".into());
+            return Err(CaptureError::Invalid);
         }
         let contract = &host.plan.interface.requires[interface];
         let signatures = host.plan.interface.verb_captures.get(&site);
@@ -61,13 +77,13 @@ impl Frame {
         let mut owner = None;
         for (_, row) in entry.bound_verbs.values() {
             let Value::Reference(Reference::Row(row)) = &*row.value else {
-                return Err("Expected statement".into());
+                return Err(CaptureError::fault("Expected statement"));
             };
             if !self.world.rows.contains_key(row) {
-                return Err("Missing statement".into());
+                return Err(CaptureError::Gone);
             }
             if owner.is_some_and(|owner| owner != row) {
-                return Err("Expected a single owner".into());
+                return Err(CaptureError::fault("Expected a single owner"));
             }
             owner = Some(row);
         }
@@ -83,19 +99,18 @@ impl Frame {
             if matches!(*v.value, Value::Undefined) {
                 // An absent value has no stored form that could keep a label.
                 if !labels.is_public(&v.label) {
-                    return Err("An absent input is not public".into());
+                    return Err(CaptureError::Invalid);
                 }
                 continue;
             }
-            let input = child.contract_input(ExportFieldId(key.0))?;
+            let input = child
+                .contract_input(ExportFieldId(key.0))
+                .map_err(|_| CaptureError::Invalid)?;
             // A stored input has one label for the whole value, including
             // the choice and the handle of an optional endpoint.
-            let covering = v.joined_label(labels).map_err(|_| "Missing input label")?;
-            let label = class(
-                labels
-                    .resolve(&covering)
-                    .map_err(|_| "Missing input label")?,
-            )?;
+            let covering = v.joined_label(labels).map_err(CaptureError::fault)?;
+            let label = class(labels.resolve(&covering).map_err(CaptureError::fault)?)
+                .map_err(CaptureError::fault)?;
             let ty = child.plan.inputs[&input].ty;
             let given = contract.inputs.get(&ExportFieldId(key.0));
             let present = |plan: &ExecutablePlan, ty: TypeId| match plan.types[ty.0 as usize] {
@@ -130,7 +145,7 @@ impl Frame {
                     Value::Reference(Reference::Handle(address)),
                 ) => Source::Instance(endpoint(
                     *address,
-                    *endpoints.get(address).ok_or("Unknown endpoint")?,
+                    *endpoints.get(address).ok_or(CaptureError::Gone)?,
                     interface.0,
                 )),
                 (
@@ -141,10 +156,10 @@ impl Frame {
                 ) => {
                     let capture = entry.bound_verbs.get(handle).map(|(capture, _)| capture);
                     let (Some(capture), Some(owner)) = (capture, owner) else {
-                        return Err("Unknown verb".into());
+                        return Err(CaptureError::Invalid);
                     };
                     if !fits || signatures.and_then(|s| s.get(&key)) != Some(capture) {
-                        return Err("Wrong verb signature".into());
+                        return Err(CaptureError::Invalid);
                     }
                     verbs += 1;
                     Source::Verb(Box::new(VerbSource {
@@ -158,11 +173,11 @@ impl Frame {
                         session: self.actor.id.clone(),
                     }))
                 }
-                (TypeDef::Reference { .. }, _) => return Err("Invalid captured input".into()),
-                _ if !fits => return Err("Wrong input type".into()),
+                (TypeDef::Reference { .. }, _) => return Err(CaptureError::Invalid),
+                _ if !fits => return Err(CaptureError::Invalid),
                 _ => Source::Value(Labeled {
                     value: client::encode_field(&child.plan, ty, v)
-                        .map_err(|_| "Invalid input value")?,
+                        .map_err(|_| CaptureError::Invalid)?,
                     label,
                 }),
             };
@@ -177,14 +192,14 @@ impl Frame {
                 )
                 .is_some()
             {
-                return Err("Ambiguous input".into());
+                return Err(CaptureError::Invalid);
             }
         }
         if verbs != signatures.map_or(0, |signatures| signatures.len()) {
-            return Err("Unbound verb".into());
+            return Err(CaptureError::Invalid);
         }
         if child.lacks_input(&inputs) {
-            return Err("Unbound input".into());
+            return Err(CaptureError::Invalid);
         }
         Ok(Captured { instance, inputs })
     }

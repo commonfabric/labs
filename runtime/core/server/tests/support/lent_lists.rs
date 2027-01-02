@@ -349,7 +349,7 @@ async fn a_card_writes_after_its_page_got_another_version() {
     assert_eq!(desk.read(1, page, ["plain"]).await, [3]);
     // LABEL-47. Removing the row writes `note` even though it is absent.
     let refusal = desk.press(1, nested, "remove", "Milk").await;
-    assert_eq!(refusal, Some(ReasonClass::Policy));
+    assert_eq!(refusal, Some(ReasonClass::Label));
     assert_eq!(desk.read(1, page, ["Milk"]).await, [1]);
     let mut desk = desk.restart().await;
     desk.add(nested, "Rice").await;
@@ -416,7 +416,7 @@ async fn a_card_cannot_write_where_the_page_names_its_own_handler() {
     let page = desk.page;
     let card = desk.make(page, "make").await;
     let refusal = desk.press(1, card, "add", "Milk").await;
-    assert_eq!(refusal, Some(ReasonClass::Policy));
+    assert_eq!(refusal, Some(ReasonClass::Label));
     assert_eq!(desk.read(1, page, ["Milk"]).await, [0]);
     let n = desk.next();
     let passed = vec![
@@ -450,7 +450,7 @@ async fn a_card_writes_an_owners_list_for_the_owner_of_the_page_only() {
         let other = desk.make_as(2, page, "make").await;
         for card in [own, other] {
             let refusal = desk.press(2, card, "add", "Salt").await;
-            assert_eq!(refusal, Some(ReasonClass::Policy));
+            assert_eq!(refusal, Some(ReasonClass::Evidence));
             assert_eq!(desk.press(1, card, "add", "Milk").await, None);
             for (person, taken) in [(1, true), (2, false)] {
                 let n = desk.next();
@@ -474,7 +474,7 @@ async fn a_card_writes_an_owners_list_for_the_owner_of_the_page_only() {
         }
         assert_eq!(
             desk.press(2, page, "own", "Salt").await,
-            Some(ReasonClass::Policy)
+            Some(ReasonClass::Evidence)
         );
         for target in [page, other] {
             let read = desk.read(2, target, ["Milk", "Bread", "Salt"]).await;
@@ -524,7 +524,7 @@ async fn a_card_adds_a_row_with_the_default_that_the_page_declares() {
     // These handlers give the fields a value. Only the owner of the page may give an
     // approval, and only a handler of the page a note.
     let refusal = desk.press(2, card, "remove", "Milk").await;
-    assert_eq!(refusal, Some(ReasonClass::Policy));
+    assert_eq!(refusal, Some(ReasonClass::Evidence));
     assert_eq!(desk.press(1, card, "remove", "Milk").await, None);
     let n = desk.next();
     let texts = vec![
@@ -532,7 +532,7 @@ async fn a_card_adds_a_row_with_the_default_that_the_page_declares() {
         ("to", Argument::Text("signed".into())),
     ];
     let outcome = outcome(&mut desk.owner, card, "change", n, texts).await;
-    assert_eq!(refused(&outcome), Some(ReasonClass::Policy));
+    assert_eq!(refused(&outcome), Some(ReasonClass::Label));
     assert_eq!(desk.read(1, page, shown).await, [0, 1, 1, 2, 0]);
 }
 

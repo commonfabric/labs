@@ -43,7 +43,7 @@ pub struct LabeledOutcome {
 }
 
 impl LabeledOutcome {
-    fn from_receipt(json: Json, receipt: &outcome::Outcome) -> Self {
+    fn from_receipt(json: Json, receipt: &outcome::ReceivedOutcome) -> Self {
         let mut reply = Self {
             json,
             ..Default::default()

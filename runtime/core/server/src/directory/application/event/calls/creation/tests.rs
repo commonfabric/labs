@@ -157,7 +157,7 @@ export default pattern((s: PatternState<List>) => ({
     let mut turn = shared.turn(list.id).await.unwrap();
     turn.slot.wake(shared, list.id)?;
     let refused = list.refusal(shared, &mut turn, (11, &peer), "announce", None)?;
-    assert_eq!(refused, Some(ReasonClass::Policy));
+    assert_eq!(refused, Some(ReasonClass::Label));
     assert!(
         turn.slot
             .live

@@ -364,7 +364,7 @@ fn compound_depth_counts_values_and_excludes_presence_tags() {
 #[test]
 fn the_log_keeps_no_notice_of_a_dropped_value() {
     use super::outcome::{Disposition, NotKept, Outcome};
-    let mut outcome = Outcome {
+    let mut outcome: Outcome = Outcome {
         event: Some(vec![1]),
         request: None,
         generation: 2,
@@ -382,7 +382,7 @@ fn the_log_keeps_no_notice_of_a_dropped_value() {
 #[test]
 fn a_withheld_outcome_tells_only_that_the_event_has_one() {
     use super::outcome::{Disposition, NotKept, ObservationLabel, Outcome};
-    let mut outcome = Outcome {
+    let mut outcome: Outcome = Outcome {
         event: Some(vec![1]),
         request: Some(3),
         generation: 2,

@@ -632,14 +632,14 @@ impl Branch {
                 .iter()
                 .filter_map(|(&(relation, _), row)| Some((relation, row.as_ref()?)));
             let refusal = if !policy.failures.is_empty() {
-                Some(ReasonClass::Policy)
+                Some(ReasonClass::Evidence)
             } else if store.read(|s| s.holds_foreign_file(rows, []))? {
                 Some(ReasonClass::Unsupported(Unsupported::File))
             } else {
                 None
             };
             if let Some(class) = refusal {
-                overlay.commit_decision.refuse(RefusalReason::class(class));
+                overlay.commit_decision.refuse(RefusalReason::from(class));
                 writes.clear();
                 overlay.outbox.clear();
             }
@@ -782,7 +782,7 @@ pub fn merge_branch(
         let outcome = if role(store, PrincipalId(event.principal))?.is_some_and(Role::can_write) {
             execute(store, event)?
         } else {
-            EventOutcome::Refused(RefusalReason::class(ReasonClass::Role(Role::Writer)))
+            EventOutcome::Refused(RefusalReason::from(ReasonClass::Role(Role::Writer)))
         };
         report.outcomes.push((event.ingress, outcome));
     }

@@ -363,17 +363,18 @@ pub fn field_reference(
     if link.instance != *instance.as_bytes() {
         return Err(Refusal::Missing);
     }
-    let label = classes.get(&link.label).ok_or(Refusal::Refused)?;
-    let supplier = classes.get(&link.supplier).ok_or(Refusal::Refused)?;
+    let label = classes
+        .get(&link.label)
+        .ok_or(Refusal::fault("link label"))?;
+    let supplier = classes
+        .get(&link.supplier)
+        .ok_or(Refusal::fault("link supplier"))?;
     if link.writable
         && let Some(floor) = write_floor
-        && labels.satisfies_integrity_id(floor, supplier) != Ok(true)
     {
-        return Err(Refusal::Refused);
+        Refusal::checked(labels.check_evidence(floor, supplier)?)?;
     }
-    let label = labels
-        .join_ids(label, supplier)
-        .map_err(|_| Refusal::Refused)?;
+    let label = labels.join_ids(label, supplier)?;
     Ok(Datum::new(
         crate::Value::Reference(crate::Reference::Field {
             row: crate::RowKey {

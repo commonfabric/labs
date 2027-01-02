@@ -237,7 +237,7 @@ describe("CollaborativeEditor", { ignore: unitOnly }, () => {
         editor.settle({
           kind: "refused",
           clientEventId: ids[0]!,
-          reason: { class: "policy" },
+          reason: { class: "label" },
           generation: 0n,
         });
       });
@@ -377,7 +377,7 @@ describe("CollaborativeEditor", { ignore: unitOnly }, () => {
         later.settle({
           kind: "refused",
           clientEventId: f.ids[0]!,
-          reason: { class: "policy" },
+          reason: { class: "label" },
           generation: 0n,
         });
         return [f.notices, f.released, settled[0]];
@@ -436,7 +436,7 @@ describe("CollaborativeEditor", { ignore: unitOnly }, () => {
         f.editor.settle({
           kind: "refused",
           clientEventId: f.ids[0]!,
-          reason: { class: "policy" },
+          reason: { class: "label" },
           generation: 0n,
         });
         return [f.notices, f.released];

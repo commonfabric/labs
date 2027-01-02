@@ -119,7 +119,7 @@ impl QueryBindings for Collection {
         })
     }
     fn collection_point(&self, _: &FieldUse, _: &Datum) -> Result<QueryOutput, Refusal> {
-        Err(Refusal::Refused)
+        Err(Refusal::Unavailable)
     }
     fn project(&self, operator: &Operator, rows: &[OutputRow]) -> Result<QueryOutput, Refusal> {
         if !matches!(operator,Operator::Members{interface,..} if self.interface==*interface) {
