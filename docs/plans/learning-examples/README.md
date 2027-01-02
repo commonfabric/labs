@@ -148,6 +148,7 @@ to compare with after an own attempt.
 | 7 | `reading-digest` | Pages to read later, each with a short summary |
 | 8 | `house-rules` | A flat share proposes rules, and a rule needs everybody's yes |
 | 8 | `message-in-a-bottle` | Letters that only the person they are for can read |
+| 8 | `flat-hunt` | Friends look for a flat, and the ratings of each one open when everybody has rated it |
 
 ## Order of work
 
