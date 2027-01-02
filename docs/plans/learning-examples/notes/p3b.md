@@ -18,6 +18,8 @@ which reads like a misspelled name. With a union of only two cases and without t
 first `if`, the same lines compile. `car-care` writes
 `if (typed.kind !== "amount" || typed.km === 0)`, which works.
 
+Confirmed by a second run.
+
 ### A field for a number that can be absent needs a function
 
 Kind: documentation. Severity: small. Checked: run.
@@ -28,6 +30,8 @@ Kind: documentation. Severity: small. Checked: run.
 message says what to write. This works:
 `n === undefined ? "" : String(n)`, in `car-care` as a function at module scope.
 
+Confirmed by a second run.
+
 ### `aria-expanded` works on a `button` and not on a `cf-button`
 
 Kind: missing feature. Severity: small. Checked: run.
@@ -36,3 +40,5 @@ Kind: missing feature. Severity: small. Checked: run.
 `invalid attribute aria-expanded`, and a native `button` takes it, as in
 `garden-year`. A `cf-button` that opens a part of the page can therefore not tell
 a screen reader whether it is open. `car-care` uses `aria-pressed`.
+
+Confirmed by a second run.

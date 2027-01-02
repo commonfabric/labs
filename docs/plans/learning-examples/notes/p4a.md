@@ -41,6 +41,8 @@ styles.ts:17:25 unsupported member PI for Binding
 uses `transform:rotate(90deg) translateY(-7.25rem) rotate(-90deg)`, which is
 shorter anyway.
 
+Confirmed by a second run.
+
 ### A loop cannot go through a `Set`
 
 Kind: documentation. Severity: small. Checked: run.
@@ -48,3 +50,5 @@ Kind: documentation. Severity: small. Checked: run.
 `for (const chord of chords)`, where `chords` is a `Set<string>`, gives
 `expected an array`. `for (const chord of [...chords])` works. The editor accepts
 both, and the message does not say what to write.
+
+Confirmed by a second run.

@@ -23,6 +23,9 @@ With a `Map`, a `Set` and a loop in the body of the pattern that fills the `Set`
 the page works with 250 people. "Work with local arrays and records" in
 `compiled.md` should have this table, next to the one that `b19-20.md` asks for.
 
+Confirmed by a second run. With 100 numbers, 90 calls of `includes`
+passed and 110 did not, and 13,500 calls of `has` passed and 16,000 did not.
+
 ### `Math` has no `sin`, `cos` or `PI`, and the message does not say what to do
 
 Kind: documentation. Severity: costs time. Checked: run.
@@ -36,6 +39,8 @@ shape out above the middle and turn it, with `transform="rotate(54 180 180)"` in
 drawing and with `transform-origin` and `rotate(54deg)` on an element.
 `transform-origin` takes more than 100%, so a name can turn around a point far
 below it. `fan.ts` shows both. "Vector graphics" is the place for this.
+
+Confirmed by a second run.
 
 ### `work budget exhausted` at 1:1
 
@@ -62,7 +67,10 @@ Kind: documentation. Severity: small. Checked: run.
 - A function cannot return a `Map` or a `Set`: "Map and Set must stay in the
   function". It can take one as a parameter, but not as a `ReadonlyMap`.
 - `new Map(people.map((one) => [one.id, one]))` gives "write a string enum or tagged
-  record union". A loop with `set` works.
-- `if (child?.parentA === id) child.parentA = 0` gives
-  "field is not writable", because the check does not tell the compiler that
-  `child` exists.
+  record union". With `new Map<number, Person>(…)` it compiles. So does a loop with
+  `set`.
+- `if (child?.parentA === id) child.parentA = 0` gave "field is not writable" in
+  this pattern. A second run could not repeat it: four small handlers with this line
+  compiled, for a row from `find`, in a loop and from the event.
+
+The first three are confirmed by a second run.
