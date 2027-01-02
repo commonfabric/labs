@@ -53,12 +53,45 @@ export const refuses = test("refuses a night that cannot be", (t) => {
   const ada = t.owner("Ada");
   const diary = SleepDiary({});
   return [
+    ada.fills(field("Asleep at"), ""),
+    ada.presses(button("Save this night")).refused("handler"),
     ada.fills(field("Asleep at"), "08:00"),
     ada.presses(button("Save this night")).refused("handler"),
     ada.fills(field("Asleep at"), "23:00"),
     ada.fills(field("Morning"), "2023-11-16"),
     ada.presses(button("Save this night")).refused("handler"),
+    ada.fills(field("Morning"), "0023-11-14"),
+    ada.presses(button("Save this night")).refused("handler"),
     ada.sees(diary.isExample, true),
+  ];
+});
+
+// In Sydney, people get up on November 15 while it is November 14 in UTC.
+export const ahead = test("takes the morning of a place ahead of UTC", (t) => {
+  const ada = t.owner("Ada");
+  const diary = SleepDiary({});
+  return [
+    ada.fills(field("Morning"), "2023-11-15"),
+    ada.presses(button("Save this night")),
+    ada.sees(diary.count, 1),
+    // The chart now ends on November 15, so it starts on October 17.
+    ada.fills(field("Morning"), "2023-10-17"),
+    ada.presses(button("Save this night")),
+    ada.sees(diary.count, 2),
+    ada.fills(field("Morning"), "2023-10-16"),
+    ada.presses(button("Save this night")),
+    ada.sees(diary.count, 2),
+  ];
+});
+
+export const dayShift = test("takes sleep that begins after noon", (t) => {
+  const ada = t.owner("Ada");
+  const diary = SleepDiary({});
+  return [
+    ada.fills(field("Asleep at"), "12:30"),
+    ada.fills(field("Awake at"), "19:00"),
+    ada.presses(button("Save this night")),
+    ada.sees(diary.average, "6 h 30 min"),
   ];
 });
 

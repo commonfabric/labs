@@ -6,7 +6,8 @@
  * A new diary shows an example month, until somebody saves the first night.
  *
  * New here: loops that go through all rows, averages, and a chart that a
- * function builds from the rows.
+ * function builds from the rows. `chart.ts` has the loops, and `times.ts` reads
+ * and writes times of day.
  */
 
 import {
@@ -18,140 +19,31 @@ import {
   TITLE,
   UI,
 } from "@commonfabric/pattern-language";
-
-/**
- * One night. Both times are minutes from midnight, and a time before midnight
- * is negative. So 23:15 is -45, and no calculation has to pass midnight.
- */
-interface Night {
-  /**
-   * The day of waking up, as a date field writes it: "2027-01-23". An index
-   * can find a row by a text, and not by a `Temporal.PlainDate`.
-   */
-  morning: string;
-  asleep: number;
-  awake: number;
-}
+import {
+  average,
+  down,
+  exampleMonth,
+  hourName,
+  lastMonth,
+  lines,
+  type Night,
+  shortDate,
+} from "./chart.ts";
+import { clock, dateOf, duration, minutesOf, timeOf } from "./times.ts";
 
 interface State {
   nights: Default<Night[], []>;
 
-  // What this tab has changed in the form. An empty text means no change.
-  morning: PerSession<Default<string, "">>;
-  asleep: PerSession<Default<string, "">>;
-  awake: PerSession<Default<string, "">>;
-}
-
-function dateOf(utcDay: number): Temporal.PlainDate {
-  return new Temporal.PlainDate(1970, 1, 1).add({ days: utcDay });
-}
-
-/** Reads a text such as "22:45". Evening times count as before midnight. */
-function minutesOf(time: string, evening: boolean): number {
-  const minutes = Number(time.slice(0, 2)) * 60 + Number(time.slice(3, 5));
-  return evening && minutes >= 720 ? minutes - 1440 : minutes;
-}
-
-/** The opposite of `minutesOf`, such as "22:45" for -75. */
-function timeOf(minutes: number): string {
-  const rounded = (Math.round(minutes) + 1440) % 1440;
-  const hour = `${Math.floor(rounded / 60)}`.padStart(2, "0");
-  const minute = `${rounded % 60}`.padStart(2, "0");
-  return `${hour}:${minute}`;
-}
-
-/** Such as "10:45 PM". */
-function clock(minutes: number): string {
-  const time = timeOf(minutes);
-  const hour = Number(time.slice(0, 2));
-  const half = hour < 12 ? "AM" : "PM";
-  return `${hour % 12 === 0 ? 12 : hour % 12}${time.slice(2)} ${half}`;
-}
-
-/** Such as "1/23". */
-function shortDate(date: Temporal.PlainDate): string {
-  return `${date.month}/${date.day}`;
-}
-
-/** Such as "6 AM", for the edge of the chart. */
-function hourName(minutes: number): string {
-  return clock(minutes).replace(":00", "");
-}
-
-/** Such as "7 h 20 min". */
-function duration(minutes: number): string {
-  const rounded = Math.round(minutes);
-  return `${Math.floor(rounded / 60)} h ${rounded % 60} min`;
-}
-
-/** What the chart and the averages need of a night. */
-interface Bar {
-  /** Days before today, from 0 to 29. */
-  ago: number;
-  weekend: boolean;
-  asleep: number;
-  awake: number;
-}
-
-/** A month that looks real. It ends today, on whatever day that is. */
-function exampleMonth(today: Temporal.PlainDate): Bar[] {
-  const bars: Bar[] = [];
-  for (let ago = 29; ago >= 0; ago--) {
-    const morning = today.subtract({ days: ago });
-    // Nobody writes down every night.
-    if (morning.day % 12 === 5) continue;
-    const weekend = morning.dayOfWeek >= 6;
-    const later = weekend ? 75 : 0;
-    bars.push({
-      ago,
-      weekend,
-      asleep: -70 + later + (morning.day * 37) % 55,
-      awake: 385 + later + (morning.day * 23) % 45,
-    });
-  }
-  return bars;
-}
-
-/** The saved nights of the last thirty days. */
-function lastMonth(nights: Night[], today: Temporal.PlainDate): Bar[] {
-  const bars: Bar[] = [];
-  for (const { morning, asleep, awake } of nights) {
-    const day = Temporal.PlainDate.from(morning);
-    const ago = day.until(today).days;
-    if (ago < 0 || ago > 29) continue;
-    bars.push({ ago, weekend: day.dayOfWeek >= 6, asleep, awake });
-  }
-  return bars;
-}
-
-function average(numbers: number[]): number {
-  let sum = 0;
-  for (const number of numbers) sum += number;
-  return numbers.length === 0 ? 0 : sum / numbers.length;
-}
-
-/** The place of a time in the chart, which goes from 9 PM to 11 AM. */
-function down(minutes: number): number {
-  return Math.max(0, Math.min(840, minutes + 180)) / 4;
-}
-
-/**
- * One line for each night, from falling asleep to waking up. A path can hold
- * any number of lines: M moves to a place, and V draws up or down from there.
- */
-function lines(bars: Bar[], weekend: boolean): string {
-  let path = "";
-  for (const bar of bars) {
-    if (bar.weekend !== weekend) continue;
-    path += `M${295 - bar.ago * 10} ${down(bar.asleep)}V${down(bar.awake)}`;
-  }
-  return path;
+  // What this tab has changed in the form. Without a change, it is absent.
+  morning: PerSession<string | undefined>;
+  asleep: PerSession<string | undefined>;
+  awake: PerSession<string | undefined>;
 }
 
 const chooseMorning = handler<{ value: string }, State>((e, s) => {
   s.morning = e.value;
-  s.asleep = "";
-  s.awake = "";
+  s.asleep = undefined;
+  s.awake = undefined;
 });
 
 const chooseAsleep = handler<{ value: string }, State>((e, s) => {
@@ -169,15 +61,27 @@ interface Entry {
 }
 
 const save = handler<Entry, State>((e, s, { utcDay }) => {
+  if (e.morning === "" || e.asleep === "" || e.awake === "") {
+    throw new Error("Enter the day and both times.");
+  }
   const morning = Temporal.PlainDate.from(e.morning);
-  if (Temporal.PlainDate.compare(morning, dateOf(utcDay)) > 0) {
+  // `utcDay` is the day in UTC. When somebody in Sydney gets up, the day there
+  // is often one day ahead of it, so the handler takes that day as well.
+  if (Temporal.PlainDate.compare(morning, dateOf(utcDay + 1)) > 0) {
     throw new Error("This morning is still to come.");
   }
-  const asleep = minutesOf(e.asleep, true);
-  const awake = minutesOf(e.awake, false);
-  // A text that is no time gives `NaN`, which is not greater than anything.
-  if (!(awake > asleep)) {
-    throw new Error("Waking up comes after falling asleep.");
+  // A date field takes "27" as the year 27.
+  if (morning.year < 1900) {
+    throw new Error("Write all four digits of the year.");
+  }
+  const awake = minutesOf(e.awake);
+  const time = minutesOf(e.asleep);
+  // Somebody who woke up at 6:45 and fell asleep at 22:45 did so the day before.
+  const asleep = time > awake ? time - 1440 : time;
+  const hours = (awake - asleep) / 60;
+  // A text that is no time gives `NaN`, and every comparison with it is false.
+  if (!(hours > 0 && hours <= 18)) {
+    throw new Error("Check the times. A night has up to 18 hours here.");
   }
   // Saving the same morning again corrects it.
   const night = s.nights.find((row) => row.morning === e.morning);
@@ -187,8 +91,8 @@ const save = handler<Entry, State>((e, s, { utcDay }) => {
     night.asleep = asleep;
     night.awake = awake;
   }
-  s.asleep = "";
-  s.awake = "";
+  s.asleep = undefined;
+  s.awake = undefined;
 });
 
 const remove = handler<{ morning: string }, State>((e, s) => {
@@ -199,15 +103,26 @@ const remove = handler<{ morning: string }, State>((e, s) => {
 export default pattern((s: PatternState<State>, { utcDay }) => {
   const today = dateOf(utcDay);
   const isExample = s.nights.length === 0;
-  const bars = isExample ? exampleMonth(today) : lastMonth(s.nights, today);
+  // The chart ends today, or tomorrow if that night is already saved.
+  const tomorrow = today.add({ days: 1 });
+  const hasTomorrow = s.nights.some((night) =>
+    night.morning === tomorrow.toString()
+  );
+  const end = hasTomorrow ? tomorrow : today;
+  const bars = isExample ? exampleMonth(end) : lastMonth(s.nights, end);
   const asleep = average(bars.map((bar) => bar.asleep));
   const awake = average(bars.map((bar) => bar.awake));
 
-  const morning = s.morning === "" ? today.toString() : s.morning;
+  // The form starts with the day in UTC. Before about 11 in the morning in
+  // Sydney, that is still yesterday, and a person there has to choose the day.
+  const morning = s.morning ?? today.toString();
   const saved = s.nights.find((night) => night.morning === morning);
-  // The form starts with the saved night, or with usual times.
-  const from = s.asleep || (saved ? timeOf(saved.asleep) : "22:45");
-  const to = s.awake || (saved ? timeOf(saved.awake) : "06:45");
+  // The times start with those of the saved night, or with usual ones.
+  const from = s.asleep ?? (saved ? timeOf(saved.asleep) : "22:45");
+  const to = s.awake ?? (saved ? timeOf(saved.awake) : "06:45");
+  // A `cf-button` does not tell a screen reader when its text changes. So the
+  // button below has this text as its `aria-label` too.
+  const saveLabel = saved ? "Correct this night" : "Save this night";
   return {
     isExample,
     count: bars.length,
@@ -284,7 +199,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                       (295 - ago * 10) / 3
                     }%;transform:translateX(-50%);white-space:nowrap`}
                   >
-                    {shortDate(today.subtract({ days: ago }))}
+                    {shortDate(end.subtract({ days: ago }))}
                   </span>
                 ))}
               </div>
@@ -327,38 +242,28 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                 onInput={chooseAwake(s)}
               />
             </label>
-            {saved
-              ? (
-                <div style="display:flex;gap:0.5rem">
-                  <cf-button
-                    color="accent"
-                    variant="solid"
-                    size="lg"
-                    onClick={() =>
-                      save(s)({ morning, asleep: from, awake: to })}
-                  >
-                    Correct this night
-                  </cf-button>
-                  <cf-button
-                    color="neutral"
-                    variant="ghost"
-                    size="lg"
-                    onClick={() => remove(s)({ morning })}
-                  >
-                    Remove it
-                  </cf-button>
-                </div>
-              )
-              : (
+            <div style="display:flex;gap:0.5rem">
+              <cf-button
+                color="accent"
+                variant="solid"
+                size="lg"
+                aria-label={saveLabel}
+                onClick={() =>
+                  save(s)({ morning, asleep: from, awake: to })}
+              >
+                {saveLabel}
+              </cf-button>
+              {saved && (
                 <cf-button
-                  color="accent"
-                  variant="solid"
+                  color="neutral"
+                  variant="ghost"
                   size="lg"
-                  onClick={() => save(s)({ morning, asleep: from, awake: to })}
+                  onClick={() => remove(s)({ morning })}
                 >
-                  Save this night
+                  Remove it
                 </cf-button>
               )}
+            </div>
           </section>
         </main>
       </cf-theme>
