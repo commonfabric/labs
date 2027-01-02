@@ -10,6 +10,7 @@ import type { People } from "../people.ts";
 import { centsIn } from "./money.ts";
 import {
   type Absence,
+  balances,
   type Debt,
   type Expense,
   owed,
@@ -104,6 +105,10 @@ export const add = handler<{ title: string; amount: string }, State>(
     const name = title.trim();
     const cents = centsIn(amount);
     if (name === "") throw new Error("What did you pay for?");
+    if (name.length > 80) throw new Error("Use a shorter name.");
+    // The page computes all balances from this list, and it has to stay small
+    // enough for that.
+    if (s.expenses.length >= 100) throw new Error("This list is full.");
     if (cents === 0) throw new Error("Write the amount like 12.50.");
     s.expenses.push({ title: name, icon: "🧾", cents });
     const expense = s.expenses.at(-1);
@@ -119,8 +124,9 @@ export const record = handler<Debt, State>(
     if (from.principal !== issuer && to.principal !== issuer) {
       throw new Error("Only the two people themselves can say this.");
     }
-    // A second press, or the other person, may have been quicker.
-    if (cents <= 0 || owed(settle(s), from, to) < cents) {
+    // A second press, or the other person, may have been quicker. The exact
+    // amount also keeps an event from storing a part of a cent.
+    if (cents === 0 || owed(settle(balances(s)), from, to) !== cents) {
       throw new Error("This has changed. Look at the page again.");
     }
     s.transfers.push({ from, to, cents });

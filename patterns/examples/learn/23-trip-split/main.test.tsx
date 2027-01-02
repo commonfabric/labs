@@ -63,6 +63,68 @@ export const absent = test("leaves out who was not there", (t) => {
   ];
 });
 
+/** The amounts in this test were computed by hand. */
+export const changes = test("stays right when the trip changes", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const cleo = t.writer("Cleo");
+  const dan = t.writer("Dan");
+  const trip = TripSplit({});
+  return [
+    ada.sends(trip.join, { name: "Ada" }),
+    ben.sends(trip.join, { name: "Ben" }),
+    cleo.sends(trip.join, { name: "Cleo" }),
+    dan.sends(trip.join, { name: "Dan" }),
+    ada.presses(button("I paid: Cabin by the lake, two nights")),
+    ben.presses(button("I paid: Groceries for the weekend")),
+    cleo.presses(button("I paid: Gas for the car")),
+    dan.presses(button("I paid: Rowing boat, three hours")),
+    cleo.presses(button("Without me: Rowing boat, three hours")),
+    ada.sends(trip.add, { title: "Ice cream", amount: "7.01" }),
+    // Groceries, gas and ice cream leave 1, 2 and 1 cents over.
+    ben.sees(trip.people, [
+      { name: "Ada", cents: 19405 },
+      { name: "Ben", cents: -4449 },
+      { name: "Cleo", cents: -6363 },
+      { name: "Dan", cents: -8593 },
+    ]),
+
+    // Dan may record neither more nor less than the plan says.
+    dan.sends(trip.record, ({ read }) => ({
+      from: read(trip.people)[3].person,
+      to: read(trip.people)[0].person,
+      cents: 0.5,
+    })).refused("handler"),
+    dan.presses(button("I gave it to Ada")),
+    dan.sees(trip.mine, 0),
+
+    // Then Dan says that the ice cream was without them.
+    dan.presses(button("Without me: Ice cream")),
+    ben.sees(trip.people, [
+      { name: "Ada", cents: 10754 },
+      { name: "Ben", cents: -4508 },
+      { name: "Cleo", cents: -6421 },
+      { name: "Dan", cents: 175 },
+    ]),
+
+    // The ice cream goes after that payment.
+    ada.presses(button("Not paid by me: Ice cream")),
+    ada.presses(button("Remove: Ice cream")),
+    ben.sees(trip.people, [
+      { name: "Ada", cents: 10287 },
+      { name: "Ben", cents: -4274 },
+      { name: "Cleo", cents: -6188 },
+      { name: "Dan", cents: 175 },
+    ]),
+
+    // Three payments bring everybody to zero.
+    cleo.presses(button("I gave it to Ada")),
+    ben.presses(button("I gave it to Ada")),
+    ben.presses(button("I gave it to Dan")),
+    ben.sees(trip.people, (p) => p.every((one) => one.cents === 0)),
+  ];
+});
+
 export const ownWord = test("nobody speaks for somebody else", (t) => {
   const ada = t.owner("Ada");
   const ben = t.writer("Ben");

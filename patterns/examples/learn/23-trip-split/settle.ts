@@ -36,49 +36,54 @@ export type Books = {
   transfers: Transfer[];
 };
 
+/** How much one person gets, or owes if the amount is negative. */
+export type Balance = { person: Person; cents: number };
+
 /** A payment that is still to be made. It is computed and never stored. */
 export type Debt = { from: Person; to: Person; cents: number };
 
 /** The people who share an expense. */
 export function sharers(books: Books, expense: Expense): Person[] {
+  const away = books.absences.filter((a) => a.expense === expense);
   return books.people.filter((person) =>
-    !books.absences.some((a) => a.expense === expense && a.person === person)
+    !away.some((a) => a.person === person)
   );
 }
 
 /**
- * A person's share of an expense. Three people cannot divide $10.00 evenly, so
- * the first ones in the list take one cent more until the sum is right.
+ * What each person paid for the others, minus what the others paid for them.
+ * The balances of all people add up to zero.
+ *
+ * Three people cannot divide $10.00 evenly, so the first ones in the list take
+ * one cent more until the sum is right.
+ *
+ * The page computes this again after each change. It therefore looks up the
+ * sharers once for each payment, and not once more for each person. A page that
+ * needs too much work is refused, and then nobody can open it.
  */
-export function shareOf(
-  books: Books,
-  expense: Expense,
-  person: Person,
-): number {
-  const group = sharers(books, expense);
-  const place = group.findIndex((p) => p === person);
-  if (place === -1) return 0;
-  const even = Math.floor(expense.cents / group.length);
-  return even + (place < expense.cents % group.length ? 1 : 0);
-}
-
-/**
- * What a person paid for the others, minus what the others paid for them. The
- * balances of all people add up to zero.
- */
-export function balanceOf(books: Books, person: Person): number {
-  let cents = 0;
-  for (const payment of books.payments) {
+export function balances(books: Books): Balance[] {
+  let all: Balance[] = books.people.map((person) => ({ person, cents: 0 }));
+  for (const { expense, by } of books.payments) {
+    const group = sharers(books, expense);
     // If everybody is absent, nobody owes the buyer anything.
-    if (sharers(books, payment.expense).length === 0) continue;
-    if (payment.by === person) cents += payment.expense.cents;
-    cents -= shareOf(books, payment.expense, person);
+    if (group.length === 0) continue;
+    const even = Math.floor(expense.cents / group.length);
+    const rest = expense.cents % group.length;
+    all = all.map(({ person, cents }) => {
+      const paid = person === by ? expense.cents : 0;
+      const place = group.indexOf(person);
+      const share = place === -1 ? 0 : even + (place < rest ? 1 : 0);
+      return { person, cents: cents + paid - share };
+    });
   }
-  for (const transfer of books.transfers) {
-    if (transfer.from === person) cents += transfer.cents;
-    if (transfer.to === person) cents -= transfer.cents;
+  for (const { from, to, cents: given } of books.transfers) {
+    all = all.map(({ person, cents }) => ({
+      person,
+      cents: cents + (person === from ? given : 0) -
+        (person === to ? given : 0),
+    }));
   }
-  return cents;
+  return all;
 }
 
 /**
@@ -86,13 +91,10 @@ export function balanceOf(books: Books, person: Person): number {
  * the most, as much as both balances allow. Each step brings at least one
  * person to zero, so a group of n people needs at most n - 1 transfers.
  */
-export function settle(books: Books): Debt[] {
-  let open = books.people.map((person) => ({
-    person,
-    cents: balanceOf(books, person),
-  }));
+export function settle(all: Balance[]): Debt[] {
+  let open = all;
   const plan: Debt[] = [];
-  for (let step = 1; step < books.people.length; step++) {
+  for (let step = 1; step < all.length; step++) {
     open = open.toSorted((a, b) => b.cents - a.cents);
     const first = open.at(0);
     const last = open.at(-1);

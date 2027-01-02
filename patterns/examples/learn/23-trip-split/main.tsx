@@ -32,7 +32,7 @@ import {
   unclaim,
 } from "./actions.ts";
 import { dollars } from "./money.ts";
-import { balanceOf, owed, settle, sharers } from "./settle.ts";
+import { balances, owed, settle, sharers } from "./settle.ts";
 
 /** What a balance means for the person who has it. */
 function standing(cents: number): string {
@@ -48,6 +48,7 @@ function signed(cents: number): string {
 /** "Ben paid, split by 3" for an expense. */
 function splitText(payer: string, count: number, everybody: number): string {
   if (payer === "") return "Who paid this?";
+  if (count === 0) return `${payer} paid, and nobody shares it`;
   return count === everybody
     ? `${payer} paid for everybody`
     : `${payer} paid, split by ${count}`;
@@ -65,7 +66,7 @@ function barStyle(cents: number, most: number): string {
 const column = "display:grid;gap:0.75rem";
 const line = "display:flex;align-items:center;gap:0.75rem";
 const debt = "display:flex;align-items:center;gap:0.75rem;padding-top:0.75rem";
-const grow = "flex:1;min-width:0";
+const grow = "flex:1;min-width:0;overflow-wrap:anywhere";
 const quiet = "color:var(--cf-theme-color-text-muted);font-size:0.875rem";
 const heading = "margin:0;font-size:1.125rem";
 const amountStyle = "font-family:var(--cf-theme-mono-font-family)";
@@ -78,14 +79,15 @@ export default pattern((s: PatternState<State>, { viewer }) => {
   const role = myRole();
   const canWrite = role === "owner" || role === "writer";
 
-  const plan = settle(s);
-  const balances = s.people.map((person) => ({
+  const all = balances(s);
+  const plan = settle(all);
+  const people = s.people.map((person) => ({
     person,
     name: nameOf(person),
-    cents: balanceOf(s, person),
+    cents: all.find((b) => b.person === person)?.cents ?? 0,
   }));
-  const most = balances.reduce((m, b) => Math.max(m, Math.abs(b.cents)), 0);
-  const mine = me === undefined ? 0 : balanceOf(s, me);
+  const most = all.reduce((m, b) => Math.max(m, Math.abs(b.cents)), 0);
+  const mine = all.find((b) => b.person === me)?.cents ?? 0;
   const total = s.expenses.reduce((sum, e) => sum + e.cents, 0);
 
   // The tint leaves out the section "You", because the immediate feedback there
@@ -102,7 +104,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
   const back = takeBack(s);
 
   return {
-    people: balances,
+    people,
     mine,
     expenses: s.expenses,
     total,
@@ -354,11 +356,9 @@ export default pattern((s: PatternState<State>, { viewer }) => {
             {s.people.length > 1 && (
               <section style={column}>
                 <h2 style={heading}>Who stands where</h2>
-                {balances.map((b) => (
+                {people.map((b) => (
                   <div style="display:grid;grid-template-columns:5rem 1fr 5.5rem;align-items:center;gap:0.75rem">
-                    <span style="overflow:hidden;text-overflow:ellipsis">
-                      {b.name}
-                    </span>
+                    <span style="overflow-wrap:anywhere">{b.name}</span>
                     <div style="position:relative;height:1rem;border-radius:0.25rem;background-color:var(--cf-theme-color-accent-soft)">
                       <div style={barStyle(b.cents, most)} />
                     </div>
