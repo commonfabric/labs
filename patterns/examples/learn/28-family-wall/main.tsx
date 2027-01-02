@@ -284,14 +284,16 @@ export default pattern((s: PatternState<State>) => {
                 oncf-send={(e) => make(s)({ kind: s.kind, title: e.message })}
               />
             </div>
+            {/* No cf-button: it keeps the first title for a screen reader. */}
             {fromHome !== undefined &&
               !hanging.some((frame) => frame.piece === fromHome) && (
-              <cf-button
-                variant="ghost"
+              <button
+                type="button"
                 onClick={() => hang(s)({ piece: fromHome })}
+                style={PLAIN}
               >
                 Hang {titleOf(fromHome)} from your home
-              </cf-button>
+              </button>
             )}
             <Join
               why="Join to sign what you hang. The others see your name below it."
