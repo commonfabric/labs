@@ -3130,6 +3130,10 @@ impl Snapshot<'_> {
         Ok(schema.indexes.keys().map(|name| index_id(name)).collect())
     }
 
+    pub(crate) fn schema(&self, key: RelationKey) -> Result<&Schema> {
+        self.catalog.schema(key)
+    }
+
     /// The physical indexes whose classes an event must supply.
     pub fn indexes(&self, key: RelationKey) -> Result<Vec<Index>> {
         Ok(self

@@ -9,7 +9,10 @@ use std::{
 use crate::{
     binding::{Result, Row, Snapshot},
     log::sql_position,
-    schema::{RelationKey, Schema},
+    schema::{
+        RelationKey, Schema,
+        outcome::{ReasonClass, Unsupported},
+    },
 };
 
 use super::{DeriveHook, RowId, RowWrites, SpacePositions, commit::load_schema};
@@ -286,10 +289,18 @@ pub(super) struct BatchRows {
 }
 
 /// Why a table cannot hold a row. It names no value, because it is logged.
-pub(super) struct Unfit {
+#[derive(Debug)]
+pub struct Unfit {
     pub relation: RelationKey,
     pub field: Option<u32>,
     pub reason: &'static str,
+}
+
+impl Unfit {
+    /// The class of the refusal that a caller gets.
+    pub fn class(&self) -> ReasonClass {
+        ReasonClass::Unsupported(Unsupported::Tables)
+    }
 }
 
 impl fmt::Display for Unfit {
@@ -317,18 +328,43 @@ pub(super) fn fit(
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(load_schema(snapshot.db(), *relation)?),
         };
-        let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
-        let fits = schema.normalize_values(&mut fields, &row.field_labels);
-        row.fields = fields.into_owned();
-        if let Err(reason) = fits.and_then(|()| schema.accepts_columns(row)) {
-            return Ok(Err(Unfit {
-                relation: *relation,
-                field: schema.unfit_field(row),
-                reason,
-            }));
+        if let Err(unfit) = fit_row(schema, *relation, row) {
+            return Ok(Err(unfit));
         }
     }
     Ok(Ok(()))
+}
+
+fn fit_row(
+    schema: &Schema,
+    relation: RelationKey,
+    row: &mut Row,
+) -> std::result::Result<(), Unfit> {
+    let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
+    let fits = schema.normalize_values(&mut fields, &row.field_labels);
+    row.fields = fields.into_owned();
+    let fits = fits.and_then(|()| schema.accepts_columns(row));
+    fits.map_err(|reason| Unfit {
+        relation,
+        field: schema.unfit_field(row),
+        reason,
+    })
+}
+
+impl Snapshot<'_> {
+    /// Brings rows that reach the store without the sequencer into the form of
+    /// their tables, or says why a table cannot hold one of them.
+    pub fn fit(
+        &self,
+        upserts: &mut [(RelationKey, Row)],
+    ) -> Result<std::result::Result<(), Unfit>> {
+        for (relation, row) in upserts {
+            if let Err(unfit) = fit_row(self.schema(*relation)?, *relation, row) {
+                return Ok(Err(unfit));
+            }
+        }
+        Ok(Ok(()))
+    }
 }
 
 impl BatchRows {

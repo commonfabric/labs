@@ -244,7 +244,8 @@ impl Layout {
     }
 }
 
-fn field_name(lock: Option<&[u8]>, relation: RelationId, field: FieldId) -> String {
+/// The list and the field as the source names them, or else their numbers.
+pub(crate) fn field_name(lock: Option<&[u8]>, relation: RelationId, field: FieldId) -> String {
     let name = || {
         let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
         let mut names = lock.relations.active.iter();
