@@ -87,9 +87,25 @@ export const picture = test("puts a stamp where the person pressed", (t) => {
     }),
     // Ada still holds the tree, because each person has their own stamp.
     ada.presses(button("Garden. Press where the 🌳 belongs.")),
-    ada.sees(garden.count, 2),
+    ada.sees(garden.stamps, [
+      { shape: "🐈", x: 0.25, y: 0.75 },
+      { shape: "🌳" },
+    ]),
     ada.presses(button("Peel one off")),
-    ben.sees(garden.count, 1),
+    ben.sees(garden.stamps, [{ shape: "🐈" }]),
+  ];
+});
+
+export const moves = test("moves a stamp and keeps it on the sheet", (t) => {
+  const ada = t.owner("Ada");
+  const garden = Picture({ title: "Garden" });
+  return [
+    ada.presses(button("Move the last stamp up")),
+    ada.sends(garden.stamp, { x: 7, y: 0.5 }),
+    ada.sees(garden.stamps, [{ x: 1, y: 0.5 }]),
+    ada.presses(button("Move the last stamp right")),
+    ada.presses(button("Move the last stamp down")),
+    ada.sees(garden.stamps, [{ x: 1, y: 0.55 }]),
   ];
 });
 

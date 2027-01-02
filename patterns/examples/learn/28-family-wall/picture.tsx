@@ -35,14 +35,27 @@ const choose = handler<{ shape: string }, State>(({ shape }, s) => {
   s.shape = shape;
 });
 
+/** An event can hold any number, and no stamp belongs beside the picture. */
+function inside(place: number): number {
+  return Math.max(0, Math.min(1, place));
+}
+
 /** A press with the keyboard has no place, so chance decides. */
 const stamp = handler<{ x?: number; y?: number }, State>(
   ({ x, y }, s, { random }) => {
-    const left = x ?? 0.1 + 0.8 * random();
-    const top = y ?? 0.1 + 0.8 * random();
+    const left = inside(x ?? 0.1 + 0.8 * random());
+    const top = inside(y ?? 0.1 + 0.8 * random());
     s.stamps.push({ shape: s.shape, x: left, y: top });
   },
 );
+
+/** Moves the last stamp, also for a person who cannot point at a place. */
+const move = handler<{ x: number; y: number }, State>(({ x, y }, s) => {
+  const last = s.stamps.at(-1);
+  if (last === undefined) return;
+  last.x = inside(last.x + x);
+  last.y = inside(last.y + y);
+});
 
 const peelOff = handler<void, State>((_, s) => {
   const last = s.stamps.at(-1);
@@ -52,9 +65,16 @@ const peelOff = handler<void, State>((_, s) => {
 export const Picture = pattern((s: PatternState<State>) => {
   const press = stamp(s);
   const shapes = ["🌳", "🏠", "☀️", "🐈", "🌷"];
+  const moves = [
+    { arrow: "←", to: "left", x: -0.05, y: 0 },
+    { arrow: "↑", to: "up", x: 0, y: -0.05 },
+    { arrow: "↓", to: "down", x: 0, y: 0.05 },
+    { arrow: "→", to: "right", x: 0.05, y: 0 },
+  ];
   return {
     title: s.title,
     count: s.stamps.length,
+    stamps: s.stamps,
     stamp: press,
     [TITLE]: s.title,
     [UI]: (
@@ -90,6 +110,16 @@ export const Picture = pattern((s: PatternState<State>) => {
               onClick={() => choose(s)({ shape })}
             >
               {shape}
+            </cf-button>
+          ))}
+          {moves.map(({ arrow, to, x, y }) => (
+            <cf-button
+              size="sm"
+              variant="ghost"
+              aria-label={`Move the last stamp ${to}`}
+              onClick={() => move(s)({ x, y })}
+            >
+              {arrow}
             </cf-button>
           ))}
           <cf-button size="sm" variant="ghost" onClick={peelOff(s)}>
