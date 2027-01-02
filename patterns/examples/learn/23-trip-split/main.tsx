@@ -18,7 +18,8 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import { join, nameIn, nameOf } from "../people.ts";
+import { Join } from "../join.tsx";
+import { join, nameOf } from "../people.ts";
 import {
   add,
   claim,
@@ -75,7 +76,6 @@ const item =
 
 export default pattern((s: PatternState<State>, { viewer }) => {
   const me = s.people.find((p) => p.principal === viewer);
-  const ownName = nameIn(s.profile, viewer);
   const role = myRole();
   const canWrite = role === "owner" || role === "writer";
 
@@ -152,28 +152,12 @@ export default pattern((s: PatternState<State>, { viewer }) => {
             {me === undefined && !canWrite && (
               <p style={quiet}>You can look, but not change anything.</p>
             )}
-            {me === undefined && canWrite && (
-              <div style={column}>
-                {ownName !== "" && (
-                  <cf-button
-                    color="primary"
-                    variant="solid"
-                    size="lg"
-                    onClick={() => joinHere({})}
-                  >
-                    I was there too: {ownName}
-                  </cf-button>
-                )}
-                <cf-message-input
-                  aria-label="Your name"
-                  placeholder={ownName === ""
-                    ? "Were you there too? Your name"
-                    : "Or under another name"}
-                  buttonText="Join"
-                  oncf-send={(e) => joinHere({ name: e.message })}
-                />
-              </div>
-            )}
+            <Join
+              why="Were you there too? Join to split the costs. The others see your name."
+              people={s.people}
+              profile={s.profile}
+              join={joinHere}
+            />
           </div>
         </cf-theme>
         {me !== undefined && (
@@ -244,6 +228,13 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                 const payer = s.payments.find((p) => p.expense === expense)?.by;
                 const group = sharers(s, expense);
                 const shares = group.some((p) => p === me);
+                // A button takes only values that everybody here may read, so
+                // the labels come before the name, which can be private.
+                const paidLabel = `I paid: ${expense.title}`;
+                const notPaidLabel = `Not paid by me: ${expense.title}`;
+                const withoutLabel = `Without me: ${expense.title}`;
+                const withLabel = `With me: ${expense.title}`;
+                const removeLabel = `Remove: ${expense.title}`;
                 return (
                   <div style={item}>
                     <div style={line}>
@@ -270,7 +261,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                           <cf-button
                             color="primary"
                             variant="outline"
-                            aria-label={`I paid: ${expense.title}`}
+                            aria-label={paidLabel}
                             onClick={() => claimed({ expense })}
                           >
                             I paid this
@@ -279,7 +270,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                         {payer === me && (
                           <cf-button
                             variant="ghost"
-                            aria-label={`Not paid by me: ${expense.title}`}
+                            aria-label={notPaidLabel}
                             onClick={() => notMe({ expense })}
                           >
                             I did not pay
@@ -288,7 +279,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                         {shares && (
                           <cf-button
                             variant="ghost"
-                            aria-label={`Without me: ${expense.title}`}
+                            aria-label={withoutLabel}
                             onClick={() => part({ expense, part: false })}
                           >
                             Not for me
@@ -297,7 +288,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                         {!shares && (
                           <cf-button
                             variant="ghost"
-                            aria-label={`With me: ${expense.title}`}
+                            aria-label={withLabel}
                             onClick={() => part({ expense, part: true })}
                           >
                             Count me in
@@ -306,7 +297,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                         {payer === undefined && (
                           <cf-button
                             variant="ghost"
-                            aria-label={`Remove: ${expense.title}`}
+                            aria-label={removeLabel}
                             onClick={() => removed({ expense })}
                           >
                             Remove
