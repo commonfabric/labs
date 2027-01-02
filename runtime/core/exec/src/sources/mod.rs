@@ -69,7 +69,7 @@ impl Access<'_> {
                 commonfabric_core_ir::plan::UnavailableReason::Syncing => Refusal::Missing,
                 _ => Refusal::Refused,
             })?),
-            None => self.world.rows.get(row),
+            None => self.world.target(row),
         };
         if let Some((source, column)) = self.world.positions.get(&(row.clone(), *field)) {
             let text = self
@@ -100,6 +100,11 @@ impl Access<'_> {
             return Err(Refusal::Refused);
         }
         let Some(data) = data else {
+            // A partial image need not contain the target. Only a tombstone
+            // says that it is gone.
+            if self.world.partial && !self.world.tombstones.contains_key(row) {
+                return Err(Refusal::Missing);
+            }
             return Ok((None, observation));
         };
         let mut value = cfc::project_field(

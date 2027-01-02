@@ -28,6 +28,13 @@ pub(crate) struct Holds {
     /// The relations of the last delivery.
     complete: BTreeSet<RelationId>,
 
+    /// The rows that optional references in these relations name and that the page
+    /// does not find there (DATA-15).
+    removed: Vec<Id>,
+
+    /// Whether the page learns which rows are removed.
+    names_removed: bool,
+
     /// Whether the page learns which views it computes.
     told: bool,
 
@@ -102,6 +109,7 @@ impl Holds {
             views: holds,
             handlers,
             told,
+            names_removed: abilities.removed_rows,
             returns: lookups,
             ..Default::default()
         }
@@ -124,6 +132,11 @@ impl Holds {
     /// The relations of which the last delivery had every row.
     pub fn complete(&self) -> &BTreeSet<RelationId> {
         &self.complete
+    }
+
+    /// The removed rows that the rows of the last delivery refer to.
+    pub fn removed(&self) -> &[Id] {
+        &self.removed
     }
 
     /// The views that the browser can compute.
@@ -161,6 +174,7 @@ impl Holds {
         }
         if withdrawn || self.is_empty() {
             self.complete.clear();
+            self.removed.clear();
             return Ok(Default::default());
         }
         let policy = read.policy;
@@ -355,6 +369,18 @@ impl Holds {
         let needed: BTreeSet<_> = needed.collect();
         available.retain(|id, _| needed.contains(id));
         self.complete.extend(available.keys());
+        self.removed.clear();
+        if self.names_removed {
+            // A relation comes with those that its rows refer to, each with every
+            // row. So only a removed row is missing.
+            let rows = || available.values().flatten();
+            let mut named = BTreeSet::new();
+            demand::optional_references(plan, rows(), &mut named);
+            for row in rows() {
+                named.remove(&row.row.id);
+            }
+            self.removed = named.into_iter().map(Id::from_bytes).collect();
+        }
         Ok((available.into_values().flatten().collect(), looked_up))
     }
 

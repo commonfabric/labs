@@ -118,6 +118,7 @@ impl Requirements {
                     | "restore-gap"
                     | "mount-reuse"
                     | "mount-moves"
+                    | "removed-rows"
                     | "failed-parts"
                     | "called-values"
                     | UNANSWERED_EVENTS
@@ -529,6 +530,7 @@ impl Deployment {
         let restore_gap = supports("restore-gap");
         let mount_reuse = supports("mount-reuse");
         let mount_moves = mount_reuse && supports("mount-moves");
+        let removed_rows = supports("removed-rows");
         let compact_views = supports(COMPACT_VIEWS);
         let failed_parts = supports("failed-parts");
         let called_values = supports("called-values");
@@ -639,6 +641,7 @@ impl Deployment {
             restore_gap,
             mount_reuse,
             mount_moves,
+            removed_rows,
             compact_views,
             failed_parts,
             called_values,
@@ -845,6 +848,7 @@ impl Deployment {
             restore_gap: false,
             mount_reuse: false,
             mount_moves: false,
+            removed_rows: false,
             compact_views: false,
             failed_parts: false,
             called_values: false,
@@ -885,6 +889,7 @@ pub(crate) struct Lease {
     pub restore_gap: bool,
     pub mount_reuse: bool,
     pub mount_moves: bool,
+    pub removed_rows: bool,
     pub compact_views: bool,
     pub failed_parts: bool,
     pub called_values: bool,

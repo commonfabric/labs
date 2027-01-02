@@ -75,7 +75,9 @@ dedicated worker.
   as its label. When the session ends, the client forgets such a value. For
   a field that only the browser reads, the tab keeps the draft and sends
   typed text only if both the field and the value are public. This lets a
-  new version move the view to the server. The tab keeps, but does not send,
+  new version move the view to the server. When the session ends, the tab
+  also forgets a reference that reads as absent because its row is missing
+  (DATA-15), even in a field that no view reads. The tab keeps, but does not send,
   values that are too large for the message, and a value that an event of the
   same instance may have replaced, if the event has no outcome yet or ended
   without the client knowing which value it left. If it leaves out a value, or
@@ -909,7 +911,10 @@ the only source of confirmed state.
     an input in it is a link or a reference, because the server checks those
     again at each read. If one row or field becomes unreadable, that same
     frame removes the rows and supplies the finished windows of the views
-    that read them.
+    that read them. A list goes with every list that its rows refer to. Its
+    optional references can still name removed rows, and the server names these
+    rows to a session with the feature `removed-rows`, so that the reference
+    reads as absent in the browser too (DATA-15).
   - To a session that names the feature `computed-views`, the server states which
     views the page computes. The page keeps sending the session-scope fields that
     these views read, as it does for a finished view, so that the server draws a
@@ -1288,7 +1293,10 @@ server's durable store (DATA-24).
   everybody may read each part of it that the message would state. The server
   refuses an event as `invalid` if its handler read a session-scope field or
   list that the message does not carry, or if it would store a reference to a
-  session-scope row. The values are bounded in bytes. An event over the bound is
+  session-scope row. The values can name a stored row that this session was
+  never sent, because the tab kept them from an earlier session. The handler
+  finds such a row only if the acting principal may read it. The values are
+  bounded in bytes. An event over the bound is
   refused as `budget` with the bound `event-bytes` (CALL-29).
 
   The same holds for a verb of another instance that the handler calls: a call

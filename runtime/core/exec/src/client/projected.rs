@@ -461,6 +461,7 @@ impl PartialEq for Basis {
             links: _,
             // It has read its values where the server evaluated it.
             looked_up: _,
+            removed,
             instance,
             targets,
             inputs,
@@ -486,6 +487,7 @@ impl PartialEq for Basis {
             && *bindings == new.bindings
             && *floors == new.floors
             && *targets == new.targets
+            && *removed == new.removed
             && *inputs == new.inputs
             && *computed == new.computed
             && *children == new.children

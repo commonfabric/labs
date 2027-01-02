@@ -291,16 +291,16 @@ describe("row deliveries from the signed socket", () => {
     policies.blob(new Uint8Array());
     policies.u32(0); // Bindings.
     policies.u32(0); // Floors.
-    policies.u32(0xffff_fffb); // The views that the page computes.
+    policies.u32(0xffff_fffa); // The views that the page computes.
     policies.u32(2);
     policies.u32(7);
     policies.u32(8);
-    policies.u32(0xffff_fffa); // An address with the rows that links name.
+    policies.u32(0xffff_fff9); // An address with the rows that links name.
     policies.u32(1);
     policies.blob(new TextEncoder().encode("cf://host/space/cfrow1:"));
     policies.u32(2);
     policies.bytes(new Uint8Array(2 * 32));
-    policies.u32(0xffff_fff9); // No looked-up value of a wish or an instance.
+    policies.u32(0xffff_fff8); // No looked-up value of a wish or an instance.
     policies.blob(new Uint8Array(2 * 4));
     policies.u32(0xffff_ffff); // One mount, which stays as it was.
     policies.u32(1);
@@ -353,6 +353,9 @@ describe("row deliveries from the signed socket", () => {
     identifiers.blob(new Uint8Array());
     identifiers.u32(0); // Bindings.
     identifiers.u32(0); // Floors.
+    identifiers.u32(0xffff_fffb); // Removed rows.
+    identifiers.u32(1);
+    identifiers.bytes(new Uint8Array(32).fill(7));
     identifiers.u32(0); // Inputs.
     const browser = { ...frame.deltas[0], subId: 2, delta: Uint8Array.of(42) };
     const mixed = {

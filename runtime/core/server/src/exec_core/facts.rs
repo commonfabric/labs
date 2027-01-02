@@ -197,6 +197,7 @@ pub fn page(
         computed_views: true,
         computed_links: true,
         looked_up_values: true,
+        removed_rows: true,
         ..Default::default()
     };
     let demand = Demand::new(assets, plan, subscription, &policy, false, abilities)?;

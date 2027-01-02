@@ -1031,6 +1031,7 @@ export const understoodFeatures = [
   "release-session",
   "mount-reuse",
   "mount-moves",
+  "removed-rows",
   "compact-views",
   "parts",
   "failed-parts",
@@ -1063,6 +1064,7 @@ export const pageFeatures = ["base", "presence", "parts"] as const;
 const coreFeatures: readonly Feature[] = [
   "mount-reuse",
   "mount-moves",
+  "removed-rows",
   "compact-views",
   "failed-parts",
   "called-values",
