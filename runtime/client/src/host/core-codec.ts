@@ -1,9 +1,10 @@
 /** The render and gesture data that crosses the browser core ABI. */
 
 import type { PresentMessage } from "../protocol/presence.ts";
-import type { Bytes, EventMessage } from "../protocol/mod.ts";
+import type { Bytes, EventMessage, PatternStep } from "../protocol/mod.ts";
 import type {
   Change,
+  InstanceRef,
   RenderEvent,
   TemplateDef,
   TemplateKey,
@@ -41,9 +42,61 @@ export interface RenderBatch {
 export type SubmitResult =
   & RenderBatch
   & (
-    | { readonly event?: undefined }
-    | { readonly event: EventMessage; readonly subId: number }
+    | { readonly event?: undefined; readonly wait?: GestureWait }
+    | {
+      readonly event: EventMessage;
+      readonly subId: number;
+      readonly wait?: undefined;
+
+      /** The pending events that this one can run before (CLIENT-139). */
+      readonly independentOf?: readonly string[];
+
+      /**
+       * Whether the event names earlier ones whose changes the core did not know.
+       * The core can still replace its message (CLIENT-53).
+       */
+      readonly unanswered?: boolean;
+    }
   );
+
+/** What a painted template belongs to. A press on it has the same address. */
+export interface PaintedPlace {
+  /** The subscription that shows the template. */
+  readonly subId: number;
+  readonly space: string;
+
+  /** Empty if the subscription names no instance. */
+  readonly instance: string;
+
+  /** The nested patterns of the instance around it, from the outside. */
+  readonly path: readonly PatternStep[];
+  readonly planHash: string;
+  readonly view: number;
+  readonly template: number;
+
+  /** The row that the template shows. */
+  readonly row?: string;
+}
+
+/**
+ * A press that uses a value which an earlier press can still change. The host
+ * makes the same gesture again when the earlier ones have their answers.
+ */
+export interface GestureWait {
+  readonly subId: number;
+
+  /** Names the press when the host makes the gesture again. */
+  readonly number: number;
+
+  /** The identifier of the event that the press can still make. */
+  readonly id: string;
+
+  /** Whether the person made one of the earlier presses in the same way. */
+  readonly repeats: boolean;
+
+  /** The identifiers of the events of the earlier presses. */
+  readonly earlier: readonly string[];
+}
 
 /**
  * The browser core's representation of gestures and render batches. Reply
@@ -58,8 +111,15 @@ export interface HostCoreCodec {
   /**
    * Encodes one gesture as a CRAB request. The bridge adds the host time.
    * `behind` counts the `Baseline` changes applied since the person made it.
+   * `waited` is the number of a press that has waited (`GestureWait`).
    */
-  encodeGesture(event: RenderEvent, behind?: number): Bytes;
+  encodeGesture(event: RenderEvent, behind?: number, waited?: number): Bytes;
+
+  /** Asks for the place of each painted template, for the editors in them. */
+  encodeLocate(painted: readonly InstanceRef[]): Bytes;
+
+  /** Decodes a place for each template that is still painted. */
+  decodeLocate(payload: Bytes): readonly (PaintedPlace | undefined)[];
 
   /** Decodes a gesture's immediate changes and optional durable event. */
   decodeSubmit(payload: Bytes): SubmitResult;
@@ -74,7 +134,15 @@ export interface HostCoreCodec {
   encodeDelivery(
     bytes: Bytes,
     ordinal: bigint,
-    mode: "live" | "mountReuse" | "replacement" | "replay" | "windowRefusal",
+    mode:
+      | "live"
+      | "answer"
+      | "answerWithMounts"
+      | "mountReuse"
+      | "replacement"
+      | "replay"
+      | "windowRefusal",
+    recovered?: readonly boolean[],
   ): Bytes;
 
   /**

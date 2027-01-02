@@ -1,5 +1,5 @@
 //! Runs the trigger query of a `once` or `agent` call.
-use super::{Candidates, RowSteps};
+use super::{Candidates, RowSteps, Turn};
 use crate::{
     Datum, Refusal, World,
     availability::Reason,
@@ -13,11 +13,11 @@ use commonfabric_core_ir::{
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::schema::outcome::Limit;
 use commonfabric_core_verify::VerifiedPlan;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// The rows of a list have the fuel of this many rows together. A rule whose
-/// events are held evaluates its list again every second, so one evaluation has
-/// to take less than that.
-const LONG_LIST: u64 = 8;
+/// The common rows of a list stop once they used the fuel of this many rows, and
+/// so do the others. The space does nothing else during one evaluation.
+const CIRCLE: u64 = 4;
 
 /// An event that a trigger query sends under a key that has no marker.
 pub struct Event {
@@ -37,6 +37,41 @@ pub struct Sent {
     /// order of their identifiers. The other rows do not depend on them
     /// (VIEW-110).
     pub failed: Vec<(Id, Failure)>,
+    /// How many rows of the list were evaluated.
+    pub taken: usize,
+    /// The rows whose response dependencies this turn replaces.
+    pub evaluated: BTreeSet<Id>,
+    /// The responses read once before any row. Every evaluated row depends on them.
+    pub shared_responses: BTreeSet<Id>,
+    /// The rows of the list that a later evaluation has to take.
+    pub left: Turn,
+    /// The responses that rows of the list looked up, whether or not they are
+    /// stored, with the rows that did so.
+    pub responses: BTreeMap<Id, BTreeSet<Id>>,
+}
+
+impl Sent {
+    /// Adds what the next turn over the same rows gave.
+    pub fn append(&mut self, mut next: Self) {
+        self.events.append(&mut next.events);
+        self.failed.append(&mut next.failed);
+        self.taken += next.taken;
+        self.evaluated.append(&mut next.evaluated);
+        self.shared_responses.append(&mut next.shared_responses);
+        self.left = next.left;
+        for (response, mut rows) in next.responses {
+            self.responses
+                .entry(response)
+                .or_default()
+                .append(&mut rows);
+        }
+        self.sort();
+    }
+
+    fn sort(&mut self) {
+        self.events.sort_by_key(|event| event.marker);
+        self.failed.sort_by_key(|(row, _)| *row);
+    }
 }
 
 /// Why a trigger query, or one row of its list, gave no events.
@@ -71,7 +106,13 @@ impl std::fmt::Display for Failure {
                 UnavailableReason::Obsolete => "it read an input whose source was retired",
                 _ => "it read an input that was refused",
             }),
-            Self::Refused(refusal) => write!(f, "it was refused with {refusal:?}"),
+            Self::Refused(refusal) => f.write_str(match refusal {
+                // `Clearance` covers a value that the principal may not read.
+                Refusal::Refused => "it could not compute a value that it needs",
+                Refusal::InvalidInput => "its input does not have the declared type",
+                Refusal::Limit => "it reached a limit",
+                Refusal::Missing => "it read something that does not exist",
+            }),
         }
     }
 }
@@ -99,13 +140,15 @@ impl Failure {
 
 /// Runs the trigger query of `rule` over `world` and returns its events. The
 /// caller decides which of them may fire. An error is a failure of the whole
-/// query.
+/// query. A query that takes the rows of its list one at a time takes only those
+/// of `turn`, and any other query everything (see `RowSteps`).
 pub fn trigger(
     plan: &VerifiedPlan<'_>,
     world: &mut World,
     session: &Session,
     identity: &SpaceIdentity,
     rule: RuleId,
+    turn: Turn,
     labels: &mut LabelDictionary,
 ) -> Result<Sent, Failure> {
     let definition = &plan.rules[&rule];
@@ -131,6 +174,14 @@ pub fn trigger(
     let mut sent = Sent {
         events: Vec::new(),
         failed: Vec::new(),
+        taken: 0,
+        evaluated: BTreeSet::new(),
+        shared_responses: BTreeSet::new(),
+        left: Turn {
+            rows: Some(Default::default()),
+            after: turn.after,
+        },
+        responses: BTreeMap::new(),
     };
     // Moves the events found so far to `sent`, under the label of what was read
     // to find them.
@@ -153,6 +204,11 @@ pub fn trigger(
     };
     let result = if let Some(steps) = RowSteps::new(plan, rule) {
         let done = |row, read: Result<_, (_, &_)>, labels: &mut _| {
+            sent.taken += 1;
+            sent.evaluated.insert(row);
+            for response in candidates.responses.take() {
+                sent.responses.entry(response).or_default().insert(row);
+            }
             let result = match read {
                 Ok(label) => take(&mut sent, &label, labels),
                 Err((refusal, counts)) => Err(failure(refusal, counts, labels)),
@@ -162,9 +218,14 @@ pub fn trigger(
                 sent.failed.push((row, failure));
             }
         };
+        let fuel = (fuel, fuel.saturating_mul(CIRCLE));
         evaluator
-            .each_row(query, &steps, labels, (fuel, LONG_LIST), &mut counts, done)
+            .each_row((query, &steps), turn, labels, fuel, &mut counts, done)
             .map_err(|refusal| failure(refusal, &counts, labels))
+            .map(|(left, shared)| {
+                sent.left = left;
+                sent.shared_responses = shared;
+            })
     } else {
         evaluator
             .query(query, &[], labels, fuel, &mut counts)
@@ -173,7 +234,6 @@ pub fn trigger(
     };
     world.issues = None;
     result?;
-    sent.events.sort_by_key(|event| event.marker);
-    sent.failed.sort_by_key(|(row, _)| *row);
+    sent.sort();
     Ok(sent)
 }

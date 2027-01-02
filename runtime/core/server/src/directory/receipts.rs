@@ -29,6 +29,16 @@ use commonfabric_core_store::{
     schema::Value,
 };
 
+/// Checks the envelope shared by all space verbs, including a revocation
+/// that a fenced space cannot yet commit.
+pub(super) fn valid_space_event(event: &EventMessage) -> bool {
+    event.plan.is_none_or(|hash| hash == super::views::plan().0)
+        && event.owning_row.is_none()
+        && event.dependencies.is_empty()
+        && event.client_event_id.len() >= 16
+        && matches!(event.session_values.as_slice(), [] | [0, 0, 0, 0])
+}
+
 pub(super) enum BranchOutcome {
     Install(Installation),
     Removal(u64, call::Outcome),
@@ -107,7 +117,7 @@ impl super::Directory {
         target: Option<EventTarget>,
         event: &[u8],
     ) -> HostResult<bool> {
-        let turn = self.receipt_turn(pool, space).await?;
+        let turn = self.receipt_turn(pool, space, peer).await?;
         let Some(live) = turn.slot.live.as_ref() else {
             return Ok(false);
         };
@@ -147,21 +157,33 @@ impl super::Directory {
         &self,
         pool: &crate::http::LookupPool,
         space: super::SpaceId,
+        peer: &std::sync::Arc<Peer>,
     ) -> HostResult<Turn> {
         let turn = self.shared.turn(space).await?;
-        self.woken(pool, turn).await
+        self.woken(pool, turn, peer).await
     }
 
-    /// `turn` with its space open.
-    async fn woken(&self, pool: &crate::http::LookupPool, mut turn: Turn) -> HostResult<Turn> {
+    /// `turn` with its space open, unless it is unavailable or `peer` has no access.
+    async fn woken(
+        &self,
+        pool: &crate::http::LookupPool,
+        mut turn: Turn,
+        peer: &std::sync::Arc<Peer>,
+    ) -> HostResult<Turn> {
         let space = turn.id;
         if turn.slot.live.is_none() && !turn.slot.fenced() {
-            let shared = self.shared.clone();
+            let (shared, peer) = (self.shared.clone(), peer.clone());
             turn = pool
-                .lookup(move || -> HostResult<_> {
-                    turn.slot.wake(&shared, space)?;
-                    Ok(turn)
-                })
+                .lookup(
+                    move || match shared.wake_as(&mut turn.slot, space, &peer, None) {
+                        Err(error)
+                            if !turn.slot.fenced() && !super::routing::retryable_wake(&*error) =>
+                        {
+                            Err(error)
+                        }
+                        _ => Ok(turn),
+                    },
+                )
                 .await??;
         }
         Ok(turn)
@@ -206,7 +228,7 @@ impl super::Directory {
     pub(crate) async fn outcome_turn(
         &self,
         pool: &crate::http::LookupPool,
-        peer: &Peer,
+        peer: &std::sync::Arc<Peer>,
         query: &commonfabric_core_abi::outcome_query::OutcomeQuery,
         admission: &mut Admission,
         permit: Option<crate::interconnect::WritePermit>,
@@ -217,7 +239,7 @@ impl super::Directory {
         if !peer.verified.covers(&space) {
             return Ok(turn);
         }
-        let mut turn = self.woken(pool, turn).await?;
+        let mut turn = self.woken(pool, turn, peer).await?;
         // A busy writer can invalidate every off-turn snapshot. Keep the
         // turn for a single retry using the same reader and receipt index.
         let mut on_turn = false;
@@ -342,7 +364,7 @@ impl super::Directory {
             };
             turn = match held {
                 Some(turn) => turn,
-                None => self.receipt_turn(pool, space).await?,
+                None => self.receipt_turn(pool, space, peer).await?,
             };
             let Some(current) = turn
                 .slot
@@ -396,6 +418,7 @@ impl Live {
 
     fn undisclosed(&self, key: Retry) -> SettledState {
         SettledState::Found(call::Outcome {
+            not_kept: vec![],
             observation: None,
             event: Some(key.event.to_vec()),
             request: None,
@@ -430,6 +453,7 @@ impl Live {
         }
         let mut label = commonfabric_core_kernel::Label::default();
         if super::requests::is_verb(handler) {
+            // Every value of a request has a label of its own.
             match super::requests::observed(self, peer, &receipt.disposition)? {
                 Some(observed) => label = observed,
                 None => receipt.disposition = call::Disposition::Undisclosed,
@@ -446,16 +470,15 @@ impl Live {
                 let classes = commonfabric_core_store::labels::LabelStore::open(self.core.store())?;
                 let handle = classes.label(class).ok_or("Unknown existence class")?;
                 let shape = classes.dictionary().resolve(handle)?;
-                if !crate::describe::clearance(peer.session.principal, &classes).allows(shape)
+                let person = peer.session.principal;
+                let limit = peer.limit(self);
+                if !crate::describe::clearance(person, &classes, limit.as_ref()).allows(shape)
                     || !shape.exchange_units().is_empty()
                 {
                     receipt.disposition = call::Disposition::Undisclosed;
                 }
                 label.confidentiality = shape.confidentiality().to_vec();
                 label.integrity = shape.integrity().to_vec();
-                if !peer.verified.admits_label(&label) {
-                    receipt.disposition = call::Disposition::Undisclosed;
-                }
             }
         }
         peer.verified.bind_observation(receipt, label);
@@ -582,6 +605,7 @@ impl Live {
             };
             if let Some(disposition) = disposition {
                 let mut receipt = call::Outcome {
+                    not_kept: vec![],
                     observation: None,
                     event: Some(key.event.to_vec()),
                     request: None,
@@ -646,7 +670,6 @@ impl Live {
                         self.core.store(),
                         &peer.verified,
                         instance,
-                        content_hash(&target),
                         &mut receipt,
                         None,
                     )?;
@@ -718,12 +741,7 @@ impl Live {
         verb: SpaceVerbId,
         presented: Option<Presentation>,
     ) -> HostResult<(Outcome, Option<bool>)> {
-        if m.plan.is_some_and(|hash| hash != super::views::plan().0)
-            || m.owning_row.is_some()
-            || !m.dependencies.is_empty()
-            || m.client_event_id.len() < 16
-            || !matches!(m.session_values.as_slice(), [] | [0, 0, 0, 0])
-        {
+        if !valid_space_event(m) {
             return Ok((rejected(ReasonClass::Invalid), None));
         }
         let actor = peer.session.principal;
@@ -786,8 +804,7 @@ impl Live {
                 };
                 // Nothing is recorded for a provider that cannot be read, so
                 // the client can send the same event again.
-                if class == ReasonClass::Unavailable
-                    && !self.application.busy_sources.borrow().is_empty()
+                if class == ReasonClass::Unavailable && !self.notes.busy_sources.borrow().is_empty()
                 {
                     return Ok((self.before_admission(peer, class), previous));
                 }
@@ -854,7 +871,7 @@ impl Live {
         let time = now() as i64;
         peer.verified
             .live(time as u64)
-            .map_err(|_| ReasonClass::Policy)?;
+            .map_err(|_| ReasonClass::ENDED)?;
         let invalid = ReasonClass::Invalid;
         let key = &m.client_event_id;
         match m.handler {
@@ -867,31 +884,14 @@ impl Live {
                 time,
             )?),
             1..=5 | 7 => {
-                let evidence = m.evidence.as_deref().and_then(decode_evidence);
+                use commonfabric_core_exec::space_instance::ActEvidence;
                 let verb = space_verb(m.handler, &m.arguments).ok_or(invalid)?;
-                if evidence.is_none()
-                    && m.evidence.as_deref().is_some_and(|b| {
-                        commonfabric_core_protocol::interaction::Signed::decode(b).is_ok()
-                    })
-                {
-                    let proof = self.signed_space(peer, m, verb.id(), verb.args_digest(), time)?;
-                    return Ok(self.core.invoke(
-                        &proof,
-                        session,
-                        key,
-                        verb,
-                        Some(&proof.evidence()),
-                        time,
-                    )?);
-                }
-                // A `delete` with no evidence comes only from a session of the
-                // principal's own key (SPACE-26).
-                if verb.id() == SpaceVerbId::Delete
-                    && evidence.is_none()
-                    && (m.evidence.is_some() || !peer.direct())
-                {
-                    return Err(ReasonClass::Evidence.into());
-                }
+                let challenge = m.evidence.as_deref().and_then(decode_evidence);
+                let evidence = match challenge.as_ref() {
+                    Some(proof) => Some(ActEvidence::Challenge(proof)),
+                    None if m.evidence.is_some() => Some(self.signed_space(peer, m, time)?),
+                    None => None,
+                };
                 let writer = if verb.id() == SpaceVerbId::Leave {
                     self.application
                         .writer_turn(self.core.store(), self.engine.as_mut())?
@@ -903,37 +903,10 @@ impl Live {
                     session,
                     key,
                     verb,
-                    evidence.as_ref(),
+                    evidence,
                     time,
                     writer,
                 )?)
-            }
-            6 if m.evidence.as_deref().is_some_and(|b| {
-                commonfabric_core_protocol::interaction::Signed::decode(b).is_ok()
-            }) =>
-            {
-                let args = read_arguments(&m.arguments).ok_or(invalid)?;
-                let Some(Value::Bytes(bytes)) = args.get(&1).filter(|_| args.len() == 1) else {
-                    return Err(invalid.into());
-                };
-                let position =
-                    u64::from_le_bytes(bytes.as_slice().try_into().map_err(|_| invalid)?);
-                let proof = self.signed_space(
-                    peer,
-                    m,
-                    SpaceVerbId::Recover,
-                    content_hash(&m.arguments),
-                    time,
-                )?;
-                self.core
-                    .recover(&proof, session, position, Some(&proof.evidence()), time)?;
-                self.core
-                    .store()
-                    .space_receipt(actor, self.target(m.handler), key)?
-                    .ok_or_else(|| {
-                        commonfabric_core_store::binding::Error::Format("Missing recovery receipt")
-                            .into()
-                    })
             }
             19 | 20 => {
                 use commonfabric_core_identity::{Delegation, Revocation};
@@ -941,16 +914,33 @@ impl Live {
                 let Some(Value::Bytes(bytes)) = args.get(&1).filter(|_| args.len() == 1) else {
                     return Err(invalid.into());
                 };
-                if session.acts_for || actor.0 != self.core.space_id() || !peer.active() {
-                    return Err(ReasonClass::Policy.into());
+                if !peer.active() {
+                    return Err(ReasonClass::ENDED.into());
+                }
+                if actor.0 != self.core.space_id() {
+                    return Err(invalid.into());
                 }
                 if m.handler == SpaceVerbId::RecordDelegation as u32 {
                     let link = Delegation::decode(bytes).map_err(|_| invalid)?;
-                    if link.issuer.digest() != actor.0
-                        || !peer.verified.accepts(&link)
-                        || link.verify(time as u64).is_err()
-                    {
-                        return Err(ReasonClass::Policy.into());
+                    if link.issuer.digest() != actor.0 || link.verify(time as u64).is_err() {
+                        return Err(invalid.into());
+                    }
+                    if let Some(value) = peer.verified.delegation_limit(&link)? {
+                        // The log keeps the class. A rollback reader may not
+                        // know the name of this bound, so only the reply names it.
+                        let mut receipt = self.core.refuse(
+                            actor,
+                            SpaceVerbId::RecordDelegation,
+                            ReasonClass::Budget,
+                            time,
+                        )?;
+                        if let call::Disposition::Refused { reason } = &mut receipt.disposition {
+                            *reason = call::Reason::detailed(call::Detail::Limit {
+                                limit: call::Limit::DelegationLifetimeMs,
+                                value,
+                            });
+                        }
+                        return Ok(receipt);
                     }
                     if self.core.store().delegation_recorded(actor, link.id)? {
                         return Err(ReasonClass::Guard.into());
@@ -963,11 +953,11 @@ impl Live {
                     )?)
                 } else {
                     let proof = Revocation::decode(bytes).map_err(|_| invalid)?;
-                    let chain = peer.verified.chain();
+                    let chain = peer.revocation_chain(&proof);
                     if proof.issuer.digest() != actor.0
                         || proof.verify(chain, time as u64, |_| false).is_err()
                     {
-                        return Err(ReasonClass::Policy.into());
+                        return Err(invalid.into());
                     }
                     Ok(self.core.change_delegation(
                         session,

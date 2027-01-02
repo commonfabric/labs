@@ -17,6 +17,16 @@ enum Lookup {
     Scan(&'static str),
 }
 
+/// What there was before a body that can be lowered more than once.
+pub(super) struct Checkpoint {
+    plan: ExecutablePlan,
+    pending: Map<SubPlanUseId, PendingUse>,
+    allocation: usize,
+    sinks: usize,
+    notices: usize,
+    returns: usize,
+}
+
 /// Whether a value is only read, from what the handler holds or from one row.
 /// Such a value costs the same at any size of the collection.
 fn reads_held_values(instructions: &[Instruction]) -> bool {
@@ -393,9 +403,6 @@ impl<'a> Lower<'a, '_> {
         carried: &mut Option<Value>,
         mut step: impl FnMut(&mut Self, &mut Frame, Option<&Value>) -> Result<(Trace, Option<Value>)>,
     ) -> Result<(Frame, Trace, Option<Value>)> {
-        // Reuse allocation and function IDs on every pass, which emits the
-        // same instructions.
-        let site = inner.next_allocation.get();
         // Every assignment includes the entry branch, which is already
         // present at every guard in the body. Seeding just that part of
         // the join preserves each guard's difference with its arms. Derive
@@ -420,10 +427,7 @@ impl<'a> Lower<'a, '_> {
                 }
             }
         }
-        let start = replay.then(|| (self.plan.clone(), self.applications.clone()));
-        let sinks = self.sinks.len();
-        let notices = self.notices.len();
-        let returns = self.early_returns.len();
+        let start = replay.then(|| self.checkpoint(&inner));
         let mut grew = false;
         let result = loop {
             self.graph.budget.charge(
@@ -436,7 +440,7 @@ impl<'a> Lower<'a, '_> {
                 body.refresh(acc);
             }
             let (reads, update) = step(self, &mut body, carried.as_ref())?;
-            let Some((entry, applications)) = start.as_ref().filter(|_| !body.ended()) else {
+            let Some(start) = start.as_ref().filter(|_| !body.ended()) else {
                 break (body, reads, update);
             };
             let mut changed = inner.merge_bindings(&body, self.graph.budget)? && feeds;
@@ -457,13 +461,13 @@ impl<'a> Lower<'a, '_> {
                     // The next pass would add these reads to its writes and to
                     // what its function returns. A value that a helper returned
                     // can go anywhere in the pass.
-                    let returned = &self.early_returns[returns..];
+                    let returned = &self.early_returns[start.returns..];
                     changed = returned.iter().any(|&id| id != inner.id);
                     if !changed {
                         if !returned.is_empty() {
                             body.return_trace.extend(new.iter().cloned());
                         }
-                        self.follow_passes(sinks, &new)?;
+                        self.follow_passes(start.sinks, &new)?;
                     }
                 }
                 if !new.is_empty() {
@@ -492,26 +496,42 @@ impl<'a> Lower<'a, '_> {
                 .budget
                 .charge(&f.file, 64 * (1 + body.env.len() + body.types.len()))?;
             grew = true;
-            // A body can emit rules and handlers that refer to new
-            // functions. Restore them together. Interned types keep their
-            // IDs because the name and variant tables also refer to them.
-            inner.next_allocation.set(site);
-            let types = std::mem::take(&mut self.plan.types);
-            self.plan = entry.clone();
-            self.plan.types = types;
-            // The use of a library pattern takes its application.
-            self.applications = applications.clone();
-            let kept = |id: FunctionId| (id.0 as usize) < entry.functions.len();
-            self.operations.retain(|&id, _| kept(id));
-            self.dates.retain(|_, date| kept(date.function));
-            self.sinks.truncate(sinks);
-            self.notices.truncate(notices);
-            self.early_returns.truncate(returns);
+            self.restore(&inner, start);
         };
         if !nested {
             self.loop_assignments = None;
         }
         Ok(result)
+    }
+
+    pub(super) fn checkpoint(&self, f: &Frame) -> Checkpoint {
+        Checkpoint {
+            plan: self.plan.clone(),
+            pending: self.pending.clone(),
+            allocation: f.next_allocation.get(),
+            sinks: self.sinks.len(),
+            notices: self.notices.len(),
+            returns: self.early_returns.len(),
+        }
+    }
+
+    /// Drops what was lowered since `before`. The next lowering uses the same
+    /// allocation and function IDs, so it emits the same instructions.
+    pub(super) fn restore(&mut self, f: &Frame, before: &Checkpoint) {
+        // A body can emit rules and handlers that refer to new functions.
+        // Restore them together. Interned types keep their IDs because the name
+        // and variant tables also refer to them.
+        f.next_allocation.set(before.allocation);
+        let types = std::mem::take(&mut self.plan.types);
+        self.plan = before.plan.clone();
+        self.plan.types = types;
+        self.pending = before.pending.clone();
+        let kept = |id: FunctionId| (id.0 as usize) < before.plan.functions.len();
+        self.operations.retain(|&id, _| kept(id));
+        self.dates.retain(|_, date| kept(date.function));
+        self.sinks.truncate(before.sinks);
+        self.notices.truncate(before.notices);
+        self.early_returns.truncate(before.returns);
     }
 
     /// Adds what the earlier passes of a loop read to each write of a pass. The
@@ -835,10 +855,41 @@ impl<'a> Lower<'a, '_> {
             f.slots.insert("$issueOwner".into(), row.clone());
         }
         for (param, value) in body.params.items.iter().zip(args) {
-            if param.initializer.is_some() || param.optional {
+            if param.optional {
                 return Err(f.fail("use fixed callback parameters"));
             }
-            self.bind_value(f, &param.pattern, value.clone())?;
+            let mut value = value.clone();
+            // As for the argument of a named function.
+            let place = (f.file.clone(), param.pattern.span().start);
+            if param.type_annotation.is_some()
+                && let Some(declared) = self.graph.facts.bindings.get(&place).cloned()
+            {
+                let declared = match param.initializer {
+                    Some(_) => declared.optional(),
+                    None => declared,
+                };
+                value = self.record_argument(f, value, &declared, None)?;
+            }
+            if let Some(default) = &param.initializer
+                && let TypeDef::Optional { value: ty } = self.plan.types[value.ty.0 as usize]
+            {
+                // The default can lack optional fields of the declared type.
+                let ty = match self.graph.facts.bindings.get(&place) {
+                    Some(declared)
+                        if param.type_annotation.is_some()
+                            && matches!(self.plan.types[ty.0 as usize], TypeDef::Record { .. }) =>
+                    {
+                        let declared = declared.clone();
+                        let declared = self.scalar(&declared)?;
+                        self.with_fields(&f.file, declared, ty, &[])?
+                    }
+                    _ => ty,
+                };
+                value = self.value_or(f, value, (ty, None), param.span, |this, inner| {
+                    this.expected(inner, default, ty)
+                })?;
+            }
+            self.bind_value(f, &param.pattern, value)?;
         }
         Ok(())
     }
@@ -882,6 +933,15 @@ impl<'a> Lower<'a, '_> {
                     .error(file, cb.span(), "PLAN-4", "expected a comparator"));
             }
         };
+        if let Some(param) = body.params.items.iter().find(|p| p.initializer.is_some()) {
+            let message = "A comparator cannot give a default. Test for `undefined` in its body, \
+                           as in `(a ?? 0) - (b ?? 0)`.";
+            return Err(self.graph.error(&module, param.span, "PLAN-61", message));
+        }
+        if body.params.items.len() != 2 {
+            let message = "use a comparator with two parameters";
+            return Err(self.graph.error(file, cb.span(), "PLAN-61", message));
+        }
         let mut f = self.frame(&module, true);
         f.in_turn = true;
         let mut elements = function::Allocations::default();
@@ -985,8 +1045,8 @@ impl<'a> Lower<'a, '_> {
         index: usize,
         arguments: &[Argument],
     ) -> bool {
-        // A later argument must not mutate the relation between evaluation
-        // of the snapshot and entry into the helper.
+        // A later argument or a default must not mutate the relation between
+        // the evaluation of the snapshot and the lookup.
         fn read(e: &Expression) -> bool {
             match e.get_inner_expression() {
                 Expression::Identifier(_)
@@ -997,9 +1057,22 @@ impl<'a> Lower<'a, '_> {
                 _ => false,
             }
         }
+        fn taken(pattern: &BindingPattern) -> bool {
+            match pattern {
+                BindingPattern::BindingIdentifier(_) => true,
+                BindingPattern::AssignmentPattern(a) => read(&a.right) && taken(&a.left),
+                BindingPattern::ObjectPattern(o) => o.properties.iter().all(|p| taken(&p.value)),
+                BindingPattern::ArrayPattern(a) => a.elements.iter().flatten().all(taken),
+            }
+        }
         if !arguments[index + 1..]
             .iter()
             .all(|arg| arg.as_expression().is_some_and(read))
+            || !body
+                .params
+                .items
+                .iter()
+                .all(|param| param.initializer.as_deref().is_none_or(read) && taken(&param.pattern))
         {
             return false;
         }
@@ -1040,7 +1113,7 @@ impl<'a> Lower<'a, '_> {
         } {
             return false;
         }
-        let span = body.body.span;
+        let span = body.span();
         self.graph.sources[file]
             .refs
             .range(span.start..span.end)
@@ -1352,6 +1425,19 @@ impl<'a> Lower<'a, '_> {
             Some(Binding::EventField(name)) if f.events.contains_key(&name) => f.events[&name].1,
             _ => return Ok(None),
         };
+        // The checker can know that a row is present although its declaration
+        // allows `undefined`.
+        let ty = match self.plan.types[ty.0 as usize] {
+            TypeDef::Optional { value }
+                if self
+                    .graph
+                    .checked(&f.file, target.get_inner_expression().span())?
+                    .excludes_absence() =>
+            {
+                value
+            }
+            _ => ty,
+        };
         let relation = self.state[source].relation;
         let rel = &self.plan.relations[&relation];
         if !matches!(self.plan.types[ty.0 as usize],TypeDef::Reference{kind:RefKind::RowRef{row_type}} if row_type==rel.row_type)
@@ -1365,7 +1451,8 @@ impl<'a> Lower<'a, '_> {
             rel.policies.existence,
             rel.policies.write_ceiling != rel.policies.declared_floor,
         );
-        let mut probe = self.expr(f, target)?;
+        let probe = self.expr(f, target)?;
+        let mut probe = self.present_or(f, probe, None)?;
         probe.trace.insert(membership);
         f.branch.extend(probe.trace.iter().cloned());
         let found = f.push(
@@ -1616,6 +1703,21 @@ impl<'a> Lower<'a, '_> {
         if let Some(value) = self.date_call(f, c.span)? {
             return Ok(value);
         }
+        if matches!(&target, Ty::Builtin(n) if n == "Date.now") {
+            if f.pure {
+                return Err(self.graph.error(&f.file, c.span, "LANG-47", TIME));
+            }
+            let trace = Trace::from([self.influence(f, "time", c.span, None, true)]);
+            let seconds = self.event_seconds(f, trace);
+            let scale = self.literal(
+                f,
+                TypeDef::Number,
+                Literal::Number {
+                    value: Number::new(1000.),
+                },
+            );
+            return self.binary(f, seconds, "*", scale);
+        }
         if matches!(&target,Ty::Builtin(n) if n=="Number") {
             let value = self.expr(f, args[0])?;
             return Ok(self.library(f, Op::NumberConvert, TypeDef::Number, vec![value]));
@@ -1836,9 +1938,7 @@ impl<'a> Lower<'a, '_> {
             && let Some(Binding::Field(source)) = self.binding(f, m.object())
             && self.state.get(&source).is_some_and(|slot| {
                 let stored = &self.plan.relations[&slot.relation].source;
-                slot.field.is_none()
-                    && matches!(stored, RelationSource::Stored)
-                    && self.plan.inputs[&slot.input].wish.is_none()
+                slot.field.is_none() && matches!(stored, RelationSource::Stored)
             })
         {
             match self.keyed_read(f, c, &source, name != "filter")? {
@@ -1889,6 +1989,9 @@ impl<'a> Lower<'a, '_> {
         let from =
             matches!(receiver.as_ref(),Ty::Builtin(owner) if owner=="Array") && name == "from";
         let source = if from { args[0] } else { m.object() };
+        if matches!(name.as_str(), "reduce" | "reduceRight") {
+            self.notice_total(f, source, c.span);
+        }
         // Identity tests need only the handles.
         let handles = matches!(name.as_str(), "includes" | "indexOf" | "lastIndexOf");
         let mut array = self.read_list(f, source, handles, c.span)?;
@@ -2320,7 +2423,7 @@ impl<'a> Lower<'a, '_> {
             && !writes
             && let Expression::ArrowFunctionExpression(cb) = arg.get_inner_expression()
         {
-            let span = cb.body.span;
+            let span = Body::arrow(cb).span();
             let mut reads = Map::new();
             for (_, m) in self.graph.sources[f.file.as_str()]
                 .accesses

@@ -428,6 +428,33 @@ mod tests {
     }
 
     #[test]
+    fn a_write_without_text_indexes_skips_the_schema_scan() -> Result<()> {
+        let (_dir, mut store) = open();
+        let first = plan(&[(3, 0, &[0])]);
+        save(&mut store, &first);
+        store.write(|writer| {
+            let db = writer.db();
+            db.take_work();
+            writer.reset_text(LINEAGE, |_| panic!("Unexpected text site"))?;
+            let work = db.take_work();
+            assert_eq!(work.rows_read, 0);
+            assert!(work.read_steps <= 32, "{work:?}");
+
+            db.batch("CREATE VIEW text_sites AS SELECT 1")?;
+            writer.reset_text(LINEAGE, |_| panic!("Unexpected text site"))?;
+            db.batch("DROP VIEW text_sites")?;
+            Ok(())
+        })?;
+
+        let site = definition(0, &first, 3);
+        publish(&mut store, 0, &site);
+        assert!(published(&store, 0, &first, 3));
+        store.write(|writer| writer.reset_text(LINEAGE, |_| Ok(true)))?;
+        assert!(!published(&store, 0, &first, 3));
+        Ok(())
+    }
+
+    #[test]
     fn an_upgrade_keeps_the_index_of_a_search_over_the_same_fields() {
         for idx in LAYOUTS {
             let (_dir, mut store) = open();
@@ -654,7 +681,7 @@ mod tests {
             let record = bundle();
             let source = record.validate(&plans, None).unwrap();
             store
-                .write(|w| w.install(&[], &plans, Some(&source), Some(&stage), true, None))
+                .write(|w| w.install(&[], &plans, Some(&source), Some(&stage), &[], true, None))
                 .unwrap();
             assert!(published(&store, idx, &next, 3));
         }

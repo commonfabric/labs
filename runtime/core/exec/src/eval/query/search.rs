@@ -89,7 +89,7 @@ impl Read<'_, '_> {
                 });
             }
         }
-        let label = self.observation.clone();
+        let label = self.computed();
         let result = self.function(
             function,
             vec![
@@ -134,7 +134,8 @@ impl Read<'_, '_> {
         if *target.value == Value::Undefined {
             return Ok(Vec::new());
         }
-        let (mut args, inputs) = self.query_arrays(function, std::slice::from_ref(from), graph)?;
+        let (mut args, inputs) =
+            self.query_arrays(function, std::slice::from_ref(from), graph, false)?;
         args.push(target);
         let (result, _) = self.call_observed(function, args, &[], inputs)?;
         let origins = crate::map_vec(&graph[from.node.0 as usize], |row| {
@@ -504,7 +505,7 @@ mod tests {
         let viewer = cfc::Session::authenticated(
             "viewer".into(),
             public.clone(),
-            Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default()),
+            Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default(), None),
             vec![],
             vec![],
             0,

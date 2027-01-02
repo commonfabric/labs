@@ -130,8 +130,8 @@ export const drafts =
       b.presses(button("Add")),
       r.sees(app.labels, ["Museum", "Map"]),
       r.sends(app.removeEntry, ({ read }) => ({ entry: read(app.entries)[0] }))
-        .refused("policy"),
-      r.sends(app.addEntry, { label: "Bus", amount: 4 }).refused("policy"),
+        .refused("role"),
+      r.sends(app.addEntry, { label: "Bus", amount: 4 }).refused("role"),
       a.sees(app.total, 5.46),
     ];
   });

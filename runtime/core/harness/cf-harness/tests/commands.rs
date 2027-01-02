@@ -2,6 +2,8 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
+#[path = "support/command.rs"]
+mod command;
 mod support;
 
 use std::{
@@ -144,17 +146,14 @@ fn t_run_13_an_interrupt_while_the_session_is_opened_leaves_none_open() {
 }
 
 #[test]
-fn t_run_1_run_and_the_protocol_on_a_socket_give_the_same_log_and_the_same_export() {
+fn t_run_1_run_and_the_protocol_on_standard_input_give_the_same_log_and_the_same_export() {
     let steps = || {
         vec![
             calls("place_order", json!({ "loaves": 2 })),
             says("The order is placed."),
         ]
     };
-    let command = json!({ "command_line": { "surface": "kit", "subject": SUBJECT } });
-
     let one = World::with_bakery(steps());
-    one.configure(&command);
     let ran = one.output("run", &["--profile", "main", "Order two loaves."]);
     assert_eq!(
         text(&ran.stdout),
@@ -185,15 +184,14 @@ fn t_run_1_run_and_the_protocol_on_a_socket_give_the_same_log_and_the_same_expor
     assert_eq!(status.status.code(), Some(0), "{}", text(&status.stderr));
 
     let two = World::with_bakery(steps());
-    two.configure(&json!({ "connections": { "socket": { "desktop": {
-        "commands": kit_commands(), "export_roots": [two.export_directory("")] } } } }));
-    let serving = two.listen();
-    let mut client = serving.connect("desktop");
+    let mut serving = two.serve();
+    let client = &mut serving.client;
     let session = client.open(None).unwrap().session;
     let part = json!({ "role": "direct-command", "text": "Order two loaves.",
                        "evidence": { "kit": { "subject": SUBJECT } } });
     client.start(&session, part, None).unwrap();
     client.after_runs(&session, 1);
+    assert_eq!(two.command_subject(), "local");
     client.raw("close", "session.close", json!({ "session": session }));
     let directory = two.export_directory("two");
     client.export(&session, &directory);
@@ -324,6 +322,37 @@ fn run_25_run_resumes_a_session_and_starts_its_next_turn() {
     assert_eq!(text(&next.stdout), "Goodbye.\n", "{}", text(&next.stderr));
     let last = world.gateway.recorded().pop().unwrap();
     assert!(text(&last.body).contains("Say hello."));
+}
+
+/// The snapshot of a run that an earlier harness started has no count of the
+/// run's request.
+#[test]
+fn run_25_run_resumes_a_run_whose_snapshot_has_an_earlier_revision() {
+    let world = World::new(vec![held(says("Hello.")), says("Hello.")], json!({}));
+    let mut serving = world.serve();
+    let session = serving.client.open(None).unwrap().session;
+    serving.client.say(&session, "Say hello.").unwrap();
+    assert!(world.gateway.wait_for_requests(1, LIMIT));
+    serving.kill();
+    let store = rusqlite::Connection::open(world.store()).unwrap();
+    let snapshot: Vec<u8> = store
+        .query_row("SELECT snapshot FROM session", [], |row| row.get(0))
+        .unwrap();
+    let mut snapshot: Value = serde_json::from_slice(&snapshot).unwrap();
+    assert_eq!(snapshot["schema"]["revision"], 10);
+    assert_eq!(snapshot.get("hops"), None);
+    snapshot["schema"]["revision"] = 9.into();
+    store
+        .execute(
+            "UPDATE session SET snapshot=?1",
+            [serde_json::to_vec(&snapshot).unwrap()],
+        )
+        .unwrap();
+    drop(store);
+
+    let ended = resumed(&world, session.as_str());
+
+    assert_eq!(text(&ended.stdout), "Hello.\n", "{}", text(&ended.stderr));
 }
 
 #[test]
@@ -575,16 +604,37 @@ fn run_25_run_refuses_the_session_of_a_child() {
 }
 
 #[test]
-fn run_26_the_prompt_of_run_is_a_command_only_where_the_configuration_names_its_person() {
+fn run_26_a_prompt_is_a_command_with_or_without_a_running_server() {
     let order = || [calls("place_order", json!({})), says("Done.")];
     let world = World::with_bakery([order(), order()].concat());
     let run = || world.output("run", &["--profile", "main", "Order two loaves."]);
     let effects = || world.endpoint.as_ref().unwrap().effects("place_order");
     assert_eq!(run().status.code(), Some(0));
-    assert_eq!(effects(), 0);
-    world.configure(&json!({ "command_line": { "surface": "kit", "subject": SUBJECT } }));
-    assert_eq!(run().status.code(), Some(0));
     assert_eq!(effects(), 1);
+    let _serving = world.listen();
+    assert_eq!(run().status.code(), Some(0));
+    assert_eq!(effects(), 2);
+}
+
+#[test]
+fn serve_names_the_removed_setting_before_starting() {
+    for (patch, field) in [
+        (json!({"surfaces": {"desk": ["Ada"]}}), "surfaces"),
+        (
+            json!({"command_line": {"surface":"desk","subject":"Ada"}}),
+            "command_line",
+        ),
+        (
+            json!({"connections":{"socket":{"desk":{"commands":{"desk":["Ada"]}}}}}),
+            "commands",
+        ),
+    ] {
+        let world = World::new(vec![], json!({}));
+        world.configure(&patch);
+        let result = world.output("serve", &["--stdio"]);
+        assert!(!result.status.success());
+        assert!(text(&result.stderr).contains(field), "{result:?}");
+    }
 }
 
 #[test]

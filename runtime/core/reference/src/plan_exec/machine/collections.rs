@@ -94,7 +94,7 @@ impl Machine<'_, '_, '_> {
     /// Reserves the input-dependent work of a collection instruction.
     fn collection(&mut self, frame: &Frame<'_>, id: ValueId, scan: bool) -> Step<(Slot, Datum)> {
         let slot = frame.slot(id)?;
-        let datum = self.datum(&slot)?;
+        let datum = self.used(&slot)?;
         self.branch_on()?;
         let len = match &*datum.value {
             Value::Array(values) | Value::Set(values) => values.len(),
@@ -133,7 +133,7 @@ impl Machine<'_, '_, '_> {
         let value = match &instruction.operation {
             ArrayNew { elements } => {
                 self.elements(elements.len())?;
-                let elements = self.members(|vm| vm.args(frame, elements))?;
+                let elements = self.members(|vm| vm.parts(frame, elements))?;
                 return self.result(Value::Array(elements), true).map(Some);
             }
             ArrayConcat { arrays } => {
@@ -148,10 +148,20 @@ impl Machine<'_, '_, '_> {
                 }
                 return self.result(Value::Array(joined), true).map(Some);
             }
+            // A count can receive more rows than an array holds.
+            ArrayLen { array } => {
+                let len = match &*self.arg(frame, *array)?.value {
+                    Value::Bytes(bytes) => bytes.0.len(),
+                    Value::Array(items) => items.len(),
+                    _ => return Err(RunFault::InvalidValue.into()),
+                };
+                self.branch_on()?;
+                self.charge(1)?;
+                self.size(instruction.result, len)
+            }
             operation => {
                 let array = match operation {
-                    ArrayLen { array }
-                    | ArrayGet { array, .. }
+                    ArrayGet { array, .. }
                     | ArrayPush { array, .. }
                     | ArraySet { array, .. }
                     | ArraySlice { array, .. }
@@ -163,21 +173,12 @@ impl Machine<'_, '_, '_> {
                     | ArraySort { array, .. } => *array,
                     _ => return Err(RunFault::InvalidPlan.into()),
                 };
-                if let ArrayLen { .. } = operation
-                    && let Value::Bytes(bytes) = &*self.arg(frame, array)?.value
-                {
-                    self.branch_on()?;
-                    self.charge(1)?;
-                    let length = self.size(instruction.result, bytes.0.len());
-                    return self.result(length, false).map(Some);
-                }
                 let (slot, datum) = self.collection(
                     frame,
                     array,
                     !matches!(
                         operation,
                         ArrayGet { .. }
-                            | ArrayLen { .. }
                             | ArrayPush { .. }
                             | ArraySet { .. }
                             | ArrayPop { .. }
@@ -188,7 +189,6 @@ impl Machine<'_, '_, '_> {
                     return Err(RunFault::InvalidValue.into());
                 };
                 match operation {
-                    ArrayLen { .. } => self.size(instruction.result, items.len()),
                     ArrayGet {
                         index: position,
                         out_of_range,
@@ -220,14 +220,13 @@ impl Machine<'_, '_, '_> {
                             }
                             _ => items.len(),
                         };
-                        let value = self.added(|vm| vm.arg(frame, *value))?;
+                        let value = self.added(|vm| vm.part(frame, *value))?;
                         let length = items.len().max(position + 1);
                         drop(datum);
                         let cell = slot.mutable.as_ref().ok_or(RunFault::InvalidValue)?;
                         let mut local = cell.borrow_mut();
                         self.reserve_update(&mut local, length, &value)?;
-                        // The depth can still count an element that is gone.
-                        local.datum.append_child(&value);
+                        local.append_child(&value);
                         let Value::Array(items) = Rc::make_mut(&mut local.datum.value) else {
                             unreachable!()
                         };
@@ -287,7 +286,7 @@ impl Machine<'_, '_, '_> {
                         let delete =
                             (index(&delete.value)?.trunc() as usize).min(items.len() - start);
                         self.elements(items.len() - delete + insert.len())?;
-                        let insert = self.added(|vm| vm.args(frame, insert))?;
+                        let insert = self.added(|vm| vm.parts(frame, insert))?;
                         let mut items = items.clone();
                         let removed = items.splice(start..start + delete, insert).collect();
                         self.mutate(&slot, Value::Array(items))?;
@@ -301,7 +300,7 @@ impl Machine<'_, '_, '_> {
                         value, start, end, ..
                     } => {
                         let limits = self.array_limits(frame, items.len(), *start, *end)?;
-                        let value = self.added(|vm| vm.arg(frame, *value))?;
+                        let value = self.added(|vm| vm.part(frame, *value))?;
                         let mut items = items.clone();
                         items
                             .get_mut(limits)
@@ -370,8 +369,8 @@ impl Machine<'_, '_, '_> {
                         (_, Value::Undefined) => false,
                         _ => {
                             self.charge(1)?;
-                            let mut args = captures.to_vec();
-                            args.extend([Slot::of(a), Slot::of(b)]);
+                            let mut args = vec![Slot::of(a), Slot::of(b)];
+                            args.extend_from_slice(captures);
                             let result = self.evaluate(compare, args, calls)?;
                             self.operand(&result.label)?;
                             self.branch_on()?;
@@ -402,7 +401,7 @@ impl Machine<'_, '_, '_> {
                 let slot = self.result(Value::Map(Vec::new()), true)?;
                 for pair in entries {
                     let key = self.arg(frame, pair.key)?;
-                    let value = self.added(|vm| vm.arg(frame, pair.value))?;
+                    let value = self.added(|vm| vm.part(frame, pair.value))?;
                     self.put(&slot, key, Some(value))?;
                 }
                 return Ok(Some(slot));
@@ -443,7 +442,7 @@ impl Machine<'_, '_, '_> {
         if matches!(op, MapSet { .. } | SetAdd { .. }) {
             drop(current);
             let value = match op {
-                MapSet { value, .. } => Some(self.added(|vm| vm.arg(frame, *value))?),
+                MapSet { value, .. } => Some(self.added(|vm| vm.part(frame, *value))?),
                 _ => None,
             };
             self.put(&slot, probe.ok_or(RunFault::InvalidPlan)?, value)?;

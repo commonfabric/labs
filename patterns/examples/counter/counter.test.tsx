@@ -50,7 +50,7 @@ export const buttons =
       cam.fills(control("status", "Counter is the 3rd number"), ""),
       ben.presses(button("- Decrement")),
       cam.sees(c.value, 2),
-      cam.sends(c.increment, {}).refused("policy"),
+      cam.sends(c.increment, {}).refused("role"),
       ada.sees(c.value, 2),
     ];
   });

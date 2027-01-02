@@ -163,8 +163,7 @@ kit is the set of tests that can.
   the gateway, faults to inject, and expectations. An expectation is about what
   the model was shown, an event, a row, a file of the export, or the processes
   left running. A scenario lists the clauses and the requirements it checks. The
-  kit is a surface of RUN-26: its driver writes a configuration that names the
-  kit's surface and the subjects of the scenario, and gives each direct command
+  kit starts the process on standard input and output and gives each direct command
   a capture identifier of its own. A scenario can also send a part that states
   the role of a direct command and has no evidence.
 - **HTEST-11.** Every clause of the agent harness specifications and every
@@ -349,7 +348,7 @@ behavior are in modules 26 to 28.
   defects built into a harness for this test, at least one scenario fails:
   a label check skipped, a handle minted from text, an event sent twice, a
   withheld value included in a request, an event lost on reconnect, a
-  process left after a cancel, evidence accepted from an unnamed surface
+  process left after a cancel, evidence accepted without a capture
   ([VERIFY-17](14-verification.md#rules-every-test-follows)). The coverage
   script fails when a clause is removed from a scenario's list.
 - **T-HTEST-3. Growth.** The figures and counts of HTEST-2 and HTEST-4 are

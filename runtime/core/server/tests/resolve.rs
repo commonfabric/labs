@@ -569,6 +569,7 @@ fn event_admission_checks_each_principal_in_the_installed_handler_arguments() {
             session_values: vec![0; 4],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         };
         r.event_arguments(&store, &ids, &event).map(|_| ())
     };
@@ -614,8 +615,10 @@ fn t_addr_6_event_text_is_inert_and_declared_references_check_readability() {
             target: None,
             causes: Default::default(),
             session_values: Default::default(),
+            spare_values: Default::default(),
             created_at: 0.,
             owning_row: None,
+            provenance: Default::default(),
             arguments,
             dependencies: vec![],
         })
@@ -636,7 +639,7 @@ fn t_addr_6_event_text_is_inert_and_declared_references_check_readability() {
     );
     assert!(!ids.contains(SPACE, ROW));
     let literal = event(record.clone());
-    assert!(!ids.permits(&literal));
+    assert!(!ids.permits(&literal, 1));
     for id in [PRIVATE, [0; 32]] {
         let hidden = event([(0, input(ROW)), (1, input(id))].into());
         assert_eq!(
@@ -645,7 +648,7 @@ fn t_addr_6_event_text_is_inert_and_declared_references_check_readability() {
         );
     }
     ids.resolved(&r.resolve(&store, &address(Some(Entity::Row(ROW)), &[])));
-    assert!(ids.permits(&literal));
+    assert!(ids.permits(&literal, 1));
 }
 
 #[allow(dead_code)]

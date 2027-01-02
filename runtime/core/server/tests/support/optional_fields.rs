@@ -75,7 +75,7 @@ impl Page {
     }
 
     /// Makes an instance that reads `tag` of the rows of the page, once for each
-    /// type that it declares. `tags` gives the rows, and `copied` a record for each.
+    /// type that it declares.
     async fn reader(&mut self, types: &[&str]) -> (Space, PlanLock) {
         let (mut inputs, mut view, mut bound) = (String::new(), String::new(), vec![]);
         for (name, tag) in ["a", "b"].into_iter().zip(types) {

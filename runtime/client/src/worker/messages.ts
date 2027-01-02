@@ -8,6 +8,7 @@ type Call =
     readonly entry: "deliver";
     readonly bytes: Bytes;
     readonly nowMs?: number;
+    readonly behind?: number;
   }
   | {
     readonly entry: "submit";
@@ -15,7 +16,11 @@ type Call =
     readonly nowMs: number;
     readonly mode?: "mapping" | "prepare";
   }
-  | { readonly entry: "tick"; readonly nowMs: number }
+  | {
+    readonly entry: "tick";
+    readonly nowMs: number;
+    readonly behind?: number;
+  }
   | { readonly entry: "unsubscribe"; readonly target: UnsubscribeTarget };
 
 /** A call to one of the worker's browser entry points. */
@@ -37,4 +42,8 @@ export interface WorkerResult {
 export type WorkerReply =
   | { readonly ready: true; readonly canPrepare?: true }
   | WorkerResult
-  | { readonly failed: true };
+  | {
+    readonly failed: true;
+    /** What stopped the core. Its stack has the numbers of the functions. */
+    readonly trap?: Error;
+  };

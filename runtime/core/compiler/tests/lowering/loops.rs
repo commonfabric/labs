@@ -828,9 +828,9 @@ return {{ open: s.open }}; }});"#
             "const m = new Map<string, number>(); for (const i of s.items) {{ {body} }}"
         ))
     };
-    let d = refused(&looped("if (i.n > 0) m.set(i.name, 1);"), "D18");
-    assert_eq!(d.line, 6, "{d:?}");
-    assert!(d.message.contains("branch reads n"), "{d:?}");
+    let flow = private_output(&looped("if (i.n > 0) m.set(i.name, 1);"), "n");
+    assert!(flow.location.starts_with("main.tsx:6:"), "{flow:?}");
+    assert!(flow.branch.iter().any(|read| read.read == "n"), "{flow:?}");
     // Only an export that reads the `Map` depends on the values in it.
     accepted(&looped("m.set(i.name, i.n);"));
     accepted(&source("const m = count(s.items);"));
@@ -862,7 +862,7 @@ export default pattern((s: PatternState<State>) => ({{ run: run(s) }}));"
 
 /// The least work budget that compiles `request`, up to 1,000 more.
 fn least_work(mut request: CompileRequest) -> usize {
-    let (mut refused, mut accepted) = (0, 4 * 1024 * 1024);
+    let (mut refused, mut accepted) = (0, request.limits.work_budget);
     while accepted - refused > 1_000 {
         let budget = (refused + accepted) / 2;
         request.limits.work_budget = budget;

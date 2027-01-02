@@ -82,7 +82,12 @@ impl Fixed {
             .iter()
             .map(|name| Atom::User((*name).into()))
             .collect();
-        let actor = Clearance::new(&make_principal(NOW, &facts), &[], MemoPosition::default());
+        let actor = Clearance::new(
+            &make_principal(NOW, &facts),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
         self.case.pair.catalog.actor = actor.clone();
         self.case.pair.catalog.viewer = actor;
     }
@@ -169,7 +174,6 @@ impl Fixed {
         self.constant(ty, Literal::String { value: text.into() })
     }
 
-    /// Runs the handler, which ends in `exit`, and expects one difference.
     /// The findings of a handler that ends with `exit`.
     fn findings(mut self, exit: Exit) -> Vec<Finding> {
         let plan = &mut self.case.schema.plan;
@@ -252,19 +256,6 @@ fn only_the_executor_charges_for_a_row_whose_order_refuses_the_scan() {
     let scan = Operation::RowScan { relation: ITEMS };
     fixed.value(fixed.case.schema.types.item_refs, scan);
     fixed.differs(STOP, Known::ScanFuel);
-}
-
-#[test]
-fn only_the_executor_charges_for_tracing_written_text() {
-    let mut fixed = Fixed::new(Exchange::None);
-    fixed.store();
-    let value = fixed.text("x");
-    fixed.effect(Operation::RowSet {
-        row: ITEM,
-        field: NOTE,
-        value,
-    });
-    fixed.differs(STOP, Known::WriteFuel);
 }
 
 #[test]

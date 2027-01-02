@@ -1,0 +1,1 @@
+A sorted window can use an ordered index when a view maps its rows before drawing them.

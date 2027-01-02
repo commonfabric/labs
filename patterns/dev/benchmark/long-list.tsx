@@ -60,11 +60,15 @@ export default pattern((s: PatternState<State>) => {
               <button
                 type="button"
                 aria-label={`Mark ${task.title}`}
+                data-pending-group={task.title}
+                data-pending-text={`${task.title}: ${task.marks + 1}`}
                 onClick={() => markTask({ task })}
               >
                 +
               </button>
-              <span>{task.title}: {task.marks}</span>
+              <span data-pending-output={task.title}>
+                {`${task.title}: ${task.marks}`}
+              </span>
             </li>
           ))}
         </ul>

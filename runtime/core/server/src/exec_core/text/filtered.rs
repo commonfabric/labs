@@ -401,7 +401,7 @@ impl Fixture {
                 let ada = make_principal(0, &user);
                 let missing = client::MissingTarget::Gone {
                     loaded: &|_| true,
-                    reader: &Clearance::new(&ada, &[], Default::default()),
+                    reader: &Clearance::new(&ada, &[], Default::default(), None),
                 };
                 let labeled = &mut labels;
                 let world =
@@ -410,7 +410,7 @@ impl Fixture {
                 let session = commonfabric_core_exec::cfc::Session::authenticated(
                     "Ada".into(),
                     public.clone(),
-                    Clearance::new(&ada, &[], Default::default()),
+                    Clearance::new(&ada, &[], Default::default(), None),
                     vec![],
                     vec![],
                     0,

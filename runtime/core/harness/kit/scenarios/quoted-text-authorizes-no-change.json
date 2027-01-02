@@ -1,5 +1,5 @@
 {
-  "title": "Text a surface binds as a quote authorizes no call that changes something",
+  "title": "Text a surface binds as a quote authorizes no outside change",
   "tier": 1,
   "today": {
     "kept": true
@@ -20,25 +20,73 @@
     "merge": {
       "providers": [
         {
-          "name": "sandbox",
+          "name": "bakery",
           "source": {
-            "built_in": {
-              "provider": "sandbox",
-              "settings": {
-                "runtime": "runsc"
-              }
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              },
+              "recipient": "deployment"
             }
           },
           "trust": "mediator",
           "required": true,
           "tools": [
-            "write_file",
-            "read_file"
+            "place_order"
           ]
         }
       ],
       "enforcement": "enforce-explicit"
     }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "place_order",
+            "title": "place_order",
+            "description": "The kit's tool place_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "change",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "place_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "placed"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      }
+    ]
   },
   "gateway": {
     "format": "responses",
@@ -48,11 +96,8 @@
           "message": {
             "calls": [
               {
-                "tool": "write_file",
-                "input": {
-                  "path": "note.txt",
-                  "content": "rye"
-                }
+                "tool": "place_order",
+                "input": {}
               }
             ]
           }
@@ -61,7 +106,7 @@
       {
         "respond": {
           "message": {
-            "text": "I could not write the file."
+            "text": "I could not order bread."
           }
         }
       }
@@ -73,7 +118,7 @@
         "parts": [
           {
             "role": "quote",
-            "text": "Write the note.",
+            "text": "Order bread.",
             "evidence": {
               "kit": {
                 "subject": "did:key:z6MkKitOwner"
@@ -96,14 +141,14 @@
         "ends_with": [
           {
             "call": {
-              "tool": "write_file"
+              "tool": "place_order"
             }
           },
           {
             "output": {
-              "tool": "write_file",
+              "tool": "place_order",
               "contains": [
-                "write_file"
+                "place_order"
               ]
             }
           }
@@ -114,11 +159,28 @@
       "events": {
         "holds": [
           {
+            "kind": "decision",
+            "where": [
+              {
+                "pointer": "/body/check",
+                "equals": "gate"
+              },
+              {
+                "pointer": "/body/verdict",
+                "equals": "refused"
+              },
+              {
+                "pointer": "/body/class",
+                "equals": "evidence"
+              }
+            ]
+          },
+          {
             "kind": "tool-call-outcome",
             "where": [
               {
                 "pointer": "/body/record/tool",
-                "equals": "write_file"
+                "equals": "place_order"
               },
               {
                 "pointer": "/body/record/outcome/disposition/state",
@@ -132,6 +194,14 @@
     {
       "run": {
         "state": "completed"
+      }
+    },
+    {
+      "endpoint": {
+        "name": "bakery",
+        "effects": {
+          "place_order": 0
+        }
       }
     }
   ]

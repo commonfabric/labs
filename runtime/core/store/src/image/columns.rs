@@ -593,6 +593,10 @@ impl FieldColumns {
 
 #[derive(Clone, Default)]
 pub(super) struct HeaderColumns {
+    // Count partition zero for one owner per relation version. Keep that
+    // owner even at zero. Other owners may already have uncounted rows.
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    pub(super) collection: Option<(RowId, usize)>,
     live: Chunks<Bitmap>,
     id: Dense<RowId>,
     partition: Dense<u32>,
@@ -615,8 +619,28 @@ impl HeaderColumns {
             .is_some_and(|bitmap| bitmap.get(slot.offset()))
     }
 
-    pub(super) fn set_live(&mut self, arena: &MemoryAccounting, slot: Slot, live: bool) {
-        if self.live(slot) != live {
+    fn replace_slot(&mut self, arena: &MemoryAccounting, slot: Slot, row: Option<&Row>) {
+        let was_live = self.live(slot);
+        #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+        {
+            if was_live
+                && let Some((owner, count)) = &mut self.collection
+                && self.partition.get(slot) == 0
+                && self.owner.get(slot) == *owner
+            {
+                *count -= 1;
+            }
+            if let Some(row) = row
+                && row.partition == 0
+            {
+                let (owner, count) = self.collection.get_or_insert((row.owner, 0));
+                if row.owner == *owner {
+                    *count += 1;
+                }
+            }
+        }
+        let live = row.is_some();
+        if was_live != live {
             self.live
                 .edit(slot.chunk(), arena, || (Bitmap::default(), 0))
                 .set(slot.offset(), live);
@@ -638,7 +662,7 @@ impl HeaderColumns {
     }
 
     pub(super) fn set(&mut self, arena: &MemoryAccounting, slot: Slot, row: &Row) -> Result<()> {
-        self.set_live(arena, slot, true);
+        self.replace_slot(arena, slot, Some(row));
         self.id.set(arena, slot, row.id);
         self.partition.set(arena, slot, row.partition);
         self.owner.set(arena, slot, row.owner);
@@ -668,7 +692,7 @@ impl HeaderColumns {
     }
 
     pub(super) fn delete(&mut self, arena: &MemoryAccounting, slot: Slot) -> Result<()> {
-        self.set_live(arena, slot, false);
+        self.replace_slot(arena, slot, None);
         self.occurrence.set(arena, slot, None)
     }
 

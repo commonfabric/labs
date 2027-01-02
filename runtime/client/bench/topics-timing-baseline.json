@@ -1,6 +1,18 @@
 {
-  "commit": "0fdf80a46123c7792e34039f5abaf244aa3dc4b4",
-  "limitPercent": 15,
+  "commit": "fd7542d51e2833e66ad5619c2973788ff0dc9b2c",
+  "limitPercent": 5,
   "bytesLimitPercent": 2,
-  "actionBytesLimitPercent": { "cold": 10, "reload": 10 }
+  "actionBytesLimitPercent": {
+    "test": {
+      "cold": 10,
+      "openWarm": 10,
+      "reload": 10,
+      "search": 10
+    },
+    "web": {
+      "shellFirst": 10,
+      "shellOpen": 10,
+      "shellQuiet": 10
+    }
+  }
 }

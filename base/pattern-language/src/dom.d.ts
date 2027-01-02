@@ -2913,7 +2913,6 @@ interface CFSpaceCreateElement extends CFHTMLElement {}
 interface CFSpaceLinkElement extends CFHTMLElement {}
 interface CFLoaderElement extends CFHTMLElement {}
 interface CFInputElement extends CFHTMLElement {}
-interface CFLinkPreviewElement extends CFHTMLElement {}
 interface CFTextAreaElement extends CFHTMLElement {}
 interface CFFileInputElement extends CFHTMLElement {}
 interface CFFileElement extends CFHTMLElement {}
@@ -2952,6 +2951,7 @@ interface CFAlertElement extends CFHTMLElement {}
 interface CFVStackElement extends CFHTMLElement {}
 interface CFMessageInputElement extends CFHTMLElement {}
 interface CFSubmitInputElement extends CFHTMLElement {}
+interface CFAccessElement extends CFHTMLElement {}
 interface CFPersonInputElement extends CFHTMLElement {}
 interface CFPeopleElement extends CFHTMLElement {}
 interface CFPatternInstallElement extends CFHTMLElement {}
@@ -2959,7 +2959,7 @@ interface CFToolbarElement extends CFHTMLElement {}
 interface CFKbdElement extends CFHTMLElement {}
 interface CFKeybindElement extends CFHTMLElement {}
 interface CFRenderElement extends CFHTMLElement {}
-interface CFCFCAuthorshipElement extends CFHTMLElement {}
+interface CFAuthorElement extends CFHTMLElement {}
 interface CFCFCLabelElement extends CFHTMLElement {}
 interface CFCFCRenderBoundaryElement extends CFHTMLElement {}
 interface CFShelfElement extends CFHTMLElement {}
@@ -3678,20 +3678,9 @@ interface CFCFCLabelAttributes<T> extends CFHTMLAttributes<T> {
   "text"?: string;
 }
 
-interface CFCFCAuthorshipAttributes<T> extends CFHTMLAttributes<T> {
-  "$value"?: CellLike<unknown>;
-  "$author"?: CellLike<unknown>;
-  "value"?: unknown;
-  "author"?: unknown;
-  "authorName"?: unknown;
-  "avatar"?: unknown;
-  "badgePlacement"?: "start" | "end";
-  "data-badge-placement"?: "start" | "end";
-  "kind"?: string;
-  "verifyTextIntegrity"?: boolean;
-  "allowLiteralText"?: boolean;
-  "requiredTextIntegrity"?: unknown | readonly unknown[];
-  "textIntegrityState"?: "ok" | "blocked";
+interface CFAuthorAttributes<T> extends CFHTMLAttributes<T> {
+  /** A bound value whose label identifies its author. */
+  "$value": CellLike<unknown>;
 }
 
 interface CFSharedFromAttributes<T> extends CFHTMLAttributes<T> {
@@ -3862,10 +3851,6 @@ interface CFInputAttributes<T> extends CFHTMLAttributes<T> {
   "oncf-keydown"?: any;
   "oncf-submit"?: any;
   "oncf-invalid"?: any;
-}
-
-interface CFLinkPreviewAttributes<T> extends CFHTMLAttributes<T> {
-  "url"?: CellLike<string> | string;
 }
 
 interface CFTextAreaAttributes<T> extends CFHTMLAttributes<T> {
@@ -5249,10 +5234,6 @@ declare global {
         CFInputAttributes<CFInputElement>,
         CFInputElement
       >;
-      "cf-link-preview": CFDOM.DetailedHTMLProps<
-        CFLinkPreviewAttributes<CFLinkPreviewElement>,
-        CFLinkPreviewElement
-      >;
       "cf-textarea": CFDOM.DetailedHTMLProps<
         CFTextAreaAttributes<CFTextAreaElement>,
         CFTextAreaElement
@@ -5365,6 +5346,10 @@ declare global {
         CFSubmitInputAttributes<CFSubmitInputElement>,
         CFSubmitInputElement
       >;
+      "cf-access": CFDOM.DetailedHTMLProps<
+        CFHTMLAttributes<CFAccessElement>,
+        CFAccessElement
+      >;
       "cf-person-input": CFDOM.DetailedHTMLProps<
         CFPersonInputAttributes<CFPersonInputElement>,
         CFPersonInputElement
@@ -5425,9 +5410,9 @@ declare global {
         CFRenderAttributes<CFRenderElement>,
         CFRenderElement
       >;
-      "cf-cfc-authorship": CFDOM.DetailedHTMLProps<
-        CFCFCAuthorshipAttributes<CFCFCAuthorshipElement>,
-        CFCFCAuthorshipElement
+      "cf-author": CFDOM.DetailedHTMLProps<
+        CFAuthorAttributes<CFAuthorElement>,
+        CFAuthorElement
       >;
       "cf-cfc-label": CFDOM.DetailedHTMLProps<
         CFCFCLabelAttributes<CFCFCLabelElement>,

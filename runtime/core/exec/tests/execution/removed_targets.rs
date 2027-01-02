@@ -18,6 +18,8 @@ struct Links {
     private: [TimedLabel; 3],
     /// Who may know of the task.
     task: u32,
+    /// An additional restriction from the version that owns the tasks.
+    owner: Option<TimedLabel>,
 }
 
 /// The class of what only Alice may read, and of what Bob may read because he
@@ -87,6 +89,7 @@ export const Links = pattern((s: PatternState<State>) => ({{
             labels,
             private,
             task: ALICES,
+            owner: None,
         }
     }
 
@@ -98,7 +101,12 @@ export const Links = pattern((s: PatternState<State>) => ({{
         Session::authenticated(
             name.into(),
             self.labels.public(),
-            Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default()),
+            Clearance::new(
+                &make_principal(0, &facts),
+                &[],
+                MemoPosition::default(),
+                None,
+            ),
             vec![1],
             Vec::new(),
             0,
@@ -187,13 +195,20 @@ export const Links = pattern((s: PatternState<State>) => ({{
             Loaded::Unknown => MissingTarget::Unknown,
             Loaded::Exact => MissingTarget::Refused,
         };
-        materialize_with(
+        materialize_restricted(
             &policy,
             &self.plan,
             rows,
             &mut self.labels,
             &classes,
             missing,
+            |world, labels| {
+                if let Some(owner) = &self.owner {
+                    let bound = labels.join_ids(world.existence.get(&tasks)?, owner).ok()?;
+                    world.existence.insert(tasks, bound);
+                }
+                Some(())
+            },
         )
     }
 
@@ -304,6 +319,26 @@ fn a_reference_to_another_persons_row_reads_as_absent_before_and_after() {
         .unwrap();
     let also = links.row("also", "alice", &world).unwrap();
     assert_eq!(also, [text("note"), text("Alice's")]);
+}
+
+/// The reading plan lets Bob see his own tasks. The owner now reserves
+/// the list for Alice, so Bob's reference cannot reveal a removal.
+#[test]
+fn a_restriction_from_the_owner_applies_before_references_settle() {
+    let mut links = Links::new(OWN);
+    links.task = 0;
+    links.owner = Some(links.private[0].clone());
+    let relation = links.relation("links");
+    let also = FieldId(links.field(relation, "also"));
+    for present in [true, false] {
+        let world = links
+            .world("bob", present, Reference::Bobs, Loaded::All)
+            .unwrap();
+        let mut rows = world.rows.iter();
+        let (_, row) = rows.find(|(key, _)| key.relation == relation).unwrap();
+        assert_ne!(*row.fields[&also].value, Value::Undefined);
+        assert_eq!(links.row("notes", "bob", &world).unwrap(), [text("note")]);
+    }
 }
 
 /// A search reads the whole list, and the rule for that is another one: the
@@ -471,4 +506,113 @@ fn an_image_without_the_list_of_the_row_has_to_be_loaded_again() {
     let world = links.world("alice", false, Reference::Private, Loaded::Unknown);
     let world = world.unwrap();
     assert_eq!(links.row("notes", "alice", &world).unwrap(), [text("note")]);
+}
+
+/// A view can go on showing the note when its task was withheld. A probe
+/// learns the same thing as when the task was removed.
+#[test]
+fn a_withheld_task_leaves_the_note_readable() {
+    let mut links = Links::new(OWN);
+    let mut world = links
+        .world("alice", false, Reference::Private, Loaded::All)
+        .unwrap();
+    let task = RowKey {
+        relation: links.relation("tasks"),
+        id: commonfabric_core_ir::identity::Id::from_bytes([1; 32]),
+    };
+    world.partial = false;
+    world.tombstones.remove(&task);
+    world.omitted.insert(task, ());
+    assert_eq!(
+        links.row("titles", "alice", &world).unwrap(),
+        [text("note"), failed()]
+    );
+    assert_eq!(
+        links.row("tested", "alice", &world).unwrap(),
+        [text("note"), Value::Bool(true)]
+    );
+}
+
+/// A partial image does not prove the absence of a row it did not send.
+#[test]
+fn a_field_reference_waits_for_a_missing_part_of_the_image() {
+    use commonfabric_core_exec::sources::Access;
+    let mut links = Links::new(ALICE);
+    let mut world = links
+        .world("alice", false, Reference::Private, Loaded::Unknown)
+        .unwrap();
+    let relation = links.relation("tasks");
+    let task = RowKey {
+        relation,
+        id: commonfabric_core_ir::identity::Id::from_bytes([1; 32]),
+    };
+    let link = Datum::new(
+        Value::Reference(commonfabric_core_exec::Reference::Field {
+            row: task.clone(),
+            field: FieldId(links.field(relation, "title")),
+            writable: false,
+        }),
+        links.labels.public(),
+    );
+    let session = links.reader("alice");
+    let read = |world: &World, labels: &mut LabelDictionary| {
+        Access {
+            world,
+            session: &session,
+            plan: &links.plan,
+            labels,
+        }
+        .dereference(&link)
+    };
+    world.partial = true;
+    world.tombstones.remove(&task);
+    assert_eq!(read(&world, &mut links.labels), Err(Refusal::Missing));
+    world.tombstones.insert(task, links.labels.public());
+    assert_eq!(read(&world, &mut links.labels), Ok(None));
+}
+
+#[test]
+fn an_available_row_of_the_tab_loses_its_optional_reference() {
+    use commonfabric_core_exec::Reference::Row;
+    let mut plan = fixture();
+    let mut link = field(REF);
+    link.optional = true;
+    let row = plan_type(
+        &mut plan,
+        TypeDef::Row {
+            fields: [(KEY, link)].into(),
+        },
+    );
+    let available = plan_type(&mut plan, TypeDef::Available { value: row });
+    let mut column = field(available);
+    column.optional = true;
+    assert_eq!(
+        optional_field_targets(&plan, &column).collect::<Vec<_>>(),
+        [REL]
+    );
+
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[11; 32]);
+    let target = Datum::new(Value::Reference(Row(key(&identity, 1))), labels.public());
+    let row = Datum::new(Value::Record([(KEY.0, target)].into()), labels.public());
+    let value = Datum::new(Value::Some(row), labels.public());
+    assert!(valid_input(&plan, &column, &value));
+    let settled = SessionValue::new(
+        &world(&labels),
+        &plan,
+        &column,
+        value,
+        viewer.clearance(),
+        &|_| true,
+        &mut labels,
+    )
+    .unwrap();
+    let Value::Some(row) = &*settled.datum.value else {
+        panic!("the row is available")
+    };
+    let Value::Record(fields) = &*row.value else {
+        panic!("expected a row")
+    };
+    assert_eq!(*fields[&KEY.0].value, Value::Undefined);
 }

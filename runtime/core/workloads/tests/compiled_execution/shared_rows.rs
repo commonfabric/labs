@@ -124,7 +124,7 @@ impl List {
         counts.fuel_used
     }
 
-    fn rows(&mut self) -> Vec<Datum> {
+    pub fn rows(&mut self) -> Vec<Datum> {
         self.app.query(self.query)
     }
 
@@ -135,6 +135,7 @@ impl List {
             &make_principal(0, &[Atom::User("alice".into())]),
             &[],
             MemoPosition::default(),
+            None,
         );
         let library = [
             (BootstrapLibraryOp::ArrayIndexOf, "indexOf"),
