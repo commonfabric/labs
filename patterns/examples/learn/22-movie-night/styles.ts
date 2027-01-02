@@ -1,6 +1,5 @@
 /** The styles of the page. */
 
-export const column = "display:grid;gap:0.5rem";
 export const row = "display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem";
 export const quiet =
   "color:var(--cf-theme-color-text-muted);font-size:0.875rem";

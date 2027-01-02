@@ -22,7 +22,8 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import { join, nameIn, nameOf, type People, pictureOf } from "../people.ts";
+import { Join } from "../join.tsx";
+import { join, nameOf, type People, pictureOf } from "../people.ts";
 import {
   type Film,
   type FilmList,
@@ -30,7 +31,7 @@ import {
   standing,
   type Vote,
 } from "./films.ts";
-import { column, face, quiet, row, ticket } from "./styles.ts";
+import { face, quiet, row, ticket } from "./styles.ts";
 
 interface State extends People {
   films: FilmList;
@@ -102,9 +103,7 @@ const removeFilm = handler<{ film: Film }, State>(({ film }, s) => {
 
 export default pattern((s: PatternState<State>, { viewer }) => {
   const me = s.people.find((p) => p.principal === viewer);
-  const ownName = nameIn(s.profile, viewer);
   const role = myRole();
-  const canVote = role === "owner" || role === "writer";
   const open = s.chosen === undefined;
 
   const result = s.chosen ?? standing(leading(s.films, s.votes));
@@ -113,11 +112,9 @@ export default pattern((s: PatternState<State>, { viewer }) => {
     return {
       film,
       votes: votes.length,
-      voters: s.people
-        .filter((p) => votes.some((v) => v.by === p.principal))
-        .map((p) => nameOf(p)).join(", "),
       mine: votes.some((v) => v.by === viewer),
       tooLong: s.stay > 0 && (film.minutes ?? 0) > s.stay,
+      voters: s.people.filter((p) => votes.some((v) => v.by === p.principal)),
     };
   });
 
@@ -186,28 +183,12 @@ export default pattern((s: PatternState<State>, { viewer }) => {
             })}
           </div>
 
-          {canVote && me === undefined && (
-            <div style={column}>
-              {ownName !== "" && (
-                <cf-button
-                  color="primary"
-                  variant="solid"
-                  size="lg"
-                  onClick={() => joinHere({})}
-                >
-                  Vote as {ownName}
-                </cf-button>
-              )}
-              <cf-message-input
-                aria-label="Your name"
-                placeholder={ownName === ""
-                  ? "Who is voting?"
-                  : "Or under another name"}
-                buttonText="Join"
-                oncf-send={(e) => joinHere({ name: e.message })}
-              />
-            </div>
-          )}
+          <Join
+            why="Say who you are to vote. The others see your name."
+            people={s.people}
+            profile={s.profile}
+            join={joinHere}
+          />
 
           {open && (
             <div style={row}>
@@ -227,50 +208,61 @@ export default pattern((s: PatternState<State>, { viewer }) => {
           )}
 
           <div style="display:grid;gap:1rem;grid-template-columns:repeat(auto-fill,minmax(18rem,1fr))">
-            {films.map((f) => (
-              <article style={ticket(f.mine)}>
-                <span style="font-size:3rem;line-height:1">{f.film.icon}</span>
-                <div style="display:grid;gap:0.5rem;flex:1;min-width:0">
-                  <div style={row}>
-                    <strong style="flex:1;min-width:0">{f.film.title}</strong>
-                    {open && me !== undefined && f.votes === 0 && (
-                      <cf-button
-                        aria-label={`Remove: ${f.film.title}`}
-                        variant="ghost"
-                        onClick={() => remove({ film: f.film })}
-                      >
-                        ✕
-                      </cf-button>
+            {films.map((f) => {
+              // A button takes only values that everybody here may read, so
+              // they come before the names, which can be private.
+              const removeLabel = `Remove: ${f.film.title}`;
+              const voteLabel = `Vote: ${f.film.title}`;
+              const mine = f.mine;
+              return (
+                <article style={ticket(mine)}>
+                  <span style="font-size:3rem;line-height:1">
+                    {f.film.icon}
+                  </span>
+                  <div style="display:grid;gap:0.5rem;flex:1;min-width:0">
+                    <div style={row}>
+                      <strong style="flex:1;min-width:0">{f.film.title}</strong>
+                      {open && me !== undefined && f.votes === 0 && (
+                        <cf-button
+                          aria-label={removeLabel}
+                          variant="ghost"
+                          onClick={() => remove({ film: f.film })}
+                        >
+                          ✕
+                        </cf-button>
+                      )}
+                    </div>
+                    {f.film.about !== "" && (
+                      <span style={quiet}>{f.film.about}</span>
+                    )}
+                    {f.film.minutes !== undefined && (
+                      <span style={quiet}>
+                        {f.film.minutes}{" "}
+                        min{f.tooLong ? ", too long for you" : ""}
+                      </span>
+                    )}
+                    <span>
+                      {f.votes === 0
+                        ? "No votes"
+                        : `Votes: ${f.voters.map((p) => nameOf(p)).join(", ")}`}
+                    </span>
+                    {open && me !== undefined && (
+                      <div>
+                        <cf-button
+                          aria-label={voteLabel}
+                          aria-pressed={mine}
+                          color="primary"
+                          variant={mine ? "solid" : "outline"}
+                          onClick={() => voteFor({ film: f.film, yes: !mine })}
+                        >
+                          {mine ? "Your vote" : "Vote"}
+                        </cf-button>
+                      </div>
                     )}
                   </div>
-                  {f.film.about !== "" && (
-                    <span style={quiet}>{f.film.about}</span>
-                  )}
-                  {f.film.minutes !== undefined && (
-                    <span style={quiet}>
-                      {f.film.minutes}{" "}
-                      min{f.tooLong ? ", too long for you" : ""}
-                    </span>
-                  )}
-                  <span>
-                    {f.votes === 0 ? "No votes" : `Votes: ${f.voters}`}
-                  </span>
-                  {open && me !== undefined && (
-                    <div>
-                      <cf-button
-                        aria-label={`Vote: ${f.film.title}`}
-                        aria-pressed={f.mine}
-                        color="primary"
-                        variant={f.mine ? "solid" : "outline"}
-                        onClick={() => voteFor({ film: f.film, yes: !f.mine })}
-                      >
-                        {f.mine ? "Your vote" : "Vote"}
-                      </cf-button>
-                    </div>
-                  )}
-                </div>
-              </article>
-            ))}
+                </article>
+              );
+            })}
           </div>
 
           {open && me !== undefined && (
