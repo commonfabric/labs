@@ -190,7 +190,8 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     {
                       /* The button stays in its place after the yes. Otherwise
                         "Take it back" would come under the pointer, and a double
-                        click would press both. */
+                        click would press both. Without the aria-label, a
+                        screen reader says new words of a rule twice. */
                     }
                     {me !== undefined && (
                       <div>
@@ -199,6 +200,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                           variant="solid"
                           size="lg"
                           disabled={mine}
+                          aria-label={`Yes to “${rule.text}”`}
                           data-ui-pattern="HouseRules"
                           data-ui-event-integrity="HouseRules"
                           data-ui-action="SayYes"
