@@ -25,7 +25,7 @@ function icingColor(flavor: Flavor): string {
     case "lemon":
       return "#fff3b8";
     case "chocolate":
-      return "#3f2418";
+      return "#5b3324";
     case "raspberry":
       return "#e0537b";
     case "pistachio":

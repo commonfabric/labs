@@ -149,6 +149,18 @@ export default pattern((s: PatternState<State>, { viewer }) => {
   );
 
   const flavors: Flavor[] = ["raspberry", "lemon", "chocolate", "pistachio"];
+  // Shown while there is nothing to bake.
+  const stages = [
+    { text: "You order a cake", iced: false, card: false, box: false },
+    { text: "Somebody ices it", iced: true, card: false, box: false },
+    { text: "Somebody writes the card", iced: true, card: true, box: false },
+    {
+      text: "It is packed, and you are told",
+      iced: true,
+      card: true,
+      box: true,
+    },
+  ];
   const kitchen = s.orders.filter((cake) =>
     !s.notices.some((notice) => notice.order === cake)
   );
@@ -244,11 +256,26 @@ export default pattern((s: PatternState<State>, { viewer }) => {
               In the kitchen
             </h2>
             {kitchen.length === 0 && (
-              <p style="margin:0;color:var(--cf-theme-color-text-muted)">
-                Nothing to bake. The next order appears here.
-              </p>
+              <div style="display:grid;gap:1rem">
+                <p style="margin:0;color:var(--cf-theme-color-text-muted)">
+                  Nothing to bake right now. This is how the next order goes:
+                </p>
+                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:1rem;text-align:center">
+                  {stages.map((stage) => (
+                    <div>
+                      <Cake
+                        flavor={s.flavor}
+                        iced={stage.iced}
+                        card={stage.card}
+                        box={stage.box}
+                      />
+                      <div>{stage.text}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
             )}
-            <ul style="display:grid;grid-template-columns:repeat(auto-fill,minmax(18rem,1fr));gap:1rem;margin:0;padding:0">
+            <ul style="display:grid;grid-template-columns:repeat(auto-fill,minmax(18rem,1fr));align-items:start;gap:1rem;margin:0;padding:0">
               {kitchen.map((cake) => (
                 <li style="display:grid;gap:0.75rem;padding:1rem;background-color:var(--cf-theme-color-surface);border:1px solid var(--cf-theme-color-border);border-radius:var(--cf-theme-border-radius)">
                   <div style="display:grid;grid-template-columns:120px 1fr;gap:1rem;align-items:center">
