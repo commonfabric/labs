@@ -59,8 +59,10 @@ const add = handler<{ side: Side; points: number }, State>((event, s) => {
   if (winnerOf(s.us, s.them, s.goal) !== undefined) {
     throw new Error("This game is won. Start the next one first.");
   }
-  if (!(event.points >= 1 && event.points % 1 === 0)) {
-    throw new Error("Points are whole numbers above 0.");
+  // Next to a huge number the points from before would be lost, also for `undo`.
+  const { points } = event;
+  if (!Number.isInteger(points) || points < 1 || points > 1000) {
+    throw new Error("Points are whole numbers from 1 to 1,000.");
   }
   if (event.side === "us") s.us = s.us + event.points;
   else s.them = s.them + event.points;

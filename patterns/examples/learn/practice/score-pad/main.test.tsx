@@ -66,6 +66,8 @@ export const refusesOdd = test("refuses points that are no points", (t) => {
   return [
     ada.sends(pad.add, { side: "us", points: 1.5 }).refused("handler"),
     ada.sends(pad.add, { side: "us", points: -5 }).refused("handler"),
+    ada.sends(pad.add, { side: "us", points: 0 }).refused("handler"),
+    ada.sends(pad.add, { side: "us", points: 1e300 }).refused("handler"),
     ada.sees(pad.us, 0),
   ];
 });
