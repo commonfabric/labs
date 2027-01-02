@@ -87,3 +87,18 @@ export const returns = test("keeps the card of a thing that is back", (t) => {
     ada.sees(page.away, [{ what: "Tent" }]),
   ];
 });
+
+export const sameDay =
+  test("names the first of two cards from one day", (t) => {
+    const ada = t.owner("Ada");
+
+    const page = LentThings({
+      loans: [
+        { what: "Drill", to: "Marek", since: "2023-11-01", back: false },
+        { what: "Tent", to: "Noor", since: "2023-11-01", back: false },
+      ],
+    });
+    return [
+      ada.sees(page.longest, "Drill"),
+    ];
+  });

@@ -116,14 +116,18 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
   const away = s.loans.filter((loan) => !loan.back);
   const home = s.loans.filter((loan) => loan.back);
   // Dates in this form have the same order as their texts.
-  const longest = away.toSorted((a, b) => a.since < b.since ? -1 : 1)[0];
+  const longest = away.toSorted((a, b) =>
+    a.since < b.since ? -1 : a.since > b.since ? 1 : 0
+  )[0];
   return {
     away: away.map((loan) => ({
       what: loan.what,
       to: loan.to,
       days: daysAway(loan, today),
     })),
-    home: home.map((loan) => loan.what),
+    home: home.map((loan) =>
+      loan.what
+    ),
     longest: longest?.what,
     loans: s.loans,
     setSince: setSince(s),
