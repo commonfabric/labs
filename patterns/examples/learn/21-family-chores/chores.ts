@@ -11,6 +11,7 @@ import type { People, Person } from "../people.ts";
 import {
   type Away,
   type Chore,
+  dayOf,
   daysLeft,
   latest,
   outdated,
@@ -29,6 +30,9 @@ export interface State extends People {
   turns: Default<Turn[], []>;
   away: Default<Away[], []>;
   newEvery: PerSession<Default<number, 7>>;
+
+  /** The chore that this tab has asked about, before it removes it. */
+  leaving?: PerSession<Chore>;
 }
 
 /**
@@ -44,6 +48,8 @@ export const finish = handler<{ chore: Chore }, State>(
     if (!s.chores.includes(chore)) throw new Error("That chore is gone.");
     const turns = s.turns.filter((t) => t.chore === chore);
     if (daysLeft(chore, turns, utcDay) > 0) {
+      // The second of two quick presses finds the sender's own turn.
+      if (latest(turns)?.by === issuer) return;
       throw new Error("Somebody has just done that.");
     }
     // Without this, the list would grow and the page would get slower each year.
@@ -53,11 +59,14 @@ export const finish = handler<{ chore: Chore }, State>(
   },
 );
 
-/** Takes back the latest turn of a chore, if it was the sender's own. */
+/**
+ * Takes back the latest turn of a chore, if it was the sender's own. It must be
+ * of today, or a second quick press would take back the one before it too.
+ */
 export const undo = handler<{ chore: Chore }, State>(
-  ({ chore }, s, { issuer }) => {
+  ({ chore }, s, { issuer, utcDay }) => {
     const last = latest(s.turns.filter((t) => t.chore === chore));
-    if (last === undefined) return;
+    if (last === undefined || dayOf(last) !== utcDay) return;
     if (last.by !== issuer) throw new Error("Somebody else did this one.");
     s.turns.remove(last);
   },
@@ -86,6 +95,16 @@ export const addChore = handler<RequiresOwner<{ title: string }>, State>(
     const trimmed = title.trim();
     if (trimmed === "") throw new Error("What is there to do?");
     s.chores.push({ title: trimmed, icon: "🧹", every: s.newEvery });
+  },
+);
+
+/**
+ * The page asks first. The next chore moves up when one goes, so the second of
+ * two quick presses would remove that one too, with all its turns.
+ */
+export const askToRemove = handler<{ chore?: Chore }, State>(
+  ({ chore }, s) => {
+    s.leaving = chore;
   },
 );
 

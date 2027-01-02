@@ -23,6 +23,7 @@ import { Join, join } from "../join.tsx";
 import { nameOf, type Person, pictureOf } from "../people.ts";
 import {
   addChore,
+  askToRemove,
   chooseEvery,
   finish,
   removeChore,
@@ -94,6 +95,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   const done = finish(s);
   const takeBack = undo(s);
   const add = addChore(s);
+  const askFirst = askToRemove(s);
   const remove = removeChore(s);
   const choose = chooseEvery(s);
   const mark = setAway(s);
@@ -116,7 +118,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
     [TITLE]: "Family chores",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#a8480b", dark: "#f6b26b" } }}>
-        <main style="display:grid;gap:0.75rem;width:100%;max-width:36rem;margin:0 auto;padding:1.5rem 1rem;box-sizing:border-box">
+        <div style="display:grid;gap:0.75rem;width:100%;max-width:36rem;margin:0 auto;padding:1.5rem 1rem;box-sizing:border-box">
           <h1 style="margin:0;font-size:1.75rem">Whose turn is it?</h1>
 
           <div style="display:flex;flex-wrap:wrap;gap:1.25rem">
@@ -235,14 +237,36 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                     <span style={grow}>
                       {chore.title}, {rhythm(chore.every)}
                     </span>
-                    <cf-button
-                      aria-label={`Remove: ${chore.title}`}
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => remove({ chore })}
-                    >
-                      Remove
-                    </cf-button>
+                    {s.leaving !== chore && (
+                      <cf-button
+                        aria-label={`Remove: ${chore.title}`}
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => askFirst({ chore })}
+                      >
+                        Remove
+                      </cf-button>
+                    )}
+                    {s.leaving === chore && (
+                      <cf-button
+                        aria-label={`Yes, remove: ${chore.title}`}
+                        color="primary"
+                        size="sm"
+                        onClick={() => remove({ chore })}
+                      >
+                        Yes, remove
+                      </cf-button>
+                    )}
+                    {s.leaving === chore && (
+                      <cf-button
+                        aria-label={`Keep: ${chore.title}`}
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => askFirst({})}
+                      >
+                        Keep
+                      </cf-button>
+                    )}
                   </div>
                 ))}
                 <div style="display:flex;flex-wrap:wrap;gap:0.5rem;margin-top:0.5rem">
@@ -268,7 +292,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
               </div>
             </details>
           )}
-        </main>
+        </div>
       </cf-theme>
     ),
   };

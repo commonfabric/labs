@@ -64,7 +64,10 @@ export const tidies = test("keeps only the turns that still count", (t) => {
     // The first turn of Ada goes, and her last one stays for the undo.
     ada.presses(button("Done: Wash the dishes")),
     ada.sees(home.turnsKept, 3),
-    ada.presses(button("Undo: Wash the dishes")),
+    // The second of two quick presses leaves the turn of another day alone.
+    ada.sends(home.undo, ({ read }) => ({ chore: read(home.chores)[0].chore })),
+    ada.sends(home.undo, ({ read }) => ({ chore: read(home.chores)[0].chore })),
+    ada.sees(home.turnsKept, 2),
     ada.sees(home.chores, (c) => c[0].who === "Ada"),
     ben.presses(button("Done: Wash the dishes")),
     ben.presses(button("Undo: Wash the dishes")),
@@ -84,7 +87,16 @@ export const ownTurns = test("a person acts only for themselves", (t) => {
     ).refused("handler"),
     ben.sends(home.join, { name: "Ben" }),
     // Ben helps with a chore that is Ada's turn.
-    ben.presses(button("Done: Wash the dishes")),
+    ben.sends(
+      home.finish,
+      ({ read }) => ({ chore: read(home.chores)[0].chore }),
+    ),
+    // The second of two quick presses counts nothing.
+    ben.sends(
+      home.finish,
+      ({ read }) => ({ chore: read(home.chores)[0].chore }),
+    ),
+    ada.sees(home.turnsKept, 1),
     ada.sends(
       home.finish,
       ({ read }) => ({ chore: read(home.chores)[0].chore }),
@@ -109,6 +121,7 @@ export const roles = test("the role decides who may change what", (t) => {
     ben.sends(home.addChore, { title: "Play" }).refused("role"),
     grandma.sends(home.join, { name: "Grandma" }).refused("role"),
     ada.presses(button("Remove: Fold the laundry")),
+    ada.presses(button("Yes, remove: Fold the laundry")),
     ben.sees(home.chores, (c) => c.length === 5),
   ];
 });
