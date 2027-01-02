@@ -109,7 +109,7 @@ export default pattern((s: PatternState<State>) => {
     [TITLE]: "Dinner dice",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: DIE_COLOR, dark: "#ff9d85" } }}>
-        <main style="display:grid;justify-items:center;gap:1rem;padding:2rem 1rem;text-align:center">
+        <div style="display:grid;justify-items:center;gap:1rem;padding:2rem 1rem;text-align:center">
           <h1 style="margin:0;font-size:1.25rem">What do we cook tonight?</h1>
           <div
             style={`transform:rotate(${
@@ -175,7 +175,7 @@ export default pattern((s: PatternState<State>) => {
               </li>
             ))}
           </ol>
-        </main>
+        </div>
       </cf-theme>
     ),
   };
