@@ -29,6 +29,16 @@ use commonfabric_core_store::{
     schema::Value,
 };
 
+/// Checks the envelope shared by all space verbs, including a revocation
+/// that a fenced space cannot yet commit.
+pub(super) fn valid_space_event(event: &EventMessage) -> bool {
+    event.plan.is_none_or(|hash| hash == super::views::plan().0)
+        && event.owning_row.is_none()
+        && event.dependencies.is_empty()
+        && event.client_event_id.len() >= 16
+        && matches!(event.session_values.as_slice(), [] | [0, 0, 0, 0])
+}
+
 pub(super) enum BranchOutcome {
     Install(Installation),
     Removal(u64, call::Outcome),
@@ -107,7 +117,7 @@ impl super::Directory {
         target: Option<EventTarget>,
         event: &[u8],
     ) -> HostResult<bool> {
-        let turn = self.receipt_turn(pool, space).await?;
+        let turn = self.receipt_turn(pool, space, peer).await?;
         let Some(live) = turn.slot.live.as_ref() else {
             return Ok(false);
         };
@@ -147,25 +157,33 @@ impl super::Directory {
         &self,
         pool: &crate::http::LookupPool,
         space: super::SpaceId,
+        peer: &std::sync::Arc<Peer>,
     ) -> HostResult<Turn> {
         let turn = self.shared.turn(space).await?;
-        self.woken(pool, turn).await
+        self.woken(pool, turn, peer).await
     }
 
-    /// `turn` with its space open, unless the space cannot open now.
-    async fn woken(&self, pool: &crate::http::LookupPool, mut turn: Turn) -> HostResult<Turn> {
+    /// `turn` with its space open, unless it is unavailable or `peer` has no access.
+    async fn woken(
+        &self,
+        pool: &crate::http::LookupPool,
+        mut turn: Turn,
+        peer: &std::sync::Arc<Peer>,
+    ) -> HostResult<Turn> {
         let space = turn.id;
         if turn.slot.live.is_none() && !turn.slot.fenced() {
-            let shared = self.shared.clone();
+            let (shared, peer) = (self.shared.clone(), peer.clone());
             turn = pool
-                .lookup(move || match turn.slot.wake(&shared, space) {
-                    Err(error)
-                        if !turn.slot.fenced() && !super::routing::retryable_wake(&*error) =>
-                    {
+                .lookup(
+                    move || match shared.wake_as(&mut turn.slot, space, &peer, None) {
                         Err(error)
-                    }
-                    _ => Ok(turn),
-                })
+                            if !turn.slot.fenced() && !super::routing::retryable_wake(&*error) =>
+                        {
+                            Err(error)
+                        }
+                        _ => Ok(turn),
+                    },
+                )
                 .await??;
         }
         Ok(turn)
@@ -210,7 +228,7 @@ impl super::Directory {
     pub(crate) async fn outcome_turn(
         &self,
         pool: &crate::http::LookupPool,
-        peer: &Peer,
+        peer: &std::sync::Arc<Peer>,
         query: &commonfabric_core_abi::outcome_query::OutcomeQuery,
         admission: &mut Admission,
         permit: Option<crate::interconnect::WritePermit>,
@@ -221,7 +239,7 @@ impl super::Directory {
         if !peer.verified.covers(&space) {
             return Ok(turn);
         }
-        let mut turn = self.woken(pool, turn).await?;
+        let mut turn = self.woken(pool, turn, peer).await?;
         // A busy writer can invalidate every off-turn snapshot. Keep the
         // turn for a single retry using the same reader and receipt index.
         let mut on_turn = false;
@@ -346,7 +364,7 @@ impl super::Directory {
             };
             turn = match held {
                 Some(turn) => turn,
-                None => self.receipt_turn(pool, space).await?,
+                None => self.receipt_turn(pool, space, peer).await?,
             };
             let Some(current) = turn
                 .slot
@@ -723,12 +741,7 @@ impl Live {
         verb: SpaceVerbId,
         presented: Option<Presentation>,
     ) -> HostResult<(Outcome, Option<bool>)> {
-        if m.plan.is_some_and(|hash| hash != super::views::plan().0)
-            || m.owning_row.is_some()
-            || !m.dependencies.is_empty()
-            || m.client_event_id.len() < 16
-            || !matches!(m.session_values.as_slice(), [] | [0, 0, 0, 0])
-        {
+        if !valid_space_event(m) {
             return Ok((rejected(ReasonClass::Invalid), None));
         }
         let actor = peer.session.principal;
@@ -912,10 +925,22 @@ impl Live {
                     if link.issuer.digest() != actor.0 || link.verify(time as u64).is_err() {
                         return Err(invalid.into());
                     }
-                    // The lifetime has no reason of its own yet (change 1.1b in
-                    // docs/plans/runtime-layers/01-reasons.md).
-                    if !peer.verified.accepts(&link) {
-                        return Err(ReasonClass::Policy.into());
+                    if let Some(value) = peer.verified.delegation_limit(&link)? {
+                        // The log keeps the class. A rollback reader may not
+                        // know the name of this bound, so only the reply names it.
+                        let mut receipt = self.core.refuse(
+                            actor,
+                            SpaceVerbId::RecordDelegation,
+                            ReasonClass::Budget,
+                            time,
+                        )?;
+                        if let call::Disposition::Refused { reason } = &mut receipt.disposition {
+                            *reason = call::Reason::detailed(call::Detail::Limit {
+                                limit: call::Limit::DelegationLifetimeMs,
+                                value,
+                            });
+                        }
+                        return Ok(receipt);
                     }
                     if self.core.store().delegation_recorded(actor, link.id)? {
                         return Err(ReasonClass::Guard.into());
@@ -928,15 +953,7 @@ impl Live {
                     )?)
                 } else {
                     let proof = Revocation::decode(bytes).map_err(|_| invalid)?;
-                    // The issuer can sign a revocation for another session to
-                    // deliver. A device signature needs its representing chain.
-                    let chain = if commonfabric_core_identity::did_from_public_key(&proof.key)
-                        == proof.issuer
-                    {
-                        &[][..]
-                    } else {
-                        peer.verified.chain()
-                    };
+                    let chain = peer.revocation_chain(&proof);
                     if proof.issuer.digest() != actor.0
                         || proof.verify(chain, time as u64, |_| false).is_err()
                     {

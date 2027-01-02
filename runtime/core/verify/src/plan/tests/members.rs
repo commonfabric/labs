@@ -152,6 +152,80 @@ fn wants(export: &str, ty: FieldType) -> ContractField {
 }
 
 #[test]
+fn a_wish_checks_an_instance_at_use_and_a_pattern_by_its_exports() {
+    let mut reader = fixture();
+    let mut home = fixture();
+    let contract_ref = |plan: &mut ExecutablePlan, id, outputs: &[&str]| {
+        let mut minimum = contract(wants(outputs[0], field(STRING)));
+        for (n, output) in outputs.iter().enumerate().skip(1) {
+            minimum
+                .outputs
+                .insert(ExportFieldId(n as u32), wants(output, field(STRING)));
+        }
+        plan.interface.requires.insert(id, minimum);
+        let instance = add(
+            plan,
+            TypeDef::Reference {
+                kind: RefKind::Instance { interface: id },
+            },
+        );
+        let pattern = add(
+            plan,
+            TypeDef::Reference {
+                kind: RefKind::PatternRef { interface: id },
+            },
+        );
+        (optional(plan, instance), pattern)
+    };
+    let (offer, pattern) = contract_ref(&mut home, PAGE, &["suggestionsStatus", "suggestions"]);
+    let (_, suggestions) = contract_ref(&mut reader, InterfaceId(3), &["suggestionsStatus"]);
+    let (calendar, other) = contract_ref(&mut reader, InterfaceId(4), &["calendarStatus"]);
+    let reader = verify_plan(&reader).unwrap();
+    let home = verify_plan(&home).unwrap();
+
+    assert!(reader.accepts_export(suggestions, &home, pattern));
+    assert!(!reader.accepts_export(other, &home, pattern));
+    assert!(!reader.accepts_export(calendar, &home, offer));
+    assert!(reader.accepts_wished_export(calendar, &home, offer));
+    assert!(!reader.accepts_wished_export(other, &home, pattern));
+    assert!(!reader.accepts_wished_export(calendar, &home, pattern));
+    assert!(!reader.accepts_wished_export(calendar, &home, STRING));
+}
+
+#[test]
+fn a_wish_for_a_record_requires_the_same_fields_and_union_cases() {
+    fn record(plan: &mut ExecutablePlan, member: FieldType) -> TypeId {
+        add(
+            plan,
+            TypeDef::Record {
+                fields: [(0, member)].into(),
+            },
+        )
+    }
+
+    let mut reader = fixture();
+    let mut home = fixture();
+    let status = |plan: &mut ExecutablePlan| {
+        let cases = [(0, STRING), (1, NUMBER)].into();
+        add(plan, TypeDef::Union { cases })
+    };
+    let requested = status(&mut reader);
+    let offered = status(&mut home);
+    let cases = [(0, STRING), (1, NUMBER), (2, BOOL)].into();
+    let wider = add(&mut home, TypeDef::Union { cases });
+    let wanted = record(&mut reader, field(requested));
+    let matching = record(&mut home, field(offered));
+    let optional = record(&mut home, missing(offered));
+    let extra_case = record(&mut home, field(wider));
+    let reader = verify_plan(&reader).unwrap();
+    let home = verify_plan(&home).unwrap();
+
+    assert!(reader.accepts_wished_export(wanted, &home, matching));
+    assert!(!reader.accepts_wished_export(wanted, &home, optional));
+    assert!(!reader.accepts_wished_export(wanted, &home, extra_case));
+}
+
+#[test]
 fn a_pattern_reference_counts_the_search_for_each_required_input() {
     let mut plan = fixture();
     let mut page = contract(wants("title", field(STRING)));
@@ -684,6 +758,42 @@ fn a_member_input_has_the_type_of_its_export() {
         let plan = member_input(is_optional);
         for (reason, change) in &refused {
             mutation(&plan, *reason, change);
+        }
+    }
+}
+
+#[test]
+fn an_instance_that_can_be_absent_supplies_an_optional_input() {
+    for is_optional in [false, true] {
+        let mut plan = member_input(is_optional);
+        let instance = plan.inputs[&INSTANCE].ty;
+        let instance = optional(&mut plan, instance);
+        plan.inputs
+            .insert(INSTANCE, input(instance, InputKind::Value));
+        let list = items(&mut plan).ty;
+        let absent = optional(&mut plan, list);
+        plan.inputs.get_mut(&MEMBER).unwrap().ty = absent;
+        verify_plan(&plan).unwrap();
+        mutation(&plan, InvalidBinding, |plan| {
+            plan.inputs.get_mut(&MEMBER).unwrap().ty = items(plan).ty;
+        });
+        mutation(&plan, InvalidBinding, |plan| {
+            items(plan).ty = STRING;
+            let ty = optional(plan, STRING);
+            plan.inputs.get_mut(&MEMBER).unwrap().ty = ty;
+        });
+        // An export whose own type is optional is not made optional twice.
+        if !is_optional {
+            items(&mut plan).ty = absent;
+            verify_plan(&plan).unwrap();
+            mutation(&plan, InvalidBinding, |plan| {
+                let ty = optional(plan, STRING);
+                items(plan).ty = ty;
+                plan.inputs.get_mut(&MEMBER).unwrap().ty = ty;
+            });
+            mutation(&plan, InvalidBinding, |plan| {
+                plan.inputs.get_mut(&MEMBER).unwrap().ty = list;
+            });
         }
     }
 }

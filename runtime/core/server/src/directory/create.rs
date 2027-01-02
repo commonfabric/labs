@@ -73,6 +73,10 @@ pub struct CreationPolicy {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) before_invoke: Option<crate::exec_core::BeforeInvoke>,
+    /// Runs before each try to take in an answer.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) before_answer: Option<Arc<dyn Fn([u8; 32]) + Send + Sync>>,
     /// Gives a turn no time, so that it sends one request, records one response
     /// and runs the event of at most one.
     #[cfg(test)]
@@ -1111,9 +1115,9 @@ pub(crate) struct Shared {
     /// reported `GateClosed { current: None }`; cleared when the space mounts,
     /// opens, or is admitted locally again.
     departed_consumers: Mutex<BTreeSet<SpaceId>>,
-    /// Spaces whose files this process has read for revocations and kept
+    /// The homes whose files this process has read for revocations and kept
     /// since. Empty at a start, for the files can have changed before it.
-    revocations_read: Mutex<BTreeSet<SpaceId>>,
+    pub(super) revocations_read: super::revocations::Known,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     /// The presses that began the changes of a space that its readers have not
     /// been told of yet, by the position of the change.
@@ -1143,6 +1147,11 @@ pub(crate) struct Shared {
     /// Limits the threads that help requests to open spaces.
     pub(super) openers: tokio::sync::Semaphore,
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
+    /// How many deliveries of a space have failed one after the other.
+    pub(super) failed_deliveries: Mutex<BTreeMap<SpaceId, u32>>,
+    /// How often the server panicked while it took in the answer to a request.
+    /// A restart of the server forgets it.
+    pub(super) interrupted_answers: Mutex<BTreeMap<[u8; 32], u32>>,
     /// The deliveries of calls between spaces that have not finished.
     pub(super) calling: Mutex<BTreeMap<super::calls::Route, super::calls::Progress>>,
     pub(super) view_timers: Mutex<super::clock::Timers>,
@@ -1391,6 +1400,8 @@ impl Directory {
             places: super::outside::Places::new(workers),
             openers: tokio::sync::Semaphore::new(workers),
             worker_timers: Default::default(),
+            failed_deliveries: Default::default(),
+            interrupted_answers: Default::default(),
             calling: Default::default(),
             view_timers: Default::default(),
             view_refreshes: Arc::new(tokio::sync::Semaphore::new(workers.div_ceil(2))),
@@ -1579,7 +1590,7 @@ fn reconcile(
                 }
                 let journal = layout::locate(&root.join("restore"), id)?;
                 catalog.recover_revocations(id, &read_restore(&journal)?.revocations)?;
-                shared.revocations_read.lock().unwrap().insert(id);
+                shared.revocations_read.insert(id);
                 deadlines.extend(
                     live.application
                         .issue_deadlines
@@ -1978,6 +1989,19 @@ impl SpaceSlot {
         self.fence_failed(found)
     }
 
+    /// The root instance of the space, if it is parked.
+    pub(super) fn parked(
+        &mut self,
+        directory: &Shared,
+        id: SpaceId,
+    ) -> HostResult<Option<SpaceId>> {
+        self.discover(directory, id)?;
+        Ok(match self.record {
+            Registration::Active { instance, .. } if self.live.is_none() => Some(instance),
+            _ => None,
+        })
+    }
+
     /// Whether the space has its database open, to write or to read.
     fn holds_files(&self) -> bool {
         self.live.is_some() || self.readers.lock().unwrap().is_some()
@@ -2085,33 +2109,52 @@ impl SpaceSlot {
     }
 }
 
+/// A Home is registered to its own identity.
+fn registered_home(root: &Path, id: SpaceId) -> bool {
+    matches!(read_registration(root, id), Ok(Registration::Active { owner, .. }) if owner == id)
+}
+
 impl Shared {
+    /// Whether this server has the Home of `id`, even when it cannot read
+    /// the revocations there.
+    pub(super) fn has_home(&self, id: SpaceId) -> bool {
+        let Ok(_permit) = self.admit_local(id) else {
+            return false;
+        };
+        registered_home(&self.space_root(id), id)
+    }
+
     /// Whether this host answers for the revocations of `id`'s home. The first
-    /// answer after a start, an eviction or an unmount puts the revocations in
-    /// the home's files on record.
+    /// answer after a start, an eviction, an unmount or a revocation that
+    /// failed puts the revocations in the home's files on record.
+    ///
+    /// The space can be fenced. Every revocation of the home is on record
+    /// then too, because a fenced space commits none.
     pub(super) fn hosts_home(&self, id: SpaceId) -> bool {
         let Ok(_permit) = self.admit_local(id) else {
             return false;
         };
-        let root = self.space_root(id);
-        if !matches!(read_registration(&root, id), Ok(Registration::Active {owner,..}) if owner == id)
-        {
-            return false;
-        }
-        if !self.revocations_read.lock().unwrap().contains(&id) {
+        loop {
+            let state = self.revocations_read.state(id);
+            let root = self.space_root(id);
+            if !registered_home(&root, id) {
+                return false;
+            }
+            if state.known {
+                return true;
+            }
             let indexed = super::restore::recorded_revocations(&root, id)
                 .and_then(|proofs| self.catalog.index_revocations(id, &proofs));
             if let Err(error) = indexed {
                 crate::auth::log_error("Cannot read the revocations of a home", error);
                 return false;
             }
-            let mut read = self.revocations_read.lock().unwrap();
-            // An unmount does not wait for this permit.
-            if self.space_root(id) == root {
-                read.insert(id);
+            // An unmount or an uncertain commit can invalidate the read.
+            // Check again before using the absence of a revocation.
+            if self.space_root(id) == root && self.revocations_read.insert_since(id, state) {
+                return true;
             }
         }
-        !self.fenced(id)
     }
 
     /// A fenced slot stays resident even without a writer or reader.
@@ -3292,7 +3335,7 @@ impl Shared {
             // hold before the gate admits it.
             let proofs = super::restore::recorded_revocations(&root, id)?;
             self.catalog.recover_revocations(id, &proofs)?;
-            self.revocations_read.lock().unwrap().insert(id);
+            self.revocations_read.insert(id);
         } else if !mounted {
             return Err("The space is open: evict it first".into());
         }
@@ -3328,7 +3371,7 @@ impl Shared {
         self.catalog.credit(id)?;
         turn.slot.record = Registration::Unknown;
         self.space_roots.write().unwrap().remove(&id);
-        self.revocations_read.lock().unwrap().remove(&id);
+        self.revocations_read.forget(id);
         self.failed_effects.lock().unwrap().remove(&id);
         self.mark_departed(id);
         Ok(())
@@ -3352,7 +3395,7 @@ impl Shared {
 
     pub(super) fn close(self: &Arc<Self>, mut turn: Turn) -> HostResult<()> {
         let id = turn.id;
-        self.revocations_read.lock().unwrap().remove(&id);
+        self.revocations_read.forget(id);
         let slot = &mut turn.slot;
         // A delivery's next turn would find the space reopened under it.
         if let Some(delivery) = slot.delivery.take() {
@@ -3412,7 +3455,8 @@ impl Shared {
         mut turn: Turn,
         peer: &super::Peer,
     ) -> Option<serde_json::Value> {
-        turn.slot.wake(self, turn.id).ok()?;
+        let id = turn.id;
+        self.wake_as(&mut turn.slot, id, peer, None).ok()?;
         let live = turn.slot.live.as_ref()?;
         if !peer.read_access(live)?.can_read() || !peer.verified.unrestricted() {
             return None;

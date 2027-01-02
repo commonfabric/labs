@@ -31,7 +31,7 @@ pub use commonfabric_core_protocol::outcome_query;
 mod plan;
 #[cfg(feature = "tooling")]
 pub mod resolve {
-    pub use crate::browser::{mount_delivery, released_mounts};
+    pub use crate::browser::{MOVED_WINDOW, SAME_WINDOW, mount_delivery, released_mounts};
     pub use commonfabric_core_protocol::resolve::*;
 }
 #[cfg(feature = "tooling")]
@@ -66,7 +66,8 @@ use commonfabric_core_protocol::wire;
 
 pub use browser::outcome;
 pub use browser::server::{
-    encode_first, encode_first_for, encode_frame, encode_frame_for, session_result_bytes,
+    ViewEncoding, encode_first, encode_first_for, encode_frame, encode_frame_for,
+    session_result_bytes,
 };
 #[cfg(feature = "tooling")]
 pub use browser::server::{join_frame_identifiers, join_frame_policies};

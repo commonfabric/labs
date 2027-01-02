@@ -56,11 +56,13 @@ pub use member_query::{MemberColumn, MemberQuery, MemberResult, StoredRow, Trans
 mod lookup;
 mod profile;
 mod query;
+#[cfg(not(target_arch = "wasm32"))]
+mod repeatable;
 pub use lookup::{
     Equality, Filter, Lookup, Operand, ReferenceLookup, Test, declared_lookup, member_lookup,
     plain_columns, plain_type, reference_lookup, row_lookup,
 };
-pub use query::{numeric_window_sort, row_field_sort, sorted_window_key};
+pub use query::{numeric_window_sort, reads_only_length, row_field_sort, sorted_window_key};
 mod schema;
 mod sections;
 pub(crate) use sections::is_svg_number;
@@ -305,6 +307,9 @@ struct Artifacts {
     labels: VerifiedLabels,
     editors: editors::Editors,
     listed_attributes: bool,
+    /// Computed when it is first asked for.
+    #[cfg(not(target_arch = "wasm32"))]
+    repeatable: std::sync::OnceLock<Vec<bool>>,
 }
 
 enum Checks<'a> {
@@ -845,6 +850,8 @@ fn check_sections(
         editors,
         person_inputs,
         listed_attributes: schema.listed_attributes.get(),
+        #[cfg(not(target_arch = "wasm32"))]
+        repeatable: Default::default(),
     })
 }
 

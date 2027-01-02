@@ -235,8 +235,10 @@ export declare namespace JSX {
       | "cf-collapsible"
       | "cf-file"
       | "cf-heading"
+      | "cf-hover-reveal"
       | "cf-keybind"
       | "cf-list-item"
+      | "cf-progress"
       | "cf-profile-badge"
       | "cf-map"
       | "cf-resizable-handle"
@@ -263,6 +265,7 @@ export declare namespace JSX {
     input:
       & Omit<NativeIntrinsic["input"], "type" | "onInput" | "onChange">
       & InputBinding;
+    "cf-tones": { notes: string };
     "cf-file": {
       name?: string;
       src?: BlobRef;
@@ -356,6 +359,12 @@ export declare namespace JSX {
     "cf-separator":
       & Omit<NativeIntrinsic["cf-separator"], "orientation" | "decorative">
       & { orientation?: "horizontal" | "vertical"; decorative?: boolean };
+    "cf-progress":
+      & Omit<NativeIntrinsic["cf-progress"], "value" | "max" | "indeterminate">
+      & { value?: number; max?: number; indeterminate?: boolean };
+    "cf-hover-reveal":
+      & Omit<NativeIntrinsic["cf-hover-reveal"], "revealed">
+      & { revealed?: boolean };
     "cf-chip":
       & Omit<
         NativeIntrinsic["cf-chip"],

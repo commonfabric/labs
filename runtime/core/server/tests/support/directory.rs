@@ -48,7 +48,14 @@ impl Server {
         Self::start_with(dir, server, SessionConfig::default()).await
     }
     async fn start_with(dir: &Path, server: u8, config: SessionConfig) -> Self {
-        Self::configured(dir, server, Self::delegations(config)).await
+        Self::revoked(dir, server, config, vec![]).await
+    }
+
+    /// Starts the server with the delegations the person has already revoked.
+    async fn revoked(dir: &Path, server: u8, config: SessionConfig, revoked: Vec<Target>) -> Self {
+        let mut config = Self::delegations(config);
+        config.delegations.as_mut().unwrap().revocations = Arc::new(Records(revoked.into()));
+        Self::configured(dir, server, config).await
     }
 
     fn delegations(config: SessionConfig) -> SessionConfig {
@@ -430,7 +437,7 @@ async fn invoke(s: &mut Socket, m: EventMessage) -> FrameMessage {
             assert_eq!(outcome.client_event_id, m.client_event_id);
             return frame;
         }
-        // A frame for a view that was read before can come first.
+        // A frame can carry rows from an earlier read or event.
         bytes = receive(s).await;
     }
 }

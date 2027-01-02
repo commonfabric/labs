@@ -126,9 +126,9 @@
     "bytes": 242260
   },
   "fabrichat, 100 messages: send a message": {
-    "rowsRead": 143,
+    "rowsRead": 120,
     "rowsDecoded": 0,
-    "steps": 14702,
+    "steps": 12549,
     "transactions": 5,
     "syncs": 6,
     "messages": 3,
@@ -153,9 +153,9 @@
     "bytes": 242380
   },
   "fabrichat, 1000 messages: send a message": {
-    "rowsRead": 143,
+    "rowsRead": 120,
     "rowsDecoded": 0,
-    "steps": 14702,
+    "steps": 12549,
     "transactions": 5,
     "syncs": 6,
     "messages": 3,
@@ -218,20 +218,20 @@
   "home, 10 spaces: open after a restart": {
     "rowsRead": 113,
     "rowsDecoded": 21,
-    "steps": 10807,
+    "steps": 9353,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 126593
+    "bytes": 124700
   },
   "home, 10 spaces: open": {
     "rowsRead": 9,
     "rowsDecoded": 0,
-    "steps": 207,
+    "steps": 209,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 126593
+    "bytes": 124700
   },
   "home, 10 spaces: rename a space": {
     "rowsRead": 57,
@@ -240,34 +240,34 @@
     "transactions": 1,
     "syncs": 1,
     "messages": 3,
-    "bytes": 7851
+    "bytes": 8077
   },
   "home, 10 spaces: search": {
     "rowsRead": 10,
     "rowsDecoded": 0,
-    "steps": 260,
+    "steps": 262,
     "transactions": 1,
     "syncs": 1,
     "messages": 2,
-    "bytes": 6853
+    "bytes": 7230
   },
   "home, 100 spaces: open after a restart": {
     "rowsRead": 293,
     "rowsDecoded": 201,
-    "steps": 16207,
+    "steps": 14753,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 157103
+    "bytes": 145400
   },
   "home, 100 spaces: open": {
     "rowsRead": 9,
     "rowsDecoded": 0,
-    "steps": 207,
+    "steps": 209,
     "transactions": 0,
     "syncs": 0,
     "messages": 2,
-    "bytes": 157103
+    "bytes": 145400
   },
   "home, 100 spaces: rename a space": {
     "rowsRead": 57,
@@ -276,15 +276,15 @@
     "transactions": 1,
     "syncs": 1,
     "messages": 3,
-    "bytes": 7851
+    "bytes": 8077
   },
   "home, 100 spaces: search": {
     "rowsRead": 10,
     "rowsDecoded": 0,
-    "steps": 260,
+    "steps": 262,
     "transactions": 1,
     "syncs": 1,
     "messages": 2,
-    "bytes": 9573
+    "bytes": 9950
   }
 }

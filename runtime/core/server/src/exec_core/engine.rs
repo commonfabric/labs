@@ -758,6 +758,8 @@ impl ExecSpaceCore {
                     .map(|(&id, &position)| (id, position))
                     .collect(),
             },
+            // The records do not tell which rows were made or removed.
+            reshaped: changed.iter().map(|&(relation, _)| relation).collect(),
             changed,
             ..Default::default()
         }))
@@ -767,6 +769,7 @@ impl ExecSpaceCore {
     pub(crate) fn directory_committed(
         &mut self,
         store: &Store,
+        labels: &LabelStore,
         report: &BatchReport,
     ) -> HostResult<()> {
         self.bindings.pages.advance(report);
@@ -776,7 +779,6 @@ impl ExecSpaceCore {
             // Plane writers can advance the durable head outside row admission.
             return self.open_directory(store, self.bindings.roots.space);
         }
-        let labels = LabelStore::open(store)?;
         self.bindings.publication.position = labels.position();
         self.bindings.publication.reconcile_instances(store)?;
         if report.changed.is_empty()
@@ -806,15 +808,18 @@ impl ExecSpaceCore {
         self.bindings
             .revisions
             .commit(report.durable.batch, &report.changed);
+        for &key in &report.reshaped {
+            self.bindings.reshaped.insert(key, report.durable.batch);
+        }
         let space = self.bindings.roots.space;
         if let Some(snapshot) = self.bindings.roots.local.get(&space)
             && let Some(next) =
-                snapshot.advance(space, store, image.sequenced(), &labels, &report.changed)?
+                snapshot.advance(space, store, image.sequenced(), labels, &report.changed)?
         {
             Arc::make_mut(&mut self.bindings.roots.local).insert(space, Arc::new(next));
         } else {
             self.bindings
-                .publish_roots(store, &labels, image, Some(&report.changed))?;
+                .publish_roots(store, labels, image, Some(&report.changed))?;
         }
         self.bindings.publish(image.sequenced());
         Ok(())
@@ -967,7 +972,7 @@ impl ExecSpaceCore {
             .iter()
             .flat_map(|p| p.demand.values())
         {
-            expiry.include(demand.expiry);
+            expiry.include(demand.next_expiry());
         }
         expiry
     }
@@ -1104,6 +1109,53 @@ impl ExecSpaceCore {
             }
         }
         install_report(image, resources.sequencer, report)?;
+        // A directory event can write through an index without loading
+        // the list. The parallel readers of a release have no local worlds.
+        // Give them one image of each complete list that an open page used.
+        if advance && self.bindings.peers.len() > 1 {
+            let store = resources.sequencer.store();
+            let changed = report
+                .changed
+                .iter()
+                .map(|(key, _)| *key)
+                .collect::<BTreeSet<_>>();
+            for relation in changed {
+                if image.sequenced().relation(relation).is_some() {
+                    continue;
+                }
+                let Some(hash) = resources.worlds.activated(relation) else {
+                    continue;
+                };
+                let Some(asset) = self.bindings.assets.installed_plan(hash) else {
+                    continue;
+                };
+                let plan = asset.installed.verified();
+                let mut required = BTreeSet::from([relation.relation]);
+                demand::include_targets(&plan, &mut required);
+                // A viewer's collection covers only that person's partition.
+                // The same restriction applies to referenced collections.
+                if required
+                    .iter()
+                    .any(|id| plan.relations[id].scope != Scope::PerSpace)
+                {
+                    continue;
+                }
+                // A page can run an earlier version of the table's plan.
+                if store.read(|s| {
+                    Ok(required
+                        .iter()
+                        .all(|&id| s.follows(key(&plan, id), &plan.relations[&id])))
+                })? {
+                    world::promote(
+                        &self.bindings.publication.dependencies,
+                        image,
+                        store,
+                        &plan,
+                        required,
+                    )?;
+                }
+            }
+        }
         if !exports.is_empty() {
             let state = &mut self.bindings.publication;
             for (name, export) in &exports {
@@ -1134,6 +1186,11 @@ impl ExecSpaceCore {
                 report.changed.clone()
             } else {
                 Vec::new()
+            },
+            reshaped: if advance {
+                report.reshaped.clone()
+            } else {
+                BTreeSet::new()
             },
             ..Default::default()
         };

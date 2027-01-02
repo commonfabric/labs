@@ -42,7 +42,12 @@ impl Access {
                 None => own,
             }
         };
-        (resolve(&self.facts), resolve(&self.display))
+        // A projection checks both the session and its display. Both carry
+        // the label all the way to the receiving client.
+        (
+            resolve(&self.facts).for_labeled_delivery(),
+            resolve(&self.display).for_labeled_delivery(),
+        )
     }
 }
 
@@ -232,7 +237,7 @@ impl Session {
         }
     }
 
-    pub(crate) fn principal_key(&self) -> &[u8] {
+    pub fn principal_key(&self) -> &[u8] {
         match &*self.principal.value {
             Value::Principal(name) => name.index_key(),
             _ => self.partition(),
@@ -261,7 +266,7 @@ impl Session {
         ))
     }
 
-    pub(crate) fn event_time(&self) -> i64 {
+    pub fn event_time(&self) -> i64 {
         self.time
     }
 
@@ -428,20 +433,21 @@ pub(crate) fn membership(
 }
 
 /// The label of a read of one row. The read is refused if the host left out
-/// that row. Other rows do not matter.
+/// that row, unless this reader finds nothing there (DATA-15). Other rows do not
+/// matter.
 pub(crate) fn row_membership(
     world: &World,
     key: &RowKey,
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
-    if world.omitted.contains_key(key) {
+    if world.omitted.contains_key(key) && !world.tombstones.contains_key(key) {
         return Err(Refusal::Refused);
     }
     membership_bound(world, key.relation, labels)
 }
 
 /// Reads of present and absent rows use the same authenticated bound.
-fn membership_bound(
+pub(crate) fn membership_bound(
     world: &World,
     relation: ir::RelationId,
     labels: &mut LabelDictionary,
@@ -478,12 +484,16 @@ pub(crate) fn project_field(
 
 /// Whether a row lacks a value that this plan requires. A later save can have
 /// removed the field. Only what a view does with it then fails (VIEW-79). A
-/// field that each person has a value of can be without one.
+/// field that each person has a value of can be without one. The same goes for a
+/// stored pattern that cannot be resolved here.
 pub(crate) fn lost(
     plan: &ir::ExecutablePlan,
     column: ir::FieldUse,
     stored: Option<&Datum>,
 ) -> bool {
+    if stored.is_some_and(|value| crate::client::unresolved(plan, &column, value)) {
+        return true;
+    }
     let ty = &plan.relations[&column.relation].fields[&column.field].ty;
     !plan.interface.field_scopes.contains_key(&column)
         && stored.is_none_or(|value| matches!(*value.value, Value::Undefined))
@@ -609,6 +619,9 @@ pub fn lower_atom(atom: ir::PolicyAtom) -> Result<Option<Atom>, Refusal> {
     }
     if !atom.guards.is_empty() || !atom.evidence.is_empty() {
         return Ok(None);
+    }
+    if let Some((kind, source)) = atom.caveat() {
+        return Ok(Atom::caveat(kind, source));
     }
     let atom = match (atom.kind, atom.parameters.as_slice()) {
         (
@@ -770,6 +783,16 @@ pub fn field_destination(
     Ok(crate::runtime::WritePolicy { ceiling, integrity })
 }
 
+/// Makes the module policies of a plan the ones that later label checks use.
+pub(crate) fn install_exchange(
+    plan: &ir::ExecutablePlan,
+    policy: &crate::client::BrowserPolicy,
+    labels: &mut LabelDictionary,
+) -> Result<(), Refusal> {
+    labels.install_exchange(exchange::records(plan, policy.policy_space)?);
+    Ok(())
+}
+
 /// Resolves static declarations locally and dynamic declarations from the
 /// authenticated bindings at this position. Missing evidence fails closed.
 /// Start with a fresh world or refresh the same declarations and bindings
@@ -782,8 +805,7 @@ pub fn resolve(
     world: &mut World,
 ) -> Result<(), Refusal> {
     use crate::runtime::{Destination, WritePolicy};
-    let records = exchange::records(plan, policy.policy_space)?;
-    labels.install_exchange(records);
+    install_exchange(plan, policy, labels)?;
     for (&id, def) in &plan.policies {
         // A dynamic binding supplies its own clause. Independent module
         // clauses still need to be present in the resolved conjunction.
@@ -909,7 +931,8 @@ pub use review::{
 };
 
 mod diagnostics;
-pub use diagnostics::{Cause, SinkKind, diagnose};
+pub(crate) use diagnostics::withhold_property;
+pub use diagnostics::{Cause, ComponentProperty, SinkKind, diagnose, withheld_properties};
 
 mod exchange;
 #[cfg(not(target_arch = "wasm32"))]

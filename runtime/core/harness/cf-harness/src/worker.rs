@@ -15,6 +15,7 @@ use commonfabric_core_ir::{agent::AgentFailure, plan::Text};
 use commonfabric_core_kernel::{
     Clause, ExternalIngest, IntegrityAtom, can_write, links::is_direct_event,
 };
+use commonfabric_core_protocol::argument::{Argument, encode_parameters};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use harness_fabric::{Delegated, Settings, floor, stated};
 use harness_loop::{Canceled, Clock};
@@ -104,6 +105,8 @@ fn default_unlisted() -> u64 {
 
 const PREFIX: &str = "cf-request:";
 
+/// The export of a queue that states the count of a request (VIEW-70).
+const HOPS: &str = "hops";
 /// Said to the requester where the run may not see what the space governs.
 const PRIVATE_QUEUE: &str = "Your agent did not run. Not everyone can read this space, and your \
     agent's settings admit only what everyone can read. To let it work here, name yourself in \
@@ -133,6 +136,8 @@ struct Worker {
     permits: Arc<Semaphore>,
     engine: Delegated,
     plan: Id,
+    /// Whether the queue states the counts of its requests (VIEW-70).
+    counted: bool,
     /// Whether the server vouches for who wrote the prompt parts. It does
     /// for its outbox and a queue it signs, but not for an arbitrary pattern.
     connector: bool,
@@ -153,6 +158,8 @@ struct Worker {
 
 #[derive(Clone)]
 struct Request {
+    /// Number of rule firings up to this outbox request (VIEW-70).
+    hops: u32,
     id: String,
     prompt: String,
     label: Label,
@@ -249,19 +256,17 @@ fn input_handle(
     })
 }
 
-impl Task {
-    /// The role of what the row holds without an author: the schema of the
-    /// result and the names of the inputs.
-    fn role(&self) -> PromptRole {
-        if self.quoted {
+impl Request {
+    /// The schema and the names of the inputs have no author of their own.
+    /// They keep the source constraints of the request and its space.
+    fn task_role(&self, label: &Label) -> PromptRole {
+        if label.0.has_caveat() || self.task.as_ref().is_some_and(|task| task.quoted) {
             PromptRole::Quote
         } else {
             PromptRole::Context
         }
     }
-}
 
-impl Request {
     /// Whether a result was recorded or the requester canceled.
     fn ended(&self) -> bool {
         matches!(self.status.as_str(), "completed" | "canceled")
@@ -433,6 +438,16 @@ fn narrow(profile: &Label, declared: Option<&Label>) -> Label {
     let clauses = &mut result.0.confidentiality;
     for left in &profile.0.confidentiality {
         for right in &declared.0.confidentiality {
+            // A caveat is a conjunct of its own (§3.1.8). Only a caveat
+            // admitted by both declarations belongs to their common bound.
+            if left != right
+                && left
+                    .iter()
+                    .chain(right)
+                    .any(|atom| matches!(atom, commonfabric_core_kernel::Atom::Caveat { .. }))
+            {
+                continue;
+            }
             let mut union = left.clone();
             union.extend_from_slice(right);
             union.sort();
@@ -555,6 +570,11 @@ impl Columns {
             return None;
         };
         Some(Request {
+            hops: match self.value(22) {
+                Some(Value::Int(count)) => (*count).try_into().ok()?,
+                None => 0,
+                _ => return None,
+            },
             id: hex::encode(self.id()?),
             prompt,
             label,
@@ -667,6 +687,7 @@ fn stock(
         None
     };
     Some(Request {
+        hops: 0,
         id,
         prompt: text(8)?,
         label: label(8)?,
@@ -726,6 +747,7 @@ fn request(field: &TypedField, issuer: &str, signer: &str, connector: bool) -> O
     let tail = 5 + usize::from(row.contains_key(&9));
     let labels = &field.labels[field.labels.len() - tail..];
     Some(Request {
+        hops: 0,
         id: id.clone(),
         prompt: prompt.clone(),
         label: Label(labels[0].clone()),
@@ -742,6 +764,9 @@ fn request(field: &TypedField, issuer: &str, signer: &str, connector: bool) -> O
 /// The command that `subject` gave with the text `prompt` by pressing a
 /// control, as the server's label of the text records it (RUN-15).
 fn command(label: &Label, subject: &str, prompt: &str) -> Option<PromptEvidence> {
+    if label.0.has_caveat() {
+        return None;
+    }
     let digest = Digest::of(prompt.as_bytes()).to_bytes();
     let capture = label.0.integrity.iter().find_map(|atom| match atom {
         IntegrityAtom::PromptSlotBound(capture) if capture.commands(subject, digest) => {
@@ -817,7 +842,7 @@ fn role(label: &Label, subject: &str) -> PromptRole {
         IntegrityAtom::PromptSlotBound(capture) => capture.subject != subject,
         _ => false,
     });
-    if another {
+    if another || label.0.has_caveat() {
         PromptRole::Quote
     } else {
         PromptRole::Context
@@ -961,16 +986,14 @@ impl Worker {
     /// `governed` is the label of what the request's space governs.
     fn parts(row: &Request, subject: &str, governed: &Label) -> Vec<PromptPart> {
         let mut parts = vec![];
-        let context = |content: String| {
-            let mut label = confine(&row.response, governed);
-            label.0.integrity.clear();
-            PromptPart {
-                role: PromptRole::Context,
-                content: content.into(),
-                label: (!label.is_public()).then_some(label),
-                evidence: None,
-                data: None,
-            }
+        let mut context_label = confine(&row.response, governed);
+        context_label.0.integrity.clear();
+        let context = |content: String| PromptPart {
+            role: role(&context_label, subject),
+            content: content.into(),
+            label: (!context_label.is_public()).then(|| context_label.clone()),
+            evidence: None,
+            data: None,
         };
         if row.claims > 1 {
             parts.push(context(
@@ -980,7 +1003,7 @@ impl Worker {
         if let Some(task) = &row.task {
             let text = format!("{RESULT_SCHEMA_HEADING}\n{}", task.schema.text());
             parts.push(PromptPart {
-                role: task.role(),
+                role: row.task_role(&context_label),
                 ..context(text)
             });
         }
@@ -1007,7 +1030,7 @@ impl Worker {
             parts.push(PromptPart {
                 role: match (&evidence, &row.task) {
                     (Some(_), _) => PromptRole::DirectCommand,
-                    (None, Some(task)) if task.quoted => task.role(),
+                    (None, Some(task)) if task.quoted => PromptRole::Quote,
                     (None, _) => role(&label, subject),
                 },
                 content: prompt.clone().into(),
@@ -1142,6 +1165,7 @@ impl Worker {
             permits: self.permits.clone(),
             engine,
             plan: self.plan,
+            counted: self.counted,
             connector: self.connector,
             ceiling,
             governed: self.governed.clone(),
@@ -1158,12 +1182,14 @@ impl Worker {
         let mut permit = None;
         let mut history = 0;
         let mut attempt = 0;
+        let mut hops = None;
         loop {
             let Some(row) = updates.borrow_and_update().clone() else {
                 return Ok(());
             };
             let key = self.key(&row);
             let session = self.service.session_of_key(&key).map_err(problem)?;
+            let stored = session.is_some();
             let active = session.as_ref().and_then(|s| self.service.active_lease(s));
             let ours = row.status == "claimed"
                 && row.ours
@@ -1206,6 +1232,11 @@ impl Worker {
                 }
                 continue;
             }
+            // Read before the claim, so a request whose count cannot be read stays
+            // open for another worker.
+            if hops.is_none() && !stored {
+                hops = Some(self.hops(&row).await?);
+            }
             if ours {
                 let written = floor(&self.ceiling, &self.engine.target)?;
                 if !unbounded(&row, &self.governed) && !can_write(&written.0, &row.response.0) {
@@ -1227,7 +1258,7 @@ impl Worker {
                     biased;
                     result = Self::maintain(&row, &mut updates, &lease.signal, self.queue.lease_ms,
                         || async { self.verb("renew", self.lease_args(&row), client::random()?, &[]).await }) => result,
-                    result = self.run(&row, lease.clone()) => result,
+                    result = self.run(&row, lease.clone(), hops) => result,
                 };
                 // The next pass records the cancellation, which leaves the
                 // claim's signal unset until then.
@@ -1346,7 +1377,7 @@ impl Worker {
         if task.parts.is_empty() {
             return Err((Configuration, "Missing prompt parts"));
         }
-        let above = |label: &Label| !can_write(&label.0, &self.ceiling.0);
+        let above = |label: &Label| !label.0.within_observation(&self.ceiling.0);
         if task.parts.iter().any(|(_, label)| above(&self.held(label))) {
             return Err((Refused, TEXT_ABOVE_CEILING));
         }
@@ -1427,7 +1458,34 @@ impl Worker {
         Ok(inputs)
     }
 
-    async fn run(&self, row: &Request, lease: Arc<Lease>) -> Result<()> {
+    /// How many firings of rules lead from an act of a person to the request
+    /// (VIEW-70). It is zero where the queue does not say.
+    async fn hops(&self, row: &Request) -> Result<u32> {
+        if !self.counted {
+            return Ok(row.hops);
+        }
+        let request = Argument::Text(row.id.as_str().into());
+        let read = Read {
+            parameters: encode_parameters(&[request]).ok_or("Invalid request ID")?,
+            ..Read::default()
+        };
+        let address = self.address(HOPS)?;
+        let count = self.engine.client.read_typed(&address, read).await?;
+        let edits = count.changes.into_values().flatten();
+        let fields = edits.flat_map(|edit| match edit {
+            TypedEdit::Update(row) => row.fields,
+            _ => vec![],
+        });
+        let hops = fields.into_iter().find_map(|field| match field.value {
+            Some(Value::Number(hops)) => Some(hops as u32),
+            _ => None,
+        });
+        Ok(hops.ok_or("The queue does not state the count of a request")?)
+    }
+
+    /// Runs the claimed request. `hops` is its count, or `None` if a stored
+    /// session already states it.
+    async fn run(&self, row: &Request, lease: Arc<Lease>, hops: Option<u32>) -> Result<()> {
         let profile = match self.choice(row) {
             Ok(profile) => profile,
             Err((class, message)) => {
@@ -1475,6 +1533,7 @@ impl Worker {
                     attribution: None,
                     caller,
                 },
+                hops.unwrap_or(0),
             )
             .await
             .map_err(problem)?;
@@ -1506,10 +1565,11 @@ impl Worker {
                         .map_err(|_| "Cannot bind request input")?;
                     handles.insert(name, handle);
                 }
+                let label = self.held(&row.response);
                 parts.push(PromptPart {
-                    role: row.task.as_ref().map_or(PromptRole::Context, Task::role),
+                    role: row.task_role(&label),
                     content: serde_json::to_string(&handles)?.into(),
-                    label: Some(self.held(&row.response)),
+                    label: Some(label),
                     evidence: None,
                     data: None,
                 });
@@ -1572,6 +1632,7 @@ impl Worker {
             permits: self.permits.clone(),
             engine,
             plan: self.plan,
+            counted: self.counted,
             connector: self.connector,
             ceiling: bound,
             governed: self.governed.clone(),
@@ -1709,6 +1770,7 @@ impl Worker {
             permits: self.permits.clone(),
             engine,
             plan,
+            counted: false,
             connector: true,
             ceiling: self.ceiling.clone(),
             governed,
@@ -2123,6 +2185,11 @@ impl Worker {
     }
 }
 
+/// Whether the queue has the export that states the count of a request.
+fn counted(queue: &client::Described) -> bool {
+    queue.exports.iter().any(|export| export.name == HOPS)
+}
+
 fn problem(error: ProtocolError) -> String {
     error.message
 }
@@ -2137,6 +2204,12 @@ fn validate(service: &Service, queue: &Queue) -> std::result::Result<(), String>
             continue;
         }
         let profile = service.profile(name).ok_or("Unknown request profile.")?;
+        if matches!(
+            profile.enforcement,
+            harness_records::EnforcementMode::Observe | harness_records::EnforcementMode::Disabled
+        ) {
+            return Err("A server worker requires an enforcing profile.".into());
+        }
         for entry in &profile.providers {
             if let ProviderSource::BuiltIn { provider, settings } = &entry.source
                 && provider == "fabric"
@@ -2185,19 +2258,16 @@ async fn supervise(
             if engine.target.to_string() != identity.0 || engine.issuer.as_str() != identity.1 {
                 return Err("Request delegation changed person".into());
             }
-            let plan = if queue.home {
-                [0; 32]
+            let (plan, counted) = if queue.home {
+                ([0; 32], false)
             } else {
-                engine
-                    .client
-                    .describe_labeled(&engine.target)
-                    .await?
-                    .plan_hash
-                    .0
+                let described = engine.client.describe_labeled(&engine.target).await?;
+                (described.plan_hash.0, counted(&described))
             };
             let worker = Worker {
                 permits: permits.clone(),
                 plan,
+                counted,
                 connector: is_request_pattern(&engine, plan),
                 ceiling: ceiling.clone(),
                 governed,
@@ -2453,9 +2523,32 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_structured_result_keeps_the_conversation_caveat() {
+        let mut conversation = Label::default();
+        conversation.0.confidentiality.push(vec![
+            commonfabric_core_kernel::Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [42; 32])
+                .unwrap(),
+        ]);
+        let labels = harness_records::EventLabels {
+            label_assumed: false,
+            event: None,
+            conversation: conversation.clone(),
+        };
+        let outcome = RunOutcome::Completed {
+            result: None,
+            message: Some("unstructured".into()),
+            ending: harness_records::Ending::Completed,
+        };
+        let (answer, bound) = terminal(outcome, Some(labels), true);
+        assert_eq!(answer.class, Some(AgentFailure::Other));
+        assert_eq!(bound, Some(conversation));
+    }
+
+    #[test]
     fn a_journaled_reason_matches_only_its_own_request_and_message() {
         let stored = json!({"requestId":"a","result":"No model."});
         let args = json!({"requestId":"a","result":"No model.","stopClass":"configuration"});
+        assert!(same_arguments("settle-request", &args, &args));
         assert!(same_arguments("settle-request", &stored, &args));
         assert!(!same_arguments("recordResult", &stored, &args));
         for other in [
@@ -2538,6 +2631,7 @@ mod tests {
 
     fn claimed() -> Request {
         Request {
+            hops: 0,
             id: "01".repeat(32),
             prompt: "hello".into(),
             label: Label::default(),
@@ -2891,6 +2985,81 @@ mod stock_tests {
     }
 
     #[test]
+    fn a_caveated_part_requires_a_response_that_keeps_its_source() {
+        let mut label = Label::default();
+        label.0.confidentiality.push(vec![
+            Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [42; 32]).unwrap(),
+        ]);
+        let mut columns = Columns::default();
+        for (field_id, value) in [
+            (1, Value::Bytes(vec![7; 32])),
+            (2, Value::Text("settled".into())),
+            (6, Value::Text(json!([["ask", label]]).to_string())),
+            (13, Value::Int(0)),
+        ] {
+            columns.0.insert(
+                field_id,
+                TypedField {
+                    field_id,
+                    value: Some(value),
+                    labels: vec![Default::default()],
+                    ..fixture()
+                },
+            );
+        }
+        assert!(columns.request("unused").is_none());
+        columns.0.insert(
+            11,
+            TypedField {
+                field_id: 11,
+                value: Some(Value::Text(json!(label).to_string())),
+                ..fixture()
+            },
+        );
+        let row = columns.request("unused").unwrap();
+        assert_eq!(row.status, "completed");
+        assert_eq!(row.response, label);
+        assert_eq!(role(&row.label, "Ada"), PromptRole::Quote);
+
+        columns.0.get_mut(&13).unwrap().value = Some(Value::Text("invalid".into()));
+        assert!(columns.request("unused").is_none());
+        columns.0.get_mut(&13).unwrap().value = Some(Value::Int(0));
+        columns.0.get_mut(&1).unwrap().value = Some(Value::Text("invalid".into()));
+        assert!(columns.request("unused").is_none());
+    }
+
+    #[test]
+    fn a_plain_queue_needs_the_exact_layout_to_locate_the_prompt_caveat() {
+        let mut field = fixture();
+        field.value = Some(Value::Text("ask".into()));
+        assert!(request(&field, "Ada", "worker", false).is_none());
+        let mut row = std::collections::BTreeMap::from([
+            (1, Value::Array(vec![])),
+            (2, Value::Number(0.)),
+            (3, Value::Number(0.)),
+            (4, Value::Text("ask".into())),
+            (5, Value::Text("01".repeat(32))),
+            (6, Value::Opaque(Text::from("Ada").index_key().to_vec())),
+            (7, Value::Text(String::new())),
+            (8, Value::Text("waiting".into())),
+        ]);
+        field.labels = vec![Default::default(); 1 + row.len()];
+        field.labels[4].confidentiality.push(vec![
+            Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [42; 32]).unwrap(),
+        ]);
+        field.value = Some(Value::Record(row.clone()));
+        let read = |field: &TypedField| request(field, "Ada", "worker", false);
+        let plain = read(&field).unwrap();
+        assert_eq!(role(&plain.label, "Ada"), PromptRole::Quote);
+        assert!(request(&field, "Ben", "worker", false).is_none());
+        field.labels.pop();
+        assert!(read(&field).is_none());
+        row.remove(&4);
+        field.value = Some(Value::Record(row));
+        assert!(read(&field).is_none());
+    }
+
+    #[test]
     fn a_plain_request_needs_no_task_columns_but_a_schema_needs_its_inputs() {
         let mut columns = Columns::default();
         let mut set = |id, value| {
@@ -2970,6 +3139,13 @@ mod stock_tests {
                 ..Default::default()
             });
             assert_eq!(role(&label, "did:ada"), expected, "{label:?}");
+            let mut stored = label;
+            stored.0.confidentiality.push(vec![Atom::Caveat {
+                kind: commonfabric_core_kernel::PROMPT_RISK.into(),
+                source: [42; 32],
+            }]);
+            assert_eq!(role(&stored, "did:ada"), PromptRole::Quote);
+            assert!(command(&stored, "did:ada", "Order rye").is_none());
         }
     }
 
@@ -3076,6 +3252,33 @@ mod stock_tests {
                     .contains(&governed.0.confidentiality[0])
             );
         }
+
+        let risk = Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [42; 32]).unwrap();
+        request.task.as_mut().unwrap().parts[1]
+            .1
+            .0
+            .confidentiality
+            .push(vec![risk]);
+        let tainted = Worker::parts(&request, "Ada", &governed);
+        let order = |text: &str| {
+            tainted
+                .iter()
+                .find(|part| part.content.as_text() == Some(text))
+                .unwrap()
+        };
+        assert_eq!(order("Order rye").role, PromptRole::Quote);
+        assert!(order("Order rye").evidence.is_none());
+        assert!(order("Order rye").label.as_ref().unwrap().0.has_caveat());
+        assert_eq!(order("Order oat").role, PromptRole::DirectCommand);
+
+        let mut constrained = governed.clone();
+        constrained.0.confidentiality.push(vec![
+            Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [7; 32]).unwrap(),
+        ]);
+        let held = Worker::parts(&request, "Ada", &constrained);
+        assert!(held.iter().all(|part| part.role == PromptRole::Quote
+            && part.evidence.is_none()
+            && part.label.as_ref().unwrap().0.has_caveat()));
 
         // A plain queue can still hold the words and label of an earlier press.
         request.task = None;
@@ -3241,6 +3444,13 @@ mod stock_tests {
         assert_eq!(narrow(&profile, Some(&Label::default())), Label::default());
         assert_eq!(output_bound(&Label::default(), &profile), profile);
         assert!(output_bound(&Label::default(), &Label::default()).is_public());
+
+        let risk = vec![Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [42; 32]).unwrap()];
+        profile.0.confidentiality.push(risk.clone());
+        assert_eq!(narrow(&profile, Some(&declared)), expected);
+        declared.0.confidentiality.push(risk.clone());
+        expected.0.confidentiality.push(risk);
+        assert_eq!(narrow(&profile, Some(&declared)), expected);
     }
 
     fn queue(profiles: serde_json::Value) -> std::result::Result<Queue, serde_json::Error> {
@@ -3249,6 +3459,57 @@ mod stock_tests {
             "target": "", "deployment": "", "identity": "", "delegation": [], "journal": "",
         });
         serde_json::from_value(queue)
+    }
+
+    #[test]
+    fn an_input_of_a_request_names_what_the_run_can_read() {
+        let key = commonfabric_core_identity::SigningKey::from_seed(&[1; 32]);
+        let base = format!("cf://127.0.0.1:8000/{}", key.did());
+        let base = commonfabric_core_address::parse_strict(&base).unwrap();
+        let space = base.space().unwrap();
+        let (bound, id) = (Label::default(), "07".repeat(32));
+        let named = |value| input_handle(&base, &value, &bound);
+        for (value, kind, shape, path) in [
+            (json!({"instance": id}), "instance", "instance", ""),
+            (
+                json!({"instance": id, "collection": 4, "path": "orders"}),
+                "collection",
+                "relation/4",
+                "/orders",
+            ),
+            (
+                json!({"row": id, "relation": 4, "space": space}),
+                "row",
+                "relation/4",
+                "",
+            ),
+        ] {
+            let referent = named(value).unwrap();
+            assert_eq!((&*referent.kind, &*referent.shape), (kind, shape));
+            assert_eq!(referent.space.as_deref(), Some(space));
+            assert_eq!(referent.label, Some(bound.clone()));
+            assert!(referent.identity.ends_with(&format!("{id}{path}")));
+        }
+        for (value, problem) in [
+            (json!({}), "Missing input reference"),
+            (json!({"instance": "07"}), "Expected 64 hex digits"),
+            (json!({"row": id}), "Missing row relation"),
+            (
+                json!({"row": id, "relation": 4, "space": "did:key:other"}),
+                "Invalid row space",
+            ),
+            (
+                json!({"instance": id, "collection": "orders"}),
+                "Invalid collection relation",
+            ),
+            (
+                json!({"instance": id, "collection": 4, "path": ""}),
+                "Missing collection path",
+            ),
+        ] {
+            let error = named(value).unwrap_err().to_string();
+            assert!(error.contains(problem), "{error}");
+        }
     }
 
     #[test]

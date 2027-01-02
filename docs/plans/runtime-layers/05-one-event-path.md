@@ -11,9 +11,6 @@ statements 3, 8 and 12 and check 3 of the guide.
 
 - Writing one's own `PerUser` value needs only the role `reader`. If it needs
   `writer`, one line of `needed_role` changes.
-- A pattern that is called, and that the tab does not show, starts with the
-  defaults of its `PerSession` values. If the call should fail instead, change
-  4a refuses it.
 - A person who can only read does not start a run or a request that costs the
   creator money, until plan 6 has a limit for each person. If they may, the
   sentence about requests in change 1 goes.
@@ -44,12 +41,10 @@ rules and the commit.
 | Stored write by a writer, `PerSpace` or `PerUser` | yes | yes | yes |
 | `PerUser` or `PerSession` write by a reader | no | exported verb with `AdmitsSender` | handler with `AdmitsSender` |
 | An agent, a sender, a restricted session | no | exported verbs | senders only |
-| Evidence, effects, new instances | no | yes; one new instance for each event | yes |
+| Evidence, effects, new instances | no | yes | yes |
 | Paired edits, branches, a system verb | no | yes | no |
-| A call to another instance as the only change | yes | yes, not for branches or receivers with effects | "unsupported" |
-| Several calls, a call and a write | yes | `unsupported` | "unsupported" |
-| A call from a called handler | yes | `unsupported`, except for one call from a verb that is called from another space | "unsupported" |
-| A called handler that uses a `PerSession` value | "Unbound provider session" | `unsupported` | "unsupported" |
+| Calls to instances of the space, also with writes and from a called handler | yes | yes, except from a response. On a branch the instance must already exist. On the main line the event can also create it | "unsupported" |
+| A called handler that uses a `PerSession` value | yes | yes | "unsupported" |
 | An instance on another server, a call into another space | no | yes | no |
 | An event of a rule (`once`, `agent`), as creator or as the person | no | yes, needs a writer | yes, needs a writer |
 | A row made by an unsettled event (`dependencies`) | yes | a press on a page outside a branch, excluding control refreshes | not needed |
@@ -110,11 +105,10 @@ enum RowOwner { Instance, Author }
 ## Changes
 
 Tests are in `runtime/core/server/tests/`. Sizes are estimates. Pages keep the
-present choice until 7, so each change leaves `main` working. 1 needs nothing, 2,
-4a and 4b are in order, 6 needs 4a, 7 needs all of 2 to 6, 7 to 9
-are in order, and 10 and 11 come later: 10 at the end, because no person notices
-it, and 11 after a trial. Open pull requests that come first: labs#10959 before
-2, labs#10985 before 4a, labs#11056 before 8.
+present choice until 7, so each change leaves `main` working. 1 needs nothing.
+7 needs 2 and the [cost target](#cost). 11 comes directly after 7 if its trial
+succeeds. 8 and 9 follow in order. 10 comes at the end, because no person notices
+it. Open pull requests that come first: labs#10959 before 2, labs#11056 before 8.
 
 **1. A role belongs to a write.** (+650/-250) `describe::verb_role` returns
 `Option<Role>`, the declared role. `authorize_mount` and `verb_access` ask for
@@ -185,40 +179,6 @@ Remove `AdmitsSender` from the handlers of `m1-tracker`, and from `hide` and
 directory. `event_paths.rs` sends one case for each row of the first table
 through both, and compares rows, receipt and frames. 4 repairs what fails.
 
-**4a. Calls, on the server.** (+650/-450) Replace the branch for a single
-`SendMember` in `prepare` by a loop over `Participant`s that share one amount of
-fuel, as `Transaction::deliver` does. It accepts several calls, calls with
-writes, calls from a called handler, branches, and receivers with effects or new
-instances. An argument keeps its label, which the branch cannot pass on: it
-refuses every argument that is not public. What a session states has the limit
-of what it may read, if it has one (IDENT-26), and so is refused too. The label
-of what chose the receiver goes with the call, whether that is the sender's own
-reference or the private input of an instance that passes the verb on. Each
-write of each receiver gets the check of 1, against the receiver's own readers.
-This replaces the two checks in `prepare` that refuse a call with such a
-receiver before it runs. *Tests,* `event_paths.rs`, `member_delivery.rs`: two
-calls and a write commit together, also for an agent; a number that an agent
-states arrives with its label; if the caller may not read one receiver, nothing
-is committed; a call through a private reference commits if only its readers may
-read what the receiver writes.
-
-**4b. Calls and values of the tab.** (+300/-50) The browser adds the
-`PerSession` values of the mounted instances that have a verb with the called
-name. `session_key` contains the instance, so the event's format stays.
-`SessionResult` states the instance for each value, and gets the rows of
-`PerSession` lists, which it lacks today. A caller without a tab gets the
-defaults, and the changed values end with the event. *A person notices, and a
-test shows:* "Done" works in an embedded pattern, and in no other tab. The
-branch `claude/child-session-state-66b773` comes first: it keeps the
-`PerSession` state of a sub-pattern, and sends the values of the page along when
-a button of the sub-pattern calls a handler of the page around it, in one
-instance. What is left for this change are the values of the called instance,
-the name of the instance in `SessionResult`, and the rows of `PerSession` lists.
-
-**6. Cost.** (+350/-150) Open `LabelStore` once for each event. Record the
-figures under [Cost](#cost) in the pull request. If one is missed, the same
-change keeps the rows of an instance between events, as `Worlds` does.
-
 **7. Remove the queue's implementation.** (+200/-2,700 with tests) All page
 events go to the directory. Delete `invocation`, `calls_references`,
 `BrowserBindings::evaluate`, `Transaction::deliver`, `event_preparer`, the event
@@ -265,8 +225,9 @@ and deletes the descriptor, in one batch. No row is rewritten. Delete
 the change shows its author and a member the same rows of every scope; both add
 and change a row; another instance of the same pattern shows none of them.
 
-**11. Later: `cf test` uses the server's implementation.** (+700/-4,500) First a
-trial: can `Live` open the store of a test? Nobody has tried it. Until this
+**11. `cf test` uses the server's implementation.** (+700/-4,500) It moves as a
+whole, once there is one implementation on the server. First a trial: can `Live`
+open the store of a test? Nobody has tried it. Until this
 change lands, each change that alters what a write or a role decides (1 here, 5
 of plan 2) also changes `execution.rs`. `Runner` opens a `Live` on a temporary
 store and sends events and subscriptions to it. What remains in `pattern_test/`
@@ -283,19 +244,25 @@ another instance.
 - Only 10 changes stored data: one record for each front page, which includes
   every home. An older server cannot open the space afterwards. Rehearse on a
   copy of a home (`docs/development/space-clone-rehearsal.md`).
-- 4b changes `SessionResult`. A tab that was open before needs a reload to see
-  tab values that a called pattern changed.
 
 ## Cost
 
-- Both implementations hold the space's turn for the whole event, so waiting
-  does not change. A press can get slower, because the directory opens
-  `LabelStore` several times and loads rows again that the queue keeps.
-- Figures, before 6 and 7: median and 95th percentile of the time
-  (`CF_WORK_LOG`) and the processor time of a press, with 100 and 10,000 rows, 1
-  and 20 open pages. The rows decoded must not grow with the list. 7 waits until
-  both times are within 10% of the queue's.
-- 11 waits until `cf test patterns/` takes at most 20% longer.
+- Both paths hold the space's turn for the whole event. The directory opens
+  the label dictionary once for an ordinary press. It checks the dictionary
+  against the projection's snapshot and the committed head. A change to the
+  classes, policies or grants requires a fresh dictionary.
+- The directory keeps decoded storage rows for one instance. It drops changed
+  rows at each commit and drops the set on a gap, a restore, a write outside
+  the log or a change of plan. Each press selects its rows again and evaluates
+  the labels for its own reader.
+- Before 7, compare the median and 95th percentile of the time
+  (`CF_WORK_LOG`) and the processor time of a press, with 100 and 10,000 rows,
+  1 and 20 open pages. Record SQLite rows read, read steps and rows decoded.
+  The rows decoded must not grow with the list. 7 waits until both times are
+  within 10% of the queue's.
+- 11 records the time of `cf test patterns/` before and after. If the tests get
+  slower, the pull request says which part of the server's path costs it, because
+  each press on a page pays the same.
 
 ## Risks
 

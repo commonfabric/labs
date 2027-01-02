@@ -1,10 +1,13 @@
 //! A part of a page that looks up the viewer's name or profile by itself.
 
 use super::{
-    instance_bindings::{address, instance, open_view, pattern},
+    cross_space_verbs::described,
+    edited_roles::{answer, press},
+    instance_bindings::{address, instance, open_view, pattern, root_instance},
     *,
 };
 use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_ir::plan::Number;
 use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
     describe::Type,
@@ -551,6 +554,43 @@ impl Tab {
         Ok((tab, render))
     }
 
+    /// Presses a button of the open page that runs a handler without arguments.
+    pub(super) async fn press(
+        &mut self,
+        describer: &mut Socket,
+        page: Space,
+        lock: &PlanLock,
+        handler: &str,
+        n: u8,
+    ) -> Outcome {
+        let none = encode_arguments(&Default::default()).unwrap();
+        let mut message = event(page, n, SpaceVerbId::Leave, none, None);
+        message.handler = lock.handlers.active[&format!("entry#{handler}")];
+        message.plan = Some(described(describer, page).await.plan_hash.0);
+        press(&mut self.socket, &message).await;
+        answer(&mut self.socket, &message).await
+    }
+
+    /// Reads messages as the browser of a session with `mount-reuse` does, until one
+    /// paints the text. Returns the size of that message.
+    async fn reuse(&mut self, text: &str, removed: Option<&str>) -> usize {
+        loop {
+            let message = timeout(std::time::Duration::from_secs(20), self.socket.next()).await;
+            let message = message.expect(text).expect(text).unwrap();
+            let Message::Binary(message) = message else {
+                continue;
+            };
+            let mut message = message.to_vec();
+            // The host marks a frame whose windows can refer to the policy before.
+            assert_eq!(message[5], 5);
+            message[5] = 0x55;
+            let render = self.paint(&message);
+            if paints(&render, text) && !removed.is_some_and(|name| paints(&render, name)) {
+                return message.len();
+            }
+        }
+    }
+
     /// Whether a message had the text, painted or not.
     pub(super) fn received(&self, text: &str) -> bool {
         super::cross_space_verbs::holds(&self.received, text)
@@ -940,6 +980,309 @@ export default Page;"
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+const GREETING: &str = r#"
+import {pattern,handler,UI,type Default,type InstanceRef,type JSX,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+const Greeting = pattern((s:PatternState<{name:string}>)=>({result:`Hello ${s.name}`}));
+type Greets = InstanceRef<{result:string;[UI]?:JSX.Element}>;
+const Shown = pattern((s:PatternState<{greeting:Greets}>)=>({[UI]:<p>{s.greeting.result}</p>}));
+const Around = pattern((s:PatternState<{greeting:Greets}>)=>({[UI]:<section><Shown greeting={s.greeting}/></section>}));
+const Card = pattern((s:PatternState<{name:string}>)=>{
+    const greeting = Greeting({name:s.name});
+    return {[UI]:<li><Shown greeting={greeting}/></li>};
+});
+type State = {name:Default<string,"Ada">;mine:PerUser<Default<string,"nobody">>;people:Default<{name:string}[],[{name:"Bea"},{name:"Cyd"}]>};
+const rename = handler<{name:string},State>(({name},s)=>{s.name=name;});
+const own = handler<{name:string},State>(({name},s)=>{s.mine=name;});
+const hire = handler<{name:string},State>(({name},s)=>{s.people.push({name});});
+"#;
+
+/// A page creates an instance that has only computed values, and passes it to a
+/// part. The part can pass it on, or can itself be the one that creates it.
+#[tokio::test]
+async fn a_part_shows_what_an_instance_without_a_page_computes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let reader = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, space, 80, reader).await;
+    // The person who renames sees the third column. Everybody else sees the last one.
+    let pages = [
+        (
+            "<Shown greeting={shared}/>",
+            "Hello Ada",
+            "Hello Eve",
+            "Hello Eve",
+        ),
+        (
+            "<Around greeting={shared}/>",
+            "Hello Ada",
+            "Hello Eve",
+            "Hello Eve",
+        ),
+        (
+            "<Card name={s.name}/>",
+            "Hello Ada",
+            "Hello Eve",
+            "Hello Eve",
+        ),
+        (
+            "<Shown greeting={private_}/>",
+            "Hello nobody",
+            "Hello Eve",
+            "Hello nobody",
+        ),
+        (
+            "<ul>{s.people.map((one)=><Card name={one.name}/>)}</ul>",
+            "Hello Cyd",
+            "Hello Eve",
+            "Hello Eve",
+        ),
+        (
+            "<Shown greeting={shared}/><Shown greeting={private_}/>",
+            "Hello nobody",
+            "Hello Eve",
+            "Hello nobody",
+        ),
+    ];
+    let mut failed = vec![];
+    for (n, (content, before, after, others)) in pages.into_iter().enumerate() {
+        let n = 10 * n as u8 + 20;
+        let created = ["shared", "private_"].into_iter().zip(["name", "mine"]);
+        let created: String = created
+            .filter(|(name, _)| content.contains(name))
+            .map(|(name, field)| format!("const {name} = Greeting({{name:s.{field}}});"))
+            .collect();
+        let source = format!(
+            "{GREETING}export const Page = pattern((s:PatternState<State>)=>{{{created}\
+             return {{rename:rename(s),own:own(s),hire:hire(s),[UI]:<main>{content}</main>}};}});\
+             export default Page;"
+        );
+        let page = async {
+            let lock = pattern(&mut owner, space, &source, n).await;
+            let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+            let (mut tab, first) = Tab::open(&server, content, app, &lock).await;
+            assert_eq!(times(&first, before), 1, "{content}");
+            let verb = if content.contains("people") {
+                "hire"
+            } else if content.contains("private_") {
+                "own"
+            } else {
+                "rename"
+            };
+            let name = Argument::Text("Eve".into());
+            call(&mut owner, app, verb, n + 2, vec![("name", name)]).await;
+            tab.follow(content, vec![after]).await;
+
+            let url = format!("ws://{}/ws", server.addr);
+            let socket = socket::authenticate_url(url, 2).await;
+            let (_, first) = Tab::show(socket, content, app, &lock).await;
+            assert_eq!(times(&first, others), 1, "{content}");
+        };
+        if attempt(page).await.is_err() {
+            failed.push(content);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Several instances of one pattern, created by parts of one pattern or by the page.
+/// Each part shows what its own instance computes.
+#[tokio::test]
+async fn parts_show_their_own_instances_of_one_pattern() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let cards = "<Card name={s.name}/>{s.people.map((one)=><Card name={one.name}/>)}";
+    let two = "<Shown greeting={shared}/><Shown greeting={private_}/>";
+    let created =
+        "const shared = Greeting({name:s.name}); const private_ = Greeting({name:s.mine});";
+    for (n, (created, content, before, after)) in [
+        (
+            "",
+            cards,
+            vec!["Ada", "Bea", "Cyd"],
+            vec!["Eve", "Bea", "Cyd"],
+        ),
+        (created, two, vec!["Ada", "nobody"], vec!["Eve", "nobody"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = 10 * n as u8 + 20;
+        let source = format!(
+            "{GREETING}export const Page = pattern((s:PatternState<State>)=>{{{created}\
+             return {{rename:rename(s),[UI]:<main>{content}</main>}};}});\
+             export default Page;"
+        );
+        let lock = pattern(&mut owner, space, &source, n).await;
+        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+        for names in [before, after] {
+            let (_, painted) = Tab::open(&server, content, app, &lock).await;
+            for name in &names {
+                let text = format!("Hello {name}");
+                assert_eq!(times(&painted, &text), 1, "{text}: {content}");
+            }
+            assert_eq!(times(&painted, "Hello "), names.len(), "{content}");
+            if names[0] == "Ada" {
+                let name = Argument::Text("Eve".into());
+                call(&mut owner, app, "rename", n + 2, vec![("name", name)]).await;
+            }
+        }
+    }
+}
+
+/// Reports a panic, so that a test can go on with its next page.
+async fn attempt<T>(page: impl Future<Output = T>) -> std::thread::Result<T> {
+    futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(page)).await
+}
+
+/// A link that a person may not follow does not take the rest of such a page away.
+#[tokio::test]
+async fn a_private_link_beside_an_instance_without_a_page_withholds_only_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let reader = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, space, 80, reader).await;
+    let link = r#"link:Confidential<Default<string,"mailto:hidden@example.org">,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}]>"#
+        .replace("OWNER", &did(&id(1)));
+    let greeting = GREETING.replace("type Default,", "type Confidential,type Default,");
+    let address = "hidden@example.org";
+    let mut failed = vec![];
+    for (n, content) in [
+        "<a href={s.link}>Link</a><p>Hello {s.name}</p>",
+        "<Shown greeting={greeting}/>",
+        "<Shown greeting={greeting}/><a href={s.link}>Link</a>",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = 10 * n as u8 + 20;
+        let created = match content.contains("{greeting}") {
+            true => "const greeting = Greeting({name:s.name});",
+            false => "",
+        };
+        let source = format!(
+            "{greeting}export const Page = pattern((s:PatternState<{{name:Default<string,\"Ada\">;{link}}}>)=>{{\
+             {created}return {{[UI]:<main>{content}</main>}};}});\
+             export default Page;"
+        );
+        let lock = pattern(&mut owner, space, &source, n).await;
+        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+        for person in [1, 2] {
+            let page = async {
+                let url = format!("ws://{}/ws", server.addr);
+                let socket = socket::authenticate_url(url, person).await;
+                let (_, first) = Tab::show(socket, "a private link", app, &lock).await;
+                assert_eq!(times(&first, "Ada"), 1);
+                let mut parts = first.windows(address.len());
+                let found = paints(&first, address) || parts.any(|part| part == address.as_bytes());
+                assert_eq!(found, person == 1 && content.contains("link"));
+            };
+            if attempt(page).await.is_err() {
+                failed.push((content, person));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The server reads the instances of a space for such a page. The identity of the
+/// instance that the page makes comes from the query all the same.
+#[tokio::test]
+async fn an_instance_without_a_page_works_beside_a_list_of_instances() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let greeting = GREETING
+        .replace("type Default,", "type Default,type Members,")
+        .replace(
+            "type State = {",
+            "interface Named {label:string}\ntype State = {cards:Members<Named>;",
+        );
+    let source = format!(
+        "{greeting}export const Page = pattern((s:PatternState<State>)=>{{\
+         const greeting = Greeting({{name:s.name}});\
+         return {{[UI]:<main><Shown greeting={{greeting}}/>\
+         {{s.cards.map(card=><b>{{card.label}}</b>)}}</main>}};}});export default Page;"
+    );
+    let modules = [("main.tsx", source.as_str())];
+    let (made, lock, space) =
+        install_instance(&server, 10, "main.tsx", &modules, |_| [].into(), true).await;
+    let Value::Bytes(root) = result(&made) else {
+        panic!("{made:?}")
+    };
+    let app = (space.0, root.as_slice().try_into().unwrap());
+    let (_, first) = Tab::open(&server, "a page with a list", app, &lock).await;
+    assert_eq!(times(&first, "Hello Ada"), 1);
+}
+
+/// Each row of the list shows a part that shows another part.
+const NESTED: &str = r#"
+import {handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+type State = {rows:Default<{name:string}[],[]>};
+const Name = pattern((s:PatternState<{name:string}>)=>({[UI]:<b>{s.name}</b>}));
+const Row = pattern((s:PatternState<{name:string}>)=>({[UI]:<p><Name name={s.name}/></p>}));
+const add = handler<{name:string;count:number},State>(({name,count},s)=>{
+    for (let n = 0; n < count; n++) s.rows.push({name:`${name} ${n}`});
+});
+const remove = handler<{name:string},State>(({name},s)=>{
+    for (const row of s.rows) if (row.name===name) s.rows.remove(row);
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), remove:remove(s), [UI]:<div>
+        <b>{`size ${s.rows.length}!`}</b>
+        <ul>{s.rows.map(r=><li><Row name={r.name}/></li>)}</ul>
+    </div>
+}));
+"#;
+
+/// CONN-5. A new row moves the parts of the other rows. The server refers to them in a
+/// few bytes, and the browser shows them in their new places.
+#[tokio::test]
+async fn a_new_row_does_not_send_the_parts_of_the_others_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = pattern(&mut owner, space, NESTED, 1).await;
+    let app = instance(&mut owner, space, &lock, 2, &[]).await;
+    let mut n = 10;
+    let mut additions = vec![];
+    let mut removals = vec![];
+    let mut stored = 0;
+    for rows in [10, 100] {
+        let more = |name: &str, count: usize| {
+            let count = Argument::Number(Number::new(count as f64));
+            vec![("name", Argument::Text(name.into())), ("count", count)]
+        };
+        call(&mut owner, app, "add", n, more("row", rows - stored)).await;
+        stored = rows;
+        let features = ["base", "mount-reuse", "mount-moves"];
+        let (mut tab, _) = Tab::open_as(&server, &features, "the page", app, &lock).await;
+        let new = format!("new {rows}");
+        call(&mut owner, app, "add", n + 1, more(&new, 1)).await;
+        additions.push(tab.reuse(&format!("{new} 0"), None).await);
+        let later = format!("later {rows}");
+        call(&mut owner, app, "add", n + 2, more(&later, 1)).await;
+        tab.reuse(&format!("{later} 0"), None).await;
+        for (name, left) in [(new, rows + 1), (later, rows)] {
+            let removed = format!("{name} 0");
+            let args = vec![("name", Argument::Text(removed.as_str().into()))];
+            n += 1;
+            call(&mut owner, app, "remove", n + 2, args).await;
+            // An unchanged row can be absent from an incremental paint.
+            removals.push(tab.reuse(&format!("size {left}!"), Some(&removed)).await);
+        }
+        n += 3;
+    }
+    // Two parts for each row, with at most twelve bytes for each part.
+    let growth = 90 * 2 * 12 + 100;
+    assert!(additions[1] <= additions[0] + growth, "{additions:?}");
+    for i in 0..2 {
+        assert!(removals[i + 2] <= removals[i] + growth, "{removals:?}");
+    }
+    server.stop().await;
+}
+
 /// The root of a Home, which offers a value of the person who looks at it.
 const COUNTER: &str = r#"
 import {pattern,handler,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
@@ -1015,4 +1358,35 @@ async fn a_part_keeps_a_field_beside_the_instances_that_the_page_shows() {
     call(&mut owner, board, "add", 90, note).await;
     let (_, first) = Tab::open(&server, "with a note", board, &lock).await;
     assert_eq!(shown(&first), ["Ada", "Kept"]);
+}
+
+/// A browser that draws a part needs the columns of its session fields. The
+/// engine serves these pages, or the directory. The directory serves another
+/// instance that has a place for instances, and each page that shows the answer
+/// of a model.
+#[tokio::test]
+async fn a_tab_draws_a_part_with_a_session_field_on_each_page() {
+    const NOTES: &str = "{s.notes.map(({note})=><section>{note}</section>)}";
+    const ANSWER: &str = r#"<b>{generateText({prompt:""}).result ?? "no answer"}</b>"#;
+    for beside in [NOTES, "", ANSWER] {
+        let source = BOARD.replace(NOTES, beside);
+        let source = source.replace("{pattern,", "{pattern,generateText,");
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let modules = [("main.tsx", source.as_str())];
+        let (mut owner, lock, space) = save_first(&server, 1, 1, "main.tsx", &modules, true).await;
+        let root = root_instance(&mut owner, space, &lock, 2).await;
+        let other = instance(&mut owner, space, &lock, 3, &[]).await;
+        for (page, app) in [("the root", root), ("another instance", other)] {
+            let features = ["base", "presence", "parts"];
+            let (_, first) = Tab::open_as(&server, &features, page, app, &lock).await;
+            let missing = times(&first, "This page does not exist");
+            assert_eq!(
+                (shown(&first), missing),
+                (vec!["Kept"], 0),
+                "{page}: {source}"
+            );
+        }
+        server.stop().await;
+    }
 }

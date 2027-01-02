@@ -48,9 +48,16 @@ pub const RELEASE_SESSION: &str = "release-session";
 /// so the server sends their addresses and draws none of them (CLIENT-41).
 pub const PARTS: &str = "parts";
 
+/// A browser can read placed updates and single-label fields in view edits.
+pub const COMPACT_VIEWS: &str = "compact-views";
+
 /// The feature name for the lists of a tab: an answer to an event states what
 /// the run changed in them (CLIENT-143).
 pub const TAB_LIST_CHANGES: &str = "tab-list-changes";
+
+/// The feature name for a press before the page has the answer to an earlier one:
+/// the event names that one, and the server fills in what it left (CLIENT-53).
+pub const UNANSWERED_EVENTS: &str = "unanswered-events";
 
 /// Encodes a release with just its session route.
 pub fn release(session: u32) -> Option<Vec<u8>> {

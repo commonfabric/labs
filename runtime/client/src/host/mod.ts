@@ -6,16 +6,19 @@ export {
 } from "./kept-plans.ts";
 export { binaryRecords, recordBytes } from "./records.ts";
 export type {
+  GestureWait,
   HostCoreCodec,
   RenderBatch,
   SubmitResult,
   TemplateRegistration,
 } from "./core-codec.ts";
 export {
+  type KeptText,
   type PatternSave,
   type PatternSaveResult,
   RowClientHost,
   type RowClientHostOptions,
+  type UnsavedTexts,
   type ViewSubscription,
 } from "./row-client-host.ts";
 export {

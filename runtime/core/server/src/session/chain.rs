@@ -11,8 +11,8 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_identity::{
     Authority, Covered, Delegation, DelegationId, KeyOf, Kind, LineageId, MlDsa65Did, PublicKey,
-    ReadAuthority, ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target,
-    verify_chain, verify_cose, verify_sign1,
+    ReadAuthority, ReadDelegation, Revocation, Role as Ceiling, Scope, SignedDelegation, SpaceId,
+    Target, verify_chain, verify_cose, verify_sign1,
 };
 use commonfabric_core_kernel::{Atom, Label, ReadLimit, is_more_restrictive_cnf};
 use commonfabric_core_store::events::PrincipalId;
@@ -38,6 +38,13 @@ pub trait Revocations: Send + Sync {
 
     fn revoked(&self, issuer: &MlDsa65Did, id: DelegationId, delegate: &MlDsa65Did)
     -> Option<bool>;
+
+    /// Whether `issuer` has a Home on this server. [`Self::revoked`] can give
+    /// no answer for it while the server cannot open or read that Home.
+    fn has_home(&self, _issuer: &MlDsa65Did) -> bool {
+        false
+    }
+
     fn record(&self, issuer: &MlDsa65Did, target: &Target) -> HostResult<()>;
 }
 
@@ -100,10 +107,17 @@ impl Policy {
         }
     }
 
-    fn revoked(&self, link: &Delegation) -> bool {
-        self.revocations
+    /// A client can wait for a registered Home whose revocations cannot be
+    /// read. A missing Home needs enrollment and a revoked link needs replacing.
+    fn check_revocation<K>(&self, link: &SignedDelegation<K>) -> Result<(), Refused> {
+        match self
+            .revocations
             .revoked(&link.issuer, link.id, &link.delegate)
-            != Some(false)
+        {
+            Some(false) => Ok(()),
+            None if self.revocations.has_home(&link.issuer) => Err(Refused::Unavailable),
+            _ => Err(Refused::Authentication),
+        }
     }
 
     /// Whether the revocation of one of `session`'s delegations, or of its
@@ -126,13 +140,12 @@ impl Policy {
                 .is_some_and(|grant| revoked(&grant.issuer, grant.id, &grant.delegate))
     }
 
-    fn accepts(&self, link: &Delegation) -> bool {
+    fn exceeded_lifetime_limit(&self, link: &Delegation) -> Option<u64> {
         let cap = match link.kind {
             Kind::Represents => self.represents_ms,
             Kind::ActsFor => self.acts_for_ms,
         };
-        link.expires
-            .is_none_or(|end| end.saturating_sub(link.not_before) <= cap)
+        (link.expires?.saturating_sub(link.not_before) > cap).then_some(cap)
     }
 }
 
@@ -303,8 +316,15 @@ pub struct Verified {
     pub(crate) live_edits: bool,
     pub(crate) restore_gap: bool,
     pub(crate) mount_reuse: bool,
+    /// Whether the client takes a window whose parent has another ordinal.
+    pub(crate) mount_moves: bool,
+    /// Whether the browser can read the rows that a policy names as removed.
+    pub(crate) removed_rows: bool,
+    pub(crate) views: commonfabric_core_abi::ViewEncoding,
     /// Whether the browser can show that a sub-pattern is not drawn.
     pub(crate) failed_parts: bool,
+    pub(crate) called_values: bool,
+    pub(crate) unanswered_events: bool,
     pub(crate) list_reason: bool,
     pub(crate) parts: bool,
     pub(crate) tab_list_changes: bool,
@@ -324,6 +344,9 @@ pub struct Verified {
     read: Option<(ReadDelegation, ReadAuthority)>,
     links: Vec<Delegation>,
     policy: Option<Policy>,
+    /// How many firings of rules lead from an act of a person to the request
+    /// that the session said it works on (VIEW-70).
+    pub(crate) hops: u32,
 }
 
 /// The public keys one connection has presented (CONN-8). A later `open` on
@@ -429,7 +452,12 @@ pub(crate) fn direct(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        mount_moves: false,
+        removed_rows: false,
+        views: Default::default(),
         failed_parts: false,
+        called_values: false,
+        unanswered_events: false,
         list_reason: false,
         parts: false,
         tab_list_changes: false,
@@ -445,6 +473,7 @@ pub(crate) fn direct(
         read: None,
         links: vec![],
         policy: policy.cloned(),
+        hops: 0,
     })
 }
 
@@ -571,7 +600,10 @@ pub(crate) fn verify_delegated(
             }
             .map_err(|_| invalid)?;
             policy
-                .filter(|p| p.accepts(&link) && server.is_some_and(|s| link.holds_on(s)))
+                .filter(|p| {
+                    p.exceeded_lifetime_limit(&link).is_none()
+                        && server.is_some_and(|s| link.holds_on(s))
+                })
                 .map(|_| link)
                 .ok_or(invalid)
         })
@@ -597,6 +629,16 @@ pub(crate) fn verify_delegated(
             return Err(invalid);
         }
     }
+    // The signature checks take a yes-or-no revocation test and stop at
+    // its first refusal. Keep the reason for the client that opened the session.
+    let refusal = std::cell::Cell::new(invalid);
+    let refused = |check| {
+        if let Err(reason) = check {
+            refusal.set(reason);
+            return true;
+        }
+        false
+    };
     let authority = verify_chain(&links, &signer, stated.as_ref(), time, |link| {
         let Some(p) = policy else { return true };
         // The device proof and its one signed link have both passed. Only
@@ -609,9 +651,9 @@ pub(crate) fn verify_delegated(
                 return true;
             }
         }
-        p.revoked(link)
+        refused(p.check_revocation(link))
     })
-    .map_err(|_| invalid)?;
+    .map_err(|_| refusal.get())?;
     let read = reads_for
         .map(|bytes| {
             let p = policy.ok_or(invalid)?;
@@ -632,10 +674,8 @@ pub(crate) fn verify_delegated(
             let mut actor = authority.clone();
             actor.principal = authority.issuer.clone();
             let access = actor
-                .verify_reads_for(&grant, time, |g| {
-                    p.revocations.revoked(&g.issuer, g.id, &g.delegate) != Some(false)
-                })
-                .map_err(|_| invalid)?;
+                .verify_reads_for(&grant, time, |g| refused(p.check_revocation(g)))
+                .map_err(|_| refusal.get())?;
             Ok((grant, access))
         })
         .transpose()?;
@@ -647,7 +687,12 @@ pub(crate) fn verify_delegated(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        mount_moves: false,
+        removed_rows: false,
+        views: Default::default(),
         failed_parts: false,
+        called_values: false,
+        unanswered_events: false,
         list_reason: false,
         parts: false,
         tab_list_changes: false,
@@ -663,6 +708,7 @@ pub(crate) fn verify_delegated(
         read,
         links,
         policy: policy.cloned(),
+        hops: 0,
     })
 }
 
@@ -683,7 +729,7 @@ pub(crate) fn redact_for_viewer(
             {
                 return;
             }
-            Atom::Expires(_) | Atom::Ttl(_) | Atom::Redacted { .. } => return,
+            Atom::Expires(_) | Atom::Ttl(_) | Atom::Redacted { .. } | Atom::Caveat { .. } => return,
             _ => {}
         }
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret).expect("fixed key");
@@ -917,7 +963,9 @@ impl Verified {
     }
 
     pub(crate) fn revoked(&self, link: &Delegation) -> bool {
-        self.policy.as_ref().is_none_or(|p| p.revoked(link))
+        self.policy
+            .as_ref()
+            .is_none_or(|p| p.check_revocation(link).is_err())
     }
 
     /// Whether one of `revocations` revokes a link of the chain or the read
@@ -933,7 +981,15 @@ impl Verified {
     }
 
     pub(crate) fn accepts(&self, link: &Delegation) -> bool {
-        self.policy.as_ref().is_some_and(|p| p.accepts(link))
+        self.delegation_limit(link)
+            .is_ok_and(|limit| limit.is_none())
+    }
+
+    /// Returns the cap in milliseconds if the link exceeds it. A server
+    /// without a delegation policy accepts no link.
+    pub(crate) fn delegation_limit(&self, link: &Delegation) -> Result<Option<u64>, ReasonClass> {
+        let policy = self.policy.as_ref().ok_or(ReasonClass::Policy)?;
+        Ok(policy.exceeded_lifetime_limit(link))
     }
 
     /// What an answer tells this session of the lists of its tab.
@@ -1031,25 +1087,35 @@ impl Verified {
     /// RULING-PENDING(IDENT-20) Signatures and scopes are immutable. Recheck
     /// all time intervals and home records at the operation's clock position.
     pub fn live(&self, time: u64) -> Result<(), Closing> {
-        if let Some((grant, _)) = &self.read
-            && (!grant.holds_at(time)
-                || self.policy.as_ref().is_none_or(|p| {
-                    p.revocations
-                        .revoked(&grant.issuer, grant.id, &grant.delegate)
-                        != Some(false)
-                }))
-        {
-            return Err(Closing::Authority);
+        self.check_live(time).map_err(|_| Closing::Authority)
+    }
+
+    /// The last check before welcome can find a Home unavailable even if
+    /// the server could read it when it checked the signatures.
+    pub(super) fn check_live(&self, time: u64) -> Result<(), Refused> {
+        let invalid = Refused::Authentication;
+        if let Some((grant, _)) = &self.read {
+            if !grant.holds_at(time) {
+                return Err(invalid);
+            }
+            self.policy
+                .as_ref()
+                .ok_or(invalid)?
+                .check_revocation(grant)?;
         }
         for link in &self.links {
-            if !link.holds_at(time) || self.policy.as_ref().is_none_or(|p| p.revoked(link)) {
-                return Err(Closing::Authority);
+            if !link.holds_at(time) {
+                return Err(invalid);
             }
+            self.policy
+                .as_ref()
+                .ok_or(invalid)?
+                .check_revocation(link)?;
         }
         // RULING-PENDING(IDENT-20) Work that goes on without its session ends with
         // the session's delegation.
         if self.kept_withdrawn(time) != Some(false) {
-            return Err(Closing::Authority);
+            return Err(invalid);
         }
         Ok(())
     }

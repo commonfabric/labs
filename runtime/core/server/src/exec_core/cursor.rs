@@ -753,9 +753,10 @@ pub(crate) fn prediction_windows(plan: &ExecutablePlan, root: ViewId) -> BTreeSe
 
 /// What an event of `handler` names: the relations that it scans or removes
 /// rows of, and those of which it reads rows by reference. `arguments` holds the
-/// rows that its argument refers to. A handler that sends an event or creates an
-/// instance is not bounded. Unresolved instance handles in the argument
-/// require the stored rows that refer to those instances.
+/// rows that its argument refers to. An instance the handler creates or calls
+/// gets arguments from what the handler read. Other sends are unbounded.
+/// Unresolved instance handles in the argument require the stored rows that
+/// refer to those instances.
 pub(crate) fn handler(
     plan: &ExecutablePlan,
     handler: HandlerId,
@@ -765,7 +766,8 @@ pub(crate) fn handler(
     let reviewed = plan.interface.reviewed_writers.contains(&handler);
     let handler = plan.handlers.get(&handler)?;
     let effects = &handler.effects;
-    if !effects.sends.is_empty() || !effects.creates_instances.is_empty() {
+    let calls = |target: &_| matches!(target, EventTarget::Member { .. });
+    if !effects.sends.iter().all(calls) {
         return None;
     }
     let reads = commonfabric_core_exec::eval::indexed::handler_reads(plan, handler)?;
@@ -826,7 +828,7 @@ pub(crate) fn handler(
     seeks.retain(|(r, _)| {
         !mandatory.contains(r)
             && local_fields(plan, *r)
-            && plan.relations[r].scope == Scope::PerSpace
+            && matches!(plan.relations[r].scope, Scope::PerSpace | Scope::PerUser)
             && commonfabric_core_exec::eval::indexed::plain_columns(plan, &plan.relations[r])
     });
     for relation in sought.union(&used).copied() {
@@ -1017,7 +1019,7 @@ pub(crate) fn singleton_inputs(
     Some((input, writable))
 }
 
-pub(super) fn session_inputs(
+pub(crate) fn session_inputs(
     plan: &ExecutablePlan,
     lock: &PlanLock,
     inputs: &mut BTreeMap<InputId, FieldUse>,
@@ -1292,23 +1294,23 @@ impl Viewer<'_> {
         &self,
         snapshot: &Snapshot<'_>,
         key: RelationKey,
-        owner: &[u8; 32],
+        scope: commonfabric_core_store::binding::RowScope,
         def: &RelationDef,
     ) -> commonfabric_core_store::binding::Result<bool> {
         let reads = |id| def.fields.contains_key(&FieldId(id));
-        snapshot.projection_admitted(key, owner, reads, |id| self.admits_projection_class(id))
+        snapshot.projection_admitted(key, scope, reads, |id| self.admits_projection_class(id))
     }
 
     pub(crate) fn withheld_membership(
         &self,
         snapshot: &Snapshot<'_>,
         key: RelationKey,
-        owner: &[u8; 32],
+        scope: commonfabric_core_store::binding::RowScope,
         time: i64,
     ) -> commonfabric_core_store::binding::Result<Option<u32>> {
         use commonfabric_core_store::schema::Index;
         Ok(snapshot
-            .projection_classes(key, Index::Owner, time, owner)?
+            .projection_classes(key, Index::Owner, time, scope)?
             .into_iter()
             .find(|&class| !self.allows(class)))
     }
@@ -1331,10 +1333,10 @@ pub(crate) fn window_rows(
     key: RelationKey,
     window: &SortedWindow,
     time: i64,
-    owner: &[u8; 32],
+    scope: commonfabric_core_store::binding::RowScope,
     prefix: &[Option<Value>],
 ) -> commonfabric_core_store::binding::Result<Option<Vec<Row>>> {
-    window.seek(snapshot, key, owner, time, prefix, |class| {
+    window.seek(snapshot, key, scope, time, prefix, |class| {
         viewer.allows(class)
     })
 }

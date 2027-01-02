@@ -727,7 +727,7 @@ impl Stage {
         let mut session = self.session(step.person, at_page, kind).await;
         let verb = session.export(step.export);
         let fields = match &verb.event {
-            Some(ty @ Type::Record(_)) => argument(ty, event),
+            Some(ty @ Type::Record(_)) => argument(ty, event, self.at(at_page).1.row()),
             _ => Argument::Record(BTreeMap::new()),
         };
         let Argument::Record(fields) = fields else {
@@ -964,19 +964,23 @@ fn json(value: &Value) -> Json {
     }
 }
 
-/// The value of a field of type `ty`.
-fn argument(ty: &Type, value: &Json) -> Argument {
+/// In an instance slot, `"page"` names the page that sends the call.
+fn argument(ty: &Type, value: &Json, page: [u8; 32]) -> Argument {
     match (ty, value) {
-        (Type::Optional(inner), _) => Argument::Some(Box::new(argument(inner, value))),
-        (Type::Array(item), Json::Array(items)) => {
-            Argument::Array(items.iter().map(|value| argument(item, value)).collect())
-        }
+        (Type::Instance(_), Json::String(name)) if name == "page" => Argument::Handle(page),
+        (Type::Optional(inner), _) => Argument::Some(Box::new(argument(inner, value, page))),
+        (Type::Array(item), Json::Array(items)) => Argument::Array(
+            items
+                .iter()
+                .map(|value| argument(item, value, page))
+                .collect(),
+        ),
         (Type::Record(fields), Json::Object(values)) => {
             let unknown = |name: &&String| !fields.iter().any(|field| field.name == **name);
             assert_eq!(values.keys().find(unknown), None, "{fields:?}");
             let given = fields.iter().filter_map(|field| {
                 let value = values.get(&field.name)?;
-                Some((field.id, argument(&field.ty, value)))
+                Some((field.id, argument(&field.ty, value, page)))
             });
             Argument::Record(given.collect())
         }
@@ -1071,9 +1075,7 @@ fn outer(shape: &Described, outputs: &[(&str, &str)], watched: &BTreeSet<&str>) 
         exports.push(format!("{name}: call_{name}(s)"));
     }
     if shape.exports.iter().any(|export| export.name == "[UI]") {
-        // `{s.inner}` alone shows nothing for a field that can be absent.
-        let page = "<main>{s.inner === undefined ? null : <div>{s.inner}</div>}</main>";
-        exports.push(format!("[UI]: {page}"));
+        exports.push("[UI]: <main>{s.inner}</main>".to_owned());
     }
     format!(
         r#"import {{ handler, type InstanceRef, once, pattern, type PatternState, UI, type Verb }}
@@ -1110,6 +1112,7 @@ fn written(ty: &Type) -> String {
             });
             format!("{{ {} }}", fields.collect::<Vec<_>>().join("; "))
         }
+        Type::Instance(_) => "InstanceRef<{}>".into(),
         Type::Array(item) => format!("({})[]", written(item)),
         Type::Optional(inner) => format!("({} | undefined)", written(inner)),
         other => panic!("Give {other:?} a case here"),

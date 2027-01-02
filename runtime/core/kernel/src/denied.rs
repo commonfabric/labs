@@ -52,6 +52,10 @@ pub enum Recipient {
     /// request sent.
     Service,
 
+    /// A service that receives each part with its label and checks the
+    /// observation policy before exposing that part to a model.
+    LabeledService,
+
     /// Others can see what arrives, or read it back later.
     Everyone,
 }
@@ -59,7 +63,7 @@ pub enum Recipient {
 impl Recipient {
     // SPEC-PENDING https://github.com/commonfabric/specs/pull/166
     fn accepts(self, public: bool) -> bool {
-        self == Self::Service || public
+        self != Self::Everyone || public
     }
 
     /// Checks the recipient of data already delivered to the acting person.
@@ -67,6 +71,32 @@ impl Recipient {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn may_send(self, delivered: &crate::Label) -> bool {
         self.accepts(delivered.confidentiality.is_empty())
+    }
+
+    /// Checks one transfer of already delivered inputs. Only a command
+    /// selected for this transfer can lift its author's restrictions.
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/166
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn may_leave<'a>(
+        self,
+        known: Option<&crate::Label>,
+        changes: bool,
+        mut commands: impl Iterator<Item = &'a crate::PromptSlotInfluence>,
+        release: Option<usize>,
+    ) -> Result<(), Check> {
+        let known = known.ok_or(Check::Readers)?;
+        if !self.may_send(known) {
+            let command = release.and_then(|index| commands.nth(index));
+            if !command.is_some_and(|command| {
+                command.role == crate::PromptSlotRole::DirectCommand
+                    && crate::links::may_lift(known, &command.subject)
+            }) {
+                return Err(Check::Readers);
+            }
+        } else if changes && !commands.any(|c| c.role == crate::PromptSlotRole::DirectCommand) {
+            return Err(Check::Integrity);
+        }
+        Ok(())
     }
 }
 
@@ -106,7 +136,7 @@ impl LabelDictionary {
     /// service. The person must be allowed to read it. A service that others
     /// can read takes only labels without confidentiality restrictions.
     pub fn may_send(&mut self, asking: &Clearance, value: &TimedLabel, to: Recipient) -> Checked {
-        let read = self.check_read(asking, value)?;
+        let read = self.check_read(&asking.for_service(to), value)?;
         if read == Access::Allowed && !to.accepts(self.is_public(value)) {
             return Ok(refused(Check::Readers, value, None));
         }

@@ -5,6 +5,7 @@ use super::super::demand::Reader;
 use super::*;
 use crate::{
     directory::{
+        application::Creator,
         catalog::{PendingRule, RuleCut},
         restore::{self, DeferredScan, HeldCall, Holder},
         routing::{HeldBy, RuleWriter, press_id},
@@ -264,6 +265,9 @@ impl super::super::Subscription {
         live: &Live,
         peer: &Peer,
     ) -> Option<([u8; 32], InstancePlan, ViewId)> {
+        if self.window.plan.rules.is_empty() {
+            return None;
+        }
         let installed = self.current(live, peer, None)?;
         installed
             .sends_on_read(self.window.slot)
@@ -286,6 +290,10 @@ const ISSUE_SCAN: u32 = u32::MAX - 4;
 const RESTRICTED_SCAN: u32 = u32::MAX - 3;
 /// The handlers that a target names for the scan of a batch.
 pub(in crate::directory) const ISSUE_SCANS: [u32; 2] = [ISSUE_SCAN, RESTRICTED_SCAN];
+
+/// The instances of other spaces whose rows a space keeps for its calls. What a
+/// further one exports is loaded at each evaluation.
+const KEPT: usize = 1024;
 
 impl Live {
     pub(super) fn stage_issues(
@@ -310,10 +318,11 @@ impl Live {
         effects: &Effects,
         overlay: &mut EventOverlay,
     ) -> HostResult<bool> {
-        let Some((instance, plan)) = effects.created() else {
-            return Ok(false);
-        };
-        self.stage_issue_scan(source, person, instance, plan, overlay)
+        let mut staged = false;
+        for (instance, plan) in effects.created() {
+            staged |= self.stage_issue_scan(source, person, instance, plan, overlay)?;
+        }
+        Ok(staged)
     }
 
     /// A text edit runs on the queue that owns the editor's version. It owes
@@ -517,7 +526,10 @@ impl Live {
             let whole = kept.as_ref().filter(|scan| scan.again);
             let reader = follow.as_ref().is_some_and(|f| !f.changed);
             let original = kept.is_none() && !reader;
-            let depth = follow.as_ref().map_or(0, |f| f.depth.saturating_sub(1));
+            // A fresh scan continues the request of the acting session.
+            // A retry or a follow keeps the depth of its original cause.
+            let hops = cause.as_ref().unwrap_or(&writer).hops;
+            let depth = follow.as_ref().map_or(hops, |f| f.depth.saturating_sub(1));
             let depth = whole.map_or(depth, |scan| scan.depth.max(depth));
             let kept_until = kept.as_ref().map_or_else(now, |scan| scan.deadline);
             let (retained, resumed) = match kept {
@@ -600,6 +612,7 @@ impl Live {
                         changed = true;
                         self.publish_for(&own.writer, [target.instance])?;
                         let source = Scan {
+                            request: follow.as_ref().and_then(|f| f.request),
                             writer: own.writer.clone(),
                             personal: follow.as_ref().is_none_or(|f| f.personal),
                             handler: target.handler,
@@ -625,15 +638,26 @@ impl Live {
             }
             // The events of a person need that person's access. The other
             // events of the instance run as its creator.
+            let at = now();
+            #[cfg(test)]
+            let at = self.application.issue_time.unwrap_or(at);
             let admitted = readable
                 && same
                 && follow.as_ref().is_none_or(|f| f.personal)
                 && (target.handler == ISSUE_SCAN
                     || peer.is_some_and(|p| {
-                        p.access(&self).is_some_and(Role::can_read)
-                            && p.verified.live(now()).is_ok()
+                        p.access(&self).is_some_and(Role::can_read) && p.verified.live(at).is_ok()
                     }))
                 && self.core.role(actor).is_some_and(Role::can_read);
+            // Loading another instance's exports needs a session. Only an
+            // unrestricted scan can be admitted without one (VIEW-90).
+            let detached;
+            let peer = if admitted && peer.is_none() {
+                detached = Peer::detached(actor)?;
+                Some(&*detached)
+            } else {
+                peer
+            };
             // A handler can change itself and another instance in the
             // same batch. Order their first scans as well as later ones.
             if pending.iter().any(|other| {
@@ -788,6 +812,7 @@ impl Live {
                 fired.evaluated(target.instance, depth);
             }
             let source = Scan {
+                request: follow.as_ref().and_then(|f| f.request),
                 writer: scan.writer.clone(),
                 personal: follow.as_ref().is_none_or(|f| f.personal),
                 handler: target.handler,
@@ -1212,6 +1237,7 @@ impl Live {
             all.merge(changed);
         }
         let scan = Scan {
+            request: None,
             writer: writer.clone(),
             personal: current,
             handler: if writer.session.is_some() {
@@ -1567,6 +1593,7 @@ impl Live {
             live.publish_response(instance)?;
             let writer = RuleWriter::new(actor, Some(peer));
             let scan = Scan {
+                request: None,
                 handler: if writer.session.is_some() {
                     RESTRICTED_SCAN
                 } else {
@@ -1895,13 +1922,80 @@ impl Live {
             return Ok(None);
         }
         if !self.reads_instance(id, creator)? {
+            if let Some(creator) = self.application.creators.get_mut(&creator) {
+                creator.reads.remove(&instance);
+            }
             return Ok(None);
         }
-        let peer = match self.application.creators.entry(creator) {
-            Entry::Occupied(peer) => peer.into_mut(),
-            Entry::Vacant(slot) => slot.insert(Peer::detached(creator)?),
+        let entry = match self.application.creators.entry(creator) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(slot) => slot.insert(Creator {
+                peer: Peer::detached(creator)?,
+                reads: Default::default(),
+            }),
         };
-        Ok(Some((creator, peer.clone())))
+        Ok(Some((creator, entry.peer.clone())))
+    }
+
+    /// Records which instances of other spaces a rule read in the server's own
+    /// session, so that what was loaded of them is kept until they change.
+    fn record_reads(
+        &mut self,
+        peer: Option<&Peer>,
+        (instance, rule): ([u8; 32], RuleId),
+        projected: &Projection,
+    ) {
+        let Some(peer) = peer else { return };
+        let creator = self.application.creators.get_mut(&peer.session.principal);
+        let Some(creator) = creator.filter(|creator| creator.peer.id == peer.id) else {
+            return;
+        };
+        let foreign = self.notes.foreign.get_mut();
+        let first = |handle| (peer.id, handle, PlanHash([0; 32]), InterfaceId(0));
+        let loaded = |&handle: &Id| {
+            let next = foreign.range(first(handle)..).next();
+            next.is_some_and(|(key, _)| (key.0, key.1) == (peer.id, handle))
+        };
+        let read = projected.dependencies.iter().copied().map(Id::from_bytes);
+        let read: BTreeSet<_> = read.filter(loaded).collect();
+        let rules = creator.reads.entry(instance).or_default();
+        if read.is_empty() {
+            rules.remove(&rule);
+        } else {
+            rules.insert(rule, read);
+        }
+        if rules.is_empty() {
+            creator.reads.remove(&instance);
+        }
+    }
+
+    /// The instances of other spaces that calls last read in the server's own
+    /// sessions, each with its session, and at most [`KEPT`] of them. A creator
+    /// who may no longer write and an instance that was removed have none.
+    pub(in crate::directory) fn creator_reads(&mut self) -> BTreeSet<([u8; 32], Id)> {
+        let core = &self.core;
+        let creators = &mut self.application.creators;
+        creators.retain(|&person, _| core.role(person).is_some_and(Role::can_write));
+        if self.notes.foreign.get_mut().is_empty() {
+            return Default::default();
+        }
+        let reads = creators.iter_mut().flat_map(|(&person, creator)| {
+            let created = |&instance: &_| core.instance_creator(Id::from_bytes(instance));
+            creator
+                .reads
+                .retain(|instance, _| created(instance) == Some(person));
+            let peer = creator.peer.id;
+            let read = creator.reads.values().flat_map(BTreeMap::values).flatten();
+            read.map(move |&handle| (peer, handle))
+        });
+        let mut kept = BTreeSet::new();
+        for read in reads {
+            kept.insert(read);
+            if kept.len() == KEPT {
+                break;
+            }
+        }
+        kept
     }
 
     /// Evaluates the trigger queries and sends the events that have no marker, as
@@ -2017,7 +2111,10 @@ impl Live {
         } else {
             let local = local.as_ref().map(|scan| scan.depth);
             let depth = local.or_else(|| remote.as_ref().map(|remote| remote.cause.depth));
-            Passes::after(plan, depth.unwrap_or(0))
+            let hops = person
+                .and_then(|(_, peer)| peer)
+                .map_or(0, |peer| peer.verified.hops);
+            Passes::after(plan, depth.unwrap_or(hops))
         };
         loop {
             for (&id, rule) in &plan.rules {
@@ -2266,6 +2363,7 @@ impl Live {
                     }
                     continue;
                 }
+                self.record_reads(peer, (instance, id), &projected);
                 let requests = projected.requests.take();
                 if view.is_none() {
                     self.record_call_reads((instance, installed), id, &projected.dependencies);
@@ -2616,7 +2714,7 @@ impl Live {
                                 Input::Issue(
                                     peer,
                                     id,
-                                    marker,
+                                    (marker, depth),
                                     &arg,
                                     &projected.labels,
                                     &presses,
@@ -2810,11 +2908,11 @@ impl Live {
                             .chain(prepared.2.created().map(|(id, _)| id))
                             .filter(|id| *id != instance)
                             .collect();
-                        let report = commit(
+                        let report = self.application.commit_background(
                             &mut store,
-                            &mut self.application.sequencing,
-                            &self.application.effects,
+                            self.generation,
                             Some(plan),
+                            target,
                             queued,
                             prepared,
                             caller.map(|peer| Caller {
@@ -2824,6 +2922,8 @@ impl Live {
                                 signed: None,
                                 replay: None,
                             }),
+                            calls::Sender::acting(writer.clone(), depth),
+                            peer,
                         );
                         if let Err(binding::Error::Io(error)) = &report
                             && error.get_ref().is_some_and(|e| e.is::<WaitingForHome>())
@@ -2993,7 +3093,7 @@ pub(super) fn stage_replay(
     store: &mut Store,
     writer: RuleWriter,
     source: &QueuedEvent,
-    instance: [u8; 32],
+    (instance, hash): ([u8; 32], PlanHash),
     overlay: &mut EventOverlay,
 ) -> binding::Result<()> {
     let missing = || binding::Error::Format("Missing ingress for a replayed rule");
@@ -3007,7 +3107,7 @@ pub(super) fn stage_replay(
     let target = EventTarget {
         instance,
         handler: if limited { RESTRICTED_SCAN } else { ISSUE_SCAN },
-        owning_row: Some(source.plan_hash),
+        owning_row: Some(hash.0),
     };
     let next = held.reserve_internal(actor, target).ok_or_else(missing)?;
     if let Some(limits) = writer.limits {
@@ -3088,7 +3188,51 @@ impl Live {
     }
 }
 
+/// The scan after a receiving verb or a recorded agent answer continues
+/// the same chain of events, also when the server stops before it runs.
+pub(super) fn continuation(
+    writer: &RuleWriter,
+    request: Option<[u8; 32]>,
+    depth: u32,
+) -> HostResult<Vec<u8>> {
+    let follow = restore::Follow {
+        request,
+        presses: vec![],
+        immediate: true,
+        changed: true,
+        personal: true,
+        inputs: Default::default(),
+        depth: depth.saturating_add(1),
+    };
+    let queued = DeferredScan::after(writer, follow);
+    Ok(rmp_serde::to_vec_named(&queued)?)
+}
+
 impl Response {
+    /// An agent's answer is another step of the request that started the
+    /// run. Both the request and its depth come from the matched marker.
+    pub(super) fn continuation(
+        &self,
+        writer: &RuleWriter,
+        overlay: &EventOverlay,
+    ) -> HostResult<(u64, Vec<u8>)> {
+        let [(_, row)] = &overlay.upserts[..] else {
+            return Err("Missing agent marker".into());
+        };
+        let Some(Stored::Int(depth)) = row.fields.get(&4) else {
+            return Err("Missing agent depth".into());
+        };
+        let [scan] = &overlay.rule_firings[..] else {
+            return Err("Missing agent scan".into());
+        };
+        let bytes = continuation(
+            writer,
+            Some(self.request.request_id),
+            u32::try_from(*depth)?,
+        )?;
+        Ok((scan.ingress, bytes))
+    }
+
     pub(super) fn finish_agent(
         &self,
         live: &Live,

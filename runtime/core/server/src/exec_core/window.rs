@@ -131,13 +131,20 @@ impl Window {
         instances: &BTreeSet<[u8; 32]>,
         person: PrincipalId,
     ) -> u64 {
-        let relations = self.plan.relations.iter().flat_map(|(&id, relation)| {
+        let revisions = &engine.bindings.revisions;
+        let relations = self.plan.relations.iter().filter_map(|(&id, relation)| {
             let key = super::key(&self.plan, id);
-            instances.iter().map(move |&instance| {
-                let owner =
-                    crate::directory::application::owner(instance, person.0, relation.scope);
-                engine.bindings.revisions.of(key, owner)
-            })
+            if super::calls::caller(&self.plan, id).is_some() {
+                return revisions.get(&key).copied();
+            }
+            instances
+                .iter()
+                .map(|&instance| {
+                    let owner =
+                        crate::directory::application::owner(instance, person.0, relation.scope);
+                    revisions.of(key, owner)
+                })
+                .max()
         });
         relations.max().unwrap_or_default()
     }
@@ -506,6 +513,8 @@ pub(crate) fn view_image(
         .map(|p| constant_datum(p, &labels.public()))
         .collect::<Vec<_>>();
     let mut counters = commonfabric_core_exec::eval::EvalCounters::default();
+    let calls = Default::default();
+    let eval = &eval.with_repeated_calls(eval.repeated_calls.unwrap_or(&calls));
     let mut image = views::Image::new();
     let walked = views::walk(plan, request, |id, nested| {
         if let Some(window) = nested
@@ -822,6 +831,8 @@ pub(super) struct Page {
 
 pub(crate) struct Inputs {
     pub rows: Vec<client::ConfirmedRow>,
+    /// The relations in which the load checked every stored reference.
+    pub stored_targets: BTreeSet<RelationId>,
     pub classes: BTreeMap<u32, commonfabric_core_kernel::TimedLabel>,
 }
 
@@ -842,7 +853,11 @@ impl super::Worlds {
     ) -> Option<Result<views::Image, (ReadFailure, bool)>> {
         let verified = installed.verified();
         let plan = verified.executable();
-        let Inputs { mut rows, classes } = inputs;
+        let Inputs {
+            mut rows,
+            stored_targets,
+            classes,
+        } = inputs;
         // Only public scalar pages with no time-sensitive facts can
         // preserve decoded values across label dictionaries.
         let retain = !check_loads()
@@ -900,16 +915,22 @@ impl super::Worlds {
                 .filter(|r| prior.remove(&(r.relation, r.row.id)) != Some(&r.row))
                 .cloned()
                 .collect::<Vec<_>>();
-            for (relation, id) in prior
+            let gone = prior
                 .into_keys()
-                .chain(changed.iter().map(|r| (r.relation, r.row.id)))
-            {
+                .map(|(relation, id)| (relation, id, false));
+            let time = policy.time;
+            let replaced = changed
+                .iter()
+                .map(|r| (r.relation, r.row.id, r.placed(time)));
+            for (relation, id, placed) in gone.chain(replaced) {
                 let key = commonfabric_core_exec::RowKey {
                     relation,
                     id: commonfabric_core_ir::identity::Id::from_bytes(id),
                 };
                 old.world.rows.remove(&key);
-                old.world.row_order.remove(&key);
+                if !placed {
+                    old.world.row_order.remove(&key);
+                }
                 old.world.partitions.remove(&key);
             }
             labels = std::mem::take(&mut old.labels);
@@ -931,7 +952,12 @@ impl super::Worlds {
             } else {
                 std::mem::take(&mut rows)
             };
-            client::materialize(&policy, plan, input, &mut labels, &classes).ok()?
+            let (caller, _) = policy.session(&session, 0, &labels).ok()?;
+            let missing = client::MissingTarget::Gone {
+                loaded: &|r| stored_targets.contains(&r),
+                reader: caller.clearance(),
+            };
+            client::materialize_with(&policy, plan, input, &mut labels, &classes, missing).ok()?
         };
         crate::directory::application::inputs::attach(plan, &policy, &mut world)?;
         super::composition::Frame::prepare(plan, &mut world, &mut labels).ok()?;
@@ -966,6 +992,9 @@ impl super::Worlds {
             if let Err(cause) = check(eval, &request, display, &image, &mut labels) {
                 return Some(Err((ReadFailure { cause, bound: None }, false)));
             }
+        }
+        if retain && world.projection_bytes() > PAGE_BYTES {
+            world.forget_filters();
         }
         if retain && world.member_queries.is_empty() && world.projection_bytes() <= PAGE_BYTES {
             if self.windows.len() == 4 {

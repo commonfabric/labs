@@ -454,6 +454,7 @@ fn decode(
     if fields.len() == 1
         && let Some(written) = object(&text)
         && let Some(inner) = field(&written, "text")
+        && (written.len() == 1 || written.len() == 2 && field(&written, "calls").is_some())
     {
         text = string(inner)?;
         fields = written;
@@ -817,6 +818,7 @@ impl Turn<'_, '_> {
             request_label: class,
             expires_at_ms: dest.expires_at_ms,
             response_role: None,
+            response_plan: None,
             response_target: EventTarget {
                 instance: self.dialog.instance,
                 handler: dest.receiver,

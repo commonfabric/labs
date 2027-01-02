@@ -37,13 +37,14 @@ import { buildRelease, type Metrics, workloads } from "./bench-workloads.ts";
 const usage = `deno task bench-row-demos [--only server|browser] [--port 8360]
   [--suite core|stress|topics|all] [--skip-rust-workloads]
   [--iterations 7] [--rtt-ms 0 | --with-rtt] [--mbps N]
-  [--topics-snapshot FILE] [--topics-sizes 100,1000,10000]
+  [--topics-snapshot FILE] [--topics-sizes 100,1000,10000] [--generated-only]
   [--shell] [--history FILE] [--no-record] [--fail-on-regression] [--rebuild]
   [--quick | --refresh-figures]
 Default mode runs core and stress. The stress and topics suites omit Rust workloads.
 The topics suite runs the snapshot and generated boards. --topics-sizes sets
 the topic count of each generated board, with or without --quick. Sizes are
-distinct and at least 100.
+distinct and at least 100. --generated-only leaves out the snapshot board of
+the topics suite.
 CF_RELEASE_DIR reuses release binaries, ../browser/commonfabric_core_wasm.wasm
 and the demo fixture loader (CF_FIXTURE or RELEASE_DIR/fixture) without builds.
 Use --skip-rust-workloads when only demo executables are available.
@@ -80,6 +81,7 @@ function options() {
       "rebuild",
       "refresh-figures",
       "shell",
+      "generated-only",
     ],
     unknown() {
       throw new Error(usage);
@@ -109,7 +111,9 @@ function options() {
     (flags.only !== undefined && !["server", "browser"].includes(flags.only)) ||
     (flags["with-rtt"] && flags["rtt-ms"] !== undefined) ||
     (flags["refresh-figures"] && (flags.quick || flags.only === "browser")) ||
-    flags["topics-snapshot"] === "" || flags.history === ""
+    flags["topics-snapshot"] === "" || flags.history === "" ||
+    (flags["generated-only"] &&
+      (flags.suite !== "topics" || flags["topics-snapshot"] !== undefined))
   ) throw new Error(usage);
   return {
     ...flags,
@@ -210,6 +214,7 @@ async function demos(config: ReturnType<typeof options>, release: string) {
       config.suite,
       config.rebuild,
       config.sizes,
+      config["generated-only"],
     );
     const pattern = relative(resolve(core, "../.."), entries.topics);
     const topicsBoards = Object.fromEntries(

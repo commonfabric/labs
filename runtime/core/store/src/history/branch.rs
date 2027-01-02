@@ -36,6 +36,8 @@ use super::{
 pub struct BranchEvent {
     pub logged: LoggedEvent,
     pub provenance: Option<Provenance>,
+    /// Keys of the store overlay changes, including removals.
+    pub written: Vec<(RelationKey, RowId)>,
 }
 
 impl std::ops::Deref for BranchEvent {
@@ -291,6 +293,7 @@ impl Branch {
             match entry {
                 Ok(Entry::Event {
                     mut event,
+                    changes,
                     external,
                     provenance,
                     ..
@@ -303,6 +306,7 @@ impl Branch {
                     }
                     events.push(BranchEvent {
                         logged: *event,
+                        written: changes.into_iter().map(|c| (c.relation, c.id)).collect(),
                         provenance,
                     });
                 }
@@ -380,6 +384,7 @@ impl Branch {
                 external,
                 provenance,
             } => {
+                let mut written = Vec::with_capacity(changes.len());
                 store.reader()?.read(|s| {
                     if external {
                         log::arguments::restore(
@@ -389,6 +394,7 @@ impl Branch {
                     }
                     for change in changes {
                         let (relation, id) = (change.relation, change.id);
+                        written.push((relation, id));
                         let mut rows = BTreeMap::new();
                         log::apply(s.db(), &mut rows, change)?;
                         self.overlay
@@ -400,6 +406,7 @@ impl Branch {
                 })?;
                 self.events.push(BranchEvent {
                     logged: *event,
+                    written,
                     provenance,
                 });
                 self.effects.extend(effects);
@@ -617,7 +624,7 @@ impl Branch {
                     if row.issuer.is_some_and(|issuer| issuer != actor.0) {
                         authorize(store, actor, Role::Owner)?;
                     }
-                    policy.delete(store, relation, row, &[])?;
+                    policy.delete(store, relation, row, None)?;
                 }
                 writes.insert((relation, id), None);
             }
@@ -652,7 +659,6 @@ impl Branch {
             );
         }
         let decision = overlay.commit_decision;
-        let recorded = decision.recorded().unwrap_or_else(|| decision.clone());
         self.append(store, |writer| {
             // A complete prior image against absence is a self-contained overlay
             // entry. Capture retains its blobs under the branch log's ownership.
@@ -660,7 +666,7 @@ impl Branch {
                 .into_iter()
                 .map(|((relation, id), row)| log::capture(writer, relation, id, row, None))
                 .collect::<binding::Result<_>>()?;
-            let mut event = event.into_logged(recorded);
+            let mut event = event.into_logged(decision.clone());
             if let Some(proof) = signed {
                 event.signer_id = Some(crate::signers::intern(writer, &proof.key)?);
                 event.signature = Some(proof.signature);
@@ -694,12 +700,23 @@ impl<'b> BranchReader<'b, '_> {
     /// plan can still withhold it or one of its values, which a projection
     /// decides. Only policies that no projection knows are checked here.
     pub fn get(&mut self, relation: RelationKey, id: &RowId) -> Result<Option<&'b Row>> {
-        let row = self.branch.lookup(relation, id);
+        let row = self.stored(relation, id);
         if let Some(row) = row {
-            self.policy
-                .check_raised(self.store, relation, row, self.clearance, self.actor)?;
+            self.check(relation, row)?;
         }
         Ok(row)
+    }
+
+    /// Returns the row without the check of [`Self::check`].
+    pub fn stored(&self, relation: RelationKey, id: &RowId) -> Option<&'b Row> {
+        self.branch.lookup(relation, id)
+    }
+
+    /// Checks a row, which the caller can hold outside the store, against the
+    /// policies that no projection knows.
+    pub fn check(&mut self, relation: RelationKey, row: &Row) -> Result<()> {
+        self.policy
+            .check_raised(self.store, relation, row, self.clearance, self.actor)
     }
 }
 
@@ -828,8 +845,7 @@ impl binding::Writer<'_> {
         outcome: &EventOutcome,
     ) -> binding::Result<()> {
         self.record_space_change(|| {
-            let recorded = outcome.recorded().unwrap_or_else(|| outcome.clone());
-            crate::space::replay::Mutation::Merge(id, step, recorded)
+            crate::space::replay::Mutation::Merge(id, step, outcome.clone())
         });
         self.write_op(|db| {
             if db.execute(

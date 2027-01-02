@@ -205,6 +205,13 @@ that it wrote is kept. The page shows the message to the person who acted, if
 that person may read the values that led to the `throw` and the page may show
 them.
 
+A press sends the values that the page showed to the person, also if an update
+or an earlier press has changed them since. A handler that counts adds to the
+stored value itself, as in `s.count += 1`, and does not take the sum from the
+button. Two quick presses then count twice. The browser cancels a reviewed
+press if the control, row or disclosure changes before activation. After
+activation the server checks the signed evidence against the delivery.
+
 To look up a row in a handler, compare its fields with `===` to values that you
 have before the call, as in `state.rows.find((row) => row.flavor === flavor)`.
 An index then answers the call, so the call reads only the rows it returns.
@@ -213,8 +220,12 @@ any other test into a second call, as in
 `rows.filter((row) => row.flavor === flavor).find((row) => !row.sold)`. When a
 call has to read every row, `cf check` and `cf save` list a notice with the rule
 `LANG-126` that says why. The server loads a list whole before the lookup when
-its rows hold a reference, a record or an array, or when the same handler also
-reads the list in another way.
+its rows hold a reference or when the same handler also reads the list in
+another way. The index can handle records and arrays of plain values.
+
+If a handler starts with a partial load and calls a verb on an instance in
+another space, the server runs the handler again with all lists loaded. Even
+a row the handler skips can affect which labels the call carries.
 
 Declare an empty stored collection as `Default<Row[], []>`. An entry pattern can
 start a shared collection with public literals such as
@@ -381,13 +392,15 @@ Call a pattern in a handler to create an instance of it, and keep the reference
 in a row. The instance, its rows and the other changes of the event are saved
 together. If the event is refused, none of them exist.
 
-An event can create one instance, and it must be an event that someone sends:
-from a control on the page, or by calling the verb. When `once` or the response
-to a web request runs the handler, the event is refused with `unsupported`, and
-none of its changes are saved. A handler can create one in several places, such
-as the two branches of an `if`. If it creates them through a `PatternRef`, give
-the constant in each place its own name. An event that reaches more than one of
-these places is refused with `unsupported`, and none of its changes are saved.
+An event can create several instances, also in a loop. It must be an event that
+someone sends: from a control on the page, or by calling the verb. When `once`
+or the response to a web request runs the handler, the event is refused with
+`unsupported`, and none of its changes are saved.
+
+A handler can call a verb on the instance it just created. The verb sees the
+new instance's inputs and first rows. If the call fails, the event saves
+nothing, including the new instance. If a handler creates instances through a
+`PatternRef` in several places, give the constant in each place its own name.
 
 When you save a new version of a pattern, the instances that it has created take
 the new version of their own pattern in the same step. A new field gets its
@@ -517,7 +530,6 @@ The server refuses these changes from the new instance. The first two get
 - Only the owner may write the collection, as with `ownerPrincipal`, and somebody
   else presses. The owner is the person who created the instance that owns it.
 - The change comes from a `once` rule or a member event, or is made on a branch.
-- The handler changes the list and also calls another instance.
 - The change sets a `PerSession` field of a row.
 
 A handler cannot create an instance with a collection that is `PerUser`, or that
@@ -541,6 +553,12 @@ A view can also pass a collection to a child, as in
 may be optional or allow `null`, and the list of the parent may not be a `Wish`.
 If the patterns are in two files, export the `interface` from one and import it
 in the other.
+
+A child can read a field that only a handler of its page may write, such as
+a title of type `WriteAuthorizedBy<string, typeof rename>`. To change it,
+the child takes a verb that the page binds to `rename`. Its view can call
+the verb with `onClick={() => s.rename({ text: "Pear" })}`. The compiler
+reports a direct assignment by a handler of the child at the write.
 
 A child can also take an object that the view writes, as in
 `<Pair both={{ title: s.title, price: "x" }} />`. Declare its type as a `type`.
@@ -603,7 +621,7 @@ A new instance starts with public data only:
   their own rows in it, or when it is a list of statements. The same holds when
   one of its columns has a policy, a scope, a reference, a file or collaborative
   text. Leave the collection out, and add the rows through a verb of the new
-  instance in a later event.
+  instance in the same event or a later one.
 - The list for `UserRole<"owner">` can be empty. If the role is the only way
   to read a value, nobody can read it, even the person who made the instance.
   Another alternative in the same `AnyOf` can still grant access.
@@ -741,6 +759,35 @@ while its server cannot be reached. `isUnavailable` is true then too, so test
 `isSyncing` first, and show "Loading…" for a value that is on its way. Every
 other reason, such as a reader without access, leaves `isSyncing` false.
 
+A handler can read a member too, for example with
+`state.total = state.board.count`. It reads with the access of the person who
+sent the event and gets the value at that moment, so the stored copy does not
+follow later changes. If the handler reads a member that this person cannot
+read, the event is refused. Members that the handler does not read, because they
+are in another branch or because it only stores or passes the reference, do not
+matter. The same holds for the integrity that a member's type requires with
+`RequiresIntegrity`.
+
+A handler cannot read a member of a board on another server yet: the event is
+refused as unavailable and changes nothing. When the board is in another space
+on the same server, the handler can use the value, but the runtime cannot yet
+store it in a field that everyone in the handler's own space can read, unless
+everyone can read the board's space. The handler can pass the value back to a
+verb of the board, as
+[Call an instance in another space](#call-an-instance-in-another-space) says.
+
+A handler can ask `isUnavailable` about a member first. In
+`state.total = isUnavailable(state.board.count) ? 0 : state.board.count`, a
+person without access stores `0`. If only some people may know the answer, for
+example because the reference to the board is private, the handler can store what
+depends on it only in a field for these people.
+
+A handler that `once` calls runs as the creator of its instance and can read
+members at any time. Any other handler cannot read members yet when it runs
+without a live session of the person that it acts for. This is the case for the
+answer of a connector, for `onInsert(members(), handler)`, and for a call of
+`agent` or `once<PerUser<…>>` if the session of its person has ended.
+
 A provider can itself read an instance, in its own space or in another one. Such
 a chain can have 16 instances after the page. An instance beyond that, or one
 that lies in a space the chain already left, is unavailable to its reader. For
@@ -854,6 +901,13 @@ A field that can be absent or `null`, such as `card?: InstanceRef<…>`, shows
 nothing while it holds no instance. To show something else instead, write
 `{state.card || <p>No card yet</p>}`. `??` works too for a field that is never
 `null`. As everywhere in a pattern, it replaces only an absent value.
+
+A page can show a list of an instance that can be absent, such as
+`board?: InstanceRef<{ items: Item[] }>`. Write
+`{state.board?.items.map(…)}` or `{state.board && state.board.items.map(…)}`.
+Write `(state.board?.items ?? []).filter(…).map(…)` to filter or sort the list
+first. For a field that can be `null`, and for an instance in a row of a list,
+give the instance to a pattern of its own that shows the list.
 
 The two sides of a condition in braces can show different kinds of values. One
 can be an element and the other an instance, a text or a `map`, as in
@@ -1205,8 +1259,8 @@ The result holds the whole visible page, with its menus and footers. Choose the
 part you need afterwards, for example from the first heading on. Convert the
 text in the handler that receives it and store the result. The browser does not
 have the function, so a view cannot call it, and the result appears when the
-server has run the handler. Such a handler cannot change `PerSession` state,
-which only the browser has: clear a draft in another handler. One handler run
+server has run the handler. The compiler refuses such a handler if it writes
+`PerSession` state: clear a draft in another handler. One handler run
 can store about 450,000 bytes of Markdown, which is far more than an ordinary
 page has. LANG-144 lists what is kept.
 
@@ -1475,7 +1529,7 @@ none. State `model` only if the pattern needs that model.
 
 | `error` | What happened |
 | --- | --- |
-| `MissingService` | The server has no service with this name. If the operator adds it, the request is sent |
+| `MissingService` | The server has no service with this name. If the operator adds it before the time of the request is over, the request is sent |
 | `Destination` | The service cannot do what the call asks for. It does not offer the model, the method or the response header, the model does not accept the `schema` of a `generateObject`, or a filter for content stopped the answer. The server's log names the reason. Also a second attempt at a request that `Unsupported` would now refuse |
 | `Denied` | The person may not read a value in the request, or everybody can read what this service receives and a value has declared readers |
 | `Unsupported` | Everybody can read what this service receives, and not everybody may read the space. Or the request uses a `PerSession` value |
@@ -1486,7 +1540,7 @@ none. State `model` only if the pattern needs that model.
 | `Timeout` | The service did not answer in time |
 | `Closed`, `Connector` | The service could not be reached, or it failed |
 | `Decode` | The answer is too long, or it does not have the form that the call asks for. A text that ends at your own `maxTokens` is an answer |
-| `Unknown` | The server stopped before the answer arrived, and it cannot ask this service again |
+| `Unknown` | The server stopped before the answer arrived and cannot ask this service again. Or the server received an answer but failed twice while it tried to store it |
 
 Not every model can answer a `generateObject`. For example, on December 24,
 2026, one gateway accepted the schema for `gpt-5.6-luna` and `gemini-3.5-flash`,
@@ -1542,6 +1596,15 @@ send `null` yet.
 | `PerSession<T>` | A draft or selection local to one tab. It lasts until the page closes or reloads, also when the connection is lost or the pattern is updated. If the new version removes the field or its scope, or its type does not take the value, the value is gone. After a lost connection or an update, a confidential value or a selected row can start with its default again, and so can what the server computes from a value in an embedded pattern. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
 
+An action of another pattern in the same space runs in the tab that calls it. If
+a button calls `s.board.finish()` and `finish` changes a `PerSession` field or
+list of the board, the board has the new value in that tab, and every other tab
+keeps its own. This also holds for several calls in one handler and for a call
+that `finish` makes itself. If the board is in another space, or the call has no
+tab, such as one from a rule or from `cf call`, `finish` reads the defaults of
+the board's `PerSession` values, and what it writes to them is lost. The handler
+that makes the call still uses its own `PerSession` values.
+
 `PerUser` and `PerSession` do not make a value private. A value keeps the
 readers that it has. If a handler copies text that every member of the space may
 read into a `PerUser` draft, another handler can write the draft back for the
@@ -1596,15 +1659,43 @@ A field of a list row can have its own scope, as in
 handler can give it a value in `push` or assign it later. The value then belongs
 to the person whom the handler runs for, or to their session if the field is
 `PerSession`. A person or a session without a value of its own reads the
-default. The field needs a `Default` for this: without one, an event that gives
-it a value is refused, also if its type allows `undefined`. `cf test` refuses
-every event that adds, changes or removes a row of a list with such a field.
+default. An optional field, as in `mine?: PerUser<string>`, needs none and then
+reads as `undefined`. So does one that a handler sets back to `undefined`. With
+a required field that has no `Default`, a person without a value sees the rest of
+the row and nothing in the place of the field. An event that needs the value
+fails. `cf check` lists a notice with the rule `DATA-23` for such a field,
+except in a wished list, whose provider stores the rows. A row, a record, a
+date and a file cannot be a default, so make a field of such a type optional.
+In a pattern test, a second session of the same person reads
+that person's `PerUser` value and has its own `PerSession` value.
 
 A value that a handler read from `Confidential` data makes the whole new row
 confidential, because the row then shows something about that value. So `push`
 cannot add such a row to a public list. Assign the value in another handler, in
 a later event. A field whose type is `Confidential` hides its own value, but not
 that the row exists.
+
+The same holds if the handler calls a verb of another instance in the same
+space, and a `Confidential` value decides what that verb does, for example
+whether it throws an error. If the call fails, the event stores nothing, so a
+change to a public field would show that the call did not fail. The event
+therefore stores nothing for any value. If the call fails, the event is refused
+for the reason of the call. If the call does not fail, it is refused with
+`policy`. Somebody who may not read the value is not told the reason. Make the
+public change in another event, or store it where only the readers of the value
+can read it.
+`PerUser` and `PerSession` alone do not limit the readers of a value. To clear a
+draft in the same event, declare it with readers, as in
+`PerSession<Confidential<Default<string, "">, Private>>`, where `Private` is
+`readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]`.
+If one of these handlers also calls an instance in another space, that call
+carries the limits of everything that decided any of them, including a value
+that only another handler read. A verb there cannot change a public field with
+it. In a space that not everybody can read, the call is also limited to the
+members of the space if any of these handlers reads stored data.
+If `once` sends the event, its answer and its error are for those who can read
+everything that decided one of the handlers. An output that uses them shows
+nothing to everybody else.
 
 An output can show a `Confidential` value and needs no declaration for this. It
 keeps the readers of the value, and nobody else gets it. If the type of the
@@ -1841,9 +1932,33 @@ unambiguously, so use distinct interfaces for separate collections.
   `interface Note { lesson: Lesson; body: string }`, append
   `s.notes.push({ lesson, body })` and read
   `s.notes.filter((n) => n.lesson === lesson)`. The same comparison works for
-  `PerUser` and `Confidential` collections.
+  `PerUser` and `Confidential` collections. On readable `PerSpace` lists, the server
+  can use a lookup for comparisons with `===` on text, principals, references
+  and flags, including conditions joined with `&&` or `||`. It tests every
+  row if it cannot prove that skipping rows preserves the result, labels and
+  fuel. A filter followed by `.length`, and calls to `.find` or `.some` on the
+  list itself, still test the whole list.
   [Budget Tracker](../../../patterns/apps/budget-tracker/confidential.tsx) links
   each user's notes to shared expenses and marks the description confidential.
+- **Removed rows.** A stored reference stays when its row is removed. Make the
+  field optional if people can remove the row, as in `lesson?: Lesson`. It is
+  then `undefined`, so `note.lesson?.title ?? "No lesson"` works in a view and in
+  a handler that runs on the server. Through a required field, a view shows
+  nothing in that one place. If the `filter` or the sort of a list reads through
+  it, the whole list is unavailable. In a view or a handler,
+  `isUnavailable(note.lesson.title)` is `true`. A handler that needs the title
+  is refused. It can still compare the reference, replace it, or remove the row
+  that holds it.
+  - The optional field is `undefined` only for people who can know that the row
+    was there. If a role or the signed-in person decides who sees the rows of
+    that list, a shared reference stays, and reading through it shows nothing.
+  - In a view that the browser evaluates, the fallback needs a session with
+    [`removed-rows`](../../specs/compiled-row-runtime/17-connection-and-compatibility.md).
+    A browser without that feature, or a session routed through another server,
+    still shows the reference as present.
+  - When a handler copies a reference between `PerSession` fields in the
+    browser, the server learns of that copy from the next event that carries
+    it. Until then the tab can still show the reference as present.
 
 Omit `Default` inside `Presence<T>` when publishing should require an explicit
 action. With `Default`, the session automatically publishes the default value
@@ -1890,34 +2005,54 @@ changes, is read-only, and says why. For a page that shows more notes than that,
 show the text of each note as plain text and link to the note's own page.
 
 **Browser limitation for tab fields in a shown instance.**
-The `PerSession` fields of an instance do not work where a page shows it from a
-stored reference. If a person types a draft there, the text does not appear, and
-the instance's handlers do not save it. Keep the draft in a `PerUser` field if
-other pages show the instance.
+Where a page shows an instance from a stored reference, a handler of the
+instance that only writes `PerSession` fields does nothing. If a person types a
+draft there, the text does not appear, and the instance's other handlers do not
+save it. Keep the draft in a `PerUser` field if other pages show the instance.
+A handler that also writes a stored field works, and the page shows what it
+leaves in a `PerSession` field.
 
 **Stored fields in a part.**
 A part such as `<Rating recipe={recipe} />` can keep a number of stars of
 its own. Give the field a default, for example `PerUser<Default<number, 0>>`.
 The first write stores it. Each place that applies the part has its own
-value. In a list of stored recipes the rating stays with its recipe when the
-list changes order or a filter hides it. Removing the recipe removes the
-rating. Use `PerSpace` for one value that everyone who can read it shares.
+value. In a list of stored recipes the rating stays with its recipe through
+a `map`, a change of order or a filter that hides it. If the recipe chooses
+which pattern to show, each pattern keeps a separate rating. Switching
+back brings back the rating for that pattern. Removing the recipe removes
+all of its ratings. Use `PerSpace` for one value that everyone who can read
+it shares.
 `PerUser` gives each person a separate value. Declare who may read the
 value if it must stay private.
 
-A part can keep `PerSession` fields of its own where the browser draws the parts. Where the server draws them, for example because the
-page also shows the result of `generateText`, a part with such a field is
-missing. Where the browser draws them, a part can be missing if one part of the
-page has such a field and the page passes a list or a `Verb` to that part or to
-another one. To make it work everywhere, keep the field in the page, so that no
-part has a `PerSession` field of its own. Pass the part the value, and pass a
-handler of the page as a `Verb` for its control.
+A part can keep a `PerSession` field with a default. When the browser draws
+the part, it keeps the value in the tab. When the server draws a pattern
+chosen by a value and binds its state, it keeps the tab fields on that
+connection. This works for parts beside the chosen pattern and inside it
+too. It also works on an instance other than the root of a space whose page
+shows the result of `generateText`, where the server draws the parts as well.
+Reloading the page starts those counters or drafts at their defaults.
+
+If the server needs to draw the parts, pass each `PerUser` input without
+a default from the page. Leaving one unbound keeps the parts in the
+browser, even when a pattern chosen by a value keeps its own state.
+
+Where the browser draws the parts and one of them keeps a tab field, a part
+that gets a list from the page is missing. In that case keep the field in the
+page, pass the part the value, and pass a handler of the page as a `Verb` for
+its control.
 
 If the page omits a required input that has no default, the place of the part
 shows "This page does not exist, or you cannot open it." The rest of the page works.
 A part that fails for another reason shows the same text. Where the browser
 draws the parts, they share the limits of the page. Reaching one of these
 limits ends the page.
+
+A page or a part can pass an instance that only computes values to one
+part. For example, given `const greeting = Greeting({ name: s.name })`,
+`<Shown greeting={greeting} />` can show `s.greeting.result`. The input
+of `Shown` declares `InstanceRef<{ result: string; [UI]?: JSX.Element }>`
+because `Greeting` has no view. The result follows changes to the name.
 
 A page can pass a stored field to a part, as in
 `<Rating stars={state.stars} />`. When the server draws the part, its handler
@@ -1973,6 +2108,23 @@ A shared field has one value for everybody. Under the proposed rules in
 whose only reader is `CurrentPrincipal` would be readable by its last writer.
 Shared `Text` would keep the first writer's restriction because it keeps
 the history of edits. Keep private drafts in separate user partitions.
+
+For text that someone else supplied, give the field a caveat clause.
+Use a type such as
+`type Risk = { type: "https://commonfabric.org/cfc/atom/Caveat"; kind: "prompt-injection-risk-unscreened"; source: "cfrow1:2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a" }`.
+Use the public reference of the source entry for `source`. It is a
+literal in the published pattern and travels with the value. Keep private
+row identifiers, messages and addresses out of it. The compiler expands
+standard prompt names to concept URIs. A different kind needs a full URI.
+
+Put the acting person's `User` clause and `Risk` in separate positions of
+the same tuple for a personal field. Use
+`PerSpace<Confidential<AuthoredForCurrentUser<WriteAuthorizedBy<string, typeof publish>>, readonly [Risk]>>`
+for text supplied for the room. The latter accepts a person or a delegate.
+A reader can still require direct authorship. A caveat follows a computed
+title, and an agent quotes the title even when it works for the writer.
+A caveat releases no private data. A copy into a room still needs the
+release of each private clause.
 
 For an audience supplied as a principal or roster input named `participants`,
 use `Confidential<string, readonly [UserRole<"participants">]>`.
@@ -2329,6 +2481,19 @@ export default pattern((s: PatternState<State>) => {
 
 The pattern has to return the verb that `once` calls, as `send` above.
 
+A page can show the `pending`, `result` and `error` of a call, and it changes
+when the call finishes. A third argument is a key, as in
+`once(send, event, order.cake)`: the call sends its event once more for each new
+key.
+
+On some pages a press has no immediate result. It takes effect on the page when
+the server has answered. These are pages that show a call of `once` or `agent`
+with a key, because only the server can find the state for the current key, and
+pages that show a call whose result is a reference. The same holds for a page
+that embeds an instance whose page or returned values read a call, and for one
+that lists instances with `Members` when a pattern in the space that fits the
+list reads a call.
+
 Anybody who may change the row can make the call due, also a person who may only
 send events to the space. The call always runs as the creator of the instance.
 It reads what the creator may read, and its result has the readers of what it
@@ -2368,6 +2533,14 @@ If the creator loses membership or access to the instance, the next person
 who can read the instance and makes a change can see a due call fail with
 `creator-lost-access`. That key keeps the error. Other keys can run once
 the creator has access again.
+
+The events that calls send can make other calls due, and an agent can change
+data that starts the next agent. A chain of calls ends after 32 steps. The next
+call is not sent, and its `error` says that the count starts again when a person
+acts. Show `error` where the person sees the call, so that they learn why the
+work stopped. An agent that adds many rows is one step in the chain of each row.
+A run and its children keep the count when they act and when the run returns
+its result. A model or service response starts a new count.
 
 An order can be private to some members, so that the creator may not read it.
 Write the callback so that this does not stop the other rows:
@@ -2615,7 +2788,9 @@ the decision unchanged.
 
 Pair the write policy with its control. A field declared as
 `TrustedActionWrite<T, typeof commit, "Reserve", "Bakery">` requires
-`commit` and the named gesture. Declare `data-ui-pattern="Bakery"`
+`commit` and the named gesture. Deleting a row writes all its fields.
+If the row has this field, deleting it also needs `commit` and the
+Reserve press. Declare `data-ui-pattern="Bakery"`
 and `data-ui-event-integrity="Bakery"` on the control or a parent in the
 same template. Put `data-ui-action="Reserve"` and `onClick={commit(state)}`
 on the button. Use `discloses={[state.savedDate, state.savedItems]}` when
@@ -2888,10 +3063,22 @@ export default pattern((s: PatternState<State>) => {
 ```
 
 The person who presses needs their own access to the board. A reader of
-your view's space can call the board from an ordinary handler. Keep the call
-separate from local stored writes. The board's space checks access as for a
+your view's space can call the board from an ordinary handler. Writes in the
+view still need their own permissions. The board's space checks access as for a
 call made there. If it refuses, the person sees the kind of refusal. The text of an error
 thrown by the board stays in its space, so check what you can in your own view.
+
+You can pass an `InstanceRef` or a `Vector<"numbers">` to a verb, also
+inside a record or an array. For example, `board.pin({ page, point })`
+can save a page and its coordinates. The reference names the same page
+when the board passes it back. Anyone opening it still needs access to
+that page. You cannot pass a row or field reference to a verb in another
+space.
+
+The board's writes also carry the limits of what decided the call. For
+example, a handler can check a private draft before it calls a second
+handler that sends the board a page. The board's writes must respect the
+draft's readers even if the second handler never reads the draft.
 
 Data keeps its label when a call takes it to the board. If the handler uses
 data saved beside your view, in the argument or in a condition, that data goes
@@ -2907,13 +3094,20 @@ button passes saved data to `board.add`, the values of every button in the view
 that calls `board.add` get the label. Pass saved data and other values to
 different verbs, or through different handlers of the view.
 
-A handler that calls another space makes that one call and can change
-`PerSession` state, such as clearing a draft. It cannot write anything else
-yet.
+A handler can write to its own space and call several boards. The writes
+commit first. Calls to the same space run in order, even if one fails.
+A refusal by a called space leaves the local writes in place. The tab waits
+for all direct answers. It applies changes to `PerSession` state, such as
+clearing a draft, only if every direct call succeeds.
 
+A rule can call a board while nobody has a page open. A space-wide rule
+uses the current access of the person who created its instance. A branch
+sends calls only when it merges, within the limits of the merging session.
+A pending call keeps its recorded limits across a server restart. A grant to
+read for another person lasts only while the original session is open.
 [XSPACE-67 to XSPACE-70](../../specs/compiled-row-runtime/12-across-spaces-and-servers.md#writes-across-spaces)
 say how labels cross and which calls the runtime does not support yet, such as
-several calls in one handler and calls to a space on another server.
+calls to a space on another server.
 
 ## Act on a row that was just created
 
@@ -2921,11 +3115,49 @@ A handler can create a row and select it, as in
 `s.lines.push({ text }); s.selected = s.lines.at(-1);`. A person can then press
 a second button that changes the selected row before the server has answered the
 first press. The server applies the second press to the row that the same `push`
-created on the same way through the handler. If the first press took another way,
-for example because another person changed what the handler checks, the second
-press changes nothing, and the person is asked to check the page and to try
-again. The same happens for a row that the handler created in a loop. Such a row
-can be used as soon as the server has answered.
+created on the same path through the handler. If the first press took another
+path, for example because another person changed what the handler checks, the
+second press changes nothing. The page asks the person to check it and try
+again. The same happens for a row that the handler created in a loop. Such a
+row can be used as soon as the server has answered.
+
+## Two presses before the first answer
+
+A handler can change a field of the tab, for example by emptying the text that
+it saves. If a second press passes that field as an argument or sends the text
+that the field shows, the page waits for the first answer. It then checks the
+arguments and the displayed text that could have changed. If any changed, it
+sends nothing. A second press on "File" therefore files nothing if the first
+one saved the text and cleared the field. If the first press is refused, the
+page also drops a press that waited for it and only repeats it.
+
+If the handler reads the field itself, the press waits only when the browser
+cannot tell what the earlier handler did to the field. The handler gets the
+value at the time of the press, with any changes from the earlier answer.
+Later typing does not change that value. Reviewed controls follow the
+separate rule for a trusted press (CLIENT-65).
+
+To make a repeated press harmless, empty the field in the handler that saves its
+value. A press with a text that the person typed in between goes out at once, and
+so does a press that uses no field that the earlier one can change, such as "+1"
+on a stored number.
+
+A press that calls another pattern of the same space, such as
+`s.board.finish()`, goes out at once. If an earlier press can still change a
+`PerSession` value that `finish` reads, the server gives `finish` the value that
+the earlier press left. If the server no longer has that value, the page waits
+for the earlier answer and sends the press again. If the person has reloaded the
+page or closed the view by then, the value is gone and the press changes
+nothing. A press that calls another pattern runs even if the earlier one is
+refused.
+
+It waits in the page if an earlier press can change a `PerSession` list of the
+board that the tab has changed itself. Later presses on the page then wait
+behind it. Typing goes on.
+
+Otherwise the rule covers one page and one instance. A program that calls the
+verb twice runs it twice. If the page of a parent passes its own field to a part, a press in
+the part does not wait for a press in the parent.
 
 ## Show a pending action
 
@@ -2974,7 +3206,9 @@ handler reads rows outside the window. Give a button or a submitting
 computed in the view. Give one `span` the same group as its
 `data-pending-output`. Use an empty element or a single text value. Keep the
 output and controls in ordinary layout elements in the same pattern instance.
-A component, link, control, or trusted surface cannot contain the output.
+A `cf-screen` can contain the layout, and a layout element can have
+`role="group"`. Keep the output outside other components, links, controls,
+and trusted surfaces.
 
 For a choice among buttons with `aria-pressed`, each button can also supply
 `data-pending-pressed` for a click on itself and `data-pending-rest` for a
@@ -2988,8 +3222,14 @@ The browser removes the preview if the worker returns no event, the action
 settles, or the session disconnects. Unmounting the view clears the preview
 even if the worker has yet to reply. If events overlap on one output, the
 browser shows confirmed values until the outstanding actions settle. Use a
-stable group name unique to the item, and keep any display that requires a
-confirmed result separate.
+stable group name and keep any display that requires a confirmed result
+separate.
+
+In a list, put the literal `data-pending-scope="item"` on the output and
+each control to reuse a group name in every item. Only controls and outputs
+in the same innermost list item can then match. Matching stops at a pattern
+slot, so a nested pattern cannot use the list item that contains it. Without
+this attribute, group names must be unique across the pattern instance.
 
 ## Show a destination
 

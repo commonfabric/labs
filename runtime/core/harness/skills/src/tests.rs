@@ -662,7 +662,7 @@ async fn acquire_as(
 }
 
 #[tokio::test]
-async fn an_acquisition_is_made_once_within_the_stores_label_and_count() {
+async fn an_acquisition_is_made_once_and_respects_the_stores_count() {
     let registry = Registry::start().await;
     registry.repository(&[("bread/SKILL.md", NOTE.as_bytes())]);
     let temp = tempfile::tempdir().unwrap();
@@ -671,14 +671,6 @@ async fn an_acquisition_is_made_once_within_the_stores_label_and_count() {
     let provider = Acquisition::new(&entry, &home, &home).unwrap();
     let asked = || registry.asked.lock().unwrap().len();
     let public = Label::default();
-    let private: Label =
-        serde_json::from_value(json!({"confidentiality":[[{"user":"ada"}]],"integrity":[]}))
-            .unwrap();
-    assert_eq!(
-        acquire_as(&provider, "0", &private).await,
-        Err("store-label")
-    );
-    assert_eq!(asked(), 0);
     let first = acquire_as(&provider, "0", &public).await.unwrap();
     let after = asked();
     assert_eq!(acquire_as(&provider, "0", &public).await.unwrap(), first);
@@ -769,6 +761,7 @@ impl Place {
                 entry: &serde_json::from_value(entry.clone()).unwrap(),
                 workspace: "/",
                 parent: parent.as_ref(),
+                hops: 0,
             })
             .await
             .unwrap();

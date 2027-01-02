@@ -4,13 +4,17 @@ import { readBrowserDevice } from "./row-device.fixture.ts";
 import { expect } from "@std/expect";
 import { existsSync } from "@std/fs/exists";
 import { dirname, join } from "@std/path";
+// deno-lint-ignore no-external-import -- Deno's own SQLite needs no download.
+import { DatabaseSync } from "node:sqlite";
 
-import { didFromDigest } from "@commonfabric/lib-shell/row";
+import { didFromDigest, spaceDigest } from "@commonfabric/lib-shell/row";
 
 import {
+  type Bytes,
   decodeControl,
   decodeServerMessage,
   decodeSettled,
+  decodeTextEdit,
   encodeControl,
   encodeMessage,
   encodeSettled,
@@ -19,6 +23,7 @@ import {
   FrameWriter,
   spaceArguments,
   spaceVerbs,
+  textHandler,
   viewRefusalMessage,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -28,18 +33,24 @@ import {
   type Page,
   type WebSocketRoute,
 } from "../../client/integration/browser.ts";
+import { board, show } from "../../client/integration/board.ts";
 import {
   createSpace,
   instantiate,
 } from "../../client/integration/directory.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
 import { hasRoute, routeFrame } from "../../client/src/protocol/codec.ts";
-import { commitGesture } from "../../client/scripts/browser-transfers.ts";
-import { spaceDatabase } from "../../client/scripts/space-path.ts";
+import {
+  browserFrame,
+  commitGesture,
+} from "../../client/scripts/browser-transfers.ts";
+import { spaceDatabase, spacePath } from "../../client/scripts/space-path.ts";
 import {
   decodeDelegation,
   didFromPublicKey,
+  encodeRevocation,
   SigningKey,
+  signRevocation,
 } from "../../client/src/identity/mod.ts";
 import { decodeSigned } from "../../client/src/trusted/interaction.ts";
 import { rowLocation } from "../src/row/mod.ts";
@@ -168,7 +179,7 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
               page.on("websocket", (socket) => {
                 socket.on("framereceived", ({ payload }) => {
                   if (typeof payload === "string") return;
-                  const msg = decodeServerMessage(new Uint8Array(payload));
+                  const msg = decodeServerMessage(browserFrame(payload));
                   if (msg.kind !== "first") return;
                   const ids = new FrameReader(msg.identifiers, "payload");
                   ids.identifier(); // Session ID changes across reload.
@@ -218,6 +229,18 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
     }, ["--disable-updater-scheduler"]);
   });
 });
+
+/** The server that a page uses, for a test that acts beside the page. */
+interface ServerOfPage {
+  url: string;
+  identity: string;
+
+  /** The directory that holds the server's files. */
+  root: string;
+
+  /** The key of the person who signed in. */
+  owner: SigningKey;
+}
 
 /** Refuses chosen sessions of a page, and counts what the others do. */
 function refuseSessions(page: Page) {
@@ -451,7 +474,8 @@ async function exerciseInstance(
     update: (edit: (text: string) => string) => Promise<void>,
     call: (verb: string) => Promise<void>,
     disconnects: () => number,
-  ) => Promise<void>,
+    server: ServerOfPage,
+  ) => Promise<{ redrawn: number } | void>,
   standalone = false,
   imports: readonly string[] = [],
   otherQuota?: number,
@@ -477,7 +501,7 @@ async function exerciseInstance(
           socket.on("close", () => disconnects++);
           socket.on("framereceived", ({ payload }) => {
             if (typeof payload === "string") return;
-            const message = decodeServerMessage(new Uint8Array(payload));
+            const message = decodeServerMessage(browserFrame(payload));
             if (message.kind !== "editors") return;
             for (const { update, editors } of message.updates) {
               if (update.kind === "presence" && update.admitted) {
@@ -491,25 +515,37 @@ async function exerciseInstance(
         });
         await page.goto(route.href);
         await page.getByLabel("Identity key file").setInputFiles(file);
-        await visit(page, file, update, async (verb) => {
-          const driver = await RowDriver.connectDirectory(
-            deployment.url,
-            owner.key,
-            deployment.identity,
-            space,
-          );
-          try {
-            const target = await driver.describe(instance);
-            const { id } = target.exports.find((e) => e.name === verb)!;
-            const outcome = await driver.call(id, spaceArguments(new Map()), {
-              instance,
-              planHash: target.planHash,
-            });
-            expect(outcome.kind).toBe("committed");
-          } finally {
-            await driver.close();
-          }
-        }, () => disconnects);
+        let redrawn = 0;
+        page.on("console", (message) => {
+          if (message.text().includes("was drawn again")) redrawn++;
+        });
+        const expected = await visit(
+          page,
+          file,
+          update,
+          async (verb) => {
+            const driver = await RowDriver.connectDirectory(
+              deployment.url,
+              owner.key,
+              deployment.identity,
+              space,
+            );
+            try {
+              const target = await driver.describe(instance);
+              const { id } = target.exports.find((e) => e.name === verb)!;
+              const outcome = await driver.call(id, spaceArguments(new Map()), {
+                instance,
+                planHash: target.planHash,
+              });
+              expect(outcome.kind).toBe("committed");
+            } finally {
+              await driver.close();
+            }
+          },
+          () => disconnects,
+          { ...deployment, root: dirname(assets), owner: owner.key },
+        );
+        expect({ redrawn }).toEqual(expected ?? { redrawn: 0 });
         expect(closed).toEqual([]);
         if (await page.locator("cf-code-editor").count()) {
           expect(admitted).toBe(true);
@@ -607,12 +643,19 @@ async function cutConnections(
     });
     server.onMessage((bytes) => {
       if (ended) return;
-      const reply = !cut || typeof bytes === "string"
+      // Edits inspect CRAB frames. Keep the original wire packet when the
+      // probe only observed the delivery.
+      const frame = typeof bytes !== "string" && bytes[0] === 0
+        ? Buffer.from(browserFrame(bytes))
+        : bytes;
+      const reply = !cut || typeof frame === "string"
         ? undefined
-        : decodeControl(new Uint8Array(bytes));
+        : decodeControl(new Uint8Array(frame));
       if (!cut || reply?.kind !== "welcome") {
-        const edited = edit(bytes);
-        if (edited !== undefined) socket.send(edited);
+        const edited = edit(frame);
+        if (edited !== undefined) {
+          socket.send(edited === frame ? bytes : edited);
+        }
         return;
       }
       ended = true;
@@ -820,10 +863,6 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         const shown = await recordPage(page);
         let workers = 0;
         page.on("worker", () => workers++);
-        let redrawn = 0;
-        page.on("console", (message) => {
-          if (message.text().includes("was drawn again")) redrawn++;
-        });
         const core = Promise.withResolvers<void>();
         await page.route("**/*.wasm", async (route) => {
           await core.promise;
@@ -873,7 +912,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         await page.getByRole("button", { name: "Save draft" }).click();
         await page.locator('p:text-is("Milk")').waitFor();
         expect(await kept.count()).toBe(1);
-        expect([opened.length, workers, redrawn]).toEqual([2, 1, 0]);
+        expect([opened.length, workers]).toEqual([2, 1]);
         expect(await page.getByText("Reload to try again.").count()).toBe(0);
         expect(await shown()).toEqual(["shell", "shell interrupted", "shell"]);
       });
@@ -933,6 +972,89 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         await page.reload();
         await stored.waitFor();
         expect(await stored.allInnerTexts()).toEqual(["Milk"]);
+      });
+    });
+  }
+
+  for (const replaced of [false, true]) {
+    const change = replaced
+      ? "the worker draws another screen"
+      : "a new row comes before it";
+    it(`sends a press on the server's drawing to its own row if ${change}`, async () => {
+      const source = new URL("./newest-first.fixture.tsx", import.meta.url);
+      await exerciseInstance(source, async (page) => {
+        const add = page.getByRole("button", { name: "Add" });
+        const tasks = page.locator("p", { hasText: "Task" });
+        const press = page.getByRole("button", { name: "Press 2" });
+        // The page shows its own rows before the server has them. The server's
+        // drawing has only stored rows, and so does another tab.
+        const stored = async (row: string) => {
+          const reader = await page.context().newPage();
+          await reader.goto(page.url());
+          await reader.getByText(row).waitFor();
+          await reader.close();
+        };
+        await add.click();
+        await page.getByText("Task 1: 0").waitFor();
+        await add.click();
+        await page.getByText("Task 2: 0").waitFor();
+        await stored("Task 2: 0");
+
+        let drawing: Uint8Array<ArrayBuffer> | undefined;
+        let old: Uint8Array<ArrayBuffer> | undefined;
+        let newer = Promise.withResolvers<void>();
+        await cutConnections(page, [], (bytes) => {
+          if (typeof bytes === "string") return bytes;
+          const message = decodeServerMessage(new Uint8Array(bytes));
+          if (message.kind === "frame" && message.deltas.length) {
+            newer.resolve();
+          }
+          if (message.kind !== "first" || !message.changes) return bytes;
+          drawing = message.changes;
+          return old
+            ? Buffer.from(encodeMessage({ ...message, changes: old }))
+            : bytes;
+        });
+        await page.reload();
+        await press.waitFor();
+        if (replaced) {
+          // The next drawing is older than its rows. In the worker's screen
+          // the new row has the number of the pressed one.
+          await add.click();
+          await page.getByText("Task 3: 0").waitFor();
+          await stored("Task 3: 0");
+          old = drawing;
+        }
+        expect(drawing).toBeDefined();
+
+        const core = Promise.withResolvers<void>();
+        await page.route("**/*.wasm", async (route) => {
+          await core.promise;
+          await route.continue();
+        });
+        await page.reload();
+        await press.waitFor();
+        expect(await tasks.allInnerTexts()).toEqual(["Task 2: 0", "Task 1: 0"]);
+        if (!replaced) {
+          const other = await page.context().newPage();
+          await other.goto(page.url());
+          newer = Promise.withResolvers();
+          await other.getByRole("button", { name: "Add" }).click();
+          await other.getByText("Task 3: 0").waitFor();
+          await newer.promise;
+        }
+        await press.click();
+        core.resolve();
+        // The local press and the other tab's insertion can appear in either order.
+        await page.getByText("Task 2: 1").waitFor();
+        await page.getByText("Task 3: 0").waitFor();
+        expect(await tasks.allInnerTexts()).toEqual([
+          "Task 3: 0",
+          "Task 2: 1",
+          "Task 1: 0",
+        ]);
+        expect(await page.getByRole("alert").count()).toBe(0);
+        return { redrawn: replaced ? 1 : 0 };
       });
     });
   }
@@ -1000,8 +1122,9 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         });
         server.onMessage((bytes) => {
           if (typeof bytes !== "string") {
-            if (bytes[5] === 5 && !spoiled) answered.resolve();
-            if (bytes[5] === 19) reasons.push(bytes.at(-1));
+            const frame = browserFrame(bytes);
+            if (frame[5] === 5 && !spoiled) answered.resolve();
+            if (frame[5] === 19) reasons.push(frame.at(-1));
           }
           socket.send(bytes);
         });
@@ -1854,6 +1977,65 @@ async function pressWithoutConnection(
   return { later, found };
 }
 
+/**
+ * Installs a pattern and visits the root of its space, then another instance.
+ * With `shows`, each of them shows a third instance first.
+ */
+async function visitRootAndInstance(
+  source: string,
+  shows: boolean,
+  visit: (page: Page) => Promise<void>,
+) {
+  const owner = ownerWithSeed();
+  await withDirectory(
+    owner.key,
+    owner.key.did,
+    async ({ url, identity }, _, assets) => {
+      const key = join(dirname(assets), "owner.key");
+      await Deno.writeFile(key, owner.seed, { mode: 0o600 });
+      const own = await board(url, identity, owner, source);
+      const other = await own.create(false);
+      if (shows) {
+        const card = await own.create(false);
+        for (const page of [own.root, other]) {
+          await show(own.driver, page, card);
+        }
+      }
+      await own.driver.close();
+      const base = new URL(url);
+      const space = didFromDigest(Uint8Array.fromHex(own.space));
+      await chrome(async (page) => {
+        for (const instance of ["~root", `cfrow1:${other}`]) {
+          const address = `cf://${base.host}/${space}/${instance}`;
+          await page.goto(rowLocation(base, { address, embed: false }).href);
+          if (instance === "~root") {
+            await page.getByLabel("Identity key file").setInputFiles(key);
+          }
+          await visit(page);
+        }
+      });
+    },
+    installBuild("../shell/src/row/start.ts"),
+    false,
+    {},
+    "commonfabric-row-server",
+    // The directory's space, the page's one, and the home of the visitor.
+    3,
+  );
+}
+
+/** Returns the edit of a shared text in a message of the page, if it has one. */
+function editIn(bytes: Bytes) {
+  // The page signs its events, which no other kind of message has.
+  if (bytes[5] !== 41) return;
+  const event = decodeSigned(bytes);
+  if (event.kind !== "event" || event.target.handler !== textHandler) return;
+  return { ...decodeTextEdit(event.arguments), session: event.sessionSlot };
+}
+
+/** The kinds of the server's messages that start with their number. */
+const numbered = [4, 5, 6, 7, 10, 11, 21, 23, 25, 27, 29, 34, 36, 45];
+
 describe("directory instances", { ignore: unavailable }, () => {
   for (const standalone of [true, false]) {
     const location = standalone
@@ -1906,6 +2088,173 @@ describe("directory instances", { ignore: unavailable }, () => {
         await page.reload();
         await message.waitFor();
       },
+    );
+  });
+  for (const shows of [false, true]) {
+    const beside = shows ? " beside an instance" : "";
+    it(`draws a part that keeps a session field${beside}`, async () => {
+      const source = `
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState,type PerSession} from "@commonfabric/pattern-language";
+type Entry = {card: InstanceRef<{title: string}>};
+type State = {title: Default<string,"Card">; cards: Default<Entry[],[]>};
+const add = handler<Entry,State>(({card},s)=>{s.cards.push({card});});
+type Open = {open: PerSession<Default<boolean,false>>};
+const toggle = handler<void,Open>((_,s)=>{s.open=!s.open;});
+const Details = pattern((s:PatternState<Open>)=>({
+  [UI]: <button onClick={toggle(s)}>{s.open ? "Close" : "Open"}</button>
+}));
+export const Page = pattern((s:PatternState<State>)=>({
+  title: s.title, add: add(s),
+  [UI]: <main><Details/>${
+        shows ? "{s.cards.map(({card})=><section>{card}</section>)}" : ""
+      }</main>
+}));`;
+      await visitRootAndInstance(source, shows, async (page) => {
+        const exact = true;
+        const closed = page.getByRole("button", { name: "Open", exact });
+        const open = page.getByRole("button", { name: "Close", exact });
+        // The card on the page draws the part once more.
+        await closed.nth(shows ? 1 : 0).waitFor();
+        await closed.first().click();
+        await open.waitFor();
+        expect(await closed.count()).toBe(shows ? 1 : 0);
+      });
+    });
+  }
+  it("updates a part that shows the result of an instance without a view", async () => {
+    const source = `
+import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternState} from "@commonfabric/pattern-language";
+const Greeting = pattern((s:PatternState<{name:string}>)=>({result:"Hello "+s.name}));
+type Greets = InstanceRef<{result:string;[UI]?:JSX.Element}>;
+const Shown = pattern((s:PatternState<{greeting:Greets}>)=>({[UI]:<p>{s.greeting.result}</p>}));
+const Card = pattern((s:PatternState<{name:string}>)=>{
+  const greeting = Greeting({name:s.name});
+  return {[UI]:<section><Shown greeting={greeting}/></section>};
+});
+type State = {name:Default<string,"Ada">};
+const rename = handler<void,State>((_,s)=>{s.name="Eve";});
+export default pattern((s:PatternState<State>)=>({
+  [UI]:<main><Card name={s.name}/><button onClick={rename(s)}>Rename</button></main>
+}));`;
+    await visitRootAndInstance(source, false, async (page) => {
+      const first = page.getByText("Hello Ada", { exact: true });
+      const renamed = page.getByText("Hello Eve", { exact: true });
+      await first.waitFor();
+      await page.getByRole("button", { name: "Rename", exact: true }).click();
+      await renamed.waitFor();
+      expect(await first.count()).toBe(0);
+      await page.reload();
+      await renamed.waitFor();
+    });
+  });
+  it("keeps the session fields of two uses of a part apart", async () => {
+    const source = `
+import {handler,pattern,UI,type Default,type PatternState,type PerSession} from "@commonfabric/pattern-language";
+type Open = {open: PerSession<Default<boolean,false>>};
+type Count = {count: PerSession<Default<number,0>>};
+const toggle = handler<void,Open>((_,s)=>{s.open=!s.open;});
+const count = handler<void,Count>((_,s)=>{s.count+=1;});
+const Part = pattern((s:PatternState<Open & Count>)=>({
+  [UI]: <p>{s.open ? "open" : "closed"} {s.count}<button onClick={count(s)}>Count</button></p>
+}));
+const Own = pattern((_:PatternState<{}>)=>({[UI]: <section><Part/></section>}));
+export default pattern((s:PatternState<Open>)=>({
+  [UI]: <main><Part open={s.open}/><Own/><button onClick={toggle(s)}>Page</button></main>
+}));`;
+    await visitRootAndInstance(source, false, async (page) => {
+      const parts = page.locator("p").filter({ hasText: "Count" });
+      const shown = async (passed: string, own: string) => {
+        await parts.nth(0).getByText(passed).waitFor();
+        await parts.nth(1).getByText(own).waitFor();
+      };
+      const press = (name: string, nth = 0) =>
+        page.getByRole("button", { name, exact: true }).nth(nth).click();
+      await shown("closed 0", "closed 0");
+      await press("Count", 1);
+      await shown("closed 0", "closed 1");
+      await press("Page");
+      await shown("open 0", "closed 1");
+      await press("Count");
+      await press("Count");
+      await shown("open 2", "closed 1");
+      await press("Page");
+      await shown("closed 2", "closed 1");
+    });
+  });
+  it("keeps the person signed in while their Home is closed", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (
+        page,
+        _key,
+        _update,
+        _call,
+        _disconnects,
+        { url, identity, root, owner },
+      ) => {
+        const save = page.getByRole("button", { name: "Save draft" });
+        const draft = page.locator("cf-input input");
+        await save.waitFor();
+
+        const home = spaceDigest(owner.did);
+        const connect = () =>
+          RowDriver.connectDirectory(url, owner, identity, home);
+        let driver = await connect();
+        const instance = await driver.spaceInstance();
+        const revoke = () => {
+          const statement = signRevocation(
+            owner,
+            owner.did,
+            crypto.getRandomValues(new Uint8Array(16)),
+          );
+          return driver.event(
+            spaceVerbs.revokeDelegation,
+            spaceArguments(
+              new Map([[1, {
+                kind: "bytes",
+                value: encodeRevocation(statement),
+              }]]),
+            ),
+            undefined,
+            { instance },
+          );
+        };
+        // Home creates the journal tables on the first write. The page
+        // can open before sign-in has recorded the device's delegation.
+        expect((await driver.invoke(revoke())).kind).toBe("committed");
+        const revocation = revoke();
+        // The server can neither finish this write nor open the Home again. It
+        // can still read which delegations are revoked.
+        const journal = spacePath(root, "restore", home) + ".entries";
+        using entries = new DatabaseSync(journal);
+        // Sign-in can still be writing the Home. Wait for the journal's write
+        // lock and install both triggers before the server can write again.
+        entries.exec("PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE");
+        for (const table of ["statements", "bounds"]) {
+          entries.exec(
+            `CREATE TRIGGER full_${table} BEFORE INSERT ON ${table}
+             BEGIN SELECT RAISE(ABORT,'No space left'); END;`,
+          );
+        }
+        entries.exec("COMMIT");
+        // This write closes the Home and ends the connection, unless the page
+        // has written to the Home before it.
+        const ended = { kind: "ended" } as const;
+        const first = await driver.invoke(revocation).catch(() => ended);
+        expect(["ended", "busy"]).toContain(first.kind);
+        await driver.close();
+        driver = await connect();
+        expect((await driver.invoke(revocation)).kind).toBe("busy");
+        await driver.close();
+
+        await page.reload();
+        await draft.pressSequentially("Milk");
+        await page.locator('span:text-is("Milk")').waitFor();
+        await save.click();
+        await page.locator('p:text-is("Milk")').waitFor();
+        expect(await page.getByText("Session ended").count()).toBe(0);
+      },
+      true,
     );
   });
   it("commits a present or absent optional session draft", async () => {
@@ -2210,7 +2559,7 @@ describe("directory instances", { ignore: unavailable }, () => {
           sockets.push(route);
           server.onMessage((data) => {
             if (typeof data !== "string") {
-              const message = decodeServerMessage(new Uint8Array(data));
+              const message = decodeServerMessage(browserFrame(data));
               // The page also gets frames that only answer its own requests.
               if (message.kind === "frame") {
                 reused = Math.max(reused, reusedParts(message));
@@ -2358,7 +2707,7 @@ describe("directory instances", { ignore: unavailable }, () => {
         });
         await page.reload();
         const interrupted = page.getByText("Connection interrupted.");
-        await interrupted.waitFor();
+        await page.getByText("cannot open your Home").waitFor();
         refusals = 1;
         await draft.waitFor();
         expect(refused).toBeGreaterThanOrEqual(2);
@@ -2396,7 +2745,9 @@ describe("directory instances", { ignore: unavailable }, () => {
         });
         const loaded = page.waitForEvent("load");
         await page.getByLabel("Identity key file").setInputFiles(key);
-        await page.getByText("The server is busy. Trying again…").waitFor();
+        await page.getByText(
+          "The server is busy or cannot open your Home. Trying again…",
+        ).waitFor();
         refuse.next(1);
         await loaded;
         expect(refuse.refused).toBeGreaterThanOrEqual(2);
@@ -2421,7 +2772,9 @@ describe("directory instances", { ignore: unavailable }, () => {
         refuse.next(Infinity);
         await page.getByRole("button", { name: "New persona profile" }).click();
         // The person sees why nothing else happens.
-        await page.getByText("The server is busy. Trying again…").waitFor();
+        await page.getByText(
+          "The server is busy or cannot open your Home. Trying again…",
+        ).waitFor();
         refuse.alternate();
         await page.getByLabel("Identity key file").setInputFiles(key);
         const loaded = page.waitForEvent("load");
@@ -2484,7 +2837,7 @@ describe("directory instances", { ignore: unavailable }, () => {
             server.send(message);
           });
           server.onMessage((message) => {
-            const bytes = new Uint8Array(message as Buffer);
+            const bytes = browserFrame(message as Buffer);
             if (hasRoute(bytes[5])) {
               if (held) return;
             } else {
@@ -2548,7 +2901,9 @@ describe("directory instances", { ignore: unavailable }, () => {
         await page.getByRole("button", { name: "My Spaces" }).click();
         refuse.next(Infinity);
         await page.getByRole("button", { name: "New persona profile" }).click();
-        await page.getByText("The server is busy. Trying again…").waitFor();
+        await page.getByText(
+          "The server is busy or cannot open your Home. Trying again…",
+        ).waitFor();
         // Each attempt reads the server's address first.
         const address = "/.well-known/cf-server";
         const attempt = page.waitForRequest((r) => r.url().includes(address));
@@ -2567,6 +2922,198 @@ describe("directory instances", { ignore: unavailable }, () => {
       [],
       5,
     );
+  });
+
+  describe("a person who leaves a note", () => {
+    const note = new URL(
+      "../../../patterns/system/notes/note.tsx",
+      import.meta.url,
+    );
+    const open = (page: Page) =>
+      page.locator("cf-code-editor[data-version] textarea:not([readonly])");
+    const text = "Milk and honey";
+
+    /** Waits until the page shows the text, saved. */
+    const saved = (page: Page) =>
+      page.locator("cf-code-editor").evaluate(
+        async (editor: HTMLElement, text) => {
+          const end = performance.now() + 30_000;
+          while (true) {
+            const value = editor.shadowRoot?.querySelector("textarea")?.value;
+            const { pending } = editor.dataset;
+            if (value === text && pending === "false") return;
+            if (performance.now() > end) {
+              const state = JSON.stringify({ value, pending });
+              throw new Error(`The editor has to show "${text}", has ${state}`);
+            }
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+        },
+        text,
+      );
+
+    /** Records each question whether to leave the page, and agrees. */
+    const questions = (page: Page) => {
+      const asked: string[] = [];
+      page.on("dialog", async (dialog) => {
+        asked.push(dialog.type());
+        await dialog.accept();
+      });
+      return asked;
+    };
+
+    it("finds all letters that they typed just before on a slow connection", async () => {
+      await exerciseInstance(note, async (page) => {
+        await open(page).waitFor();
+        const asked = questions(page);
+        // A second letter waits this long for the answer to the first.
+        await page.routeWebSocket(/\/ws$/, (socket) => {
+          const server = socket.connectToServer();
+          server.onMessage((message) => {
+            setTimeout(() => socket.send(message), 300);
+          });
+        });
+        await page.reload();
+        await open(page).pressSequentially(text);
+        const address = page.url();
+        await page.getByRole("link", { name: "Members" }).click();
+        await page.waitForURL((url) => url.href !== address);
+        expect(asked).toEqual([]);
+        // The page waited for the server, and left nothing for the next one.
+        expect(
+          await page.evaluate(() => sessionStorage.getItem("cf.row.unsaved.1")),
+        ).toBe(null);
+        await page.goto(address);
+        await saved(page);
+      }, true);
+    });
+
+    it("stays on the page when a text was not saved, and shows it", async () => {
+      await exerciseInstance(note, async (page) => {
+        await open(page).waitFor();
+        const asked = questions(page);
+        let refuse: (() => void) | undefined;
+        await page.routeWebSocket(/\/ws$/, (socket) => {
+          const server = socket.connectToServer();
+          /** The number of the last message in each session. */
+          const last = new Map<number, bigint>();
+          server.onMessage((message) => {
+            socket.send(message);
+            if (typeof message === "string") return;
+            const bytes = browserFrame(message);
+            if (!numbered.includes(bytes[5]!)) return;
+            const seq = new DataView(bytes.buffer).getBigUint64(10, true);
+            last.set(routeFrame(bytes).session, seq);
+          });
+          socket.onMessage((message) => {
+            const edit = typeof message !== "string" &&
+              editIn(new Uint8Array(message));
+            if (!edit) return server.send(message);
+            // The edit gets lost, and then the person may not see the text.
+            const { subId, view, hole, at, session } = edit;
+            refuse = () =>
+              socket.send(Buffer.from(encodeMessage({
+                kind: "editors",
+                ...(session && { session }),
+                seq: last.get(session)! + 1n,
+                updates: [{
+                  editors: [{ subId, view, hole, at: at! }],
+                  update: { kind: "editorClosed", reason: "withheld" },
+                }],
+              })));
+          });
+        });
+        await page.reload();
+        await open(page).pressSequentially(text);
+        const address = page.url();
+        const members = page.getByRole("link", { name: "Members" });
+        await members.click();
+        await page.getByText("Saving what you typed").waitFor();
+        refuse!();
+        await page.getByText("Some of what you typed was not saved.").waitFor();
+        expect(page.url()).toBe(address);
+        // The route sends the closure directly to the editor. The server's
+        // socket sees no closure, and the editor shows the reason exactly once.
+        const editor = page.locator("cf-code-editor");
+        const reason = editor.getByText("This text is not shown to you");
+        expect(await reason.count()).toBe(1);
+        const report = editor.getByText(text);
+        expect(await report.count()).toBe(1);
+        await members.click();
+        await page.waitForURL((url) => url.href !== address);
+        expect(asked).toEqual([]);
+      }, true);
+    });
+
+    it("goes at once when they press again, and finds all letters", async () => {
+      await exerciseInstance(note, async (page) => {
+        await open(page).waitFor();
+        const asked = questions(page);
+        const sockets = new Set<WebSocketRoute>();
+        await page.routeWebSocket(/\/ws$/, (socket) => {
+          sockets.add(socket);
+          const server = socket.connectToServer();
+          server.onMessage((message) => {
+            if (sockets.has(socket)) socket.send(message);
+          });
+        });
+        // Without this timer, only the second press ends the wait.
+        await page.addInitScript(() => {
+          const { setTimeout } = globalThis;
+          const timer = (run: () => void, ms?: number, ...rest: []) =>
+            ms === 5_000 ? 0 : setTimeout(run, ms, ...rest);
+          Object.assign(globalThis, { setTimeout: timer });
+        });
+        await page.reload();
+        await open(page).waitFor();
+        // The server stores the first letter, and the page never learns it.
+        sockets.clear();
+        await open(page).pressSequentially(text);
+        const address = page.url();
+        const members = page.getByRole("link", { name: "Members" });
+        await members.click();
+        await page.getByText("Saving what you typed").waitFor();
+        expect(page.url()).toBe(address);
+        await members.click();
+        await page.waitForURL((url) => url.href !== address);
+        expect(asked).toEqual([]);
+        await page.goto(address);
+        await saved(page);
+        await page.reload();
+        await saved(page);
+      }, true);
+    });
+
+    it("finds all letters that they typed without a connection", async () => {
+      await exerciseInstance(note, async (page) => {
+        await open(page).waitFor();
+        const asked = questions(page);
+        const sockets: WebSocketRoute[] = [];
+        let online = Promise.resolve();
+        await page.routeWebSocket(/\/ws$/, async (route) => {
+          await online;
+          route.connectToServer();
+          sockets.push(route);
+        });
+        await page.reload();
+        await open(page).waitFor();
+        const back = Promise.withResolvers<void>();
+        online = back.promise;
+        await Promise.all(sockets.map((socket) => socket.close()));
+        await page.getByText("Connection interrupted.").waitFor();
+        await open(page).pressSequentially(text);
+        const address = page.url();
+        await page.getByRole("link", { name: "Members" }).click();
+        await page.waitForURL((url) => url.href !== address);
+        expect(asked).toEqual([]);
+        back.resolve();
+        await page.goto(address);
+        await saved(page);
+        // The text is stored, and stored once.
+        await page.reload();
+        await saved(page);
+      }, true);
+    });
   });
   it("keeps a separate session count for repeated static tabs", async () => {
     await exerciseInstance(

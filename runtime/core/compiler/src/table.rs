@@ -838,6 +838,21 @@ pub fn language() -> Table {
             ],
         ),
         (
+            "cf-progress",
+            "CFProgress",
+            vec![
+                ("value", "?number"),
+                ("max", "?number"),
+                ("indeterminate", "?boolean"),
+            ],
+        ),
+        ("cf-tones", "CFTones", vec![("notes", "string")]),
+        (
+            "cf-hover-reveal",
+            "CFHoverReveal",
+            vec![("revealed", "?boolean")],
+        ),
+        (
             "cf-chip",
             "CFChip",
             vec![

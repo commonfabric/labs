@@ -38,7 +38,14 @@ pub(crate) struct Delivery {
     pub request: SubscribeMessage,
     pub file: BlobRef,
     pub hash: commonfabric_core_ir::plan::PlanHash,
-    pub controls: super::application::Controls,
+}
+
+/// The engine distinguishes a page waiting for a wish from one that
+/// no longer shows the file at the requested location.
+pub(crate) enum Rechecked {
+    Released(BlobRef),
+    Unavailable,
+    Missing,
 }
 
 /// What one attempt to fetch a file received from the place it names.
@@ -58,6 +65,7 @@ pub(super) enum Fetched {
     Refused,
 }
 
+#[derive(Clone)]
 pub(crate) struct Location {
     pub instance: SpaceId,
     pub view: u32,
@@ -74,17 +82,18 @@ fn may_read(live: &Live, peer: &Peer) -> bool {
 }
 
 /// The spaces of the files that the peer was sent at `at`.
-fn sent_from(live: &Live, peer: &Peer, at: &Location) -> BTreeSet<SpaceId> {
+fn sent_from(
+    live: &Live,
+    peer: &Peer,
+    at: &Location,
+    delivered: Option<&Delivery>,
+) -> BTreeSet<SpaceId> {
     let demands = live
         .subscribers
         .get(&peer.id)
         .into_iter()
         .flat_map(|watcher| &watcher.demands)
         .filter_map(|(&sub, demand)| Some(demand.application.as_ref()?.file(sub, at)?.space));
-    let delivered = live
-        .engine
-        .as_ref()
-        .and_then(|engine| engine.delivered_file(peer, at));
     demands.chain(delivered.map(|d| d.file.space)).collect()
 }
 
@@ -291,7 +300,8 @@ impl Shared {
     /// The server does not know that, and the agent's tool checks it, as it does
     /// for text (EFFECT-76, AGENT-56).
     pub(crate) fn may_download(&self, mut turn: Turn, peer: &Peer) -> HostResult<bool> {
-        turn.slot.wake(self, turn.id)?;
+        let id = turn.id;
+        self.wake_as(&mut turn.slot, id, peer, None)?;
         Ok(turn
             .slot
             .live
@@ -308,7 +318,8 @@ impl Shared {
         bytes: &[u8],
         from_address: bool,
     ) -> HostResult<Option<Result<serde_json::Value, ()>>> {
-        turn.slot.wake(self, turn.id)?;
+        let id = turn.id;
+        self.wake_as(&mut turn.slot, id, peer, None)?;
         let Some(live) = turn.slot.live.as_ref() else {
             return Ok(None);
         };
@@ -372,8 +383,10 @@ impl Shared {
         const ATTEMPTS: usize = 4;
         let at = Arc::new(at);
         let mut spaces = BTreeSet::from([space]);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         for _ in 0..ATTEMPTS {
-            let Some(mut turns) = self.ordered_turns(&spaces).await else {
+            let turns = tokio::time::timeout_at(deadline, self.ordered_turns(&spaces));
+            let Ok(Some(mut turns)) = turns.await else {
                 break;
             };
             let (shared, peer, at) = (self.clone(), peer.clone(), at.clone());
@@ -394,40 +407,43 @@ impl Shared {
         Some(Err(()))
     }
 
+    /// Opens a page or one of its file sources for a peer who can read it.
+    fn file_space<'a>(&self, turn: &'a mut Turn, peer: &Peer) -> HostResult<Option<&'a Live>> {
+        self.wake_as(&mut turn.slot, turn.id, peer, None)?;
+        Ok(turn
+            .slot
+            .live
+            .as_deref()
+            .filter(|live| may_read(live, peer)))
+    }
+
     /// Evaluates the value at `at` for the peer and reads the file it holds,
     /// which can belong to another space (EFFECT-59). `sources` are the turns
     /// that the caller holds besides `turn`.
     pub(super) fn fetch(
         &self,
         turn: &mut Turn,
-        sources: BTreeMap<SpaceId, Turn>,
+        mut sources: BTreeMap<SpaceId, Turn>,
         peer: &Peer,
         at: &Location,
     ) -> Fetched {
         #[cfg(any(test, debug_assertions))]
         let _turn = super::remote::Active::enter();
         let id = turn.id;
-        if turn.slot.wake(self, id).is_err() {
-            return Fetched::Unavailable;
-        }
-        let Some(live) = turn.slot.live.as_deref() else {
-            return Fetched::Refused;
+        let live = match self.file_space(turn, peer) {
+            Ok(Some(live)) => live,
+            Ok(None) => return Fetched::Refused,
+            Err(_) => return Fetched::Unavailable,
         };
-        let _isolated = Isolated::new(&live.notes, &[]);
-        live.notes.sources.replace(sources);
-        self.fetch_from(live, id, peer, at)
-    }
-
-    fn fetch_from(&self, live: &Live, id: SpaceId, peer: &Peer, at: &Location) -> Fetched {
-        if !may_read(live, peer) {
-            return Fetched::Refused;
-        }
+        let delivered = live
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.delivered_file(peer, at));
         // The evaluation and the read below use one turn of the file's space,
         // so no change of a role, a label or a row there can come between.
-        let notes = &live.notes;
         let mut readable = BTreeSet::new();
         let mut missing = BTreeSet::new();
-        for space in sent_from(live, peer, at) {
+        for space in sent_from(live, peer, at, delivered.as_ref()) {
             if space == id {
                 readable.insert(space);
                 continue;
@@ -436,7 +452,6 @@ impl Shared {
             if self.elsewhere(space) {
                 continue;
             }
-            let mut sources = notes.sources.borrow_mut();
             let turn = match sources.entry(space) {
                 Entry::Occupied(turn) => turn.into_mut(),
                 Entry::Vacant(place) => match self.available(space) {
@@ -447,17 +462,14 @@ impl Shared {
                     }
                 },
             };
-            if turn.slot.wake(self, space).is_err() {
-                missing.insert(space);
-                continue;
-            }
-            if turn
-                .slot
-                .live
-                .as_ref()
-                .is_some_and(|live| may_read(live, peer))
-            {
-                readable.insert(space);
+            match self.file_space(turn, peer) {
+                Ok(Some(_)) => {
+                    readable.insert(space);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    missing.insert(space);
+                }
             }
         }
         if !missing.is_empty() {
@@ -466,7 +478,39 @@ impl Shared {
         if readable.is_empty() {
             return Fetched::Refused;
         }
-        let Some(file) = self.evaluate(live, id, peer, at) else {
+        let mut checked = Rechecked::Missing;
+        if let Some(delivery) = delivered.filter(|d| readable.contains(&d.file.space)) {
+            let mut needed = BTreeSet::new();
+            let result = turn.slot.update(|live| {
+                let (live, file) =
+                    live.check_file(peer, at.clone(), delivery, &mut sources, &mut needed)?;
+                checked = file;
+                Ok(live)
+            });
+            if result.is_err() {
+                return Fetched::Unavailable;
+            }
+            if !needed.is_empty() {
+                needed.retain(|&space| !self.elsewhere(space));
+                return if needed.is_empty() {
+                    Fetched::Unavailable
+                } else {
+                    Fetched::Needs(needed)
+                };
+            }
+        }
+        let Some(live) = turn.slot.live.as_deref() else {
+            return Fetched::Unavailable;
+        };
+        let _isolated = Isolated::new(&live.notes, &[]);
+        live.notes.sources.replace(sources);
+        let notes = &live.notes;
+        let file = match checked {
+            Rechecked::Released(file) => Some(file),
+            Rechecked::Unavailable => return Fetched::Unavailable,
+            Rechecked::Missing => self.evaluate(live, id, peer, at),
+        };
+        let Some(file) = file else {
             let mut lacking = notes.busy_sources.take();
             let remote = notes.remote.borrow();
             lacking.extend(remote.lacking.union(&remote.closed));
@@ -501,12 +545,9 @@ impl Shared {
     }
 
     fn evaluate(&self, live: &Live, space: SpaceId, peer: &Peer, at: &Location) -> Option<BlobRef> {
-        let verify = |request: SubscribeMessage, branch, sent: &BlobRef, engine| {
+        let verify = |request: SubscribeMessage, branch, sent: &BlobRef| {
             let mut fresh =
                 Demand::new(live, peer, &request, &ReadOptions::default(), branch, None)?;
-            if let Some((hash, controls)) = engine {
-                fresh.application.as_mut()?.for_fetch(hash, controls)?;
-            }
             fresh.release(
                 live,
                 peer,
@@ -517,36 +558,25 @@ impl Shared {
             let current = fresh.application.as_ref()?.file(request.sub_id, at)?;
             (current == sent).then(|| current.clone())
         };
-        live.subscribers
-            .get(&peer.id)
-            .and_then(|watcher| {
-                watcher.demands.iter().find_map(|(&sub, demand)| {
-                    let sent = demand.application.as_ref()?.file(sub, at)?;
-                    let request = SubscribeMessage {
-                        sub_id: sub,
-                        request_id: demand.request,
-                        space: space.to_vec(),
-                        instance: at.instance.to_vec(),
-                        view: demand.view,
-                        parameters: demand.parameters.clone(),
-                        window: demand.window.clone(),
-                        held_plan_hashes: vec![],
-                        positions: None,
-                        include_changes: false,
-                        session_values: vec![],
-                    };
-                    verify(request, demand.branch, sent, None)
-                })
+        live.subscribers.get(&peer.id).and_then(|watcher| {
+            watcher.demands.iter().find_map(|(&sub, demand)| {
+                let sent = demand.application.as_ref()?.file(sub, at)?;
+                let request = SubscribeMessage {
+                    sub_id: sub,
+                    request_id: demand.request,
+                    space: space.to_vec(),
+                    instance: at.instance.to_vec(),
+                    view: demand.view,
+                    parameters: demand.parameters.clone(),
+                    window: demand.window.clone(),
+                    held_plan_hashes: vec![],
+                    positions: None,
+                    include_changes: false,
+                    session_values: vec![],
+                };
+                verify(request, demand.branch, sent)
             })
-            .or_else(|| {
-                let delivery = live.engine.as_ref()?.delivered_file(peer, at)?;
-                verify(
-                    delivery.request,
-                    None,
-                    &delivery.file,
-                    Some((delivery.hash, delivery.controls)),
-                )
-            })
+        })
     }
 
     fn schedule_file_collection(&self, id: SpaceId, deadline: u64) {

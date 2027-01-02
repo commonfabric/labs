@@ -98,7 +98,13 @@ pub(super) async fn gets(
 }
 
 /// Reads an exported number of an instance.
-async fn shows(desk: &mut Desk, target: Space, name: &str, branch: Option<u64>, number: u32) {
+pub(super) async fn shows(
+    desk: &mut Desk,
+    target: Space,
+    name: &str,
+    branch: Option<u64>,
+    number: u32,
+) {
     let view = exported(desk, target, name).await.unwrap();
     let read = rows(&mut desk.owner, target, view, branch).await;
     assert_value(&read, Value::Number(f64::from(number).to_bits()));
@@ -110,7 +116,7 @@ pub(super) async fn press(desk: &mut Desk, target: Space, verb: &str) -> u8 {
     n
 }
 
-async fn press_on_branch(desk: &mut Desk, target: Space, verb: &str, branch: u64) {
+pub(super) async fn press_on_branch(desk: &mut Desk, target: Space, verb: &str, branch: u64) {
     let n = desk.next();
     let event = unit_event(&mut desk.owner, target, verb, n).await;
     let event = ClientMessage::Event(event).encode_scoped(Some(branch));
@@ -177,6 +183,26 @@ async fn an_undo_and_a_branch_work_on_the_cards_that_a_page_creates() {
             shows(&mut desk, card, name, None, merged + 1).await;
         }
     }
+    desk.server.stop().await;
+}
+
+/// A branch keeps the refusal for a retry and creates no instance.
+#[tokio::test]
+async fn a_branch_reports_instance_creation_as_unsupported() {
+    let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
+    let app = desk.install(&MAKER.replace("NAME", "maker")).await;
+    let branch = desk.branch().await;
+    let n = desk.next();
+    let add = unit_event(&mut desk.owner, app.address, "add", n).await;
+    for _ in 0..2 {
+        let reply = answered(&mut desk, &add, branch).await;
+        assert_eq!(
+            refused(&reply),
+            ReasonClass::Unsupported(Unsupported::Branch)
+        );
+    }
+    assert!(cards(&desk, &[&root, &app]).is_empty());
+    shows(&mut desk, app.address, "count", Some(branch), 0).await;
     desk.server.stop().await;
 }
 
@@ -283,7 +309,7 @@ async fn a_text_for_somebody_else_leaves_the_rest_of_a_branch() {
 }
 
 /// Sends an event to a branch and returns the answer.
-async fn answered(desk: &mut Desk, event: &EventMessage, branch: u64) -> FrameMessage {
+pub(super) async fn answered(desk: &mut Desk, event: &EventMessage, branch: u64) -> FrameMessage {
     let event = ClientMessage::Event(event.clone()).encode_scoped(Some(branch));
     let reply = exchange(&mut desk.owner, event.unwrap()).await;
     FrameMessage::decode_batch(&reply).unwrap().0
@@ -297,9 +323,9 @@ fn refused(reply: &FrameMessage) -> ReasonClass {
     reason.class()
 }
 
-const OTHER: u8 = 2;
+pub(super) const OTHER: u8 = 2;
 
-async fn counted(desk: &mut Desk, app: &App, branch: Option<u64>, count: u32) {
+pub(super) async fn counted(desk: &mut Desk, app: &App, branch: Option<u64>, count: u32) {
     let read = rows(&mut desk.owner, app.address, app.count, branch).await;
     assert_value(&read, Value::Number(f64::from(count).to_bits()));
 }
@@ -317,7 +343,7 @@ async fn goes_on(mut desk: Desk, app: &App, count: u32) -> Desk {
     desk
 }
 
-async fn granted(desk: &mut Desk, to: u8, role: Role) {
+pub(super) async fn granted(desk: &mut Desk, to: u8, role: Role) {
     let n = desk.next();
     commit(
         &mut desk.owner,
@@ -328,10 +354,21 @@ async fn granted(desk: &mut Desk, to: u8, role: Role) {
     .await;
 }
 
-type Version = ([u8; 32], commonfabric_core_compiler::PlanLock);
+pub(super) type Version = ([u8; 32], commonfabric_core_compiler::PlanLock);
 
 /// Saves the second version of a pattern on a branch.
-async fn save_on(desk: &mut Desk, app: &App, source: String, branch: u64) -> Version {
+pub(super) async fn save_on(desk: &mut Desk, app: &App, source: String, branch: u64) -> Version {
+    save_after(desk, (1, &app.lock), source, branch).await
+}
+
+/// Saves a version on a branch that has the revision `before`.
+pub(super) async fn save_after(
+    desk: &mut Desk,
+    before: (u64, &commonfabric_core_compiler::PlanLock),
+    source: String,
+    branch: u64,
+) -> Version {
+    let (revision, lock) = before;
     let save = SourceMessage::SavePattern {
         request_id: 4,
         space: desk.space.0.to_vec(),
@@ -340,10 +377,10 @@ async fn save_on(desk: &mut Desk, app: &App, source: String, branch: u64) -> Ver
         bundle: SourceBundle {
             entry: "main.tsx".into(),
             modules: [("main.tsx".into(), source)].into(),
-            lock: Some(app.lock.to_json().unwrap().into_bytes()),
+            lock: Some(lock.to_json().unwrap().into_bytes()),
         },
     };
-    let mut options = options(desk.next(), Condition::ExpectedRevision(1));
+    let mut options = options(desk.next(), Condition::ExpectedRevision(revision));
     options.branch = Some(branch);
     let (saved, _) = save_message(&mut desk.owner, save, options).await;
     let SaveResult::Accepted {
@@ -358,7 +395,12 @@ async fn save_on(desk: &mut Desk, app: &App, source: String, branch: u64) -> Ver
 }
 
 /// An event for a verb of a version that only a branch has.
-async fn verb_of(desk: &mut Desk, app: &App, (plan, lock): &Version, verb: &str) -> EventMessage {
+pub(super) async fn verb_of(
+    desk: &mut Desk,
+    app: &App,
+    (plan, lock): &Version,
+    verb: &str,
+) -> EventMessage {
     let n = desk.next();
     let mut event = unit_event(&mut desk.owner, app.address, "add", n).await;
     event.handler = lock.exports.active[&format!("verb:entry#Page.{verb}")];

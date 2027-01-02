@@ -22,11 +22,15 @@ mod seek;
 use crate::eval::{EvalCounters, Evaluator};
 #[cfg(not(target_arch = "wasm32"))]
 mod projection;
+#[cfg(not(target_arch = "wasm32"))]
+mod repeated;
 mod state;
 pub(crate) use positions::Positions;
 use positions::Searched;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use projection::Projection;
+#[cfg(not(target_arch = "wasm32"))]
+pub use repeated::{CallCounts, RepeatedCalls};
 
 use commonfabric_core_ir::plan::MAX_CALLS;
 const MAX_FRAMES: usize = 64;
@@ -41,6 +45,9 @@ enum FailureKind {
     Bound(Limit, u64),
     /// An operand that is a failed value.
     Unavailable,
+    /// A read through a reference to a row that is gone, or that the browser
+    /// does not have.
+    RemovedRow,
     Policy,
 }
 
@@ -67,7 +74,7 @@ impl Failure {
     /// The reason that a view gives where this failure ends an expression.
     fn reason(&self) -> Option<UnavailableReason> {
         match &*self.0 {
-            FailureKind::Unavailable => Some(UnavailableReason::Error),
+            FailureKind::Unavailable | FailureKind::RemovedRow => Some(UnavailableReason::Error),
             FailureKind::Run(fault) if fault.is_computation() => Some(UnavailableReason::Error),
             _ => None,
         }
@@ -90,6 +97,14 @@ impl Failure {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn read_refused() -> Self {
         RunFault::ReadRefused.into()
+    }
+
+    fn removed_row() -> Self {
+        Self(Box::new(FailureKind::RemovedRow))
+    }
+
+    fn is_removed_row(&self) -> bool {
+        matches!(*self.0, FailureKind::RemovedRow)
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -151,6 +166,8 @@ struct Slot {
     datum: Datum,
     mutable: Option<Rc<RefCell<LocalCollection>>>,
     scan_item: bool,
+    /// The integrity that an instruction needs to use this state input.
+    requires: Option<PolicyId>,
 }
 
 impl Slot {
@@ -159,6 +176,7 @@ impl Slot {
             datum,
             mutable: None,
             scan_item: false,
+            requires: None,
         }
     }
 
@@ -192,6 +210,7 @@ impl Slot {
             datum: Datum::new(Value::Undefined, datum.label),
             mutable: Some(cell),
             scan_item: false,
+            requires: None,
         }
     }
 }
@@ -421,6 +440,12 @@ struct Machine<'p, 'e, 'k> {
     #[cfg(not(target_arch = "wasm32"))]
     display_reads: Option<Rc<crate::runtime::DisplayReads>>,
     handed: Option<Handed>,
+    /// The calls whose results this run uses again.
+    #[cfg(not(target_arch = "wasm32"))]
+    repeated: Option<Rc<repeated::Calls>>,
+    /// Set by a call that depends on more than its arguments.
+    #[cfg(not(target_arch = "wasm32"))]
+    varies: std::cell::Cell<bool>,
 }
 
 /// What the statements of each function of a view can do, once something has
@@ -511,6 +536,17 @@ pub(crate) fn execute(
             (0, branch, legacy_reasons)
         }
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let repeated = evaluator
+        .repeated_calls
+        .filter(|_| handler.is_none() && editor.is_none() && query.display_reads.is_none())
+        .and_then(|calls| {
+            calls.of(
+                evaluator.plan.hash(),
+                labels.public().class_id(),
+                evaluator.session,
+            )
+        });
     let mut vm = Machine {
         plan: evaluator.plan(),
         environment: &environment,
@@ -548,11 +584,15 @@ pub(crate) fn execute(
         #[cfg(not(target_arch = "wasm32"))]
         projection: query.projection,
         #[cfg(not(target_arch = "wasm32"))]
+        repeated,
+        #[cfg(not(target_arch = "wasm32"))]
         display_reads: query.display_reads,
         handed: query.handed,
         legacy_reasons,
         isolated: evaluator.isolated && handler.is_none(),
         reached: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        varies: Default::default(),
     };
     #[cfg(not(target_arch = "wasm32"))]
     if let (Some(_), Some(counters)) = (handler, evaluator.allocations) {
@@ -581,6 +621,9 @@ pub(crate) fn execute(
             }
         }
         let mut inputs = crate::map_vec(args, Slot::immutable);
+        if let Some(id) = handler {
+            vm.mark_state(id, inputs.get_mut(1..).unwrap_or_default())?;
+        }
         for (index, rows) in query.scans {
             let arg = &mut inputs[index];
             *arg = Slot::scan(rows, arg.datum.label.clone());
@@ -620,6 +663,7 @@ pub(crate) fn execute(
                     RunFault::CallDepth,
                     Some((Limit::CallDepth, MAX_CALLS as u64)),
                 ),
+                FailureKind::RemovedRow => (RunFault::MissingRow, None),
                 FailureKind::Run(fault) => (fault, None),
                 FailureKind::Bound(limit, value) => (RunFault::ResourceLimit, Some((limit, value))),
             };
@@ -775,7 +819,16 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(value)
     }
 
+    /// Reads the value of a slot for an instruction that uses it.
     fn datum(&mut self, slot: &Slot) -> Step<Datum> {
+        let value = self.peek(slot)?;
+        if slot.requires.is_some() {
+            self.check_use(slot.requires, &value)?;
+        }
+        Ok(value)
+    }
+
+    fn peek(&mut self, slot: &Slot) -> Step<Datum> {
         let mut datum = slot.datum.clone();
         if let Some(cell) = &slot.mutable {
             let local = cell.borrow();
@@ -797,7 +850,7 @@ impl<'p> Machine<'p, '_, '_> {
     /// Like `datum()`, except that it borrows a value that cannot change.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn datum_ref<'f>(&mut self, slot: &'f Slot) -> Step<Cow<'f, Datum>> {
-        if slot.mutable.is_some() {
+        if slot.mutable.is_some() || slot.requires.is_some() {
             return self.datum(slot).map(Cow::Owned);
         }
         self.operand(&slot.datum.label)?;
@@ -947,6 +1000,7 @@ impl<'p> Machine<'p, '_, '_> {
             datum: slot.datum.with_label(label),
             mutable: slot.mutable.clone(),
             scan_item: slot.scan_item,
+            requires: slot.requires,
         })
     }
 
@@ -1279,7 +1333,12 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(result)
     }
 
+    #[cfg(target_arch = "wasm32")]
     fn evaluate(&mut self, function: FunctionId, args: Vec<Slot>, calls: usize) -> Step<Datum> {
+        self.compute(function, args, calls)
+    }
+
+    fn compute(&mut self, function: FunctionId, args: Vec<Slot>, calls: usize) -> Step<Datum> {
         if calls >= MAX_CALLS {
             return Err(RunFault::CallDepth.into());
         }

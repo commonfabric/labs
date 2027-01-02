@@ -6,6 +6,7 @@ use commonfabric_core_abi::collaborative::{
     self, Action, Delivery, Editor, Request, Submission, Update,
 };
 use commonfabric_core_ir::collaborative::Change;
+use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_server::directory::CreationPolicy;
 use commonfabric_core_store::{binding::Row, schema::RelationKey};
 use futures_util::StreamExt;
@@ -21,6 +22,8 @@ use std::{
 struct ResultOfPress {
     frames: Vec<FrameMessage>,
     rows: Vec<(RelationKey, Vec<Row>)>,
+    /// Who may know the outcomes that were recorded, for a press that calls a member.
+    observed: Vec<Option<Label>>,
 }
 
 impl ResultOfPress {
@@ -36,7 +39,12 @@ impl ResultOfPress {
             }
         }
         let rows = stopped::rows(&installed::path(root, 7));
-        Self { frames, rows }
+        let observed = vec![];
+        Self {
+            frames,
+            rows,
+            observed,
+        }
     }
 
     fn outcome(&self) -> &Outcome {
@@ -63,6 +71,24 @@ impl ResultOfPress {
         };
         assert_eq!(reason.class(), class);
     }
+}
+
+fn observed(root: &Path) -> Vec<Option<Label>> {
+    use commonfabric_core_store::log::EventOutcome;
+    let db = rusqlite::Connection::open(installed::path(root, 7)).unwrap();
+    let all = "SELECT outcome FROM events WHERE outcome IS NOT NULL ORDER BY ingress";
+    let mut all = db.prepare(all).unwrap();
+    let outcomes = all.query_map([], |row| row.get::<_, Vec<u8>>(0)).unwrap();
+    outcomes
+        .filter_map(
+            |bytes| match EventOutcome::decode(&bytes.unwrap()).unwrap() {
+                EventOutcome::Invocation { receipt, .. } => {
+                    Some(receipt.observation.map(|o| o.label))
+                }
+                _ => None,
+            },
+        )
+        .collect()
 }
 
 /// Includes every frame through the receipt, with its full reply and the
@@ -201,6 +227,9 @@ impl Board<'_> {
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
         let mut result = ResultOfPress::read(root, frames);
+        if matches!(self.press, Press::Member) {
+            result.observed = observed(root);
+        }
         if matches!(self.press, Press::Once) {
             // The marker records the actual firing time in milliseconds.
             let plan = compile_board(self.source);
@@ -220,6 +249,51 @@ impl Board<'_> {
     }
 }
 
+/// Keeps what a real installation keeps for each provider of the harness: its
+/// instance, and the source with the lock that names its verbs.
+fn install_members(root: &Path, source: &str, compiled: &commonfabric_core_compiler::CompiledPlan) {
+    use commonfabric_core_store::{
+        binding::{SourceFiles, SourcePlan},
+        instances::Instance,
+    };
+    let mut store = Store::open(installed::path(root, 7)).unwrap();
+    let files = SourceFiles {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: compiled.updated_lock.to_json().unwrap().into_bytes(),
+    };
+    let record = files.record("test").unwrap();
+    let mut plans = vec![decode_hashed_executable(&compiled.plan_bytes).unwrap().0];
+    for i in 0..compiled.links.len() {
+        if let Ok(bytes) = std::fs::read(root.join(format!("{i}.plan"))) {
+            plans.push(decode_hashed_executable(&bytes).unwrap().0);
+        }
+    }
+    let sources: Vec<_> = plans
+        .iter()
+        .map(|plan| SourcePlan {
+            plan,
+            entry: "main.tsx",
+            export: "default",
+            debug: None,
+        })
+        .collect();
+    store
+        .install_plans_with_source(&sources, &record, Some(&files))
+        .unwrap();
+    for plan in &plans[1..] {
+        let lineage = plan.header.lineage;
+        let member = Instance {
+            id: store.configured_instance(lineage).unwrap(),
+            plan: store.active_plan(lineage).unwrap().unwrap(),
+            owner: None,
+            lineage,
+        };
+        store.write(|w| w.install_root_candidate(member)).unwrap();
+    }
+    store.park().unwrap();
+}
+
 async fn compare(
     source: &str,
     person: u8,
@@ -229,7 +303,8 @@ async fn compare(
     let (dir, hash, lock, member) = if matches!(press, Press::Member) {
         let plan = compile_board(source);
         let dir = tempfile::tempdir().unwrap();
-        let members = gesture::Harness::seed_members(dir.path(), &plan, &[1, 2], None);
+        let members = gesture::Harness::seed_members(dir.path(), &plan, &[1, 2], None, 0);
+        install_members(dir.path(), source, &plan);
         let (_, hash) = decode_hashed_executable(&plan.plan_bytes).unwrap();
         (dir, hash, plan.updated_lock, Some(members["Note"].0))
     } else if matches!(press, Press::Shelf) {
@@ -253,7 +328,7 @@ async fn compare(
     // same lower bound on it in both copies before either server opens.
     if matches!(
         press,
-        Press::Button("make") | Press::Once | Press::Shelf | Press::Dependent
+        Press::Button("make") | Press::Member | Press::Once | Press::Shelf | Press::Dependent
     ) {
         advance_clock(dir.path(), hash);
     }
@@ -590,29 +665,41 @@ async fn a_button_calls_the_instance_in_a_stored_field() {
     assert_eq!(ordinary, directory);
 }
 
-// The queue resolves this receiver through Members. The directory does
-// not find it, even before it can check how many calls the handler sends.
 #[tokio::test]
 async fn a_button_calls_a_member_in_the_space() {
     let [queue, directory] = compare(CARDS, 1, Press::Member, true).await;
     queue.commits();
-    directory.refuses(ReasonClass::NotFound);
-    assert!(directory.frames[0].deltas.is_empty());
-    assert_ne!(queue.rows, directory.rows);
+    assert_eq!(queue, directory);
 }
 
 #[tokio::test]
 async fn a_button_calls_another_instance_twice() {
-    let source = CARDS.replace("item.toggle();", "item.toggle(); item.toggle();");
+    let source = CARDS.replace(
+        "item.toggle();",
+        "item.toggle(); item.toggle(); item.toggle();",
+    );
     let [queue, directory] = compare(&source, 1, Press::Member, true).await;
     queue.commits();
-    directory.refuses(ReasonClass::NotFound);
-    assert_ne!(queue.rows, directory.rows);
-    assert!(directory.frames[0].deltas.is_empty());
+    assert_eq!(queue, directory);
 }
 
 #[tokio::test]
-async fn a_called_member_needs_a_value_of_its_tab() {
+async fn a_button_calls_an_instance_and_writes_a_row() {
+    let source = CARDS.replace(
+        "const send = handler<{item: InstanceRef<Card>}, {}>(({item}) => { item.toggle(); });",
+        r#"const send = handler<{item: InstanceRef<Card>}, Pick<Reader, "cards">>(({item}, s) => {
+  item.toggle(); s.cards.push({name: "Sent"}); item.toggle(); item.toggle();
+});"#,
+    );
+    assert_ne!(source, CARDS);
+    let [queue, directory] = compare(&source, 1, Press::Member, true).await;
+    queue.commits();
+    assert!(contains(&queue.frames[0].deltas[0].delta, "Sent"));
+    assert_eq!(queue, directory);
+}
+
+#[tokio::test]
+async fn a_called_member_uses_a_value_of_its_tab() {
     let source = CARDS
         .replace(
             "interface Pin {",
@@ -620,7 +707,200 @@ async fn a_called_member_needs_a_value_of_its_tab() {
         )
         .replace("!s.pinned", "s.on");
     let [queue, directory] = compare(&source, 1, Press::Member, true).await;
-    queue.refuses(ReasonClass::Policy);
-    directory.refuses(ReasonClass::NotFound);
+    queue.commits();
+    assert_eq!(queue, directory);
+}
+
+/// The browser gets the same rows and fields from both, for each instance that
+/// the handler called and for its own.
+#[tokio::test]
+async fn called_members_leave_rows_and_fields_in_the_tab() {
+    let source = CARDS
+        .replace(
+            "interface Pin {",
+            "interface Pin { mark: PerSession<Default<string, \"none\">>; lines: PerSession<Default<{text: string}[], []>>;",
+        )
+        .replace(
+            "s.pinned = !s.pinned;",
+            r#"s.pinned = !s.pinned; s.mark = s.mark + "+";
+  for (const line of s.lines) s.lines.remove(line);
+  s.lines.push({text: "called"});"#,
+        )
+        .replace(
+            "const send = handler<{item: InstanceRef<Card>}, {}>(({item}) => { item.toggle(); });",
+            r#"const send = handler<{item: InstanceRef<Card>}, Pick<Reader, "mine">>(({item}, s) => {
+  item.toggle(); s.mine.push({text: "sent"}); item.toggle();
+});"#,
+        )
+        .replace(
+            "interface Reader {",
+            "interface Reader { mine: PerSession<Default<{text: string}[], []>>;",
+        );
+    let [queue, directory] = compare(&source, 1, Press::Member, true).await;
+    queue.commits();
+    for text in ["none++", "called", "sent"] {
+        assert!(contains(&queue.frames[0].deltas[0].delta, text), "{text}");
+    }
+    assert_eq!(queue, directory);
+}
+
+/// A card whose verb fails if the person's own number is large, and a button that
+/// calls it and stores a count.
+fn guarded(number: u32, count: &str, send: &str) -> String {
+    let source = CARDS
+        .replace(
+            "type PerSession,",
+            "type PerSession, type PerUser, type Confidential, type CurrentPrincipal,",
+        )
+        .replace(
+            "interface Pin {",
+            &format!(
+                r#"type Own = readonly [{{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}}];
+interface Pin {{ limit: PerUser<Confidential<Default<number, {number}>, Own>>;"#
+            ),
+        )
+        .replace(
+            "s.pinned = !s.pinned;",
+            r#"if (s.limit > 10) throw new Error("The limit is too large.");"#,
+        )
+        .replace(
+            "interface Reader {",
+            &format!("interface Reader {{ count: {count};"),
+        )
+        .replace(
+            "const send = handler<{item: InstanceRef<Card>}, {}>(({item}) => { item.toggle(); });",
+            &format!(
+                r#"const send = handler<{{item: InstanceRef<Card>}}, Pick<Reader, "count">>(({{item}}, s) => {{ {send} }});"#
+            ),
+        );
+    assert_ne!(source, CARDS);
+    source
+}
+
+/// Everybody would learn from the count whether the limit is large.
+#[tokio::test]
+async fn a_shared_write_does_not_show_whether_a_private_value_fails_a_call() {
+    for send in [
+        "item.toggle(); s.count = s.count + 1;",
+        "s.count = s.count + 1; item.toggle();",
+    ] {
+        for number in [1, 100] {
+            let source = guarded(number, "Default<number, 0>", send);
+            for result in compare(&source, 1, Press::Member, true).await {
+                assert!(
+                    matches!(result.outcome(), Outcome::Refused { .. }),
+                    "{number}: {send}: {:?}",
+                    result.outcome()
+                );
+                if number == 1 {
+                    result.refuses(ReasonClass::Policy);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_personal_write_commits_with_a_call_that_reads_a_private_value() {
+    let count = "PerUser<Confidential<Default<number, 0>, Own>>";
+    let send = "s.count = s.count + 1; item.toggle();";
+    let [queue, directory] = compare(&guarded(1, count, send), 1, Press::Member, true).await;
+    queue.commits();
+    directory.commits();
     assert_eq!(queue.rows, directory.rows);
+    for result in compare(&guarded(100, count, send), 1, Press::Member, true).await {
+        assert!(matches!(result.outcome(), Outcome::Refused { .. }));
+    }
+}
+
+/// What the caller read decides that there is a call, also if the called verb
+/// ignores its argument.
+#[tokio::test]
+async fn a_called_verb_does_not_show_what_its_caller_read() {
+    for number in [1, 100] {
+        let source = guarded(
+            number,
+            &format!("PerUser<Confidential<Default<number, {number}>, Own>>"),
+            "if (s.count > 10) item.toggle();",
+        )
+        .replace(
+            r#"if (s.limit > 10) throw new Error("The limit is too large.");"#,
+            "s.pinned = true;",
+        );
+        for result in compare(&source, 1, Press::Member, true).await {
+            if number == 1 {
+                result.commits();
+            } else {
+                result.refuses(ReasonClass::Policy);
+            }
+        }
+    }
+}
+
+/// The person's own limit decides the outcome, so the receipt is theirs alone.
+#[tokio::test]
+async fn a_receipt_names_what_a_called_verb_read() {
+    let count = "PerUser<Confidential<Default<number, 0>, Own>>";
+    let public = guarded(1, count, "item.toggle();").replace("s.limit > 10", "s.pinned");
+    for result in compare(&public, 1, Press::Member, true).await {
+        result.commits();
+        assert_eq!(result.observed, [Some(Label::default())]);
+    }
+    let person = Atom::User(socket::key(1).did().to_string());
+    for (number, send) in [
+        (1, "item.toggle();"),
+        (100, "item.toggle();"),
+        (100, "s.count = s.count + 1; item.toggle();"),
+    ] {
+        let source = guarded(number, count, send);
+        for result in compare(&source, 1, Press::Member, true).await {
+            let [Some(label)] = &result.observed[..] else {
+                panic!("{number}: {send}: {:?}", result.observed)
+            };
+            assert_eq!(label.confidentiality, [vec![person.clone()]], "{send}");
+            if number == 100 {
+                result.refuses(ReasonClass::Handler);
+            }
+        }
+    }
+}
+
+/// A verb that the handler calls next decides the event too.
+#[tokio::test]
+async fn a_later_call_decides_what_an_event_stores() {
+    for (number, class) in [(1, ReasonClass::Policy), (100, ReasonClass::Handler)] {
+        let source = guarded(number, "Default<number, 0>", "item.mark(); item.toggle();")
+            .replace("toggle: Verb<void> }", "toggle: Verb<void>; mark: Verb<void> }")
+            .replace(
+                "export const Note =",
+                "const mark = handler<void, Pin>((_, s) => { s.pinned = true; });\nexport const Note =",
+            )
+            .replace("toggle: toggle(s),", "toggle: toggle(s), mark: mark(s),");
+        let [queue, directory] = compare(&source, 1, Press::Member, true).await;
+        queue.refuses(class);
+        directory.refuses(class);
+        assert_eq!(queue.rows, directory.rows);
+        let refused = queue;
+        // Without the private limit, all of it is stored.
+        let public = source.replace("s.limit > 10", "1 > 10");
+        let [queue, directory] = compare(&public, 1, Press::Member, true).await;
+        queue.commits();
+        assert_ne!(queue.rows, refused.rows);
+        assert_eq!(queue, directory);
+    }
+}
+
+/// A tab's field has the readers that its type names, as any other field.
+#[tokio::test]
+async fn a_write_to_the_tab_beside_a_private_call_needs_the_persons_own_field() {
+    for send in ["s.count = 1; item.toggle();", "item.toggle(); s.count = 1;"] {
+        let own = "PerSession<Confidential<Default<number, 0>, Own>>";
+        for result in compare(&guarded(1, own, send), 1, Press::Member, true).await {
+            result.commits();
+        }
+        let open = "PerSession<Default<number, 0>>";
+        for result in compare(&guarded(1, open, send), 1, Press::Member, true).await {
+            result.refuses(ReasonClass::Policy);
+        }
+    }
 }

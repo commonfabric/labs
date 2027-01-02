@@ -419,7 +419,7 @@ export interface RendererOptions {
   /** Captures the confirmed disclosure while a browser control is pressed. */
   readonly onReviewPress?: (
     target: ReviewTarget,
-  ) => (() => boolean) | undefined;
+  ) => (() => boolean | undefined) | undefined;
 
   readonly onReview?: (
     target: ReviewTarget,
@@ -521,6 +521,8 @@ export class Renderer {
   readonly #startComposition: EventListener;
   readonly #endComposition: EventListener;
   readonly #afterComposition: EventListener;
+  readonly #leaveComposition: EventListener;
+  readonly #resumeComposition: EventListener;
   #composing: DomNode | null = null;
   #insertions = 0;
   #applying = false;
@@ -561,6 +563,32 @@ export class Renderer {
     // The control reports the composed text between these two listeners, so
     // the value that waited cannot replace it first.
     this.#afterComposition = () => this.#writeDeferred();
+    // A field can report its last change or lose focus without the input
+    // method ending the composition. Finish it before the report runs.
+    this.#leaveComposition = (event) => {
+      const field = this.#composing;
+      if (!field || !Object.is(event.target, field)) return;
+      // A window switch keeps the field active. A component can also send
+      // `cf-change` for each letter while the person is still composing.
+      const root = field.getRootNode?.() ?? this.#document;
+      if (event.type !== "change" && root.activeElement === field) return;
+      event.composedPath()[0]?.dispatchEvent(
+        new Event("compositionend", { bubbles: true, composed: true }),
+      );
+    };
+    this.#resumeComposition = (event) => {
+      // Some input methods keep composing after a native `change`.
+      const root = this.#root.getRootNode?.() ?? this.#document;
+      if (!this.#composing && Object.is(root.activeElement, event.target)) {
+        event.composedPath()[0]?.dispatchEvent(
+          new Event("compositionstart", { bubbles: true, composed: true }),
+        );
+      }
+    };
+    root.addEventListener("compositionupdate", this.#resumeComposition, true);
+    root.addEventListener("cf-change", this.#leaveComposition, true);
+    root.addEventListener("change", this.#leaveComposition, true);
+    root.addEventListener("blur", this.#leaveComposition, true);
     root.addEventListener("compositionstart", this.#startComposition, true);
     root.addEventListener("compositionend", this.#endComposition, true);
     root.addEventListener("compositionend", this.#afterComposition);
@@ -672,6 +700,14 @@ export class Renderer {
       true,
     );
     this.#root.removeEventListener("compositionend", this.#afterComposition);
+    this.#root.removeEventListener(
+      "compositionupdate",
+      this.#resumeComposition,
+      true,
+    );
+    this.#root.removeEventListener("cf-change", this.#leaveComposition, true);
+    this.#root.removeEventListener("change", this.#leaveComposition, true);
+    this.#root.removeEventListener("blur", this.#leaveComposition, true);
     this.#templates.clear();
   }
 
@@ -713,6 +749,7 @@ export class Renderer {
         return;
       case "Baseline":
       case "Unreturned":
+      case "Restated":
         return;
       case "Unmount":
       case "SetHole":
@@ -769,6 +806,42 @@ export class Renderer {
   #instance(ref: InstanceRef): Mounted | undefined {
     if (typeof ref === "number") return this.#instances.get(ref);
     return this.#instance(ref.instance)?.regions[ref.region]?.child;
+  }
+
+  /**
+   * Names the template of an instance and the rows that this template and the
+   * ones around it show. Returns nothing if the page does not show the instance
+   * or if it is in an embedded view, whose row the page does not know.
+   */
+  place(ref: InstanceRef): string | undefined {
+    let mounted = this.#instance(ref);
+    if (!mounted) return;
+    let place = String(mounted.subId);
+    for (; mounted; mounted = mounted.owner) {
+      const { templateKey: key, owner, slot, list, item } = mounted;
+      if (slot?.kind === "slot") return;
+      const part = slot
+        ? owner!.regions.indexOf(slot)
+        : list && owner!.lists.indexOf(list);
+      // A row key can be a bigint. Its type distinguishes it from a text
+      // or number with the same digits.
+      const row = item && [typeof item.key, String(item.key)];
+      place += JSON.stringify([key.planHash, key.templateId, part, row]);
+    }
+    return place;
+  }
+
+  /** Returns the instance at a place if there is exactly one. */
+  find(place: string | undefined): InstanceRef | undefined {
+    const found: InstanceRef[] = [];
+    const visit = (all: Iterable<Mounted>) => {
+      for (const { instance, children } of all) {
+        if (this.place(instance) === place) found.push(instance);
+        visit(children);
+      }
+    };
+    if (place) visit(this.#roots);
+    return found.length === 1 ? found[0] : undefined;
   }
 
   #list(ref: ListRef): List | undefined {
@@ -1353,14 +1426,19 @@ export class Renderer {
 
     for (const { path, output, attributes } of blueprint.displays) {
       const element = atPath(fragment, path) as DomElement;
+      const boundary = attributes.get("data-pending-scope");
+      const perItem = boundary?.kind === "Constant" &&
+        constants.get(boundary.value) === "item";
       cleanups.push(this.#pendingDisplays.bind(
         element,
         () => {
           let scope = mounted;
           while (scope.owner && scope.slot?.kind !== "slot") {
+            if (perItem && scope.list) return scope;
             scope = scope.owner;
           }
-          return scope;
+          // A scoped control without its list item cannot match an output.
+          return boundary ? element : scope;
         },
         output,
         (name) => {

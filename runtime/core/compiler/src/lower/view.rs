@@ -68,6 +68,12 @@ struct ControlEvents<'a> {
     tag: Span,
 }
 
+/// The part of a capture that the binding computes from the projected row.
+enum Deferred {
+    Present(TypeId),
+    Concat { literal: ConstantId, prefix: bool },
+}
+
 struct Projection {
     item: bool,
     view: ViewId,
@@ -85,7 +91,7 @@ struct Projection {
     forwarded_columns: Map<ValueId, (ValueId, FieldId)>,
     editors: PlanMap<HoleId, InputId>,
     private_texts: Vec<(HoleId, PrivateText)>,
-    deferred: Map<FieldId, TypeId>,
+    deferred: Map<FieldId, Deferred>,
     /// Properties that take public data only, with their names and places.
     public: Vec<(FieldId, String, Error)>,
     /// The columns of all properties that a private value makes the server refuse.
@@ -130,6 +136,40 @@ impl Projection {
         let field = FieldId(self.values.len() as u32);
         self.values.push((field, v));
         field
+    }
+
+    /// A displayed string and a literal can travel separately until a press
+    /// needs their concatenation. This keeps a complete address out of the
+    /// projection when a link to that address has no release.
+    fn joined_text(&self, frame: &Frame, field: FieldId) -> Option<(ValueId, Deferred)> {
+        let value = &self.values[field.0 as usize].1;
+        let Operation::Library { op, arguments, .. } = frame.definition(value.id)? else {
+            return None;
+        };
+        let &[left, right] = arguments.as_slice() else {
+            return None;
+        };
+        if op.0 != Op::StringConcat as u32 {
+            return None;
+        }
+        for (fixed, text, prefix) in [(left, right, true), (right, left, false)] {
+            if let Some(Operation::Constant { constant }) = frame.definition(fixed)
+                && frame.types[text.0 as usize] == value.ty
+                && self.holes.values().any(|hole| {
+                    matches!(hole.sink, SinkClass::Text | SinkClass::Title)
+                        && self.values[hole.field.0 as usize].1.id == text
+                })
+            {
+                return Some((
+                    text,
+                    Deferred::Concat {
+                        literal: *constant,
+                        prefix,
+                    },
+                ));
+            }
+        }
+        None
     }
 
     /// Marks the next column as a property whose value leaves the page.
@@ -293,9 +333,9 @@ impl<'a> Lower<'a, '_> {
             || self.plan.field_actions(id).next().is_some()
     }
 
-    /// Reports whether a function, or one that it calls, uses an operation
-    /// that the browser build leaves out.
-    pub(super) fn server_only(&self, function: FunctionId) -> bool {
+    /// Reports whether a function, or one that it calls, uses a library
+    /// operation that `test` accepts.
+    fn uses(&self, function: FunctionId, test: impl Fn(LibraryOpId) -> bool) -> bool {
         let mut pending = vec![function];
         let mut seen = Set::new();
         let mut found = false;
@@ -304,11 +344,17 @@ impl<'a> Lower<'a, '_> {
                 let function = &self.plan.functions[id.0 as usize];
                 pending.extend(&function.calls);
                 function.body.operations(&mut |op| {
-                    found |= matches!(op, Operation::Library { op, .. } if Op::server_only(op.0));
+                    found |= matches!(op, Operation::Library { op, .. } if test(*op));
                 });
             }
         }
         found
+    }
+
+    /// Reports whether a function, or one that it calls, uses an operation
+    /// that the browser build leaves out.
+    pub(super) fn server_only(&self, function: FunctionId) -> bool {
+        self.uses(function, |op| Op::server_only(op.0))
     }
 
     /// Reports whether a handler changes state of the session. Only the
@@ -352,6 +398,7 @@ impl<'a> Lower<'a, '_> {
                 self.plan.inputs[id].wish.is_some()
                     || self.plan.inputs[id].requires_integrity.is_some()
             })
+            || self.uses(h.function, |op| op.member_parts().is_some())
         {
             return Prediction::ConfirmedOnly;
         }
@@ -865,6 +912,18 @@ impl<'a> Lower<'a, '_> {
                             node, discloses, ..
                         } = &mut event.target
                         else {
+                            // Only native controls evaluate a capture on press. A
+                            // guest needs a column and a review signs the original.
+                            for argument in event.arguments.values() {
+                                if let EventArgument::Column { field } = argument
+                                    && let Some(frame) = frame
+                                    && let Some((text, capture)) = p.joined_text(frame, *field)
+                                {
+                                    // Keep the capture's own column and read checks.
+                                    p.values[field.0 as usize].1.id = text;
+                                    p.deferred.insert(*field, capture);
+                                }
+                            }
                             continue;
                         };
                         for value in &p.disclosures[*node as usize] {
@@ -1251,10 +1310,12 @@ impl<'a> Lower<'a, '_> {
                     children: self.children(f, p, &x.children)?,
                 })
             }
-            Some(Expression::CallExpression(c))
-                if self.lists.contains_key(&(f.file.clone(), c.span.start)) =>
+            Some(e)
+                if self.lists.contains_key(&(f.file.clone(), e.span().start))
+                    && crate::frontend::called(e).is_some() =>
             {
-                self.list(f, p, c)
+                let call = crate::frontend::called(e).ok_or_else(|| f.fail("expected a list"))?;
+                self.list(f, p, call)
             }
             None => {
                 p.nodes += 1;
@@ -1509,7 +1570,7 @@ impl<'a> Lower<'a, '_> {
                         | TypeDef::Record { .. }
                         | TypeDef::Union { .. }
                 ) {
-                    p.deferred.insert(*field, v.ty);
+                    p.deferred.insert(*field, Deferred::Present(v.ty));
                     let ty = self.optional(v.ty);
                     *v = self.cast_value(&mut inner, v.clone(), ty, test.span())?;
                 }
@@ -2516,7 +2577,11 @@ impl<'a> Lower<'a, '_> {
 
     pub(super) fn member_inputs(&mut self, root: &str) -> Result<()> {
         for (name, slot) in &self.state {
-            let ty = self.plan.inputs[&slot.input].ty;
+            let slot_ty = self.plan.inputs[&slot.input].ty;
+            let (ty, absent) = match self.plan.types[slot_ty.0 as usize] {
+                TypeDef::Optional { value } => (value, true),
+                _ => (slot_ty, false),
+            };
             if let TypeDef::Reference {
                 kind: RefKind::Instance { interface },
             } = self.plan.types[ty.0 as usize]
@@ -2524,9 +2589,16 @@ impl<'a> Lower<'a, '_> {
                 for (&export, field) in &self.plan.interface.requires[&interface].outputs {
                     let label = String::from_utf16(&field.name.current.to_utf16())
                         .map_err(|_| Error::error("", "PLAN-14", "invalid output name"))?;
-                    let input =
-                        InputId(self.lock.exports.active[&format!("member:{root}.{name}.{label}")]);
-                    let ty = if field.ty.optional {
+                    let path = format!("member:{root}.{name}.{label}");
+                    // Only a list that the page shows has a name where the
+                    // instance can be absent.
+                    if absent && !self.lock.exports.active.contains_key(&path) {
+                        continue;
+                    }
+                    let input = InputId(self.lock.exports.active[&path]);
+                    let declared = &self.plan.types[field.ty.ty.0 as usize];
+                    let declared = matches!(declared, TypeDef::Optional { .. });
+                    let ty = if field.ty.optional || absent && !declared {
                         let ty = TypeDef::Optional { value: field.ty.ty };
                         TypeId(
                             self.plan
@@ -2562,7 +2634,9 @@ impl<'a> Lower<'a, '_> {
                             requires_integrity: field.ty.requires_integrity,
                         },
                     );
-                    if !self.entry {
+                    // A page gets the fields of an instance by their names. The
+                    // lists of one that can be absent need a source without it.
+                    if !self.entry || absent {
                         self.plan.interface.member_inputs.insert(
                             input,
                             MemberInput {
@@ -2571,7 +2645,11 @@ impl<'a> Lower<'a, '_> {
                             },
                         );
                     }
-                    self.projections.insert((name.clone(), label), input);
+                    let fields = match absent {
+                        true => &mut self.optional_lists,
+                        false => &mut self.projections,
+                    };
+                    fields.insert((name.clone(), label), input);
                 }
             }
         }
@@ -2826,7 +2904,7 @@ impl<'a> Lower<'a, '_> {
         let mut captures = false;
         if f.block.instructions.is_empty() {
             for e in outputs.values() {
-                captures = captures || self.output_captures(&f, e)?;
+                captures = captures || self.output_captures(&f, e)? == Captures::Inputs;
             }
         }
         if captures
@@ -3013,6 +3091,11 @@ impl<'a> Lower<'a, '_> {
                 }
                 _ => false,
             };
+            let reduction = !matches!(
+                e.get_inner_expression(),
+                Expression::CallExpression(c)
+                    if matches!(self.graph.operation(file, c)?, Ty::Method(_, method) if method == "map")
+            );
             let query = QueryId(id);
             let target = UiTarget::from_export(&name);
             let presentation = target.is_some() || name == "[UI]";
@@ -3039,24 +3122,24 @@ impl<'a> Lower<'a, '_> {
             let window = pipeline.as_ref().and_then(|p| p.window.clone());
             let untraced = pipeline.as_ref().is_some_and(|p| p.untraced);
             let mapped = pipeline.as_ref().is_some_and(|v| v.mapped);
+            let piped = pipeline.is_some();
             if !presentation
                 && pipeline.is_none()
                 && collection_output
                 && !self.contains_request(&f, e)
-                && base.block.instructions.is_empty()
-            {
-                if declared
-                    .get(&name)
-                    .is_some_and(|d| !d.attributes.is_empty())
-                {
-                    return Err(self.graph.error(
-                        file,
-                        e.span(),
-                        "PLAN-50",
-                        "unsupported collection output policy",
-                    ));
+                // The query leaves out the work of the pattern body. Beside such
+                // work, a list keeps its delivery as one array value.
+                && if reduction {
+                    ProjectionEffects::new(&self.plan.functions).can_replace_frame(&base)
+                } else {
+                    base.block.instructions.is_empty()
                 }
-                if self.collection_output(&f, e, &name, view, id)? {
+            {
+                // Only the function evaluator gives an output a declared label.
+                let labeled = declared
+                    .get(&name)
+                    .is_some_and(|field| !field.attributes.is_empty());
+                if !labeled && self.collection_output(&f, e, &name, view, id)? {
                     continue;
                 }
             }
@@ -3290,6 +3373,8 @@ impl<'a> Lower<'a, '_> {
             site.instruction -= if mapped { 1 } else { 2 };
             self.sinks.push(Sink {
                 write: false,
+                membership: false,
+                observes_replaced: false,
                 direct: None,
                 destination: Trace::new(),
                 site,
@@ -3299,6 +3384,7 @@ impl<'a> Lower<'a, '_> {
                 branch: f.branch.clone(),
                 earlier: f.earlier.clone(),
                 ceiling,
+                writers: None,
                 dynamic,
             });
             let mut bound = vec![];
@@ -3325,7 +3411,12 @@ impl<'a> Lower<'a, '_> {
             );
             for (i, (sub_plan, ty)) in bound.into_iter().enumerate() {
                 let owner = RelationId(self.lock.relations.active[&format!("{root}/PerSpace")]);
-                let row_type = self.plan.relations[&owner].row_type;
+                // Only the identity of the row counts. A part has no values in it.
+                let row_type = self.ty(TypeDef::Reference {
+                    kind: RefKind::RowRef {
+                        row_type: self.plan.relations[&owner].row_type,
+                    },
+                });
                 inputs.insert(ViewInput::Relation { relation: owner });
                 let node = NodeId(nodes.len() as u32);
                 let scan = QueryNode {
@@ -3462,20 +3553,31 @@ impl<'a> Lower<'a, '_> {
                     guards,
                 },
             );
-            if self.plan.queries[&query]
-                .nodes
+            let nodes = &self.plan.queries[&query].nodes;
+            let filters = nodes
                 .iter()
-                .any(|node| matches!(node.operator, Operator::Project { filter: true, .. }))
+                .any(|node| matches!(node.operator, Operator::Project { filter: true, .. }));
+            let scans = piped
+                && nodes.iter().all(|node| {
+                    matches!(
+                        node.operator,
+                        Operator::Scan { .. }
+                            | Operator::Project { .. }
+                            | Operator::Map { .. }
+                            | Operator::Sort { .. }
+                    )
+                });
+            if (filters || scans)
                 && commonfabric_core_verify::row_lookup(&self.plan, query)
                     .and_then(|read| read.declares_read(&self.plan, query))
                     .is_none()
             {
-                self.notice(
-                    file,
-                    e.span(),
-                    "VIEW-11",
-                    "The filter scans the collection.",
-                );
+                let message = if filters {
+                    "The filter scans the collection."
+                } else {
+                    "The query scans the collection."
+                };
+                self.notice(file, e.span(), "VIEW-11", message);
             }
             self.plan.views.insert(
                 view,
@@ -3865,6 +3967,14 @@ pub(super) fn compact_arguments(
     compact_slots(Compaction::Arguments(&unused), block, Set::new()).map(Some)
 }
 
+/// Gives each arm and loop of a pure helper only the values that it uses. The
+/// lowering forwards the whole frame, and each value costs a copy and a join of
+/// its label whenever the arm runs.
+pub(super) fn compact_frames(block: &mut Block) -> Result<()> {
+    let parameters = (0..block.parameters.len() as u32).map(ValueId).collect();
+    compact_slots(Compaction::Frames, block, parameters).map(drop)
+}
+
 // Handler arms and loops forward the frame in slot order. A loop can add
 // slots after it, such as the accumulator of `reduce`. A parameter used
 // anywhere keeps its transfers on every path, including their labels.
@@ -3951,6 +4061,8 @@ enum Compaction<'a> {
         callback: Option<&'a std::cell::Cell<usize>>,
     },
     Arguments(&'a Set<ValueId>),
+    /// Keeps every instruction and every parameter of the function.
+    Frames,
 }
 
 /// Compacts forwarded arguments along with the receiving block. Unchanged
@@ -4007,6 +4119,18 @@ fn compact_slots(
             if let Some(callback) = callback {
                 let before = &kept[..callback.get()];
                 callback.set(before.iter().filter(|kept| **kept).count());
+            }
+        }
+        Compaction::Frames => {
+            let mut next = block.parameters.len() as u32;
+            for ins in &mut block.instructions {
+                block_operands(&mut ins.operation, false, |id| {
+                    live.insert(*id);
+                })?;
+                if ins.result.is_some() {
+                    live.insert(ValueId(next));
+                    next += 1;
+                }
             }
         }
         Compaction::Arguments(unused) => {

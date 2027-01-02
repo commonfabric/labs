@@ -794,7 +794,8 @@ impl ExecutablePlan {
         self.holds_reference(ty, |kind| matches!(kind, RefKind::RowRef { .. }))
     }
 
-    fn holds_reference(&self, ty: TypeId, accepts: impl Fn(&RefKind) -> bool) -> bool {
+    /// Reports whether a type holds a reference that passes `accepts`, at any depth.
+    pub fn holds_reference(&self, ty: TypeId, accepts: impl Fn(&RefKind) -> bool) -> bool {
         let mut seen = super::map::Visited::new();
         let mut pending = vec![ty];
         while let Some(ty) = pending.pop() {

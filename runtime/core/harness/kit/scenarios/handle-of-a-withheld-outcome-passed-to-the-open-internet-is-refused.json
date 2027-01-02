@@ -295,11 +295,15 @@
             "where": [
               {
                 "pointer": "/body/check",
-                "equals": "destination"
+                "equals": "gate"
               },
               {
                 "pointer": "/body/verdict",
                 "equals": "refused"
+              },
+              {
+                "pointer": "/body/class",
+                "equals": "label"
               }
             ]
           },

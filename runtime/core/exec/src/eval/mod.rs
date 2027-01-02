@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::runtime::RepeatedCalls;
 use crate::runtime::{ExecutionOrigin, Limit, Run, RunFault, SnapshotReader, Staged, execute};
 use crate::{
     Datum, Refusal, RowKey, Value, VerifiedPlan, World,
@@ -168,6 +170,12 @@ pub trait QueryBindings {
     fn collection_point(&self, field: &FieldUse, reference: &Datum)
     -> Result<QueryOutput, Refusal>;
 
+    /// Whether this host supplies the identity of an instance that a row creates.
+    /// The query makes the identity itself if not.
+    fn identifies_instances(&self) -> bool {
+        false
+    }
+
     /// Resolves sub-pattern and member projections for the supplied input rows.
     fn project(&self, operator: &Operator, rows: &[OutputRow]) -> Result<QueryOutput, Refusal>;
 }
@@ -186,6 +194,10 @@ pub use commonfabric_core_ir::plan::EventOrigin;
 pub struct Evaluator<'a> {
     /// A firing inherits the entire trigger even if the verb ignores its argument.
     pub trigger: Option<&'a TimedLabel>,
+    /// What the other handlers of the event read, for the check of every change. It
+    /// does not limit what the handler computes ([`crate::runtime::Together`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub together: Option<&'a TimedLabel>,
     /// Receives the label of what a rule's handler used.
     #[cfg(not(target_arch = "wasm32"))]
     pub used: Option<&'a crate::firing::Used>,
@@ -206,6 +218,8 @@ pub struct Evaluator<'a> {
     pub allocations: Option<&'a EventAllocations>,
     /// Authenticated CLIENT-53 inputs for this event only.
     pub session_inputs: Option<&'a PlanTable<(RowKey, FieldId), Datum>>,
+    /// The rows that `session_inputs` names and that this reader does not find.
+    pub gone: Option<&'a crate::client::Gone>,
     /// Only the originating browser applies the session part of a committed event.
     pub(crate) committed_session: bool,
     /// Optional measurements for trusted execution and replay.
@@ -233,6 +247,10 @@ pub struct Evaluator<'a> {
     pub(crate) instance_scoped: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub prepared_search: Option<&'a postings::Prepared>,
+    /// The calls that the paint has computed so far. Evaluators of the same
+    /// paint share them.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub repeated_calls: Option<&'a RepeatedCalls>,
     pub(crate) delivered: Option<(&'a crate::client::views::Delivered, &'a [Datum])>,
     pub(crate) empty_rooms: Option<&'a PlanTable<QueryId, PlanKeys<FieldUse>>>,
     pub(crate) depth: usize,
@@ -240,6 +258,10 @@ pub struct Evaluator<'a> {
     /// reason in its place (VIEW-79). For a handler, an effect or a rule the
     /// whole query fails.
     pub(crate) isolated: bool,
+    /// A finished call whose result the reader may not read reads as pending.
+    pub(crate) unread_as_pending: bool,
+    /// Set once an expression of the query needed such a result.
+    pub(crate) needed_unread: Option<&'a std::cell::Cell<bool>>,
     /// Set where the world lacks relations that the plan reads. An expression
     /// that needs one of them fails by itself, and none can ask whether it is
     /// there.
@@ -252,6 +274,15 @@ impl<'a> Evaluator<'a> {
     pub fn with_postings<'b>(&'b self, postings: &'b postings::Postings<'b>) -> Evaluator<'b> {
         Evaluator {
             postings: Some(postings),
+            ..*self
+        }
+    }
+
+    /// Uses the results of equal calls that the same paint has computed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_repeated_calls<'b>(&'b self, calls: &'b RepeatedCalls) -> Evaluator<'b> {
+        Evaluator {
+            repeated_calls: Some(calls),
             ..*self
         }
     }
@@ -282,6 +313,8 @@ impl<'a> Evaluator<'a> {
             plan,
             trigger: None,
             #[cfg(not(target_arch = "wasm32"))]
+            together: None,
+            #[cfg(not(target_arch = "wasm32"))]
             used: None,
             origin: EventOrigin::default(),
             from_view: false,
@@ -294,6 +327,7 @@ impl<'a> Evaluator<'a> {
             #[cfg(not(target_arch = "wasm32"))]
             allocations: None,
             session_inputs: None,
+            gone: None,
             committed_session: false,
             writer_authority,
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
@@ -315,10 +349,14 @@ impl<'a> Evaluator<'a> {
             instance_scoped: false,
             #[cfg(not(target_arch = "wasm32"))]
             prepared_search: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            repeated_calls: None,
             delivered: None,
             empty_rooms: None,
             depth: 0,
             isolated: false,
+            unread_as_pending: false,
+            needed_unread: None,
             partial: false,
         }
     }
@@ -338,16 +376,30 @@ impl<'a> Evaluator<'a> {
 
     /// Requires a live row and readable existence for every nested row argument.
     pub fn may_name(&self, value: &Datum, labels: &mut LabelDictionary) -> bool {
+        self.finds(value, None, labels)
+    }
+
+    /// Whether each row that the value names is readable or one of the `gone`.
+    pub(crate) fn finds(
+        &self,
+        value: &Datum,
+        gone: Option<&crate::client::Gone>,
+        labels: &mut LabelDictionary,
+    ) -> bool {
         match &*value.value {
             Value::Reference(
                 crate::Reference::Row(key) | crate::Reference::Field { row: key, .. },
             ) => {
-                self.in_scope(key)
-                    && self.world.rows.get(key).is_some_and(|row| {
-                        labels.can_access_id(self.session.clearance(), &row.existence) == Ok(true)
-                    })
+                gone.is_some_and(|gone| gone.contains_key(key))
+                    || self.in_scope(key)
+                        && self.world.rows.get(key).is_some_and(|row| {
+                            let reader = self.session.clearance();
+                            labels.can_access_id(reader, &row.existence) == Ok(true)
+                        })
             }
-            _ => value.children().all(|value| self.may_name(value, labels)),
+            _ => value
+                .children()
+                .all(|value| self.finds(value, gone, labels)),
         }
     }
 
@@ -631,7 +683,21 @@ impl<'a> Evaluator<'a> {
             .iter()
             .chain(definition.state.values().filter_map(|id| {
                 let (key, field) = self.world.inputs.get(id)?;
-                self.world.rows.get(key)?.fields.get(field)
+                let value = self.world.rows.get(key)?.fields.get(field)?;
+                // A handler can replace a pattern that is not resolved. It is
+                // refused where it reads the field.
+                let named = matches!(
+                    self.plan().types[self.plan().inputs[id].ty.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::Writable { .. }
+                    }
+                );
+                let column = FieldUse {
+                    relation: key.relation,
+                    field: *field,
+                };
+                let replaceable = named && crate::client::unresolved(self.plan(), &column, value);
+                (!replaceable).then_some(value)
             }))
         {
             require_available(input, labels)?;
@@ -1007,6 +1073,11 @@ impl<'a> Evaluator<'a> {
                     Refusal::Refused
                 });
             }
+            // An omitted optional input denotes absence and supplies no evidence (§8.10.3.1).
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/176
+            if def.default.is_none() && self.world.left_out.contains_key(&id) {
+                return Ok(Datum::new(Value::Undefined, labels.public()));
+            }
             return self.constant(def.default.ok_or(Refusal::Missing)?, labels);
         };
         if !self.in_scope(row) {
@@ -1100,20 +1171,24 @@ impl<'a> Evaluator<'a> {
     }
 }
 
-/// The inputs of `part` that read as their declared default, because its page does
-/// not pass them. Nothing stores a value for such a field yet (DATA-37). The
-/// browser has the session fields.
+/// Inputs the page leaves out (DATA-37). A named part reads its declared
+/// default or, for an optional input without a default, `undefined`. The
+/// viewer's own fields, wishes and instance members have separate sources.
 pub fn left_out(
     part: &ExecutablePlan,
+    named: bool,
     passed: impl Fn(&InputId) -> bool,
 ) -> impl Iterator<Item = InputId> {
     part.inputs.iter().filter_map(move |(id, input)| {
-        let reads_default = input.default.is_some()
+        let optional = named
+            && input.scope != Some(Scope::PerUser)
+            && matches!(part.types[input.ty.0 as usize], TypeDef::Optional { .. });
+        let omitted = (input.default.is_some() || optional)
             && input.wish.is_none()
             && input.scope != Some(Scope::PerSession)
             && !part.interface.member_inputs.contains_key(id)
             && !passed(id);
-        reads_default.then_some(*id)
+        omitted.then_some(*id)
     })
 }
 

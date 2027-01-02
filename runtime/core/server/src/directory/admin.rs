@@ -13,6 +13,7 @@ use commonfabric_core_ir::{
     identity::Id,
     plan::{ExecutablePlan, InputId, LineageId},
 };
+use commonfabric_core_kernel::Label;
 use commonfabric_core_store::{
     binding::Error,
     instances::{Binding, Labeled, Source},
@@ -62,11 +63,7 @@ pub(super) fn merge_id(m: &EventMessage) -> Option<u64> {
 impl Live {
     // RULING-PENDING(IDENT-26) Preserve the argument's declared class
     // while raising the confidentiality of each stored scalar or link.
-    fn stamp_binding(
-        &mut self,
-        binding: &mut Binding,
-        floor: &commonfabric_core_kernel::Label,
-    ) -> Result<()> {
+    fn stamp_binding(&mut self, binding: &mut Binding, floor: &Label) -> Result<()> {
         let class = match &mut binding.source {
             Source::Value(v) => &mut v.label,
             Source::Reference(r) => &mut r.label,
@@ -76,7 +73,10 @@ impl Live {
         let classes = commonfabric_core_store::labels::LabelStore::open(self.core.store())
             .map_err(|_| invalid())?;
         let shape = classes.class_shape(*class).ok_or_else(invalid)?;
-        let mut label = floor.clone();
+        let mut label = Label {
+            confidentiality: floor.confidentiality.clone(),
+            integrity: shape.integrity().to_vec(),
+        };
         label
             .confidentiality
             .extend_from_slice(shape.confidentiality());
@@ -159,9 +159,27 @@ impl Live {
         self.stamp_binding(binding, &label)
     }
 
+    /// Records who submitted a literal (CFC §4.9.6). A class named by the
+    /// caller contributes only limits, even if it also names an author.
+    fn literal(&mut self, peer: &Peer, value: &Value, limits: Label) -> Result<Source> {
+        let actor = peer.session.principal;
+        let mut label = if peer.verified.acts_for() {
+            let delegate = PrincipalId(peer.verified.principal().digest());
+            let [written, _] = crate::exec_core::delegate_labels(actor, delegate);
+            written
+        } else {
+            commonfabric_core_exec::client::supplied_label(crate::auth::did(&actor.0))
+        };
+        label.confidentiality = limits.confidentiality;
+        Ok(Source::Value(Labeled {
+            value: value.clone(),
+            label: self.core.admin_class(label)?,
+        }))
+    }
+
     /// Labeled inputs use a value and a label class. A row link also names
     /// the provider, relation, field and structural field mapping.
-    fn binding(&self, peer: &Peer, v: &Value) -> Result<Binding> {
+    fn binding(&mut self, peer: &Peer, v: &Value) -> Result<Binding> {
         let mut fields = BTreeMap::new();
         let source = if let Value::Record(record) = v
             && record.contains_key(&1)
@@ -173,18 +191,21 @@ impl Live {
                 .map_err(|_| invalid())?;
             // An unknown class and one that the caller may not read have the
             // same answer.
-            if !classes.class_shape(label).is_some_and(|shape| {
-                shape.integrity().is_empty()
-                    && shape.exchange_units().is_empty()
-                    && crate::describe::clearance(
-                        peer.session.principal,
-                        &classes,
-                        peer.limit(self).as_ref(),
-                    )
-                    .allows(shape)
-            }) {
+            let shape = classes.class_shape(label).ok_or(ReasonClass::Policy)?;
+            if !shape.exchange_units().is_empty()
+                || !crate::describe::clearance(
+                    peer.session.principal,
+                    &classes,
+                    peer.limit(self).as_ref(),
+                )
+                .allows(shape)
+            {
                 return Err(ReasonClass::Policy.into());
             }
+            let limits = Label {
+                confidentiality: shape.confidentiality().to_vec(),
+                ..Default::default()
+            };
             match get(1)? {
                 Value::Ref(row) if record.len() == 6 => {
                     let instance = fixed(get(3)?)?;
@@ -250,22 +271,16 @@ impl Live {
                         relation,
                         row: *row,
                         field,
-                        label,
+                        label: self.core.admin_class(limits)?,
                         supplier: 0,
                         writable: false,
                     })
                 }
-                value if record.len() == 2 => Source::Value(Labeled {
-                    value: value.clone(),
-                    label,
-                }),
+                value if record.len() == 2 => self.literal(peer, value, limits)?,
                 _ => return Err(invalid()),
             }
         } else {
-            Source::Value(Labeled {
-                value: v.clone(),
-                label: 0,
-            })
+            self.literal(peer, v, Label::default())?
         };
         Ok(Binding {
             source,
@@ -627,36 +642,31 @@ impl Live {
                     .directory
                     .upgrade()
                     .ok_or(ReasonClass::Guard)?;
-                let result = self.core.merge_branch_event(
-                    session,
-                    id,
-                    time,
-                    |report| merge_value(&report.outcomes),
-                    |input| match input {
-                        Replay::Apply(core, event) => directory.replay_apply(
-                            core,
-                            &mut releases,
-                            peer,
-                            event,
-                            self.instance,
-                            id,
-                        ),
-                        Replay::Save(save) => {
-                            super::source::replay(save, compiled, peer, &mut previous)
-                        }
-                        Replay::Event(store, e) => {
-                            let policy = &directory.policy;
-                            self.application.replay(
-                                &self.notes,
-                                store,
+                let result = (|| {
+                    let mut merge = self.core.begin_merge(session, id, time)?;
+                    while let Some(mut replay) = merge.next(self, |live| &mut live.core)? {
+                        let (live, step) = replay.parts();
+                        let result = match step.input(&mut live.core) {
+                            Ok(Replay::Apply(core, event)) => directory.replay_apply(
+                                core,
+                                &mut releases,
                                 peer,
-                                e,
-                                (id, self.generation),
-                                policy,
-                            )
-                        }
-                    },
-                );
+                                event,
+                                live.instance,
+                                id,
+                            ),
+                            Ok(Replay::Save(save)) => {
+                                super::source::replay(save, compiled, peer, &mut previous)
+                            }
+                            Ok(Replay::Removed) => Ok(EventOutcome::Accepted(vec![])),
+                            Ok(Replay::Event(..)) => live.replay(peer, step, id, &directory.policy),
+                            Err(error) => Err(error),
+                        };
+                        replay.record(result)?;
+                    }
+                    let value = merge_value(&merge.report().outcomes);
+                    merge.finish(&mut self.core, value)
+                })();
                 // Each replayed release commits independently of later steps.
                 // Checkpoint even a committed prefix before leaving the turn.
                 if !releases.is_empty() {

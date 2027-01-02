@@ -227,6 +227,10 @@ pub struct ParentRef {
     pub call: CallId,
 }
 
+fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
 /// The snapshot of a session's configuration, durable before the first model
 /// request (AGENT-7, AH-INV-1, AH-INV-2). A session is restored only when
 /// the configuration that bears authority still agrees with it (RUN-5).
@@ -271,6 +275,10 @@ pub struct Snapshot {
     pub reduced_assurance: Vec<ReducedAssurance>,
     /// The attribution of the session's model requests.
     pub attribution: Attribution,
+    /// How many firings of rules lead from an act of a person to the session's
+    /// request (VIEW-70). A child has the count of its parent.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub hops: u32,
     /// The run that started the session, for a child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<ParentRef>,
@@ -328,26 +336,51 @@ impl Snapshot {
         true
     }
 
-    /// Configured local reads do not contribute a writing sink.
-    pub fn loop_read(&self, name: &str) -> bool {
-        let offered = &self.profile.loop_tools;
-        offered.iter().any(|tool| {
-            tool.name() == name && tool.descriptor(offered).effect == crate::ToolEffect::Read
+    /// The tools of providers the model was offered when the session opened.
+    pub fn offered_by_providers(&self) -> impl Iterator<Item = &ToolDescriptor> {
+        self.tools
+            .iter()
+            .filter_map(|name| self.command(name.as_str()).map(|(tool, _)| tool))
+    }
+
+    /// A child may change an outside destination only with a tool that
+    /// could make that change when the parent started the child. A new
+    /// description cannot expand the grant (AGENT-55).
+    pub fn grants_change(&self, name: &str, target: crate::Leaving) -> bool {
+        let Some((provider, entry)) = self.provider_for(name) else {
+            return false;
+        };
+        provider.tools.iter().any(|tool| {
+            tool.name.as_str() == name
+                && self.tools.contains(&tool.name)
+                && entry.leaving(tool.effect.widest(), tool.runs_in, &self.profile.network)
+                    == Some(target)
         })
+    }
+
+    /// The provider and profile entry that together allow the named tool.
+    pub fn provider_for(
+        &self,
+        name: &str,
+    ) -> Option<(
+        &ProviderSnapshot,
+        &crate::profile::ProviderEntry<crate::profile::SecretDigest>,
+    )> {
+        self.providers
+            .iter()
+            .zip(&self.profile.providers)
+            .find(|(provider, entry)| {
+                entry.name == provider.name
+                    && entry.tools.iter().any(|t| t.as_str() == name)
+                    && provider.tools.iter().any(|t| t.name.as_str() == name)
+            })
     }
 
     /// The catalog row from the provider whose entry lists this name.
     pub fn command(&self, name: &str) -> Option<(&ToolDescriptor, Option<&crate::Sink>)> {
-        self.providers
-            .iter()
-            .zip(&self.profile.providers)
-            .find_map(|(provider, entry)| {
-                if entry.name != provider.name || !entry.tools.iter().any(|t| t.as_str() == name) {
-                    return None;
-                }
-                let tool = provider.tools.iter().find(|t| t.name.as_str() == name)?;
-                Some((tool, provider.sinks.get(tool.name.as_str())))
-            })
+        let (provider, _) = self.provider_for(name)?;
+        let tool = provider.tools.iter().find(|t| t.name.as_str() == name)?;
+        Some((tool, provider.sinks.get(name)))
     }
 }
 
@@ -363,8 +396,12 @@ mod tests {
     #[test]
     fn forwarding_a_tool_input_outside_the_deployment_changes_its_recipient() {
         let mut session: Snapshot = serde_json::from_str(SESSION).unwrap();
-        assert!(session.loop_read("finish"));
-        assert!(!session.loop_read("save_note"));
+        let outside = crate::Leaving {
+            to: Recipient::Everyone,
+            changes: true,
+        };
+        assert!(!session.grants_change("finish", outside));
+        assert!(!session.grants_change("list_flavors", outside));
         assert!(session.command("finish").is_none());
         assert_eq!(
             session.command("save_note").unwrap().0.name.as_str(),
@@ -390,6 +427,139 @@ mod tests {
             entry.recipient().map(KernelRecipient::from),
             Some(KernelRecipient::Service)
         );
+    }
+
+    #[test]
+    fn only_the_provider_that_offered_a_tool_grants_its_outside_change() {
+        let mut session: Snapshot = serde_json::from_str(SESSION).unwrap();
+        let outside = crate::Leaving {
+            to: Recipient::Everyone,
+            changes: true,
+        };
+        session.profile.providers[1].destination = None;
+        let mut other = session.profile.providers[1].clone();
+        other.name = "other".into();
+        other.destination = Some(Destination::OpenInternet {});
+        session.profile.providers.push(other);
+        assert!(!session.grants_change("save_note", outside));
+        session.profile.providers[1].destination = Some(Destination::OpenInternet {});
+        assert!(session.grants_change("save_note", outside));
+    }
+
+    #[test]
+    fn a_transfer_uses_only_the_tools_the_session_offered() {
+        let mut session: Snapshot = serde_json::from_str(SESSION).unwrap();
+        session.tools.retain(|tool| tool.as_str() != "save_note");
+        let names: Vec<_> = session
+            .offered_by_providers()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["run_command", "read_file", "list_flavors", "confirm_order"]
+        );
+        assert!(!session.grants_change(
+            "save_note",
+            crate::Leaving {
+                to: Recipient::Everyone,
+                changes: true,
+            }
+        ));
+    }
+
+    #[test]
+    fn a_transfer_depends_on_where_the_provider_runs_and_who_receives_its_input() {
+        use crate::{EffectClass, Leaving, NetworkPosture, ProviderSource, RunsIn};
+        let mut session: Snapshot = serde_json::from_str(SESSION).unwrap();
+        let local = NetworkPosture::None {};
+        let online = NetworkPosture::General {};
+        let entry = &mut session.profile.providers[0];
+        assert_eq!(
+            entry.leaving(EffectClass::Change, RunsIn::Sandbox, &local),
+            None
+        );
+        assert_eq!(
+            entry.leaving(EffectClass::Read, RunsIn::Sandbox, &online),
+            Some(Leaving {
+                to: Recipient::Everyone,
+                changes: true
+            })
+        );
+        entry.source = ProviderSource::BuiltIn {
+            provider: "fabric".into(),
+            settings: Map::new(),
+        };
+        assert_eq!(
+            entry.leaving(EffectClass::Change, RunsIn::Service, &online),
+            None
+        );
+        assert_eq!(
+            entry.leaving(EffectClass::External, RunsIn::Service, &local),
+            Some(Leaving {
+                to: Recipient::Deployment,
+                changes: true
+            })
+        );
+    }
+
+    #[test]
+    fn a_transfer_uses_a_numbered_release_only_on_a_closed_provider_input() {
+        use commonfabric_core_kernel::Check;
+        let context: crate::CallContext =
+            serde_json::from_str(include_str!("../examples/CallContext.change.json")).unwrap();
+        let session: Snapshot = serde_json::from_str(SESSION).unwrap();
+        let mut tool = session.command("save_note").unwrap().0.clone();
+        let target = crate::Leaving {
+            to: Recipient::Everyone,
+            changes: true,
+        };
+        let send = |selected| target.may_leave(Some(&context.ceiling), &context.evidence, selected);
+        tool.input_schema = json!({"type":"object","additionalProperties":false});
+        let input = json!({"cf_release":{"command":1,"reason":"Share the note"}});
+        assert_eq!(tool.release(&input), Some(0));
+        assert_eq!(send(tool.release(&input)), Ok(()));
+        assert_eq!(send(Some(1)), Err(Check::Readers));
+        for release in [
+            json!({"command":0,"reason":"Share the note"}),
+            json!({"command":1,"reason":" "}),
+            json!({"command":1,"reason":"Share the note","extra":true}),
+        ] {
+            assert_eq!(
+                send(tool.release(&json!({"cf_release":release}))),
+                Err(Check::Readers)
+            );
+        }
+        for schema in [
+            json!({"type":"object"}),
+            json!({"type":"object","properties":{"cf_release":{}},"additionalProperties":false}),
+        ] {
+            tool.input_schema = schema;
+            assert_eq!(tool.release(&input), None);
+        }
+    }
+
+    #[test]
+    fn a_transfer_accounts_for_the_mount_named_by_a_valid_request() {
+        use crate::Mount;
+        let mounts = [Mount {
+            source: "/repo".into(),
+            target: "/workspace".into(),
+            label: None,
+            writable: false,
+        }];
+        assert!(Mount::file(&mounts, "/workspace", "./notes", false).is_some());
+        for name in [".", "../notes", "a/../notes", "notes\0"] {
+            assert!(Mount::file(&mounts, "/workspace", name, false).is_none());
+        }
+        assert!(Mount::file(&mounts, "/workspace", "notes", true).is_none());
+        assert!(Mount::valid_shell(
+            &json!({"command":"pwd","terminal":"run_1.a-b"})
+        ));
+        for terminal in ["", "-run", "a/b", "a b", &"a".repeat(33)] {
+            assert!(!Mount::valid_shell(
+                &json!({"command":"pwd","terminal":terminal})
+            ));
+        }
     }
 
     #[test]

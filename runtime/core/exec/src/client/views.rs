@@ -36,6 +36,18 @@ impl Output {
     }
 }
 
+pub(super) fn display_column(plan: &ExecutablePlan, id: ViewId, key: u32) -> bool {
+    plan.templates.values().filter(|t| t.view == id).any(|t| {
+        t.holes.values().any(|h| {
+            h.field.0 == key
+                && matches!(
+                    h.sink,
+                    SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title
+                )
+        }) || projected::member_holes(t).any(|h| t.holes[&h].field.0 == key)
+    })
+}
+
 /// Whether a list of the image shows a reason. Only a page that understands
 /// `list-reason` can draw one (CONN-5).
 pub fn has_reason(image: &Image) -> bool {
@@ -417,6 +429,22 @@ pub fn pack_window(
     labels: &mut LabelDictionary,
 ) -> Result<Output, Refusal> {
     pack_output(evaluator, display, id, output, labels)
+}
+
+/// Packs one column of a row. A row from before an update can lack a value that
+/// the plan requires. Only this column is then unavailable (VIEW-79).
+fn pack_column(
+    plan: &ExecutablePlan,
+    ty: &FieldType,
+    datum: &Datum,
+    labels: &LabelDictionary,
+) -> Result<Field, Refusal> {
+    if *datum.value != Value::Undefined || valid_input(plan, ty, datum) {
+        return Field::pack(plan, ty, datum, labels);
+    }
+    let reason = Value::Reason(UnavailableReason::Error);
+    let missing = Datum::new(reason, datum.label.clone());
+    Field::pack(plan, ty, &missing, labels)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1086,8 +1114,7 @@ fn pack_output(
                 } else {
                     datum
                 };
-                let field = Field::pack(plan, ty, datum, labels)?;
-                fields.insert(id, field);
+                fields.insert(id, pack_column(plan, ty, datum, labels)?);
             }
             Ok(Row {
                 id: row.id,
@@ -1261,7 +1288,7 @@ pub(super) fn support_row(
             // say that an optional value is absent.
             None => Datum::new(Value::Reason(UnavailableReason::Error), existence.clone()),
         };
-        fields.insert(field.0, Field::pack(plan, ty, &value, labels)?);
+        fields.insert(field.0, pack_column(plan, ty, &value, labels)?);
     }
     Ok(Row {
         id: key.id,
@@ -1455,17 +1482,7 @@ pub(super) fn restore_delta(
                 // Only the server may supply a display encoding, and only for a
                 // column that a link, a title or a part shows.
                 if let Some(Stored::Opaque(bytes)) = &field.value
-                    && plan.templates.values().filter(|t| t.view == id).any(|t| {
-                        t.holes.values().any(|h| {
-                            h.field.0 == key
-                                && matches!(
-                                    h.sink,
-                                    SinkClass::InsideLink
-                                        | SinkClass::OutsideLink
-                                        | SinkClass::Title
-                                )
-                        }) || projected::member_holes(t).any(|h| t.holes[&h].field.0 == key)
-                    })
+                    && display_column(plan, id, key)
                 {
                     let [label] = field.labels.as_slice() else {
                         return Err(Refusal::InvalidInput);
@@ -1664,7 +1681,7 @@ pub fn walk(
         &root,
         None,
         &mut read,
-        &mut |template, hole, _, v| {
+        &mut |template, hole, _, v, _| {
             // Walking selects regions and lists only. A wrapped member is
             // resolved separately against its provider, never as a selector.
             if matches!(*v.value, Value::Some(_))
@@ -2107,7 +2124,7 @@ fn guarded_copy(body: &Block, slot: ValueId) -> Option<ValueId> {
 
 /// Maps a block-local slot to its instruction position and operation.
 /// Only instructions with a result allocate a slot after the parameters.
-fn producer(body: &Block, slot: ValueId) -> Option<(usize, &Operation)> {
+pub(super) fn producer(body: &Block, slot: ValueId) -> Option<(usize, &Operation)> {
     let index = (slot.0 as usize).checked_sub(body.parameters.len())?;
     body.instructions
         .iter()
@@ -2118,7 +2135,7 @@ fn producer(body: &Block, slot: ValueId) -> Option<(usize, &Operation)> {
 }
 
 /// Recognizes a singleton array constructed immediately before the exit.
-fn single_record(body: &Block, slot: ValueId) -> Option<ValueId> {
+pub(super) fn single_record(body: &Block, slot: ValueId) -> Option<ValueId> {
     let (at, Operation::ArrayNew { elements }) = producer(body, slot)? else {
         return None;
     };
@@ -2294,6 +2311,21 @@ pub(super) fn guarded_editor(
 /// A bound singleton is available for local reads. A delivered window
 /// does not establish that the browser holds an entire stored relation.
 fn local_inputs(plan: &ExecutablePlan, policy: &BrowserPolicy, query: &QueryDef) -> bool {
+    // A delivered query can also read a call whose state only the server
+    // knows. The query does not list that relation among its inputs.
+    if !plan.rules.is_empty()
+        && plan
+            .reachable(query.dependencies(plan).functions)
+            .is_none_or(|functions| {
+                functions.iter().any(|id| {
+                    plan.functions[id.0 as usize]
+                        .body
+                        .contains_op(|op| matches!(op, Operation::Issue { .. }))
+                })
+            })
+    {
+        return false;
+    }
     query.inputs.iter().all(|input| match input {
         ViewInput::Relation { relation } => plan.relations[relation].scope == Scope::PerSession,
         ViewInput::Binding { input } => policy.inputs.contains_key(input),

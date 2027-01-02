@@ -78,7 +78,6 @@ fn far_call(step: Step) -> Step {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_verb_answers_alike_in_every_place() {
     let by = |by: u32| json!({ "by": by });
-    let beside = |step: Step, plan| step.except(OneSpace, Refused(ReasonClass::Policy), plan);
     let steps = [
         scalar(Reader, "total", json!(0)),
         far_call(call(Writer, "add", by(2))),
@@ -89,11 +88,7 @@ async fn a_verb_answers_alike_in_every_place() {
         ),
         far_call(call(Agent, "add", by(3))),
         scalar(Agent, "total", json!(5)),
-        // An instance beside the pattern hides why the called handler failed.
-        beside(
-            far_call(call(Writer, "add", by(13)).refused(ReasonClass::Handler)),
-            "1.3",
-        ),
+        far_call(call(Writer, "add", by(13)).refused(ReasonClass::Handler)),
         far_call(call(Reader, "write", json!({"notes": []}))),
         far_call(call(Reader, "add", by(1)).refused(ReasonClass::Role(Role::Writer))),
         far_call(call(Writer, "reset", json!({})).refused(ReasonClass::Role(Role::Owner))),
@@ -102,6 +97,31 @@ async fn a_verb_answers_alike_in_every_place() {
         scalar(Writer, "total", json!(100)),
     ];
     places(BOARD, &[("total", "number")], &steps).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reference_argument_names_the_same_instance_in_every_place() {
+    let source = r#"
+import {handler,pattern,type PatternState,type InstanceRef,type Default}
+    from "@commonfabric/pattern-language";
+type Page = InstanceRef<{}>;
+type State = {saved?:Page; matches:Default<number,0>};
+const remember = handler<{page:Page},State>(({page},s)=>{
+    if (s.saved===page) s.matches+=1;
+    s.saved=page;
+});
+export const Book = pattern((s:PatternState<State>)=>({
+    remember:remember(s),matches:s.matches
+}));
+"#;
+    let remember = |person| far_call(call(person, "remember", json!({"page":"page"})));
+    let steps = [
+        scalar(Reader, "matches", json!(0)),
+        remember(Writer),
+        remember(Agent),
+        scalar(Reader, "matches", json!(1)),
+    ];
+    places(source, &[("matches", "number")], &steps).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

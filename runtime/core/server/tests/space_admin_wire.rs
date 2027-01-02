@@ -2,6 +2,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+#[path = "support/emptied_fields.rs"]
+mod emptied_fields;
 #[allow(dead_code)]
 #[path = "support/first_drawing.rs"]
 mod first_drawing;
@@ -662,6 +664,51 @@ async fn an_agent_creates_with_owner_scope_and_uses_invitations_for_its_person()
         result(&invoke(&mut agent, join).await),
         Value::Record(_)
     ));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn home_names_the_lifetime_limit_for_each_kind_of_delegation() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let home = (id(1), create(&mut owner, &genesis(1, 1, 7)).await);
+    let start = now() / 1000 * 1000;
+    for (n, kind, value) in [(2, Kind::ActsFor, 60_000), (3, Kind::Represents, 120_000)] {
+        let link = Delegation::issue(
+            &key(1),
+            key(n).did().clone(),
+            Some(key(99).did().clone()),
+            kind,
+            Scope::ALL,
+            start,
+            Some(start + value + 1),
+        )
+        .unwrap();
+        let request = event(
+            home,
+            n,
+            SpaceVerbId::RecordDelegation,
+            one(link.encode().unwrap()),
+            None,
+        );
+        let reply = invoke(&mut owner, request.clone()).await;
+        let expected = call::Reason::detailed(call::Detail::Limit {
+            limit: call::Limit::DelegationLifetimeMs,
+            value,
+        });
+        assert!(
+            matches!(&reply.outcomes[0].kind, Outcome::Refused { reason } if *reason == expected),
+            "{reply:?}"
+        );
+        let repeat = invoke(&mut owner, request).await;
+        assert!(
+            matches!(&repeat.replies[0].kind, Outcome::Receipt(receipt)
+                if matches!(&receipt.disposition, call::Disposition::Refused { reason }
+                    if reason.class() == ReasonClass::Budget && reason.detail().is_none())),
+            "{repeat:?}"
+        );
+    }
     server.stop().await;
 }
 
@@ -4090,6 +4137,53 @@ async fn a_writer_who_grants_a_role_is_told_that_it_needs_an_owner() {
 }
 
 #[tokio::test]
+async fn a_repeated_write_keeps_its_role_refusal_after_a_restart_and_a_promotion() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let source = INBOX.replace("AdmitsSender<{}>", "{}");
+    let inbox = Inbox::install_source(&mut owner, target, &source).await;
+    commit(
+        &mut owner,
+        target,
+        3,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let mut reader = server.connect(2).await;
+    let request = inbox.call(4, "deliver");
+    let refused = |frame: &FrameMessage| {
+        let Outcome::Receipt(receipt) = &frame.replies[0].kind else {
+            panic!("Expected a durable receipt: {frame:?}");
+        };
+        assert!(
+            matches!(&receipt.disposition, call::Disposition::Refused { reason }
+            if reason.class() == ReasonClass::Role(Role::Writer)),
+            "{frame:?}"
+        );
+    };
+    refused(&invoke(&mut reader, request.clone()).await);
+    commit(
+        &mut owner,
+        target,
+        5,
+        SpaceVerb::Grant(person(2), Role::Writer),
+    )
+    .await;
+    server.stop().await;
+    let server = Server::start(dir.path(), 99).await;
+    let mut writer = server.connect(2).await;
+    refused(&invoke(&mut writer, request).await);
+    assert_eq!(
+        result(&invoke(&mut writer, inbox.call(6, "deliver")).await),
+        &Value::Unit
+    );
+    let mut owner = server.connect(1).await;
+    inbox.assert_items(&mut owner, None, &["delivered"]).await;
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn sender_and_delegated_exports_keep_their_callers_authority() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
@@ -4141,18 +4235,29 @@ async fn text_a_delegate_writes_never_holds_its_principals_authorship() {
     let source = r#"
 import {pattern, handler, principalOf, type PatternState, type Default,
     type AuthoredByCurrentUser, type AuthoredForCurrentUser,
-    type WriteAuthorizedBy} from '@commonfabric/pattern-language';
+    type PerSpace, type Confidential, type WriteAuthorizedBy} from '@commonfabric/pattern-language';
 type Text = Default<string, "">;
 type State = {
     direct: AuthoredByCurrentUser<WriteAuthorizedBy<Text, typeof write>>;
     either: AuthoredForCurrentUser<WriteAuthorizedBy<Text, typeof write>>;
+    shared: PerSpace<Confidential<AuthoredForCurrentUser<WriteAuthorizedBy<Text, typeof write>>, readonly [{
+        type: "https://commonfabric.org/cfc/atom/Caveat";
+        kind: "prompt-injection-risk-unscreened";
+        source: "cfrow1:2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a";
+    }]>>;
 };
 const write = handler<{text:string},State>(({text},s)=>{
     s.direct = text;
     s.either = text;
+    s.shared = text;
 });
 export const Page = pattern((s: PatternState<State>, {viewer}) => ({
     write: write(s),
+    original: s.shared,
+    derived: "title: " + s.shared,
+    authorship: "shared"
+        + (principalOf(s.shared, "authored-by") === viewer ? " direct" : "")
+        + (principalOf(s.shared, "authored-for") === viewer ? " for" : ""),
     claims: "claims"
         + (principalOf(s.direct, "authored-by") === viewer ? " direct-by" : "")
         + (principalOf(s.direct, "authored-for") === viewer ? " direct-for" : "")
@@ -4233,6 +4338,38 @@ export const Page = pattern((s: PatternState<State>, {viewer}) => ({
                 &rows(other, app, view, None).await,
                 Value::text(&"claims".into()),
             );
+            let authorship = lock.views.active["entry#Page.authorship"];
+            let shared = if delegated {
+                "shared for"
+            } else {
+                "shared direct for"
+            };
+            assert_value(
+                &rows(writer, app, authorship, None).await,
+                Value::text(&shared.into()),
+            );
+            for (name, expected) in [("original", "words"), ("derived", "title: words")] {
+                use commonfabric_core_kernel::{Atom, PROMPT_RISK};
+                use commonfabric_core_protocol::payload::{Edit, decode_projection};
+                let id = lock.views.active[&format!("entry#Page.{name}")];
+                let shown = rows(other, app, id, None).await;
+                assert_value(&shown, Value::text(&expected.into()));
+                let edits = decode_projection(&shown, false).unwrap();
+                assert!(
+                    edits.values().flatten().any(|edit| {
+                        let Edit::Update { fields, .. } = edit else {
+                            return false;
+                        };
+                        fields.values().flatten().flat_map(|f| &f.labels).any(|l| {
+                            l.confidentiality.contains(&vec![Atom::Caveat {
+                                kind: PROMPT_RISK.into(),
+                                source: [42; 32],
+                            }])
+                        })
+                    }),
+                    "{name}: {edits:?}"
+                );
+            }
         }
     }
     drop((owner, bea));
@@ -7142,10 +7279,18 @@ mod cross_space_verbs;
 
 #[path = "support/absent_instances.rs"]
 mod absent_instances;
+#[path = "support/absent_lists.rs"]
+mod absent_lists;
+#[path = "support/branched_instances.rs"]
+mod branched_instances;
 #[path = "support/edited_roles.rs"]
 mod edited_roles;
 #[path = "support/editor_page_instances.rs"]
 mod editor_page_instances;
+#[path = "support/event_calls.rs"]
+mod event_calls;
+#[path = "support/failed_calls.rs"]
+mod failed_calls;
 #[path = "support/failed_parts.rs"]
 mod failed_parts;
 #[path = "support/given_records.rs"]
@@ -7154,6 +7299,8 @@ mod given_records;
 mod instance_bindings;
 #[path = "support/interface_changes.rs"]
 mod interface_changes;
+#[path = "support/left_out_inputs.rs"]
+mod left_out_inputs;
 #[path = "support/linked_notes.rs"]
 mod linked_notes;
 #[path = "support/list_orders.rs"]
@@ -7188,6 +7335,8 @@ mod part_requirements;
 mod plan_loads;
 #[path = "support/prediction_rows.rs"]
 mod prediction_rows;
+#[path = "support/private_instances.rs"]
+mod private_instances;
 #[path = "support/recompiled_plans.rs"]
 mod recompiled_plans;
 #[path = "support/refused_plans.rs"]
@@ -8421,6 +8570,8 @@ export const Requests = pattern((s: PatternState<State>) => {{
         )
     };
     let done = || Value::text(&"done".into());
+    // For a person who may not know that the request was sent (LANG-136).
+    let waits = || Value::text(&"waits".into());
     for (n, first, second, write) in [
         (10, secret, public, true),
         (11, public, secret, true),
@@ -8464,12 +8615,12 @@ export const Requests = pattern((s: PatternState<State>) => {{
                 _ => second.1.to_owned(),
             };
             let mut reader = server.connect(3).await;
-            // The old row keeps its readers. After the rename, the view
-            // also needs the current request's input, which only the
-            // writer can read once they have stored it. An untouched
-            // default has no writer.
-            if first == secret || (revision > 1 && second == secret && write) {
+            // A stored input can itself be private. Otherwise the reader
+            // sees a private call as pending, even after a rename.
+            if write && (if revision == 1 { first } else { second }) == secret {
                 assert_hidden(&mut reader, app, state).await;
+            } else if first == secret {
+                assert_value(&rows(&mut reader, app, state, None).await, waits());
             } else {
                 assert_value(&rows(&mut reader, app, state, None).await, done());
             }
@@ -8509,5 +8660,16 @@ export const Requests = pattern((s: PatternState<State>) => {{
     }
 }
 
+#[allow(dead_code)]
+#[path = "support/bundle.rs"]
+mod bundle;
+#[allow(dead_code)]
+#[path = "support/gesture.rs"]
+mod gesture;
+#[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
 #[path = "support/referenced_rows.rs"]
 mod referenced_rows;
+#[path = "../../exec/tests/support/wrapped_fields.rs"]
+mod wrapped_fields;

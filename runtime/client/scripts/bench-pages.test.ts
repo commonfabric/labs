@@ -214,12 +214,20 @@ describe("bench-pages", () => {
         request: "event",
         micros: 1500,
         rows_read: 3,
+        read_steps: 58,
         pages_read: 4,
-        writer: { rows_read: 1, pages_read: 2, syncs: 1, transactions: 2 },
+        writer: {
+          rows_read: 1,
+          read_steps: 14,
+          pages_read: 2,
+          syncs: 1,
+          transactions: 2,
+        },
       });
       expect(sumWork([line, line])).toEqual({
         serverMs: 3,
         rows: 8,
+        readSteps: 144,
         storePages: 12,
         syncs: 2,
         transactions: 4,
@@ -228,7 +236,13 @@ describe("bench-pages", () => {
   });
 
   describe("regressions()", () => {
-    const cost = { bytes: 1000, rows: 10, syncs: 1, transactions: 1 };
+    const cost = {
+      bytes: 1000,
+      rows: 10,
+      syncs: 1,
+      transactions: 1,
+      readSteps: 100,
+    };
     const page = (
       load: Partial<typeof cost>,
       press: Partial<typeof cost & { local: boolean; firstRows: number }> = {},
@@ -242,6 +256,19 @@ describe("bench-pages", () => {
     it("allows a tenth more bytes and rows", () => {
       expect(regressions(page({}), page({ bytes: 1100, rows: 11 })))
         .toEqual([]);
+    });
+
+    it("limits SQLite read steps only where the page records them", () => {
+      const old = page({ readSteps: undefined }, { readSteps: undefined });
+      const more = page({ readSteps: 110 }, { readSteps: 111 });
+      expect(regressions(old, more)).toEqual([]);
+      expect(regressions(page({}), more)).toEqual([
+        'counter, "Add": readSteps grew from 100 to 111',
+      ]);
+      expect(regressions(page({}), old)).toEqual([
+        "counter: missing readSteps",
+        'counter, "Add": missing readSteps',
+      ]);
     });
 
     it("reports a costly first press even when the median stays low", () => {

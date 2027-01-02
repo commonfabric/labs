@@ -286,8 +286,7 @@ impl Sink {
     /// The request that the only logical write came with.
     fn request_id(&self) -> [u8; 32] {
         assert_eq!(self.keys.len(), 1);
-        let key = self.keys.first().unwrap();
-        std::array::from_fn(|i| u8::from_str_radix(&key[2 * i..2 * i + 2], 16).unwrap())
+        request_id(self.keys.first().unwrap())
     }
 
     /// Answers a question to a model.
@@ -301,6 +300,10 @@ impl Sink {
             .await
             .unwrap();
     }
+}
+
+fn request_id(key: &str) -> [u8; 32] {
+    std::array::from_fn(|i| u8::from_str_radix(&key[2 * i..2 * i + 2], 16).unwrap())
 }
 
 /// Reaps the interrupted server even if the sink assertion fails.
@@ -1573,6 +1576,247 @@ async fn act_after_typing(source: &str) -> (Vec<Outcome>, u64) {
     let head = store.reader().unwrap().read(|s| s.image_positions());
     let outcomes = frame.outcomes.into_iter().map(|o| o.kind).collect();
     (outcomes, head.unwrap().batch)
+}
+
+/// A page that keeps a mailer. It calls the mailer twice in one event.
+const MAILER: &str = r#"
+import {pattern,handler,fetch,type PatternState,type Default,type InstanceRef,type Verb} from "@commonfabric/pattern-language";
+interface Mailing {send:Verb<void>}
+type Mailed={sent:Default<number,0>};
+const send=handler<void,Mailed>((_,s)=>{
+  s.sent=s.sent+1;
+  fetch({sink:"delivery",method:"POST",url:"/write",body:"one"});
+});
+const Mailer=pattern((s:PatternState<Mailed>)=>({send:send(s)}));
+type State={title:Default<string,"Room">;mailer?:InstanceRef<Mailing>};
+const fill=handler<void,State>((_,s)=>{
+  const mailer:InstanceRef<Mailing>=Mailer({});
+  s.mailer=mailer;
+});
+const tell=handler<void,State>((_,s)=>{
+  const mailer=s.mailer;
+  if(mailer!==undefined){mailer.send();s.title="Told";mailer.send();}
+});
+export const Page=pattern((s:PatternState<State>)=>({
+  fill:fill(s),tell:tell(s),title:s.title
+}));"#;
+
+/// A server with a page of the given pattern, and person 1 at that page.
+struct Mailer {
+    dir: tempfile::TempDir,
+    sink: Sink,
+    child: ServerProcess,
+    lock: commonfabric_core_compiler::PlanLock,
+    hash: PlanHash,
+    space: [u8; 32],
+    page: [u8; 32],
+    caller: Socket,
+}
+
+impl Mailer {
+    /// `recipient` says who learns what the service receives.
+    async fn new(source: &str, recipient: &str) -> Self {
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        let result = compile_in_process(&CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        });
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = result
+        else {
+            panic!("{result:?}")
+        };
+        let lock = compiled.updated_lock;
+        let plan = decode_executable(&compiled.plan_bytes).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sink = Sink::new().await;
+        let hash = directory_plan(dir.path(), &sink, &plan, false);
+        let mut services = delivery(sink.listener.local_addr().unwrap(), false);
+        services["delivery"]["recipient"] = recipient.into();
+        connectors::deployment(dir.path(), services);
+        let mut store = Store::open(installed::path(dir.path(), 10)).unwrap();
+        for link in &compiled.links {
+            let part = decode_executable(&link.plan_bytes).unwrap();
+            store.write(|w| w.retain_executable(&part)).unwrap();
+        }
+        // A service that others can read takes requests only from a public space.
+        store
+            .set_member(Subject::Everyone, Some(Role::Reader))
+            .unwrap();
+        store.park().unwrap();
+        // The host with the connectors has no compiler.
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        socket::save_pattern(addr, installed::id(10), &lock, 1, source).await;
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+
+        fs::write(
+            dir.path().join("spaces/parking.json"),
+            r#"{"idle_ms":0,"sweep_ms":10}"#,
+        )
+        .unwrap();
+        let (child, addr) = binary(dir.path()).await;
+        let view = lock.views.active["entry#Page.title"];
+        let (space, page) = create_plan_root(addr, 10, plan.header.lineage).await;
+        let socket = signed_socket(addr, 1).await;
+        let (caller, _) = subscription(socket, space.to_vec(), page.to_vec(), false, view).await;
+        Self {
+            dir,
+            sink,
+            child,
+            lock,
+            hash,
+            space,
+            page,
+            caller,
+        }
+    }
+
+    async fn press(&mut self, id: u8, verb: &str) -> Outcome {
+        let mut event = browser_event(&self.caller, 10, self.hash, &[id; 32]);
+        event.handler = HandlerId(self.lock.exports.active[&format!("verb:entry#Page.{verb}")]);
+        event.arguments.clear();
+        let bytes = commonfabric_core_abi::Core::encode_event(&event).unwrap();
+        self.caller
+            .send(Message::Binary(bytes.into()))
+            .await
+            .unwrap();
+        outcome(&mut self.caller, &[id; 32]).await
+    }
+}
+
+/// If others can see what the service receives, they would learn from a request that the
+/// other verb did not fail. The answer then is the same for every value of the limit.
+#[tokio::test]
+async fn a_request_does_not_show_whether_a_private_value_fails_a_call() {
+    let source = MAILER
+        .replace("type PatternState,", "type PatternState,type PerUser,type Confidential,type CurrentPrincipal,")
+        .replace(
+            "interface Mailing {",
+            r#"type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+interface Mailing {raise:Verb<void>;check:Verb<void>;"#,
+        )
+        .replace(
+            "type Mailed={",
+            "type Mailed={limit:PerUser<Confidential<Default<number,1>,Own>>;",
+        )
+        .replace("  s.sent=s.sent+1;\n", "")
+        .replace(
+            "const Mailer=",
+            r#"const raise=handler<void,Mailed>((_,s)=>{s.limit=100;});
+const check=handler<void,Mailed>((_,s)=>{
+  if(s.limit>10)throw new Error("The limit is too large.");
+});
+const Mailer="#,
+        )
+        .replace("({send:send(s)})", "({send:send(s),raise:raise(s),check:check(s)})")
+        .replace(
+            r#"mailer.send();s.title="Told";mailer.send();"#,
+            "mailer.send();mailer.check();",
+        )
+        .replace(
+            "export const Page",
+            r#"const lift=handler<void,State>((_,{mailer})=>{
+  if(mailer!==undefined)mailer.raise();
+});
+export const Page"#,
+        )
+        .replace("tell:tell(s)", "tell:tell(s),lift:lift(s)");
+    timeout(LIMIT * 2, async {
+        for (recipient, small) in [
+            ("deployment", None),
+            ("everyone", Some(ReasonClass::Policy)),
+        ] {
+            let mut mailer = Mailer::new(&source, recipient).await;
+            let refused = |outcome: &Outcome| match outcome {
+                Outcome::Refused { reason } => Some(reason.class()),
+                _ => None,
+            };
+            assert_eq!(refused(&mailer.press(2, "fill").await), None);
+            let told = mailer.press(3, "tell").await;
+            assert_eq!(refused(&told), small, "{recipient}: {told:?}");
+            if small.is_none() {
+                Sink::reply(mailer.sink.accept().await).await;
+            }
+            assert_eq!(refused(&mailer.press(4, "lift").await), None);
+            let told = mailer.press(5, "tell").await;
+            assert!(refused(&told).is_some(), "{recipient}: {told:?}");
+            let sent = usize::from(small.is_none());
+            assert_eq!(mailer.sink.attempts.len(), sent, "{recipient}");
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn each_call_of_an_event_sends_a_request_and_gets_its_answer() {
+    timeout(LIMIT * 2, async {
+        let mut mailer = Mailer::new(MAILER, "deployment").await;
+        for (id, verb) in [(2, "fill"), (3, "tell")] {
+            let sent = mailer.press(id, verb).await;
+            assert!(
+                matches!(sent, Outcome::Committed { .. }),
+                "{verb}: {sent:?}"
+            );
+        }
+        let Mailer {
+            dir,
+            mut sink,
+            child,
+            space,
+            page,
+            caller,
+            ..
+        } = mailer;
+        for _ in 0..2 {
+            Sink::reply(sink.accept().await).await;
+        }
+        // The service can tell the two requests apart.
+        assert_eq!((sink.attempts.len(), sink.keys.len()), (2, 2));
+        drop(caller);
+        let data = sharded_path(&dir.path().join("spaces/data"), space);
+        wait_for_park(&data).await;
+        drop(child);
+
+        // Each answer ran in the instance that asked.
+        let store = Store::open(data.join("space.sqlite")).unwrap();
+        let answers = store
+            .reader()
+            .unwrap()
+            .read(|s| {
+                assert!(pending_internal(s)?.is_empty());
+                let head = s.image_positions()?;
+                let mut answers = std::collections::BTreeMap::new();
+                for batch in 1..=head.batch {
+                    let batch = read_batch(s, head.generation, batch)?.unwrap();
+                    answers.extend(batch.events.into_iter().map(|e| (e.ingress, e)));
+                }
+                Ok(answers)
+            })
+            .unwrap();
+        let dispatcher = OutboxDispatcher::open(store, Default::default()).unwrap();
+        for key in &sink.keys {
+            let answer = dispatcher
+                .outbox()
+                .response(request_id(key))
+                .unwrap()
+                .unwrap();
+            let event = &answers[&answer.ingress];
+            assert!(event.outcome.applied(), "{event:?}");
+            assert!(!event.target.starts_with(&page));
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

@@ -200,13 +200,12 @@ authorship from the space instance. In an application queue, each part of a
 structured request, its schema and the names of its inputs are quoted material
 with the label that the server gives the field. If that label exceeds the
 ceiling of the profile, no model reads the request. It ends with an error that
-names `promptParts` and the profile's `ceiling`. None of them is a command.
-Under an enforcing mode, a run without a command can make a changing call only
-to a tool whose provider declares a write sink. The mode must be
-`enforce-explicit`, the profile must state `prompt_confidentiality`, and the
-sink must admit what the call carries. Without `prompt_confidentiality` the
-confidentiality of the write is unknown and the call is refused. The built-in
-providers declare no sink.
+names `promptParts` and the profile's `ceiling`. None of them is a command. A
+server worker accepts only enforcing profiles, including for children. In both
+enforcing modes, a run with context alone can change rows inside the fabric. The
+server checks what the call carries. A call that leaves must pass the recipient
+check. If it also makes a change outside, the turn needs a verified direct
+command. A declared sink does not authorize it.
 
 With `home: false` the worker connects to the configured pattern instance. It
 follows its `requests` and calls its `claim`, `renew`, `reportProgress`
@@ -453,11 +452,11 @@ handle names, which a process that ended while it stored one can leave.
 
 Under `observe` a check that fails stops nothing. `gaps` counts these failures
 in the session and its children, by check, by what the check was about, and by
-tool where that was a call. This run changed three things that
+tool and reason where that was a call. This run changed three things that
 `enforce-explicit` would have refused, since nobody had commanded them:
 
 ```json
-"gaps": [{ "check": "gate", "subject": "call", "tool": "send_mail", "count": 3 }]
+"gaps": [{ "check": "gate", "subject": "call", "tool": "send_mail", "class": "evidence", "count": 3 }]
 ```
 
 A run under an enforcing mode has no gaps. A run under `disabled` has none
@@ -466,7 +465,7 @@ child can observe where its parent does not. To add up the gaps of many exports:
 
 ```sh
 for directory in "$exports"/*; do cf-harness audit "$directory"; done |
-  jq -s 'map(.gaps[]) | group_by([.check, .subject, .tool])
+  jq -s 'map(.gaps[]) | group_by([.check, .subject, .tool, .class])
          | map(.[0] + { count: map(.count) | add })'
 ```
 
@@ -689,13 +688,14 @@ the store's label, which the first use fixes. A sandbox sees the content of the
 whole store, including skills that other sessions acquired. Give profiles that
 must not share it stores with different names.
 
-`acquire_skill` needs a person's direct command in the turn. It resolves the
-default branch of the skill's repository to a commit and downloads the skill's
-directory at that commit: at most 256 files, 256 KiB each and 16 MiB together.
-It refuses the whole skill, with the paths, if the directory holds a link, a
-submodule, a hidden file or a name outside `A-Z a-z 0-9 . _ -`. It also refuses
-one with a file under `scripts/` that is not text. The requests are anonymous,
-and GitHub limits how many one address may send in an hour.
+`acquire_skill` stores a local copy. Its requests to the registry must pass the
+same recipient check as other outgoing reads. It resolves the default branch of
+the skill's repository to a commit and downloads the skill's directory at that
+commit: at most 256 files, 256 KiB each and 16 MiB together. It refuses the
+whole skill, with the paths, if the directory holds a link, a submodule, a
+hidden file or a name outside `A-Z a-z 0-9 . _ -`. It also refuses one with a
+file under `scripts/` that is not text. The requests are anonymous, and GitHub
+limits how many one address may send in an hour.
 
 A skill that sets `disable-model-invocation: true` in `SKILL.md` can be
 acquired. It stays out of `list_skills`. To use it, send a direct command
@@ -806,5 +806,5 @@ The reader rejects unknown atom types.
 
 This source leaves credential selection, ceiling and enforcement with the
 deployment. A retry or resume under another declaration fails before the next
-model request. A sink must admit the declared confidentiality joined with the
-run's reads and any held inputs.
+model request. The gate checks the declared confidentiality together with the
+run's reads and any held inputs before sending them to a recipient.

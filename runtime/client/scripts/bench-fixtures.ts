@@ -173,6 +173,7 @@ export async function prepare(
   suite = "all",
   rebuild = false,
   sizes = quick ? [100] : [100, 1000, 10000],
+  generatedOnly = false,
 ) {
   const board = await snapshot(path, quick && !path);
   Deno.env.set("ROW_FIXTURE_RELEASE", "1");
@@ -310,7 +311,7 @@ export async function prepare(
     }
   }
   // All suites exercise the real board. A combined run samples it once.
-  demos.push(await create("topics", { kind: "core" }));
+  if (!generatedOnly) demos.push(await create("topics", { kind: "core" }));
   if (suite !== "core" && suite !== "topics") {
     const n = quick ? 2 : 10;
     demos.push(await create("poll", { kind: "burst", users: n, rounds: n }));

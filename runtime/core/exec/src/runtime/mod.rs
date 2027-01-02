@@ -35,11 +35,17 @@ pub(crate) use commonfabric_core_kernel::index::Seen;
 pub(crate) use std::collections::BTreeSet as Seen;
 
 pub mod collaborative;
+#[cfg(not(target_arch = "wasm32"))]
+mod together;
+#[cfg(not(target_arch = "wasm32"))]
+pub use together::{Together, admit_calls, caused_by};
 mod value;
 mod withheld;
 mod world;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use machine::Projection;
+#[cfg(not(target_arch = "wasm32"))]
+pub use machine::{CallCounts, RepeatedCalls};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct DisplayReads {
@@ -49,6 +55,7 @@ pub(crate) struct DisplayReads {
 pub use commonfabric_core_kernel::links::direct_event;
 pub(crate) use commonfabric_core_kernel::links::is_direct_event;
 pub(crate) use machine::{ExecutionOrigin, Handed, KnownWrites, Positions, QueryInputs, execute};
+pub(crate) use value::ScanRows;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use value::join_nested_labels;
 pub use value::{Datum, Reference, RowKey, Value, file_evidence};

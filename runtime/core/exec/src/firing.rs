@@ -19,7 +19,7 @@ use commonfabric_core_store::{
     schema::{Index, RelationKey, Value as Stored, outcome::ReasonClass},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
 };
 
@@ -154,29 +154,36 @@ pub fn owned_markers<E>(
     Ok(markers)
 }
 
-/// What an event's handler used. A refusal of the event can depend on all of
+/// What the handlers of an event used. A refusal of the event can depend on all of
 /// it, so the error that the call reads carries its label (LABEL-32).
 #[derive(Default)]
-pub struct Used(RefCell<Reads>);
-
-#[derive(Default)]
-enum Reads {
-    #[default]
-    Nothing,
-    /// The handler's inputs were read, and no label states what was used.
-    Unknown,
-    Labeled(FactoredLabel),
+pub struct Used {
+    /// The handlers that have run, and what chose the instances that they call.
+    known: RefCell<FactoredLabel>,
+    /// Whether a handler's inputs were read, and it has not run yet.
+    reading: Cell<bool>,
+    /// Whether a handler ran, and no label states what it used. A later handler does
+    /// not change that.
+    unlabeled: Cell<bool>,
 }
 
 impl Used {
     /// For an event whose run left no record of what it used.
     pub fn unknown() -> Self {
-        Self(RefCell::new(Reads::Unknown))
+        let used = Self::default();
+        used.begin();
+        used
     }
 
-    /// The host is about to read the handler's inputs.
+    /// The host is about to read the inputs of the next handler.
     pub fn begin(&self) {
-        self.0.replace(Reads::Unknown);
+        self.reading.set(true);
+    }
+
+    /// Adds something that decides whether the event is refused.
+    pub fn add(&self, label: &FactoredLabel) {
+        let all = self.known.borrow().join(label);
+        self.known.replace(all);
     }
 
     pub(crate) fn record(&self, run: &Run, labels: &mut LabelDictionary) {
@@ -190,7 +197,11 @@ impl Used {
             }
             labels.resolve(&label).ok().cloned()
         });
-        self.0.replace(used.map_or(Reads::Unknown, Reads::Labeled));
+        self.reading.set(false);
+        match used {
+            Some(used) => self.add(&used),
+            None => self.unlabeled.set(true),
+        }
     }
 
     /// The label of a refusal of an event with this trigger. Where the label
@@ -201,17 +212,15 @@ impl Used {
         trigger: &FactoredLabel,
         actor: String,
     ) -> Result<FactoredLabel, KernelFault> {
-        Ok(match &*self.0.borrow() {
-            Reads::Nothing => trigger.clone(),
-            Reads::Labeled(label) => trigger.join(label),
-            Reads::Unknown => {
-                let own = Label {
-                    confidentiality: vec![vec![Atom::User(actor)]],
-                    integrity: vec![],
-                };
-                trigger.join(&FactoredLabel::new(own, vec![])?)
-            }
-        })
+        let used = trigger.join(&self.known.borrow());
+        if !self.reading.get() && !self.unlabeled.get() {
+            return Ok(used);
+        }
+        let own = Label {
+            confidentiality: vec![vec![Atom::User(actor)]],
+            integrity: vec![],
+        };
+        Ok(used.join(&FactoredLabel::new(own, vec![])?))
     }
 }
 
@@ -300,6 +309,11 @@ pub fn personal(rule: &RulePrincipal) -> bool {
 /// The error of a call whose event would run as a creator without access.
 pub const CREATOR_LOST_ACCESS: &str = "creator-lost-access";
 
+/// The error of a call that is past [`HOP_LIMIT`]. A pattern shows it to the
+/// person, who can start new calls.
+pub const CHAIN_ENDED: &str = "Not started, because 32 calls already followed from one another \
+without an act of a person. The count starts again when a person acts.";
+
 /// The row that records an event sent under its key. While it exists, the
 /// call sends nothing more under that key.
 pub struct Marker {
@@ -351,7 +365,9 @@ impl Marker {
                     | ReasonClass::Evidence => AgentFailure::Refused,
                     _ => AgentFailure::Other,
                 };
-                failed(&mut output, reason.name(), class);
+                let ended = reason == ReasonClass::Budget && self.depth > HOP_LIMIT;
+                let message = if ended { CHAIN_ENDED } else { reason.name() };
+                failed(&mut output, message, class);
                 result_class = label;
             }
             Outcome::Stopped(label) => {
@@ -604,6 +620,42 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_refusal_stays_private_if_what_one_handler_used_is_not_known() {
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let run = |label: &TimedLabel| Run {
+            branch_label: label.clone(),
+            result: Ok(Datum::new(Value::Bool(true), public.clone())),
+            changes: vec![],
+            observations: Default::default(),
+            fuel_used: 1,
+            fuel_label: public.clone(),
+            bound: None,
+        };
+        // The dictionary of the event does not have this label.
+        let unknown = LabelDictionary::new()
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User("ben".into())]],
+                ..Default::default()
+            })
+            .unwrap();
+        let own = vec![vec![Atom::User("ada".into())]];
+        for (ran, expected) in [
+            (vec![&public], vec![]),
+            (vec![&public, &unknown], own.clone()),
+            (vec![&unknown, &public], own),
+        ] {
+            let used = Used::default();
+            for label in ran {
+                used.begin();
+                used.record(&run(label), &mut labels);
+            }
+            let refusal = used.refusal(&FactoredLabel::default(), "ada".into());
+            assert_eq!(refusal.unwrap().confidentiality(), expected);
+        }
     }
 
     #[test]

@@ -483,6 +483,21 @@ fn a_draft_that_can_hold_stored_data_is_not_supplied() {
     );
 }
 
+/// The host knows which fields a called verb wrote. An export alone tells nothing.
+#[test]
+fn a_draft_that_another_instance_filled_is_not_supplied() {
+    let copy = "const copy = handler<void,State>((_,s)=>{s.draft=s.tab;});";
+    let markup = format!("{DRAFT}<button onClick={{copy(s)}}>Copy</button>");
+    let exports = "edit:edit(s),send:send(s),";
+    let mut view = View::exporting(&format!("{EDIT}{SEND}{copy}"), "", exports, &markup);
+    let draft = view.field("draft");
+    assert!(!view.page().session.contains(&draft));
+    for (name, stored) in [("draft", true), ("tab", true), ("pick", false)] {
+        view.inputs.given = [view.field(name)].into();
+        assert_eq!(view.page().session.contains(&draft), stored, "{name}");
+    }
+}
+
 #[test]
 fn stored_data_in_one_field_of_the_session_does_not_count_for_another() {
     let show = "const show = handler<void,State>((_,s)=>{s.tab=s.note;});";

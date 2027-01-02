@@ -318,6 +318,17 @@ struct Submission {
     signer_keys: BTreeMap<u64, Box<commonfabric_core_identity::PublicKey>>,
 }
 
+/// How a call between spaces affects admission and retries in this batch.
+#[derive(Clone, Copy)]
+pub enum CallCommit {
+    /// The outgoing calls hold the retry key until the last answer.
+    Sending { ingress: u64 },
+    /// The receiver keeps its receipt past the ordinary retry window.
+    Receiving { through_ms: i64 },
+    /// The other space has decided. A failed write must retry that answer.
+    Settling,
+}
+
 /// Additional inputs and hooks for a single submission.
 #[derive(Default)]
 pub struct BatchOptions<'a> {
@@ -333,6 +344,7 @@ pub struct BatchOptions<'a> {
     pub check: Option<&'a mut dyn CommitChecker>,
     pub derive: Option<&'a mut dyn DeriveHook>,
     pub write_plane: Option<PlaneWriter<'a>>,
+    pub call: Option<CallCommit>,
 }
 
 /// Limits on the admitted inputs a host may submit in a single turn.
@@ -377,6 +389,10 @@ pub struct BatchReport {
     pub parts: BTreeSet<([u8; 32], u32)>,
     /// Net row keys published by this turn.
     pub changed: Vec<RowKey>,
+    /// The relations of `changed` in which a row was made or removed, or got
+    /// other readers or another expiry. A report made from the log names every
+    /// relation of `changed`, because the log does not tell these apart.
+    pub reshaped: BTreeSet<RelationKey>,
     /// Owners removed at this cut, including creations deleted in the batch.
     pub removed: BTreeSet<RowId>,
     /// Durable relation writes attributable to accepted handlers.
@@ -518,7 +534,7 @@ impl SequencerState {
     /// or a failed write of this one, makes it `false`. Each transaction
     /// still verifies the epoch before it writes (STORE-27).
     pub fn holds(&self, store: &Store) -> Result<bool> {
-        Ok(!self.needs_reopen && commit::holds_head(&store.db(), self.epoch, &self.durable)?)
+        Ok(!self.needs_reopen && commit::holds_head(store, self.epoch, &self.durable)?)
     }
 }
 
@@ -984,7 +1000,26 @@ impl<'a> Sequencer<'a> {
             let through = self
                 .store
                 .retry_limits
-                .latest(prepared.events.iter().map(|(event, _)| event.ingress));
+                .latest(prepared.events.iter().map(|(event, _)| event.ingress))
+                .max(match options.call {
+                    Some(CallCommit::Receiving { through_ms }) => Some(through_ms),
+                    _ => None,
+                });
+            // Only a successful commit creates calls. Keep both indexes of the
+            // retry key on a refusal, including a retry under the WAL limit.
+            let mut deferred = None;
+            if let Some(CallCommit::Sending { ingress }) = options.call
+                && let Some((event, key)) = prepared
+                    .events
+                    .iter_mut()
+                    .find(|(e, _)| e.ingress == ingress)
+                && let EventOutcome::Invocation {
+                    receipt,
+                    applied: true,
+                } = &mut event.outcome
+            {
+                deferred = Some((ingress, key.take(), receipt.event.take()));
+            }
             let outcome = self.store.write_batch(|writer| {
                 verify_head(writer.db(), self.state.epoch, &self.state.durable)?;
                 writer.committing_batch.set(Some(prepared.positions.batch));
@@ -1059,6 +1094,9 @@ impl<'a> Sequencer<'a> {
                         self.state.needs_reopen = true;
                         return Err(error);
                     }
+                    if matches!(options.call, Some(CallCommit::Settling)) {
+                        return Err(error);
+                    }
                     let Some(last) = prepared
                         .events
                         .iter()
@@ -1079,6 +1117,16 @@ impl<'a> Sequencer<'a> {
                         options.derive = None;
                     }
                     wal_retried = true;
+                    if let Some((ingress, retry, id)) = deferred
+                        && let Some((event, key)) = prepared
+                            .events
+                            .iter_mut()
+                            .find(|(e, _)| e.ingress == ingress)
+                        && let EventOutcome::Invocation { receipt, .. } = &mut event.outcome
+                    {
+                        *key = retry;
+                        receipt.event = id;
+                    }
                     prepared.events[last]
                         .0
                         .outcome

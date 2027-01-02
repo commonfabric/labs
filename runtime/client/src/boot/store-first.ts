@@ -43,11 +43,26 @@ export class StoreFirst {
    * is stored in each case.
    */
   send(bytes: Message, isEvent: boolean): boolean {
-    if (isEvent) this.#store();
+    if (isEvent) this.store();
     if (!this.#storing && this.#options.transmit(bytes)) return true;
     if (this.#waiting.length >= capacity) return false;
     this.#waiting.push(bytes);
     return true;
+  }
+
+  /**
+   * Stores the events as they are now, as after a change to one of them. The
+   * messages wait for it, and so does a page that closes.
+   */
+  store(): void {
+    const current = this.#options.store().then((result) => {
+      if (!result.saved) this.#options.onError(result.error);
+      // A later event is not stored yet. The messages before it wait with it.
+      if (this.#storing !== current) return;
+      this.#storing = undefined;
+      this.#release();
+    });
+    this.#storing = current;
   }
 
   /** Sends what waits for the connection, once it is open. */
@@ -69,17 +84,6 @@ export class StoreFirst {
     this.#storing = undefined;
     this.#release();
     await storing;
-  }
-
-  #store(): void {
-    const current = this.#options.store().then((result) => {
-      if (!result.saved) this.#options.onError(result.error);
-      // A later event is not stored yet. The messages before it wait with it.
-      if (this.#storing !== current) return;
-      this.#storing = undefined;
-      this.#release();
-    });
-    this.#storing = current;
   }
 
   #release(): void {

@@ -153,10 +153,10 @@ records!(
     SentEvent = 6,
     Notice = 1,
     // The records of a session.
-    Snapshot = 9,
+    Snapshot = 10,
     TerminalReport = 3,
     Failure = 2,
-    HandleTable = 2,
+    HandleTable = 3,
     UsageLedger = 2,
     TranscriptEntry = 2,
     SessionRemoval = 1,

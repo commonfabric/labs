@@ -457,6 +457,7 @@ impl PartialEq for Basis {
             policy_space,
             mounts: _,
             undrawn: _,
+            removed,
             instance,
             targets,
             inputs,
@@ -481,6 +482,7 @@ impl PartialEq for Basis {
             && *bindings == new.bindings
             && *floors == new.floors
             && *targets == new.targets
+            && *removed == new.removed
             && *inputs == new.inputs
             && *children == new.children
             && *members == new.members
@@ -524,6 +526,29 @@ pub(super) struct Windows {
 }
 
 impl Windows {
+    pub(super) fn changed(&self, old: &Self) -> bool {
+        self.entries.len() != old.entries.len()
+            || self.entries.iter().zip(&old.entries).any(|(a, b)| {
+                a.id != b.id
+                    || a.verbs != b.verbs
+                    || a.instance != b.instance
+                    || a.path != b.path
+                    || crate::render::Mounted::root_changed(
+                        self.renderer.root(a.id),
+                        old.renderer.root(b.id),
+                    )
+            })
+    }
+
+    /// Forgets what only the next paint would need.
+    pub(super) fn painted(&mut self) {
+        self.painted = None;
+        for entry in &mut self.entries {
+            entry.changes = Default::default();
+            entry.delivered = Default::default();
+        }
+    }
+
     /// The children that are drawn, each with the slot that shows it.
     pub(super) fn parts(&self) -> impl Iterator<Item = provenance::Part<'_>> {
         self.entries.iter().filter_map(|entry| {
@@ -537,6 +562,13 @@ impl Windows {
                 root: self.renderer.root(entry.id)?,
             })
         })
+    }
+
+    /// The instances that the server draws, each with its plan. A nested pattern
+    /// belongs to the instance around it.
+    pub(super) fn instances(&self) -> impl Iterator<Item = (&[u8], PlanHash)> {
+        let whole = self.entries.iter().filter(|entry| entry.path.is_empty());
+        whole.map(|entry| (entry.instance.as_bytes().as_slice(), entry.plan))
     }
 
     pub(super) fn occurrence(
@@ -553,6 +585,7 @@ impl Windows {
             plan: node.plan,
             template: node.template,
             row: node.row.as_ref(),
+            arm: node.arm.as_ref(),
             owner: slots::Owner::Window(entry),
         })
     }
@@ -806,6 +839,7 @@ impl Windows {
                     ChildKey::Application {
                         instance: root.instance.clone(),
                         site: site.site,
+                        named: matches!(site.target, SubPlanTarget::Plan { .. }),
                         owner: matches!(site.mode, SubPlanMode::PerRow { .. }).then_some(m.row),
                         target: SubPlanTarget::Plan { hash: m.plan },
                     }

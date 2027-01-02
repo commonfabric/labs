@@ -199,6 +199,19 @@ export const MikasShop = pattern(
     const leave = standUp(s);
     const done = finish(s);
 
+    const shopTheme = {
+      borderRadius: "18px",
+      fontFamily: "Avenir Next, Avenir, Nunito, sans-serif",
+      colors: {
+        primary: "#2f7d4a",
+        primaryForeground: "#ffffff",
+        surface: "#ffffff",
+        border: "#cdb38f",
+        text: "#3d2a1c",
+        textMuted: "#7a6350",
+      },
+    };
+
     const sheet = s.mending === undefined && s.sitter === undefined
       ? s.paper
       : s.sheet;
@@ -237,20 +250,7 @@ export const MikasShop = pattern(
       [UI]: (
         <cf-screen>
           <main style={PAGE}>
-            <cf-theme
-              theme={{
-                borderRadius: "18px",
-                fontFamily: "Avenir Next, Avenir, Nunito, sans-serif",
-                colors: {
-                  primary: "#2f7d4a",
-                  primaryForeground: "#ffffff",
-                  surface: "#ffffff",
-                  border: "#cdb38f",
-                  text: "#3d2a1c",
-                  textMuted: "#7a6350",
-                },
-              }}
-            >
+            <cf-theme theme={shopTheme}>
               {isKeeper && s.drawing && (
                 <div style={COLUMNS}>
                   <div style="flex:1 1 520px;min-width:0;max-width:calc(100vh - 60px)">
@@ -328,7 +328,10 @@ export const MikasShop = pattern(
                   </div>
                 </div>
               )}
-
+            </cf-theme>
+            <div
+              style={`font-family:${shopTheme.fontFamily};--cf-theme-font-family:${shopTheme.fontFamily};--cf-theme-border-radius:${shopTheme.borderRadius};--cf-theme-color-primary:${shopTheme.colors.primary};--cf-theme-color-primary-foreground:${shopTheme.colors.primaryForeground};--cf-theme-color-surface:${shopTheme.colors.surface};--cf-theme-color-border:${shopTheme.colors.border};--cf-theme-color-text:${shopTheme.colors.text};--cf-theme-color-text-muted:${shopTheme.colors.textMuted}`}
+            >
               {isKeeper && !s.drawing && (
                 <div style={TOOLS_FIRST}>
                   <div style={LEFT}>
@@ -407,18 +410,26 @@ export const MikasShop = pattern(
                           <i style={crayon(PENCIL)} />
                         </span>
                       </button>
-                      <button
-                        type="button"
-                        aria-label={s.open
-                          ? "The shop is open. Close it."
-                          : "The shop is closed. Open it."}
-                        onClick={turnSign(s)}
-                        style={BIG}
-                      >
-                        <span style={square(84)}>
-                          <i style={crayon(s.open ? OPEN : CLOSED)} />
-                        </span>
-                      </button>
+                      <div style="position:relative">
+                        <button
+                          type="button"
+                          aria-label={s.open
+                            ? "The shop is open. Close it."
+                            : "The shop is closed. Open it."}
+                          data-pending-group="shop-sign"
+                          data-pending-text={s.open ? "→ 🔒" : "→ 🔓"}
+                          onClick={turnSign(s)}
+                          style={BIG}
+                        >
+                          <span style={square(84)}>
+                            <i style={crayon(s.open ? OPEN : CLOSED)} />
+                          </span>
+                        </button>
+                        <span
+                          data-pending-output="shop-sign"
+                          style="position:absolute;right:0;bottom:0;font-size:24px;background:#fffdf6;border-radius:12px"
+                        />
+                      </div>
                       <div
                         role="img"
                         aria-label={`${coinText(earned)} in the jar`}
@@ -589,7 +600,8 @@ export const MikasShop = pattern(
                   </div>
                 </div>
               )}
-
+            </div>
+            <cf-theme theme={shopTheme}>
               {!isKeeper && (
                 <div style={COLUMNS}>
                   <div style={LEFT}>

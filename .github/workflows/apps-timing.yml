@@ -1,12 +1,13 @@
 name: Apps timing
 
-# Times FabriChat, Lunch Poll, Home and a new person's first visit on main against
-# the baseline commit named in runtime/client/bench/apps-timing-baseline.json,
-# both on one machine, and writes the comparison to the run's summary. With
-# --report-only a slowdown is reported and the run passes. Without it, a slowdown
-# is measured again, the commit that caused it is searched for, and the run fails.
-# The Pull Request Comments workflow then comments on the pull request that caused
-# it.
+# Times FabriChat, Lunch Poll, Home, a new person's first visit and writes by
+# several people at once on main against the baseline commit named in
+# runtime/client/bench/apps-timing-baseline.json, both on one machine, and
+# writes the comparison to the run's summary. With --report-only a slowdown is
+# reported and the run passes. Without it, a slowdown is measured again, the
+# commit that caused it is searched for, and the run fails. The Pull Request
+# Comments workflow then comments on the pull request that caused it.
+
 on:
   schedule:
     - cron: "30 10 * * *" # Every night in the team's time zones
@@ -20,7 +21,7 @@ jobs:
   apps-timing:
     name: "Time the apps against the baseline"
     runs-on: ubuntu-32-core # On fewer cores the two versions slow each other.
-    timeout-minutes: 285
+    timeout-minutes: 345
     steps:
       - name: 📥 Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -66,7 +67,7 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: 🏋️ Compare the apps with the baseline
-        timeout-minutes: 270
+        timeout-minutes: 330
         env:
           PASSED: ${{ steps.passed.outputs.sha }}
         run: >

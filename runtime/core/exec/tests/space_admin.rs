@@ -10,10 +10,10 @@ use commonfabric_core_kernel::{
     trusted::{Evidence as TemplateEvidence, SessionCrypto, Values},
 };
 use commonfabric_core_store::{
-    binding::{Row, SourceFiles, SourcePlan, Store},
+    binding::{Row, SourceFiles, SourcePlan, Store, thread_io},
     history,
     instances::{Binding, Instance, Labeled, Link, Source},
-    log::{EventOutcome, RefusalReason},
+    log::{EventOutcome, LoggedArgument, RefusalReason},
     schema::{
         Index, RelationKey, Value,
         outcome::{Disposition, ReasonClass},
@@ -1973,6 +1973,57 @@ fn main_value(store: &Store) -> Value {
         .unwrap()
 }
 
+/// The list names the position and the time of each batch. It must not read what
+/// the batches hold, which would make its cost grow with the size of the inputs.
+#[test]
+fn a_space_lists_its_history_without_reading_the_inputs_of_its_batches() {
+    const INPUT_BYTES: u64 = 16 * 1024;
+    for batches in [10, 1_000] {
+        let f = Fixture::new(&format!("history-{batches}"));
+        let s = populated(&f);
+        let earlier = s.history(OWNER).unwrap().len() as u64;
+        let mut store = s.into_store().unwrap();
+        let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+        for n in 1..=batches {
+            let mut input = event(3_000 + n, WRITER);
+            input.arguments.push(LoggedArgument {
+                value: n.to_le_bytes().repeat(INPUT_BYTES as usize / 8),
+                label: 0,
+            });
+            let options = BatchOptions {
+                coarse_time_ms: 110 + n as i64,
+                ..Default::default()
+            };
+            sequencer
+                .submit(
+                    vec![input],
+                    &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(edit(n as i64)),
+                    options,
+                )
+                .unwrap();
+        }
+        drop(sequencer);
+        let s = SpaceInstance::open(store, false).unwrap();
+        // Opening a connection must not count as a part of the list's reads.
+        s.store().read(|s| s.image_positions()).unwrap();
+
+        let before = thread_io().bytes_read;
+        let history = s.history(OWNER).unwrap();
+        let read = thread_io().bytes_read - before;
+
+        assert_eq!(history.len() as u64, earlier + batches);
+        assert_eq!(
+            history.last(),
+            Some(&HistoryView {
+                position: earlier + batches,
+                time_ms: 110 + batches as i64
+            })
+        );
+        let limit = 64 * 1024 + batches * INPUT_BYTES / 8;
+        assert!(read <= limit, "{batches} batches: {read} bytes read");
+    }
+}
+
 #[test]
 fn the_owner_recovers_a_writers_value_without_claiming_it() {
     use commonfabric_core_kernel::{IntegrityAtom, Label};
@@ -2084,6 +2135,50 @@ fn an_owner_cannot_replay_a_save_after_the_sender_loses_the_owner_role() {
 }
 
 #[test]
+fn leaving_a_merge_step_restores_the_call_and_its_signer() {
+    use commonfabric_core_store::{log::LoggedSignature, signers};
+
+    let f = Fixture::new("merge-step");
+    let mut space = populated(&f);
+    let owner = session(OWNER);
+    let id = space.branch(owner, 5).unwrap();
+    space
+        .branch_event(owner, id, event(30, OWNER), edit(30))
+        .unwrap();
+    let call = Call {
+        instance: [9; 32],
+        key: vec![8; 16],
+        digest: [7; 32],
+        created: 111,
+        provenance: None,
+    };
+    let proof = signers::SignedBy {
+        key: [5; commonfabric_core_identity::PUBLIC_KEY_LEN],
+        signature: LoggedSignature::new(&[6; commonfabric_core_identity::SIGNATURE_LEN]).unwrap(),
+    };
+    space.set_authenticated_call(call, Some(proof.clone()));
+    let mut merge = space.begin_merge(owner, id, 111).unwrap();
+    let mut take = || {
+        let mut guard = merge.next(&mut space, |s| s).unwrap().unwrap();
+        guard.parts().1.event().ingress
+    };
+    assert_eq!(take(), take());
+    // A branch event takes a proof only from an authenticated call.
+    space
+        .branch_event(owner, id, event(31, OWNER), edit(31))
+        .unwrap();
+    let branch = history::Branch::open(space.store(), OWNER, id).unwrap();
+    let last = branch.events().last().unwrap();
+    let signed = space
+        .store()
+        .read(|s| signers::for_event(s, last))
+        .unwrap()
+        .unwrap();
+    assert_eq!(signed.key, proof.key);
+    assert_eq!(signed.signature, proof.signature);
+}
+
+#[test]
 fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
     let f = Fixture::new("branch");
     let mut s = populated(&f);
@@ -2166,7 +2261,7 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
     grant(&mut s, OTHER, Role::Owner);
     let report = s
         .merge_branch(session(OTHER), id, 111, |replay| match replay {
-            Replay::Apply(..) => panic!("Unexpected release"),
+            Replay::Removed | Replay::Apply(..) => panic!("Unexpected removal or release"),
             Replay::Event(store, event) => {
                 assert_eq!(main_value(store), Value::Int(20));
                 assert_eq!(event.target, b"edit");

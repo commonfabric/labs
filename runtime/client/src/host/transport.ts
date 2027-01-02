@@ -875,13 +875,15 @@ export interface RowTransport {
 
   /**
    * Sends one message if connected and returns whether it was accepted. For
-   * an event, `independentOf` names the earlier ones that it can run before.
-   * A transport that keeps the events itself needs it to order them.
+   * an event, `independentOf` names the earlier ones that it can run before,
+   * and `unanswered` says that the core can still replace the message. A
+   * transport that keeps the events itself needs both to order them.
    */
   send(
     bytes: Bytes,
     createdAtMs?: bigint,
     independentOf?: readonly string[],
+    unanswered?: boolean,
   ): boolean;
 
   /** Releases the connection permanently. */

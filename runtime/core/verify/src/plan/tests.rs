@@ -1787,6 +1787,99 @@ fn pure_functions_expose_transitive_reads_to_queries() {
     });
 }
 
+/// Only a verified executable supplies the call classifications. A stored
+/// predecessor supplies the schema even if its page cannot run.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn installing_a_stored_plan_checks_its_functions_before_reusing_calls() {
+    let mut plan = query_fixture();
+    let hash = executable_hash(&plan).unwrap();
+    let bytes = encode_executable(&plan).unwrap();
+    let stored = StoredPlan::read(&bytes, hash, &[]).unwrap();
+    let schema = stored.schema();
+    assert_eq!(schema.hash(), hash);
+    let installed = InstalledPlan::install(&bytes, schema.hash()).unwrap();
+    assert!(installed.verified().repeats(FunctionId(3)));
+
+    plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Hole { hole: HoleId(9) };
+    let bytes = encode_executable(&plan).unwrap();
+    let changed = executable_hash(&plan).unwrap();
+    assert!(StoredPlan::read(&bytes, hash, &[]).is_err());
+    let predecessor = StoredPlan::read(&bytes, changed, &[&stored]).unwrap();
+    assert_eq!(predecessor.schema().executable(), &plan);
+    let imports = [(hash, schema.executable().clone())];
+    let bundle = PlanSchema::stored_bundle(&plan, changed, &imports).unwrap();
+    assert_eq!(bundle.hash(), changed);
+    assert!(InstalledPlan::install(&bytes, changed).is_err());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_call_repeats_only_if_all_that_it_reaches_follows_from_its_arguments() {
+    let mut plan = fixture();
+    add_read(&mut plan);
+    let field = FunctionId(3);
+    let compares = plan.functions[3].clone();
+    let mut add = |change: &dyn Fn(&mut Function)| {
+        let mut added = compares.clone();
+        change(&mut added);
+        plan.functions.push(added);
+        FunctionId(plan.functions.len() as u32 - 1)
+    };
+    let calls = |function| {
+        move |caller: &mut Function| {
+            caller.calls.insert(function);
+            caller.body.instructions = vec![instruction(
+                Some(BOOL),
+                Operation::Call {
+                    function,
+                    arguments: vec![ValueId(0)],
+                },
+            )];
+            caller.body.exit = Exit::Return {
+                value: Some(ValueId(1)),
+            };
+        }
+    };
+    let caller = add(&calls(field));
+    // These two come before the function that they reach.
+    let far = add(&calls(FunctionId(6)));
+    let near = add(&calls(FunctionId(7)));
+    let exists = add(&|function| {
+        function.body.instructions = vec![instruction(
+            Some(BOOL),
+            Operation::RowExists { row: ValueId(0) },
+        )];
+        function.body.exit = Exit::Return {
+            value: Some(ValueId(1)),
+        };
+    });
+    let twice = add(&|caller| {
+        calls(exists)(caller);
+        let again = caller.body.instructions[0].clone();
+        caller.body.instructions.push(again);
+    });
+    let labeled = add(&|function| {
+        function.effects = EffectSummary::default();
+        function.result_label = LabelExpr::Declared { policy: POLICY };
+        function.body.instructions[0].operation = Operation::Constant {
+            constant: ConstantId(0),
+        };
+    });
+    let of_labeled = add(&calls(labeled));
+
+    let verified = verify_plan(&plan).unwrap();
+    assert!(verified.static_result(labeled).is_some());
+    for function in [field, caller, labeled] {
+        assert!(verified.repeats(function), "{function:?}");
+    }
+    let handler = FunctionId(0);
+    let unknown = FunctionId(99);
+    for function in [far, near, exists, twice, of_labeled, handler, unknown] {
+        assert!(!verified.repeats(function), "{function:?}");
+    }
+}
+
 #[test]
 fn label_references_are_checked_and_classified_dynamic() {
     let mut plan = query_fixture();
@@ -3056,6 +3149,87 @@ fn admits_typed_library_operations_for_the_bootstrap_profile() {
             plan.functions[2].body.instructions[5].result = Some(STRING);
         });
     });
+}
+
+/// A function that passes gets the number of its source's rows in place of
+/// an array, so no other read of the source may pass.
+#[test]
+fn a_function_that_reads_only_the_length_of_one_source_is_recognized() {
+    const ROWS: ValueId = ValueId(0);
+    const LENGTH: ValueId = ValueId(1);
+    let source = QueryEdge {
+        node: NodeId(0),
+        row_type: ROW,
+    };
+    let recognized = |sources: usize, operations: Vec<Operation>, exit: Option<ValueId>| {
+        let mut plan = fixture();
+        let id = FunctionId(plan.functions.len() as u32);
+        let mut counting = function(NO_ARGS, vec![ROW; sources], FunctionKind::Pure);
+        let steps = operations.into_iter();
+        counting.body.instructions = steps.map(|step| instruction(Some(NUMBER), step)).collect();
+        counting.body.exit = Exit::Return { value: exit };
+        plan.functions.push(counting);
+        reads_only_length(&plan, id, &vec![source.clone(); sources])
+    };
+    let length = || Operation::ArrayLen { array: ROWS };
+    let compare = Operation::NumberCompare {
+        op: Comparison::Less,
+        left: LENGTH,
+        right: LENGTH,
+    };
+    let convert = |value| Operation::Convert {
+        from: NumericType::Int,
+        to: NumericType::Number,
+        value,
+        loss: ConversionLoss::Fault,
+    };
+    let record = |value| Operation::RecordNew {
+        fields: vec![RecordEntry { field: 0, value }],
+    };
+    let list = |value| Operation::ArrayNew {
+        elements: vec![value],
+    };
+    let constant = Operation::Constant {
+        constant: ConstantId(0),
+    };
+    assert!(recognized(1, vec![length()], Some(LENGTH)));
+    let used = [
+        compare,
+        convert(LENGTH),
+        record(LENGTH),
+        list(LENGTH),
+        constant,
+    ];
+    for step in used {
+        let text = format!("{step:?}");
+        assert!(
+            recognized(1, vec![length(), step], Some(ValueId(2))),
+            "{text}"
+        );
+    }
+
+    let element = Operation::ArrayGet {
+        array: ROWS,
+        index: LENGTH,
+        out_of_range: OutOfRange::Absent,
+    };
+    for step in [convert(ROWS), record(ROWS), list(ROWS), element, length()] {
+        let text = format!("{step:?}");
+        assert!(
+            !recognized(1, vec![length(), step], Some(ValueId(2))),
+            "{text}"
+        );
+    }
+    // The function returns its rows, returns nothing, reads something else
+    // first, has no instruction, or has another source.
+    assert!(!recognized(1, vec![length()], Some(ROWS)));
+    assert!(!recognized(1, vec![length()], None));
+    assert!(!recognized(1, vec![list(ROWS)], Some(LENGTH)));
+    assert!(!recognized(1, vec![], Some(LENGTH)));
+    assert!(!recognized(2, vec![length()], Some(ValueId(2))));
+    let plan = fixture();
+    let missing = FunctionId(plan.functions.len() as u32);
+    assert!(!reads_only_length(&plan, missing, &[source]));
 }
 
 #[test]
@@ -7487,6 +7661,59 @@ fn reviewed_write_conditions_require_complete_mandatory_bindings() {
             .get_mut(&FIELD)
             .unwrap()
             .floor = Some(POLICY);
+    });
+}
+
+#[test]
+fn a_static_caveat_requires_a_canonical_kind_and_its_own_clause() {
+    let caveat = |kind: &str| PolicyAtom {
+        kind: atom_kind::CAVEAT,
+        parameters: vec![
+            AtomParameter::Text { value: kind.into() },
+            AtomParameter::Digest { bytes: [42; 32] },
+        ],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let reader = |kind, name: &str| PolicyAtom {
+        kind,
+        parameters: vec![AtomParameter::Principal { value: name.into() }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let set = |p: &mut ExecutablePlan, clause: PolicyClause| {
+        let readers = PolicyClause {
+            alternatives: [
+                reader(atom_kind::DISPLAYABLE_TO_USER, "Ada"),
+                reader(atom_kind::SERVICE, "agent"),
+            ]
+            .into(),
+        };
+        p.policies.get_mut(&POLICY).unwrap().confidentiality.clauses = [clause, readers].into();
+    };
+    let mut plan = fixture();
+    let risk = caveat(commonfabric_core_kernel::PROMPT_RISK);
+    set(
+        &mut plan,
+        PolicyClause {
+            alternatives: [risk.clone()].into(),
+        },
+    );
+    mutation(&plan, InvalidPolicy, |p| {
+        set(
+            p,
+            PolicyClause {
+                alternatives: [caveat("prompt-injection-risk-unscreened")].into(),
+            },
+        )
+    });
+    mutation(&plan, InvalidPolicy, |p| {
+        set(
+            p,
+            PolicyClause {
+                alternatives: [risk, reader(atom_kind::USER, "Ada")].into(),
+            },
+        )
     });
 }
 

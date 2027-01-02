@@ -64,10 +64,7 @@ impl Selection {
         actor: PrincipalId,
     ) -> Option<[u8; 32]> {
         if let Some(inputs) = &self.directory {
-            let instance = inputs.collection_instance(relation);
-            Some(crate::directory::application::owner(
-                instance, actor.0, scope,
-            ))
+            Some(inputs.collection_scope(relation, scope, actor).owner)
         } else {
             (scope == Scope::PerUser).then_some(actor.0)
         }
@@ -156,6 +153,17 @@ impl DirectoryInputs {
     pub(super) fn unbound_fields(&self) -> bool {
         self.bindings.as_ref().is_some_and(BTreeMap::is_empty)
             && self.references.as_ref().is_some_and(|refs| refs.is_empty())
+    }
+
+    /// Directory rows are keyed by the supplying instance. Configured rows
+    /// have no DirectoryInputs and use the actor directly in Selection::owner.
+    pub(super) fn collection_scope(
+        &self,
+        relation: RelationId,
+        scope: Scope,
+        actor: PrincipalId,
+    ) -> commonfabric_core_store::binding::RowScope {
+        crate::directory::application::row_scope(self.collection_instance(relation), actor, scope)
     }
 
     /// A borrowed collection belongs to the supplying instance.
@@ -793,6 +801,26 @@ pub(crate) fn local_bindings(
     })
 }
 
+/// The columns that the inputs of the configured instance `owner` read under a
+/// plan that is not the installed one. `lock` and `bindings` are those of the
+/// branch that has the plan.
+pub(crate) fn branch_columns(
+    store: &Store,
+    plan: &ExecutablePlan,
+    lock: &PlanLock,
+    owner: Id,
+    bindings: &BTreeMap<InputId, Binding>,
+) -> HostResult<Vec<[u32; 3]>> {
+    let known = match store.installation(plan.header.lineage)? {
+        Some(bytes) => crate::persistence::decode::<Installation>(&bytes)?.members,
+        None => Default::default(),
+    };
+    let inputs = crate::directory::application::input_columns(plan, lock, bindings)
+        .ok_or("Invalid root columns on a branch")?;
+    let members = member_collections(plan, &inputs, &store.space_identity()?, owner, &known)?;
+    Ok(columns(&inputs, &members).collect())
+}
+
 /// Recovers the root bindings from the same durable installation as the plan.
 pub(crate) fn bindings(
     store: &Store,
@@ -1084,13 +1112,12 @@ impl BrowserBindings {
             }
             for (input, _) in directory.external() {
                 if let Some(field) = inputs.get(input).or_else(|| state.inputs.get(input)) {
-                    self.revisions.insert(
-                        RelationKey {
-                            lineage: state.lineage,
-                            relation: field.relation,
-                        },
-                        report.durable.batch,
-                    );
+                    let relation = RelationKey {
+                        lineage: state.lineage,
+                        relation: field.relation,
+                    };
+                    self.revisions.insert(relation, report.durable.batch);
+                    self.reshaped.insert(relation, report.durable.batch);
                 }
             }
             state.inputs = inputs;
@@ -1283,11 +1310,7 @@ impl BrowserBindings {
                 },
             };
             let excluded = if self.directory_instances.is_some() {
-                store
-                    .read(|s| s.instance_owners(lineage))?
-                    .into_iter()
-                    .filter(|&id| id != owner)
-                    .collect()
+                store.read(|s| s.other_instance_owners(lineage, owner))?
             } else {
                 BTreeSet::new()
             };
@@ -1832,7 +1855,7 @@ mod storage_tests {
         assert!(first.registered.is_empty());
         store.take_work();
         assert!(plans.imports(&store, hash).unwrap().registered.is_empty());
-        assert_eq!(store.take_work().rows_read, 1);
+        assert_eq!(store.take_work().rows_read, 0);
         let position = store.plan_cache_position().unwrap();
         let record = Installation {
             owner: [41; 32],

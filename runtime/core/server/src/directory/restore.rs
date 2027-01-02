@@ -450,7 +450,25 @@ fn append_bound(path: &Path, bound: u64) -> HostResult<()> {
     Ok(())
 }
 
-fn reader(path: &Path) -> HostResult<Connection> {
+/// The position of the last change of membership or invitations that the
+/// journal at `path` holds, or 0.
+pub(super) fn authority_position(path: &Path) -> HostResult<u64> {
+    let state = checkpoint_state(path)?;
+    let checkpoint = state.authority.last().map_or(0, |last| last.position);
+    // The entries can be one commit ahead of the checkpoint.
+    let entries = path.with_extension("entries");
+    if !entries.try_exists()? {
+        return Ok(checkpoint);
+    }
+    let entries: u64 = reader(&entries)?.query_row(
+        "SELECT coalesce(max(position),0) FROM history",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(checkpoint.max(entries))
+}
+
+pub(super) fn reader(path: &Path) -> HostResult<Connection> {
     #[cfg(test)]
     AUXILIARY_IO.set(AUXILIARY_IO.get() + 1);
     Ok(Connection::open_with_flags(
@@ -1095,7 +1113,7 @@ pub(super) fn stage_engine_intent(
         params![
             head.generation,
             head.space_position,
-            rmp_serde::to_vec(writer)?,
+            writer.encode()?,
             rmp_serde::to_vec(targets)?
         ],
     )?;
@@ -1136,6 +1154,9 @@ pub(super) fn transfer_engine_intent(
 /// The limits of a scan caused by a change in another instance.
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Follow {
+    /// A run whose recorded answer continues the chain (VIEW-70).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<[u8; 32]>,
     /// A read or a change in another space can start a chain without a
     /// press in the local batch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1322,6 +1343,7 @@ impl IssueWriter {
             actor: self.actor,
             session: self.session,
             proof: self.proof.clone(),
+            hops: 0,
             presses: vec![],
             // Who refuses the event needs only their name.
             limits: None,
@@ -1662,11 +1684,12 @@ pub(super) fn replace_causes(
 }
 
 /// Forgets who waited for the answer that `event` has brought: those who waited
-/// for the row `row`, and those of the act that made the request in `batch`, once
-/// that act waits for no other answer. Limits that nothing names go too.
+/// for the row `row`, and those of the `acts` that can have made the request in
+/// `batch`, once the batch waits for no other answer. Limits that nothing names go
+/// too.
 pub(super) fn forget_causes(
     store: &binding::Store,
-    (row, act): (Option<[u8; 32]>, Option<[u8; 32]>),
+    (row, acts): (Option<[u8; 32]>, &[[u8; 32]]),
     batch: u64,
 ) -> HostResult<()> {
     let mut db = space_writer(store.path())?;
@@ -1678,11 +1701,9 @@ pub(super) fn forget_causes(
            JOIN events e USING(ingress)
            WHERE o.binding IS NOT NULL AND o.state IN (3,4,5,6) AND o.batch=?1
            AND e.outcome IS NULL)";
-    let act = match act {
-        Some(act) if !tx.query_row(waits, [batch], |r| r.get::<_, bool>(0))? => Some(act),
-        _ => None,
-    };
-    delete_causes(&tx, row.into_iter().chain(act))?;
+    let waiting = acts.is_empty() || tx.query_row(waits, [batch], |r| r.get::<_, bool>(0))?;
+    let acts = if waiting { &[] } else { acts };
+    delete_causes(&tx, row.into_iter().chain(acts.iter().copied()))?;
     tx.commit()?;
     Ok(())
 }
@@ -2542,6 +2563,8 @@ mod tests {
                 fs::write(&journal, b"{")?;
                 assert_eq!(revoked(link), None);
                 assert_eq!(revoked([6; 16]), None);
+                assert!(policy.revocations.has_home(home.did()));
+                assert!(!policy.revocations.has_home(delegate.did()));
                 fs::write(&journal, saved)?;
                 assert_eq!(revoked([6; 16]), Some(false));
                 assert!(AUXILIARY_IO.get() > before);
@@ -3002,6 +3025,7 @@ async fn independent_journal_writers_schedule_checkpoints() -> HostResult<()> {
                         binding: Binding {
                             idempotent: true,
                             response_role: None,
+                            plan: None,
                             response_label: Default::default(),
                             instance: [5; 32],
                             handler: 0,

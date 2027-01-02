@@ -211,7 +211,14 @@ fn a_compound_key_preserves_predicate_order_and_checks_the_visibility_of_extra_c
     project(&mut plan, absent, vec![], true);
     let read = row_lookup(&plan, QUERY).unwrap();
     assert!(declared_lookup(&plan, QUERY).is_none());
-    assert_eq!(read.declares_read(&plan, QUERY), Some(false));
+    for (scope, expected) in [
+        (Scope::PerSession, None),
+        (Scope::PerUser, Some(false)),
+        (Scope::PerSpace, Some(false)),
+    ] {
+        plan.relations.get_mut(&RELATION).unwrap().scope = scope;
+        assert_eq!(read.declares_read(&plan, QUERY), expected);
+    }
     assert_eq!(read.filter.unconditional, 3);
     assert_eq!(read.filter.tests[1].value, Operand::Flag(false));
     assert_eq!(read.filter.tests[2].value, Operand::Absent);
@@ -426,16 +433,16 @@ fn a_grouped_window_needs_the_group_index_and_the_same_ranking_inside_and_out() 
         compare: rank,
     });
     let order = vec![asc(OrderColumn::InputOrder), asc(OrderColumn::RowIdentity)];
-    append(&mut plan, |from| Operator::Window {
-        from,
-        spec: Window {
-            order,
-            anchor: WindowAnchor::Slice,
-            direction: Direction::Ascending,
-            offset: None,
-            count: QueryArgument::Constant { id: ConstantId(0) },
-        },
-    });
+    let spec = Window {
+        order,
+        anchor: WindowAnchor::Slice,
+        direction: Direction::Ascending,
+        offset: None,
+        count: QueryArgument::Constant { id: ConstantId(0) },
+    };
+    // A comparator that resolves row references cannot sort whole records.
+    assert_eq!(numeric_window_sort(&plan, rank, &spec), None);
+    append(&mut plan, |from| Operator::Window { from, spec });
     assert!(row_lookup(&plan, QUERY).is_none());
     let sorted = sorted_window_key(RANK, Direction::Ascending);
     let mut keys = vec![key(ROOM)];

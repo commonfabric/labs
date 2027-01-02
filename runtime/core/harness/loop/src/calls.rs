@@ -638,7 +638,7 @@ impl Run {
     }
 
     /// Looks a call's tool up, checks its input, resolves its handles, and
-    /// applies the gate and the check of its destination, in that order. No
+    /// checks what the call sends to its recipient. No
     /// provider is invoked here (AGENT-14, AGENT-30, AGENT-36, AGENT-56).
     async fn prepare(
         &mut self,
@@ -655,7 +655,16 @@ impl Run {
         };
         prepared.tool = Some(tool.clone());
         let descriptor = &tool.descriptor;
-        if let Err(found) = schema_check::check(&descriptor.input_schema, &prepared.call.input) {
+        let release = descriptor.release(&prepared.call.input);
+        if matches!(tool.source, Source::Provider(_)) && release.is_some() {
+            prepared
+                .resolved
+                .as_object_mut()
+                .unwrap()
+                .remove("cf_release");
+        }
+        if let Err(found) = schema_check::check(&descriptor.input_schema, &prepared.resolved) {
+            prepared.resolved = prepared.call.input.clone();
             let text = unmatched("The input does not match the tool's schema:", &found);
             let shown = Shown::failed(Class::invalid(), true, text);
             return Ok(self.done(prepared, shown));
@@ -721,23 +730,17 @@ impl Run {
         prepared.effect = Some(effect);
         prepared.action = action;
 
-        use harness_records::write_reason as reason;
-        use labels::SinkVerdict;
-        let snapshot = &self.live.snapshot;
-        let mut sink = SinkVerdict::None;
-        if effect == EffectClass::Change
-            && descriptor.effect == ToolEffect::Change
-            && matches!(prepared.action, Action::Invoke { .. })
-            && snapshot
-                .command(&prepared.call.tool)
-                .is_some_and(|(_, sink)| sink.is_some())
-        {
-            let mut input = labels::write_label(
+        if let Action::Invoke { place, .. } = prepared.action {
+            let opened = &self.live.providers[place];
+            let profile = self.live.profile();
+            let entry = &profile.providers[opened.entry];
+            let mut input = labels::inputs(
                 &head.conversation,
-                snapshot.profile.prompt_confidentiality.as_ref(),
+                profile.prompt_confidentiality.as_ref(),
                 head.label_assumed || prepared.has_assumed_input(),
                 self.bindings(),
             );
+            let mut known = true;
             for reference in &prepared.references {
                 if let Some(label) = reference
                     .held
@@ -747,146 +750,86 @@ impl Run {
                 {
                     labels::include_inputs(&mut input.label, label);
                 } else {
-                    input = labels::write_label(&input.label, None, true, &[]);
+                    known = false;
+                    labels::incomplete(&mut input);
                 }
             }
-            if let Some(response) = &self.state.response {
-                sink = labels::batch(
-                    &input,
-                    response
-                        .calls
-                        .iter()
-                        .filter(|c| !snapshot.loop_read(&c.tool))
-                        .map(|c| snapshot.command(&c.tool)),
-                );
-            }
-            prepared.ifc = Some(input);
-        }
-
-        if effect != EffectClass::Read && mode != EnforcementMode::Disabled {
-            let evidence = self.evidence();
-            // A child's call passes only as a call of a class its
-            // `delegate` call passed the gate as (AGENT-55).
-            let granted = self
-                .grant
-                .as_ref()
-                .is_none_or(|grant| effect <= grant.class);
-            // A host-declared sink cannot expand a delegated grant.
-            let reason = if evidence.is_empty() && granted && effect == EffectClass::Change {
-                match (mode, sink) {
-                    (EnforcementMode::EnforceExplicit, SinkVerdict::Fits) => Some(reason::FITS),
-                    (EnforcementMode::EnforceExplicit, SinkVerdict::Exceeds) => {
-                        Some(reason::EXCEEDS)
-                    }
-                    (EnforcementMode::EnforceExplicit, SinkVerdict::Unknown) => {
-                        Some(reason::UNKNOWN)
-                    }
-                    (EnforcementMode::EnforceExplicit, SinkVerdict::None) => Some(reason::DIRECT),
-                    (EnforcementMode::Observe, SinkVerdict::Fits) => Some(reason::OBSERVED),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let allowed = granted
-                && (!evidence.is_empty()
-                    || matches!(reason, Some(reason::FITS | reason::OBSERVED)));
-            prepared.decisions.push(Decision {
-                reason: reason.map(str::to_owned),
-                warning: (reason == Some(reason::OBSERVED)).then(|| reason::WARNING.into()),
-                check: Check::Gate,
-                subject: Subject::Call(prepared.call.call.clone()),
-                verdict: match (allowed, enforcing(mode)) {
-                    (true, _) => Verdict::Allowed,
-                    (false, true) => Verdict::Refused,
-                    (false, false) => Verdict::Gap,
-                },
-                class: (!allowed).then(Class::evidence),
-                raw: Some(DecisionBasis {
-                    recipient: None,
-                    labels: prepared
-                        .ifc
-                        .as_ref()
-                        .filter(|_| reason.is_some())
-                        .map(|input| {
-                            vec![ComparedLabel {
-                                role: LabelRole::Conversation,
-                                label: input.label.clone(),
-                            }]
-                        })
-                        .unwrap_or_default(),
-                    evidence,
-                }),
-            });
-            if !allowed && enforcing(mode) {
-                let message = match reason {
-                    Some(reason::EXCEEDS) => "The input exceeds the command's write sink.",
-                    Some(reason::UNKNOWN) => "The confidentiality of this write is unknown.",
-                    _ => NO_EVIDENCE,
-                };
-                return self
-                    .refuse(prepared, Shown::refused(Class::evidence(), message))
-                    .await;
-            }
-        }
-
-        // A handle can carry data the model never saw (AGENT-38).
-        if let Action::Invoke { place, .. } = &prepared.action
-            && mode != EnforcementMode::Disabled
-        {
-            let entry = &self.live.profile().providers[self.live.providers[*place].entry];
-            if enforcing(mode) && !labels::within(&head.conversation, &self.live.profile().ceiling)
+            let leaving = entry.leaving(effect, descriptor.runs_in, &profile.network);
+            if mode != EnforcementMode::Disabled
+                && !opened.provider.selects_observation(&descriptor.name)
+                && let Some(leaving) = leaving
             {
-                return self
-                    .refuse(prepared, Shown::refused(LoopClass::Ceiling.into(), NO_FLOW))
-                    .await;
-            }
-            if let Some(recipient) = entry.recipient()
-                && !self.live.providers[*place]
+                let context = self.call_context(head, &prepared);
+                if let Some(extra) = opened
                     .provider
-                    .selects_observation(&descriptor.name)
-            {
-                let mut sent = head.conversation.clone();
-                if let Some(input) = &prepared.ifc {
-                    labels::include_inputs(&mut sent, &input.label);
+                    .call_inputs(&descriptor.name, &prepared.resolved, &context)
+                    .await?
+                {
+                    labels::include_inputs(&mut input.label, &extra);
                 }
-                for reference in &prepared.references {
-                    let passed = reference
-                        .held
-                        .as_ref()
-                        .map(|held| &held.label)
-                        .or(reference.referent.label.as_ref());
-                    if let Some(label) = passed {
-                        sent = labels::join(&sent, label);
-                    }
-                }
-                let allowed = labels::may_send(&sent, recipient);
-                let compared = vec![ComparedLabel {
-                    role: LabelRole::Conversation,
-                    label: sent,
-                }];
+                let evidence = self.evidence();
+                let granted = self.grant.is_none()
+                    || !leaving.changes
+                    || self
+                        .live
+                        .snapshot
+                        .grants_change(&prepared.call.tool, leaving);
+                let commands = if granted { evidence } else { vec![] };
+                let sent = known.then_some(&input.label);
+                let denied = leaving
+                    .may_leave(sent, &commands, release)
+                    .err()
+                    .map(|check| {
+                        if check == commonfabric_core_kernel::Check::Integrity {
+                            (Class::evidence(), NO_EVIDENCE)
+                        } else {
+                            (Class::label(), NO_FLOW)
+                        }
+                    });
                 prepared.decisions.push(Decision {
                     reason: None,
                     warning: None,
-                    check: Check::Destination,
+                    check: if leaving.changes {
+                        Check::Gate
+                    } else {
+                        Check::Destination
+                    },
                     subject: Subject::Call(prepared.call.call.clone()),
-                    verdict: match (allowed, enforcing(mode)) {
+                    verdict: match (denied.is_none(), enforcing(mode)) {
                         (true, _) => Verdict::Allowed,
                         (false, true) => Verdict::Refused,
                         (false, false) => Verdict::Gap,
                     },
-                    class: (!allowed).then(Class::label),
+                    class: denied.as_ref().map(|(class, _)| class.clone()),
                     raw: Some(DecisionBasis {
-                        recipient: Some(recipient),
-                        labels: compared,
-                        evidence: Vec::new(),
+                        recipient: Some(leaving.to),
+                        // Keep the known inputs for replay even when a
+                        // handle has no label. That partial value cannot
+                        // serve as the label of the complete conversation.
+                        labels: vec![ComparedLabel {
+                            role: if known {
+                                LabelRole::Conversation
+                            } else {
+                                LabelRole::Value
+                            },
+                            label: input.label.clone(),
+                        }],
+                        evidence: commands,
                     }),
                 });
-                if !allowed && enforcing(mode) {
-                    return self
-                        .refuse(prepared, Shown::refused(Class::label(), NO_FLOW))
-                        .await;
+                if enforcing(mode)
+                    && let Some((class, message)) = denied
+                {
+                    return self.refuse(prepared, Shown::refused(class, message)).await;
                 }
+            }
+            if self
+                .live
+                .snapshot
+                .command(&prepared.call.tool)
+                .is_some_and(|(_, sink)| sink.is_some())
+            {
+                prepared.ifc = Some(input);
             }
         }
         prepared.sent = matches!(prepared.action, Action::Invoke { resume: true, .. });
@@ -1570,7 +1513,7 @@ impl Run {
 
         let within = assigned
             .as_ref()
-            .is_some_and(|label| labels::within(label, &ceiling));
+            .is_some_and(|label| labels::observable(label, &ceiling));
         #[cfg(feature = "faults")]
         let within = within || self.has(crate::config::Defect::LabelCheckSkipped);
         if mode != EnforcementMode::Disabled {
@@ -1660,7 +1603,7 @@ impl Run {
                 hidden[i] = true;
                 continue;
             }
-            let within = labels::within(&part.label, &ceiling);
+            let within = labels::observable(&part.label, &ceiling);
             hidden[i] = !within && enforcing(mode);
             if mode != EnforcementMode::Disabled {
                 let verdict = if within {

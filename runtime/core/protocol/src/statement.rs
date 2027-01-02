@@ -174,7 +174,9 @@ impl Provenance {
     fn read(r: &mut Reader) -> Result<Self> {
         let clauses = entries(r, 8, |r| {
             let before = r.remaining().len();
-            let clause = evidence::decode(r).map_err(|_| Error::Encoding)?;
+            let clause: Clause = evidence::decode(r).map_err(|_| Error::Encoding)?;
+            commonfabric_core_kernel::validate_clauses(std::slice::from_ref(&clause))
+                .map_err(|_| Error::Encoding)?;
             Ok((clause, before - r.remaining().len()))
         })?;
         let mut clauses = Clauses {
@@ -358,6 +360,19 @@ mod tests {
         assert_eq!(provenance.arguments, [(1, copied), (4, limited.clone())]);
         provenance.renumber(|id| (id == 4).then_some(id));
         assert_eq!(provenance.arguments, [(4, limited)]);
+    }
+
+    #[test]
+    fn a_stated_caveat_cannot_be_an_alternative_to_a_reader() {
+        let mut value = statement();
+        let risk = Atom::caveat(commonfabric_core_kernel::PROMPT_RISK, [42; 32]).unwrap();
+        value.provenance.trigger.push(vec![risk]);
+        assert_eq!(Statement::decode(&value.encode().unwrap()).unwrap(), value);
+        value.provenance.trigger[1].extend(only("ada"));
+        assert!(matches!(
+            Statement::decode(&value.encode().unwrap()),
+            Err(Error::Encoding)
+        ));
     }
 
     #[test]

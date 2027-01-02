@@ -9,7 +9,7 @@ use commonfabric_core_kernel::{
     integrity_satisfies_floor, links,
 };
 
-use super::{Datum, Frame, Machine, RunFault, Staged, Step, Value};
+use super::{Datum, Frame, Machine, RunFault, Slot, Staged, Step, Value};
 use crate::plan_exec::{Change, Destination, Read, Reference, Row, RowKey, World};
 
 impl Machine<'_, '_, '_> {
@@ -77,25 +77,45 @@ impl Machine<'_, '_, '_> {
         let relation = self.relation_existence(key.relation)?;
         let label = self.labels.join_ids(&relation, &link.label)?;
         self.use_read_label(&label)?;
-        let row = self.row(key).cloned();
-        let last_existence = row
-            .as_ref()
-            .map(|row| &row.existence)
-            .or_else(|| {
-                self.changes
-                    .iter()
-                    .rev()
-                    .find_map(|entry| match &entry.change {
-                        Change::Remove(row) if row == key => Some(&entry.label),
-                        _ => None,
-                    })
-            })
-            .or_else(|| self.environment.world.tombstones.get(key));
-        if let Some(actual) = last_existence {
-            let label = self.labels.join_ids(&label, actual)?;
-            self.use_read_label(&label)?;
+        if !self.observe_row(key, &label)? {
+            return Ok(None);
         }
-        Ok(row)
+        Ok(self.row(key).cloned())
+    }
+
+    /// Adds the label of the row, or of its removal, to the `label` of the read.
+    /// A row that this reader may not know of reads as one that is gone, so the
+    /// answer is false.
+    fn observe_row(&mut self, key: &RowKey, label: &TimedLabel) -> Step<bool> {
+        let removals = self.changes.iter().rev();
+        let mut removals = removals.filter_map(|entry| match &entry.change {
+            Change::Remove(row) if row == key => Some(&entry.label),
+            _ => None,
+        });
+        let row = self.row(key).map(|row| &row.existence);
+        let actual = row.or_else(|| removals.next());
+        let actual = actual.or_else(|| self.environment.world.tombstones.get(key));
+        let Some(actual) = actual.cloned() else {
+            return Ok(true);
+        };
+        let clearance = self.environment.clearance;
+        if !self.labels.can_access_id(clearance, &actual)? {
+            return Ok(false);
+        }
+        let label = self.labels.join_ids(label, &actual)?;
+        self.use_read_label(&label)?;
+        Ok(true)
+    }
+
+    /// Whether an earlier event or this one removed the row that a read did not
+    /// find, or this reader may not know of it.
+    pub(super) fn removed(&self, key: &RowKey) -> bool {
+        self.row(key).is_some()
+            || self.environment.world.tombstones.contains_key(key)
+            || self
+                .changes
+                .iter()
+                .any(|entry| matches!(&entry.change, Change::Remove(row) if row == key))
     }
 
     pub(super) fn exists(&mut self, link: &Datum) -> Step<bool> {
@@ -107,7 +127,7 @@ impl Machine<'_, '_, '_> {
         // no common witness guaranteed for every present and absent answer.
         let label = self.labels.join_ids(&label, &self.labels.public())?;
         self.use_read_label(&label)?;
-        Ok(self.row(key).is_some())
+        Ok(self.observe_row(key, &label)? && self.row(key).is_some())
     }
 
     pub(super) fn read_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {
@@ -118,7 +138,6 @@ impl Machine<'_, '_, '_> {
             .get(&(key.relation, field))
             .ok_or(RunFault::PolicyUnavailable)?
             .clone();
-        self.use_read_label(&declared)?;
         let row = self.existence(key, link)?.ok_or(RunFault::MissingRow)?;
         let definition = self
             .plan
@@ -131,11 +150,15 @@ impl Machine<'_, '_, '_> {
             .get(&field)
             .cloned()
             .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
+        // The value's own label includes what its field declares. Neither led
+        // to the value, so its evidence may release both (§5.3.5).
+        let led_by = self.operation_label()?;
+        self.use_read_label(&declared)?;
         self.use_read_label(&value.label)?;
         self.check_field_integrity(&definition.ty, &value.label)?;
         self.remember_representation(&value)?;
-        let observed = self.operation_label()?;
-        value.label = self.overwrite_label(&observed, &value.label)?;
+        let own = self.labels.declare(&value.label, &declared)?;
+        value.label = self.labels.observe(&own, &led_by)?;
         Ok(value)
     }
 
@@ -190,6 +213,33 @@ impl Machine<'_, '_, '_> {
             self.check_event_field(field, values.get(&id.0))?;
         }
         Ok(())
+    }
+
+    /// Marks the state inputs that require integrity. The instruction that uses
+    /// one tests it, however the value got there (LABEL-93). A wish with no
+    /// binding was checked when it resolved.
+    pub(super) fn mark_state(&self, handler: &HandlerDef, slots: &mut [Slot]) -> Step<()> {
+        let (plan, world) = (self.plan, self.environment.world);
+        for (input, slot) in handler.state.values().zip(slots) {
+            let def = plan.inputs.get(input).ok_or(RunFault::InvalidPlan)?;
+            if def.wish.is_none() || world.inputs.contains_key(input) {
+                slot.requires = def.requires_integrity;
+            }
+        }
+        Ok(())
+    }
+
+    /// Tests a state input before an instruction uses it. An absent value meets
+    /// every requirement here, while a view refuses one whose label lacks the
+    /// integrity.
+    pub(super) fn check_use(&mut self, requirement: Option<PolicyId>, value: &Datum) -> Step<()> {
+        // RULING-PENDING(LABEL-93) Absence is an observation too.
+        self.branch_on()?;
+        if matches!(*value.value, Value::Undefined) {
+            return Ok(());
+        }
+        self.check_integrity(requirement, &value.label)?;
+        self.remember_representation(value)
     }
 
     fn check_event_field(&mut self, field: &FieldType, value: Option<&Datum>) -> Step<()> {
@@ -439,7 +489,8 @@ impl Machine<'_, '_, '_> {
                 }
             } else {
                 // SPEC-PENDING https://github.com/commonfabric/specs/pull/75
-                match &*value.value {
+                match &*written.value {
+                    Value::Undefined if column.ty.optional => continue,
                     Value::Principal(p) if *p == Text::from(subject.as_str()) => {}
                     Value::Reference(Reference::Row(row))
                         if self.represented_rows.get(row) == Some(&subject) => {}
@@ -450,16 +501,6 @@ impl Machine<'_, '_, '_> {
                 (self.environment.origin != EventOrigin::Engine)
                     .then_some(IntegrityAtom::RepresentsPrincipal { subject })
             };
-            if !creating
-                && column
-                    .write_ceiling
-                    .map(|id| self.plan.policies.get(&id).ok_or(RunFault::InvalidPlan))
-                    .transpose()?
-                    .and_then(|p| p.authorized_writers.as_ref())
-                    .is_none()
-            {
-                return Err(RunFault::PolicyUnavailable.into());
-            }
             if !self
                 .labels
                 .resolve(&written.label)?
@@ -651,7 +692,7 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    /// Checks writer fit and returns whether the destination declares a floor.
+    /// Checks the destination’s write requirements or the recipient of an effect.
     /// A declared `default` in a new row needs no writer (§8.15.4).
     fn admit(
         &mut self,
@@ -659,14 +700,14 @@ impl Machine<'_, '_, '_> {
         label: &TimedLabel,
         default: bool,
         site: &InstructionSite,
-    ) -> Step<bool> {
+    ) -> Step<()> {
         if let Destination::Effect(effect) = destination {
             let environment = self.environment;
             let recipient = environment.world.services.get(effect);
             let recipient = *recipient.ok_or(RunFault::PolicyUnavailable)?;
             let asking = environment.clearance;
             return match self.labels.may_send(asking, label, recipient)? {
-                Access::Allowed => Ok(false),
+                Access::Allowed => Ok(()),
                 Access::Refused(_) => Err(RunFault::WriteRefused(site.clone()).into()),
             };
         }
@@ -716,7 +757,7 @@ impl Machine<'_, '_, '_> {
         if !allowed {
             return Err(RunFault::WriteRefused(site.clone()).into());
         }
-        Ok(policy.integrity.is_some())
+        Ok(())
     }
 
     /// Checks the whole batch under the dependencies of atomic admission.
@@ -733,10 +774,10 @@ impl Machine<'_, '_, '_> {
             }
         }
         let attempted = self.operation_label()?;
-        // Prior field labels bound the observation of atomic admission.
         let mut replaced = vec![];
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
+                && self.plan.observes_replaced(key.relation, *field)
                 && let Some(previous) = previous_field_label(world, key, *field)
             {
                 if self.plan.replaces_unseen(key.relation, *field) {
@@ -763,11 +804,22 @@ impl Machine<'_, '_, '_> {
         for entry in &mut changes {
             entry.label = self.joined(admission.as_ref(), &entry.label)?;
             self.charge(1)?;
+            if let Change::Remove(key) = &entry.change {
+                let relation = self
+                    .plan
+                    .relations
+                    .get(&key.relation)
+                    .ok_or(RunFault::InvalidPlan)?;
+                for &field in relation.fields.keys() {
+                    if !self.writer_allowed(&Destination::Field(key.relation, field))? {
+                        return Err(RunFault::WriteRefused(entry.site.clone()).into());
+                    }
+                }
+            }
             if let Change::Set(key, field, value) = &mut entry.change {
                 let label = self.joined(overwrite.as_ref(), &value.label)?;
                 let label = self.attest(key, *field, value, label, false)?;
-                let has_integrity_floor =
-                    self.admit(&entry.destination, &label, false, &entry.site)?;
+                self.admit(&entry.destination, &label, false, &entry.site)?;
                 // A replacement can reveal admission to readers of the old
                 // field, even if the write ceiling accepts the new label.
                 let declared = world
@@ -777,10 +829,6 @@ impl Machine<'_, '_, '_> {
                 let existence = self.relation_existence(key.relation)?;
                 let readable_at = self.labels.join_ids(declared, &existence)?;
                 if !self.labels.can_write_ids(&entry.label, &readable_at)? {
-                    return Err(RunFault::WriteRefused(entry.site.clone()).into());
-                }
-                // RULING-PENDING(LABEL-92)
-                if !has_integrity_floor && !self.preserves_field_integrity(key, *field, &label)? {
                     return Err(RunFault::WriteRefused(entry.site.clone()).into());
                 }
                 let row = world.rows.get(key).map(|row| &row.existence);
@@ -855,6 +903,18 @@ impl Machine<'_, '_, '_> {
     ) -> Step<TimedLabel> {
         let world = self.environment.world;
         let plan = self.plan;
+        // A personal field's declaration protects the stored value and the
+        // receipt. It says nothing about the event's other writes.
+        if let Some(field) = field
+            && !plan.shared_place(relation, Some(field))
+        {
+            let declared = world
+                .field_labels
+                .get(&(relation, field))
+                .ok_or(RunFault::PolicyUnavailable)?;
+            self.observe(declared)?;
+            return Ok(self.labels.declare(&label, declared)?);
+        }
         let mut bind_collection = true;
         if let Some(row) = row
             && let Some(collection) = plan.stored_readers(relation, None).next()
@@ -876,28 +936,6 @@ impl Machine<'_, '_, '_> {
             label = self.labels.declare(&label, readers)?;
         }
         Ok(label)
-    }
-
-    /// Checks the evidence that readers of the pre-commit snapshot can require.
-    fn preserves_field_integrity(
-        &self,
-        key: &RowKey,
-        field: FieldId,
-        replacement: &TimedLabel,
-    ) -> Step<bool> {
-        let Some(previous) = previous_field_label(self.environment.world, key, field) else {
-            return Ok(true);
-        };
-        let previous = self.labels.resolve(previous)?.integrity();
-        let replacement = self.labels.resolve(replacement)?.integrity();
-        // What names a writer or a press, and transformations, belong to the
-        // previous value. A declared floor can require evidence for its replacement.
-        Ok(previous.iter().all(|atom| {
-            atom.is_of_one_value()
-                || links::is_direct_event(atom)
-                || matches!(atom, IntegrityAtom::TransformedBy(_))
-                || replacement.binary_search(atom).is_ok()
-        }))
     }
 
     pub(super) fn storable(value: &Datum) -> Step<()> {

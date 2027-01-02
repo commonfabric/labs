@@ -7,6 +7,7 @@ use commonfabric_core_abi::{
     space::projection,
 };
 use commonfabric_core_address::{Address, Entity};
+use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     client::views::{self, Image, Output, Row},
     space_instance::{
@@ -504,6 +505,19 @@ impl InstancePlan {
         (!linked).then(|| self.plan.clone())
     }
 
+    /// The lock that names the fields of the page and of its parts. `None` if
+    /// the space holds no lock for the plan.
+    pub(super) fn part_lock(
+        &self,
+        store: &commonfabric_core_store::binding::Store,
+    ) -> crate::HostResult<Option<PlanLock>> {
+        let Some(bytes) = &self.lock else {
+            return crate::exec_core::install::installed_lock(store, self.hash);
+        };
+        let lock = PlanLock::parse(std::str::from_utf8(bytes)?);
+        Ok(Some(lock.map_err(|_| "Invalid installed lock")?))
+    }
+
     pub fn describe(
         &self,
         m: &crate::protocol::Describe,
@@ -568,7 +582,7 @@ impl Live {
 
     /// Whether a session may read what carries this label: with its own access if
     /// `direct`, or for the person that it reads for.
-    fn admits(
+    pub(super) fn admits(
         &self,
         peer: &super::Peer,
         direct: bool,
@@ -823,7 +837,8 @@ impl Live {
         if plan.header.lineage != row.lineage {
             return None;
         }
-        if branch.is_none() || linked {
+        // The image of a branch has no lock for a version that came with a release.
+        if branch.is_none() || linked || lock.is_none() {
             lock = self.core.instance_lock(row.lineage, hash).ok().flatten();
         }
         Some(InstancePlan {
@@ -1010,18 +1025,29 @@ impl Live {
         let kind = match address.entity() {
             None => Kind::Space,
             Some(target @ (Entity::Root | Entity::Row(_))) if target != &Entity::Row(entity) => {
-                entity = match target {
-                    Entity::Root => *self
-                        .reader
-                        .borrow_mut()
-                        .read(|s| s.root_instance())
+                let installed;
+                (entity, installed) = match target {
+                    Entity::Root => {
+                        // Resolve the designation and its visibility at one read mark.
+                        commonfabric_core_store::binding::Reader::with_snapshot(
+                            &self.reader,
+                            crate::lifecycle::now() / 1000,
+                            || {
+                                let root = self
+                                    .reader
+                                    .borrow_mut()
+                                    .read(|s| s.root_instance())
+                                    .ok()??;
+                                let id = *root.id.as_bytes();
+                                Some((id, self.instance_plan(peer, id, branch)))
+                            },
+                        )
                         .ok()??
-                        .id
-                        .as_bytes(),
-                    Entity::Row(id) => *id,
+                    }
+                    Entity::Row(id) => (*id, self.instance_plan(peer, *id, branch)),
                     _ => return None,
                 };
-                let Some(mut p) = self.instance_plan(peer, entity, branch) else {
+                let Some(mut p) = installed else {
                     let row = self.withheld(peer, entity, branch)?;
                     return self.found(address, entity, unavailable(&row));
                 };

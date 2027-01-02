@@ -223,6 +223,7 @@ const componentProperties = new Map<string, readonly string[]>([
       .split(" "),
   ],
   ["cf-heading", "level noMargin".split(" ")],
+  ["cf-hover-reveal", ["revealed"]],
   [
     "cf-hstack",
     "align gap justify padding pb pl pr pt px py reverse wrap".split(" "),
@@ -278,6 +279,8 @@ const componentProperties = new Map<string, readonly string[]>([
   ],
   ["cf-people", "addresses max principals".split(" ")],
   ["cf-render", "cell variant".split(" ")],
+  ["cf-progress", "indeterminate max value".split(" ")],
+  ["cf-tones", ["notes"]],
   ["cf-resizable-handle", ["withHandle"]],
   [
     "cf-resizable-panel",

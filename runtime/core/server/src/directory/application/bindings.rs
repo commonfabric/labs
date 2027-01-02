@@ -14,7 +14,7 @@ use crate::{
 use commonfabric_core_exec::{
     cfc::integrity_floor,
     client::{
-        BrowserSubscription, RowEdit,
+        BrowserSubscription, RowEdit, SessionValue,
         release::{CheckedFrame, Recipient, Release},
         views,
     },
@@ -32,6 +32,8 @@ use std::{
 pub(in crate::directory) struct Ui {
     pub(super) inputs: Option<Vec<[u32; 3]>>,
     pub(super) edits: std::cell::RefCell<Controls>,
+    /// The rows that the values of the tab name which the last event carried.
+    pub(super) named: std::cell::RefCell<BTreeMap<FieldUse, BTreeSet<[u8; 32]>>>,
     /// What the last run leaves in the tab of its event (CLIENT-54).
     pub(super) returned: std::cell::RefCell<Option<client::TabChanges>>,
 }
@@ -66,9 +68,17 @@ impl Ui {
         }))
     }
 
-    pub(super) fn supplied(&self, store: &Store, actor: PrincipalId) -> Option<u32> {
+    /// The state of a configured instance whose inputs read these columns.
+    pub(super) fn with_inputs(inputs: Vec<[u32; 3]>) -> Self {
+        Self {
+            inputs: Some(inputs),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn supplied(&self, classes: &LabelStore, actor: PrincipalId) -> Option<u32> {
         let label = FactoredLabel::try_from(event::authored(actor)).ok()?;
-        LabelStore::open(store).ok()?.find_class(&label)
+        classes.find_class(&label)
     }
 
     pub(super) fn configured(&self) -> bool {
@@ -125,7 +135,7 @@ impl Ui {
     }
 }
 
-pub(super) fn portable(shape: &FactoredLabel) -> Option<Label> {
+pub(crate) fn portable(shape: &FactoredLabel) -> Option<Label> {
     shape.exchange_units().is_empty().then(|| Label {
         confidentiality: shape.confidentiality().to_vec(),
         integrity: shape.integrity().to_vec(),
@@ -300,6 +310,35 @@ fn slots(
     } else {
         Slots::Browser
     })
+}
+
+/// The columns of the session fields that the parts of a page keep. A browser
+/// that draws the parts reads and writes the fields there.
+pub(in crate::directory) fn part_sessions(
+    installed: &InstancePlan,
+    assets: &crate::http::PlanAssets,
+    store: &commonfabric_core_store::binding::Store,
+) -> HostResult<PlanTable<PlanHash, PlanTable<InputId, FieldUse>>> {
+    let mut parts = vec![];
+    for hash in assets.part_hashes([installed.hash])? {
+        let part = assets.entries.get(&hash).ok_or("Missing part")?;
+        let part = part.installed.verified();
+        let mut relations = part.relations.values();
+        if hash != installed.hash && relations.any(|r| r.scope == Scope::PerSession) {
+            parts.push((hash, part));
+        }
+    }
+    let mut sessions = PlanTable::new();
+    if !parts.is_empty()
+        && let Some(lock) = installed.part_lock(store)?
+    {
+        for (hash, part) in parts {
+            let mut fields = PlanTable::new();
+            crate::exec_core::cursor::session_inputs(&part, &lock, &mut fields)?;
+            sessions.insert(hash, fields);
+        }
+    }
+    Ok(sessions)
 }
 
 /// Outside links require a checked projection even on a branch. Local
@@ -577,13 +616,14 @@ pub(super) fn collection<'a>(
                                     return render.state.source(snapshot, key, id);
                                 }
                                 if let Some((branch, contextual)) = branch {
-                                    // Contextual edits live in the directory branch log. The
-                                    // projection has already applied its current policy checks.
+                                    // Contextual edits live in the directory branch log.
+                                    // `Projection::stored` applies the labels, as it does
+                                    // to a row of the main line.
                                     if key.lineage == installed.plan.header.lineage
                                         && installed.plan.relations.contains_key(&key.relation)
-                                        && context::contextual(&installed.plan, key.relation)
+                                        && let Some(row) = contextual.get(key, *id)
                                     {
-                                        return Ok(contextual.get(&(key, *id)).cloned());
+                                        return Ok(row.cloned());
                                     }
                                     // The evaluator applies the limit of the session.
                                     let clearance = crate::describe::clearance_at(
@@ -811,7 +851,7 @@ pub(crate) fn resumed_controls(
         .unwrap_or_default()
 }
 
-type Defaults = BTreeMap<FieldUse, (views::Field, Option<commonfabric_core_exec::Datum>)>;
+type Defaults = BTreeMap<FieldUse, (views::Field, client::Replaced)>;
 
 /// CLIENT-90 binds a review to the same session-scoped controls used to
 /// project the mounted template, including conditionally visible actions.
@@ -819,16 +859,45 @@ pub(super) fn apply_controls(
     controls: &State,
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
+    session: &BrowserSession,
+    complete: &BTreeSet<RelationId>,
     world: &mut World,
     labels: &mut LabelDictionary,
 ) -> Option<Defaults> {
+    apply_fields(
+        &controls.lock().ok()?.controls,
+        plan,
+        policy,
+        session,
+        complete,
+        world,
+        labels,
+    )
+}
+
+/// Puts the session fields of one instance into its world. Returns the values
+/// that they replace.
+pub(super) fn apply_fields(
+    fields: &Controls,
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    session: &BrowserSession,
+    complete: &BTreeSet<RelationId>,
+    world: &mut World,
+    labels: &mut LabelDictionary,
+) -> Option<Defaults> {
+    let (session, _) = policy.session(session, 0, labels).ok()?;
+    let reader = session.clearance();
     let mut saved = BTreeMap::new();
-    for (field, packed) in &controls.lock().ok()?.controls {
-        let key = client::session_key(policy.instance, field.relation, policy.partition);
+    for (field, packed) in fields {
         let ty = &plan.relations[&field.relation].fields[&field.field].ty;
         let value = packed.restore(plan, ty, labels).ok()?;
-        let default = world.rows.get_mut(&key)?.fields.insert(field.field, value);
-        saved.insert(field.clone(), (packed.clone(), default));
+        let loaded = |relation| complete.contains(&relation);
+        let at = (plan, policy);
+        let value = SessionValue::new(world, plan, ty, value, reader, &loaded, labels).ok()?;
+        let row = client::session_key(policy.instance, field.relation, policy.partition);
+        let replaced = value.store(world, at, &row, field.field).ok()?;
+        saved.insert(field.clone(), (packed.clone(), replaced));
     }
     Some(saved)
 }
@@ -840,14 +909,9 @@ pub(super) fn restore_controls(
     policy: &BrowserPolicy,
     world: &mut World,
 ) -> Option<()> {
-    for (field, (_, default)) in saved {
+    for (field, (_, replaced)) in saved {
         let key = client::session_key(policy.instance, field.relation, policy.partition);
-        let fields = &mut world.rows.get_mut(&key)?.fields;
-        if let Some(value) = default {
-            fields.insert(field.field, value);
-        } else {
-            fields.remove(&field.field);
-        }
+        replaced.restore(world, &key)?;
     }
     Some(())
 }
@@ -868,7 +932,8 @@ impl Live {
 
     /// Returns the answer through the subscription that sent the event. Two
     /// views can share a mount but have separate pending events. A live answer
-    /// also needs the same mount.
+    /// goes to the view with its mount first. The server draws an instance inside
+    /// a page without a mount that lasts.
     pub(super) fn give_back(
         &self,
         peer: &Peer,
@@ -892,7 +957,7 @@ impl Live {
                     || browser.providers.contains_key(&kept.instance))
                 && mount.is_none_or(|state| browser.mounts().any(|m| Arc::ptr_eq(state, m)))
             {
-                *browser.returned.lock().expect("event answer") = Some(kept.result.clone());
+                *browser.returned.lock().expect("event answer") = kept.results.clone();
                 return true;
             }
         }
@@ -914,32 +979,132 @@ impl Live {
         {
             return Some(Arc::new(Mutex::new(values.into())));
         }
-        if !self
+        let mut embedded = false;
+        let shown = self
             .subscribers
             .get(&peer.id)?
             .demands
             .values()
-            .any(|demand| {
-                demand.branch.unwrap_or(0) == branch
-                    && demand.application.as_ref().is_some_and(|app| {
-                        app.browser.as_ref().is_some_and(|browser| {
-                            app.instance() == instance
-                                && app.hash == hash
-                                && app.window.slot == view
-                                || browser.providers.contains_key(&instance)
-                                    && self.inspect_plan(peer, instance, |h, p| {
-                                        h == hash && crate::http::web_view(p) == Some(view)
-                                    }) == Some(true)
-                        })
+            .filter(|demand| demand.branch.unwrap_or(0) == branch)
+            .filter_map(|demand| demand.application.as_ref())
+            .any(|app| {
+                app.browser.as_ref().is_some_and(|browser| {
+                    embedded |= browser.providers.contains_key(&instance);
+                    app.instance() == instance && app.hash == hash && app.window.slot == view
+                })
+            });
+        if shown {
+            let mounts = self.application.mounts.borrow();
+            return mounts.get(peer, branch, instance, hash);
+        }
+        let member = embedded
+            && self.inspect_plan(peer, instance, |h, p| {
+                h == hash && crate::http::web_view(p) == Some(view)
+            }) == Some(true);
+        member.then(|| {
+            let fields = self.execution().session_fields(peer, instance, hash);
+            Arc::new(Mutex::new(fields.unwrap_or_default().into()))
+        })
+    }
+
+    /// Whether the session has a page of this instance, whose browser then
+    /// holds the session fields and sends those that a handler reads.
+    pub(super) fn has_page(&self, peer: &Peer, instance: [u8; 32], hash: PlanHash) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|engine| engine.has_page(peer, instance, hash))
+            || self.subscribers.get(&peer.id).is_some_and(|subscriber| {
+                subscriber
+                    .demands
+                    .values()
+                    .filter_map(|demand| demand.application.as_ref())
+                    .any(|app| {
+                        app.browser.is_some() && app.instance() == instance && app.hash == hash
                     })
             })
-        {
-            return None;
+    }
+}
+
+impl Execution<'_> {
+    /// The session fields that the server holds for an instance which this
+    /// session shows inside a page or calls.
+    pub(super) fn session_fields(
+        &self,
+        peer: &Peer,
+        instance: [u8; 32],
+        hash: PlanHash,
+    ) -> Option<Controls> {
+        let values = peer.columns.lock().expect("session values");
+        let mount = (self.core?.space_id(), instance, hash);
+        values.fields.get(&mount).cloned()
+    }
+
+    /// The lists of an instance that called verbs changed for this session.
+    pub(super) fn session_lists(
+        &self,
+        peer: &Peer,
+        instance: [u8; 32],
+        hash: PlanHash,
+    ) -> std::collections::BTreeSet<RelationId> {
+        let values = peer.columns.lock().expect("session values");
+        let space = self.core.map(|core| core.space_id());
+        space.map_or_else(Default::default, |space| {
+            values.lists_of(&(space, instance, hash))
+        })
+    }
+
+    /// The session fields of an instance that called verbs wrote, under any version
+    /// of the plan: those that the browser has `stated`, and those that only the
+    /// server knows of.
+    pub(super) fn given_fields(
+        &self,
+        peer: &Peer,
+        instance: [u8; 32],
+        plan: &ExecutablePlan,
+        stated: &client::TabValues,
+    ) -> std::collections::BTreeSet<FieldUse> {
+        let stated = stated.given.get(&instance).into_iter().flatten();
+        let mut given: std::collections::BTreeSet<_> = stated.cloned().collect();
+        let values = peer.columns.lock().expect("session values");
+        let space = self.core.map(|core| core.space_id());
+        let here = |mount: &crate::exec_core::columns::Mount| {
+            Some(mount.0) == space && mount.1 == instance
+        };
+        let fields = values.given.iter().filter(|(mount, _)| here(mount));
+        given.extend(fields.map(|(_, field)| field.clone()));
+        for (_, relation) in values.lists.iter().filter(|(mount, _)| here(mount)) {
+            given.extend(client::tab_lists::given_list(plan, *relation));
         }
-        self.application
-            .mounts
-            .borrow()
-            .get(peer, branch, instance, hash)
+        given
+    }
+
+    /// Adds those fields to the rows of an instance. An instance with a page of
+    /// its own has them in the browser.
+    pub(super) fn add_session_fields(
+        &self,
+        peer: &Peer,
+        installed: &InstancePlan,
+        current: &mut Projection,
+    ) -> Option<()> {
+        let instance = current.policy.instance;
+        let Some(mut fields) = self.session_fields(peer, instance, installed.hash) else {
+            return Some(());
+        };
+        // A projection can leave out the singleton that holds a field.
+        fields.retain(|field, _| {
+            let key = client::session_key(instance, field.relation, current.policy.partition);
+            current.world.rows.contains_key(&key)
+        });
+        apply_fields(
+            &fields,
+            &installed.plan,
+            &current.policy,
+            &current.session,
+            &current.complete,
+            &mut current.world,
+            &mut current.labels,
+        )?;
+        Some(())
     }
 }
 
@@ -1265,30 +1430,13 @@ pub(super) struct Browser {
     controls: State,
     // The values of the subscription's message, until the first projection.
     resumed: Mutex<Vec<u8>>,
-    returned: Mutex<Option<client::SessionResult>>,
+    returned: Mutex<Vec<client::SessionResult>>,
     detached: bool,
     rows: BTreeMap<[u8; 32], RelationId>,
     window: Option<commonfabric_core_exec::subs::ViewWindow>,
 }
 
 impl Subscription {
-    /// A fetch uses a private copy of the delivering engine demand's controls.
-    pub(in crate::directory) fn for_fetch(
-        &mut self,
-        hash: PlanHash,
-        controls: Controls,
-    ) -> Option<()> {
-        if self.hash != hash {
-            return None;
-        }
-        let Some(browser) = self.browser.as_mut() else {
-            return controls.is_empty().then_some(());
-        };
-        browser.controls = Arc::new(Mutex::new(controls.into()));
-        browser.detached = true;
-        Some(())
-    }
-
     pub(in crate::directory) fn take_session_inputs(&mut self) -> Option<BTreeSet<[u8; 32]>> {
         self.browser.as_mut()?.session_inputs.take()
     }
@@ -1367,6 +1515,8 @@ impl Subscription {
                 &mount.controls,
                 plan,
                 &projection.policy,
+                &projection.session,
+                &projection.complete,
                 &mut projection.world,
                 &mut projection.labels,
             )?
@@ -1429,6 +1579,7 @@ impl Subscription {
             let (caller, display) = policy.session(session, 0, labels).ok()?;
             let bindings = BTreeMap::new();
             let authority = BTreeMap::new();
+            let calls = Default::default();
             let mut eval = Evaluator::new(
                 verified,
                 world,
@@ -1438,6 +1589,7 @@ impl Subscription {
                 &authority,
             );
             eval.prepared_search = prepared.as_ref();
+            eval.repeated_calls = Some(&calls);
             // A list in a view reads its rows through an input operator. Resolve
             // them in the viewer's snapshot for every client, because the
             // server evaluates the views of a client without the engine too.
@@ -1595,7 +1747,8 @@ impl Subscription {
                     if let Some(editor) = verified.text_editor(template_id, hole_id)
                         && let Some(field) = policy.inputs.get(&editor.input)
                         && field.field == editor.field
-                        && let Some((control, Some(default))) = saved.get(field)
+                        && let Some((control, replaced)) = saved.get(field)
+                        && let Some(default) = &replaced.value
                     {
                         crate::exec_core::restore_editor(output, hole.field, control, default);
                     }
@@ -1603,6 +1756,21 @@ impl Subscription {
             }
         }
         let mut policy = policy.clone();
+        if browser
+            && slots != Slots::Drawn
+            && let Some(assets) = assets
+        {
+            // Without the columns the browser cannot draw the parts that keep
+            // a session field. It still shows the rest of the page.
+            policy.children = part_sessions(installed, assets, live.core.store())
+                .inspect_err(|error| {
+                    let id = Id::from_bytes(policy.instance);
+                    let what = "The session fields of its parts cannot be read";
+                    live.application
+                        .report_once(id, installed.hash, what, error);
+                })
+                .unwrap_or_default();
+        }
         if browser
             && project
             && plan
@@ -1729,15 +1897,17 @@ impl Browser {
 
     /// Whether an event left values that no frame has brought to the tab.
     pub(super) fn has_results(&self) -> bool {
-        self.returned.lock().is_ok_and(|result| result.is_some())
+        self.returned
+            .lock()
+            .is_ok_and(|results| !results.is_empty())
     }
 
     /// Takes the results that the session may hold. Each settles one event of
     /// this connection. A browser without a result replays the handler.
     fn take_results(&self, release: &Release<'_>) -> Option<Vec<client::SessionResult>> {
-        let result = self.returned.lock().ok()?.take();
+        let results = std::mem::take(&mut *self.returned.lock().ok()?);
         Some(
-            result
+            results
                 .into_iter()
                 .filter(|result| matches!(release.may_hold(result), Ok(true)))
                 .collect(),
@@ -1932,9 +2102,9 @@ impl Browser {
                 .first_views(&first, &[], classes, paint, image.clone())
                 .ok()?;
             let encoded = checked.encode_with(|checked| {
-                commonfabric_core_abi::encode_first_for(checked, &|label| {
-                    peer.verified.redact(label.clone())
-                })
+                peer.verified
+                    .views
+                    .first(checked, &|label| peer.verified.redact(label.clone()))
             })?;
             let ServerMessage::First(first) = ServerMessage::decode(&encoded).ok()? else {
                 return None;
@@ -1991,9 +2161,10 @@ fn encode_delta(
 ) -> Option<Vec<u8>> {
     let releases = [(sub, release)].into();
     let checked = CheckedFrame::check_views(frame, classes, recipient, &releases, changes).ok()?;
-    let bytes = commonfabric_core_abi::encode_frame_for(&checked, &|label| {
-        peer.verified.redact(label.clone())
-    })?;
+    let bytes = peer
+        .verified
+        .views
+        .frame(&checked, &|label| peer.verified.redact(label.clone()))?;
     let ServerMessage::Frame(mut frame) = ServerMessage::decode(&bytes).ok()? else {
         return None;
     };
@@ -2072,6 +2243,7 @@ pub(in crate::directory) fn append_delta(
 /// Keeps the row bindings together and the mount ranges aligned with
 /// their browser deltas when one commit reaches both kinds of subscription.
 pub(in crate::directory) fn combine_deliveries(
+    encoding: commonfabric_core_abi::ViewEncoding,
     batch: &mut crate::protocol::FrameMessage,
     engine: Option<crate::queue::FrameDelivery>,
     mut rows: crate::queue::FrameDelivery,
@@ -2095,7 +2267,7 @@ pub(in crate::directory) fn combine_deliveries(
         let tables = [Some(directory), engine_policies.as_deref()];
         let tables = tables.into_iter().flatten().filter(|t| !t.is_empty());
         let (identifiers, ranges) =
-            commonfabric_core_abi::join_frame_identifiers(&tables.collect::<Vec<_>>(), &bindings)?;
+            encoding.join_frame_identifiers(&tables.collect::<Vec<_>>(), &bindings)?;
         batch.dictionaries.identifiers = identifiers;
         let table = &batch.dictionaries.identifiers;
         let range = |delta: &crate::protocol::SubscriptionDelta| {
@@ -2152,6 +2324,7 @@ fn merge_classes(tables: &mut Dictionaries, next: &Dictionaries) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonfabric_core_store::binding::RowScope;
 
     #[test]
     fn prediction_requires_the_reference_to_have_a_released_destination() {
@@ -2632,7 +2805,17 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Per
             let prefix = cursor::prefix(&plan, window, &policy, &inputs, &viewer);
             let page = prefix.as_ref().and_then(|prefix| {
                 store
-                    .read(|s| cursor::window_rows(s, &viewer, key, window, 0, &instance, prefix))
+                    .read(|s| {
+                        cursor::window_rows(
+                            s,
+                            &viewer,
+                            key,
+                            window,
+                            0,
+                            RowScope::space(instance),
+                            prefix,
+                        )
+                    })
                     .unwrap()
             });
             let scan = || store.read(|s| s.scan_relation(key)).unwrap();
@@ -2651,7 +2834,17 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Per
                     &Default::default(),
                 )
                 .unwrap();
-                apply_controls(&controls, &plan, &policy, &mut world, &mut labels).unwrap();
+                let complete = Default::default();
+                apply_controls(
+                    &controls,
+                    &plan,
+                    &policy,
+                    &member,
+                    &complete,
+                    &mut world,
+                    &mut labels,
+                )
+                .unwrap();
                 let identity = SpaceIdentity::new(&[7; 32]);
                 let bindings = Default::default();
                 let authority = Default::default();
@@ -2838,7 +3031,17 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,room:Default
                 let window = load.windows.get(&relation).expect(name);
                 let prefix = cursor::prefix(&plan, window, &policy, &inputs, &viewer).expect(name);
                 let page = store
-                    .read(|s| cursor::window_rows(s, &viewer, key, window, 0, &instance, &prefix))
+                    .read(|s| {
+                        cursor::window_rows(
+                            s,
+                            &viewer,
+                            key,
+                            window,
+                            0,
+                            RowScope::space(instance),
+                            &prefix,
+                        )
+                    })
                     .unwrap();
                 let shared = store
                     .read(|s| cursor::configured_window(s, key, window, 0, &prefix))
@@ -3147,6 +3350,108 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
     }
 
     #[test]
+    fn a_press_can_compose_an_address_without_sending_it_in_the_view() {
+        use commonfabric_core_abi::ViewEncoding;
+        let (plan, lock) = compile_links(
+            r#"
+import {handler,pattern,UI,TITLE,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={name:Default<string,"Room">, saved:Default<string,"">};
+const save=handler<{value:string},State>((e,s)=>{s.saved=e.value;});
+export const Links=pattern((s:PatternState<State>)=>({
+ [TITLE]:s.name,
+ [UI]:<div>
+ <button onClick={()=>save(s)({value:"https://example.org/"+s.name})}>Save</button>
+ <a href={"https://example.org/"+s.name}>Room</a>
+ <a href="https://example.org/open">Open</a>
+ </div>
+}));
+"#,
+        );
+        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+        let member = link_member(1);
+        let mut labels = LabelDictionary::new();
+        let mut policy = BrowserPolicy::default();
+        let mut rows = vec![];
+        bind_locked_inputs(
+            &plan,
+            &lock,
+            &mut policy,
+            &Default::default(),
+            &mut rows,
+            &labels.public(),
+        )
+        .unwrap();
+        let world =
+            client::materialize(&policy, &plan, rows, &mut labels, &Default::default()).unwrap();
+        let (session, display) = policy.session(&member, 0, &labels).unwrap();
+        let identity = SpaceIdentity::new(&[7; 32]);
+        let bindings = Default::default();
+        let authority = Default::default();
+        let eval = || {
+            Evaluator::new(
+                &verified, &world, &session, &identity, &bindings, &authority,
+            )
+        };
+        let request = BrowserSubscription {
+            id: 1,
+            space: vec![1; 32],
+            instance: vec![2; 32],
+            plan: verified.hash(),
+            view: ViewId(lock.views.active["entry#Links.[UI]"]),
+            params: vec![],
+            window: Default::default(),
+        };
+        let mut image =
+            view_image(&plan, &request, &eval(), &display, &mut labels, true, None).unwrap();
+        views::check_window(eval(), &request, display, &image, &mut labels).unwrap();
+        views::release_links(
+            &plan,
+            &member.principal,
+            &mut image,
+            |_| unreachable!(),
+            outside_url,
+        );
+        // A released and a withheld link share the row with the button.
+        // Neither display encoding is a string that its argument can read.
+        let delivered = views::restore(&plan, &image, &mut labels).unwrap();
+        let view = &plan.views[&request.view];
+        let row = &delivered[&(view.query, 0)].as_ref().unwrap().rows[0];
+        let template = view.template.unwrap();
+        let (_, binding) =
+            commonfabric_core_exec::render::event_binding(&plan.templates[&template].root, &mut 0)
+                .unwrap();
+        let Some(commonfabric_core_ir::plan::EventArgument::Compute { function }) =
+            binding.arguments.values().next()
+        else {
+            panic!("expected an argument computed on press");
+        };
+        let captured = eval()
+            .event_capture(
+                *function,
+                template,
+                Some(row),
+                &mut labels,
+                &mut Default::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            *captured.value,
+            commonfabric_core_exec::Value::Text("https://example.org/Room".into())
+        );
+        policy.inputs.clear();
+        let release = Release {
+            plan: &verified,
+            session: &member,
+            policy: &policy,
+        };
+        for encoding in [ViewEncoding::Base, ViewEncoding::Compact] {
+            let bytes = link_bytes(&release, request.clone(), image.clone(), &[], encoding);
+            assert!(contains(&bytes, "https://example.org/open"));
+            assert!(!contains(&bytes, "https://example.org/Room"));
+        }
+    }
+
+    #[test]
     fn t_label_42_link_release() {
         for (write, destination) in [
             ("s.bookmark=e.value;", "<a href={s.bookmark}>Bookmark</a>"),
@@ -3257,13 +3562,15 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
         }
     }
 
+    /// Recording an edit's author preserves the direct input mark. The mark
+    /// alone cannot meet a separate integrity requirement.
     #[test]
-    fn t_label_42_control_input_does_not_authorize_an_authorship_write() {
+    fn t_label_42_typed_text_keeps_its_mark_on_an_authored_field_but_needs_required_evidence() {
         check_link_copy(
             "s.authField=e.value;",
             "<a href={s.authField}>Auth</a>",
             LinkSource::TYPED,
-            LinkOutcome::NoWriter,
+            LinkOutcome::Direct,
         );
         check_link_copy(
             "s.required=e.value;",
@@ -3277,7 +3584,6 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
     enum LinkOutcome {
         Direct,
         Withheld,
-        NoWriter,
         MissingIntegrity,
     }
 
@@ -3447,17 +3753,13 @@ type State = {{"#,
             let released = match outcome {
                 LinkOutcome::Direct => channel == "person",
                 LinkOutcome::Withheld => false,
-                LinkOutcome::NoWriter | LinkOutcome::MissingIntegrity => {
+                LinkOutcome::MissingIntegrity => {
                     use commonfabric_core_exec::runtime::RunFault;
                     let run = eval
                         .trace_handler(handler, args.clone(), 1, &mut labels, 1_000_000)
                         .unwrap();
                     let fault = run.result.unwrap_err().fault;
-                    if matches!(outcome, LinkOutcome::NoWriter) {
-                        assert_eq!(fault, RunFault::PolicyUnavailable);
-                    } else {
-                        assert!(matches!(fault, RunFault::WriteRefused(_)), "{fault:?}");
-                    }
+                    assert!(matches!(fault, RunFault::WriteRefused(_)), "{fault:?}");
                     assert_eq!(
                         eval.handler(handler, args, 1, &mut labels, 1_000_000),
                         Err(commonfabric_core_exec::Refusal::Refused)
@@ -3543,6 +3845,7 @@ type State = {{"#,
                 request.clone(),
                 image,
                 if by.private { &table } else { &[] },
+                commonfabric_core_abi::ViewEncoding::Base,
             );
             assert_eq!(contains(&bytes, &url), released || selected, "{channel}");
             assert!(!contains(&bytes, "https://x.test/secret"));
@@ -3556,6 +3859,7 @@ type State = {{"#,
         subscription: BrowserSubscription,
         image: views::Image,
         labels: &[(u32, Label)],
+        encoding: commonfabric_core_abi::ViewEncoding,
     ) -> Vec<u8> {
         let first = client::First {
             sequence: 1,
@@ -3574,7 +3878,7 @@ type State = {{"#,
         let checked = release
             .first_views(&first, &[], labels, Some(&[]), image)
             .unwrap();
-        commonfabric_core_abi::encode_first(&checked).unwrap()
+        encoding.first(&checked, &Label::clone).unwrap()
     }
 
     fn contains(bytes: &[u8], s: &str) -> bool {
@@ -3952,6 +4256,7 @@ export const Links=pattern((s:PatternState<State>)=>({
                 request,
                 image,
                 &[],
+                commonfabric_core_abi::ViewEncoding::Base,
             )
         };
         let reader = deliver(&world, 2, false);
@@ -4056,24 +4361,17 @@ export const Links=pattern((s:PatternState<State>)=>({
             labels: vec![],
             references: Default::default(),
         };
-        let saved = [
-            (
-                FieldUse {
-                    relation,
-                    field: FieldId(0),
-                },
-                (packed.clone(), Some(prior.clone())),
-            ),
-            (
-                FieldUse {
-                    relation,
-                    field: FieldId(1),
-                },
-                (packed, None),
-            ),
-        ]
-        .into();
-        restore_controls(saved, &policy, &mut world).unwrap();
+        let saved = [(FieldId(0), Some(prior.clone())), (FieldId(1), None)];
+        let saved = saved.into_iter().map(|(field, value)| {
+            let buried = vec![];
+            let replaced = client::Replaced {
+                field,
+                value,
+                buried,
+            };
+            (FieldUse { relation, field }, (packed.clone(), replaced))
+        });
+        restore_controls(saved.collect(), &policy, &mut world).unwrap();
         assert_eq!(world.rows[&key].fields, [(FieldId(0), prior)].into());
     }
 
@@ -4216,7 +4514,14 @@ export const Links=pattern((s:PatternState<State>)=>({
             replies: vec![],
         };
         let mut policies = Vec::from_iter([Default::default()]);
-        combine_deliveries(&mut batch, Some(engine), row, &mut policies).unwrap();
+        combine_deliveries(
+            Default::default(),
+            &mut batch,
+            Some(engine),
+            row,
+            &mut policies,
+        )
+        .unwrap();
         let [none, own, rows] = &policies[..] else {
             panic!("{policies:?}")
         };

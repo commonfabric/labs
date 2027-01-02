@@ -67,7 +67,14 @@ pub enum Reference {
     },
 }
 
-pub(super) type ScanRows = Rc<Vec<(RowKey, TimedLabel)>>;
+/// The rows of a query that a function receives without an array value.
+#[derive(Clone)]
+pub(crate) enum ScanRows {
+    /// Reads of an element or of a slice produce values.
+    Keys(Rc<Vec<(RowKey, TimedLabel)>>),
+    /// Only the length can be read.
+    Count(usize),
+}
 
 /// Mutable storage shared by aliases. The index points into insertion order.
 pub(super) struct LocalCollection {
@@ -115,7 +122,7 @@ impl LocalCollection {
 }
 
 /// The height histogram lets a replacement lower the collection's depth.
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct CollectionIndex {
     pub positions: PlanTable<ScalarKey, usize>,
     pub scanned: usize,
@@ -339,6 +346,15 @@ impl Datum {
 
     pub(super) fn refresh_shape(&mut self) {
         (self.height, self.nested_aliases) = self.value.shape();
+    }
+
+    /// Compares what equality leaves out, except for the collections that the
+    /// two values are aliases of.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn same_shape(&self, other: &Self) -> bool {
+        self.height == other.height
+            && self.nested_aliases == other.nested_aliases
+            && self.query_cursor == other.query_cursor
     }
 
     pub(super) fn has_aliases(&self) -> bool {

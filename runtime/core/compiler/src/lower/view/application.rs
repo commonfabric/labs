@@ -46,33 +46,45 @@ enum ArgumentValue<'a> {
 }
 
 impl<'a> Lower<'a, '_> {
-    // An inactive arm has no reference to pass to the child or handler.
-    // Store None there and unwrap only at the active binding's use site.
+    /// Builds the capture functions once the projection has a row type.
     pub(super) fn resolve_captures(
         &mut self,
         file: &str,
         view: ViewId,
         row_type: TypeId,
-        deferred: Map<FieldId, TypeId>,
+        deferred: Map<FieldId, Deferred>,
     ) -> Result<()> {
         if deferred.is_empty() {
             return Ok(());
         }
         let mut functions = Map::new();
-        for (field, ty) in deferred {
+        for (field, capture) in deferred {
             let mut f = self.frame(file, true);
             let row = f.param(row_type);
-            let optional = self.optional(ty);
-            let value = f.push(
-                optional,
-                Operation::RowGet { row: row.id, field },
-                Trace::new(),
-            );
-            let value = self.present(&mut f, value)?;
+            let read = Operation::RowGet { row: row.id, field };
+            let value = match capture {
+                Deferred::Present(ty) => {
+                    // An inactive arm has no reference to pass. Unwrap
+                    // only where the active binding uses it.
+                    let column = f.push(self.optional(ty), read, Trace::new());
+                    self.present(&mut f, column)?
+                }
+                Deferred::Concat { literal, prefix } => {
+                    let ty = self.ty(TypeDef::String);
+                    let text = f.push(ty, read, Trace::new());
+                    let fixed = f.push(ty, Operation::Constant { constant: literal }, Trace::new());
+                    let parts = if prefix {
+                        vec![fixed, text]
+                    } else {
+                        vec![text, fixed]
+                    };
+                    self.library(&mut f, Op::StringConcat, TypeDef::String, parts)
+                }
+            };
             f.block.exit = Exit::Return {
                 value: Some(value.id),
             };
-            functions.insert(field, self.finish(f, ty, false)?);
+            functions.insert(field, self.finish(f, value.ty, false)?);
         }
         for template in self.plan.templates.values_mut().filter(|t| t.view == view) {
             resolve_node(&mut template.root, &functions);
@@ -132,23 +144,6 @@ impl<'a> Lower<'a, '_> {
                     self.member(f, std::rc::Rc::unwrap_or_clone(v), &name, open.span)?
                 }
                 (Binding::Local(v), None) => std::rc::Rc::unwrap_or_clone(v),
-                (Binding::Row(rel, row), Some(name)) | (Binding::Column(rel, row, name), None)
-                    if p.item =>
-                {
-                    let field = FieldId(
-                        *self.lock.fields[&rel.0]
-                            .active
-                            .get(&name)
-                            .ok_or_else(|| f.fail("missing pattern field"))?,
-                    );
-                    let def = self.plan.relations[&rel].fields[&field].clone();
-                    let ty = self.read_type(&def.ty);
-                    f.push(
-                        ty,
-                        Operation::RowGet { row, field },
-                        [self.influence(f, &name, open.span, def.floor, true)].into(),
-                    )
-                }
                 _ => return Err(f.fail("expected a pattern reference path")),
             };
             return self.reference_site(f, p, &path, value, args);
@@ -225,8 +220,22 @@ impl<'a> Lower<'a, '_> {
         let start = c.span.start;
         let provider = self
             .applications
-            .remove(&(f.file.clone(), start))
+            .get(&(f.file.clone(), start))
+            .cloned()
             .ok_or_else(|| f.fail("expected a named provider"))?;
+        let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&provider.site]);
+        if matches!(
+            self.pending.get(&sub_plan),
+            Some(PendingUse {
+                mode: SubPlanMode::PerRow { .. },
+                ..
+            })
+        ) {
+            return Err(f.fail(
+                "An instance that computes values can be passed to one part only, from a place \
+                 that runs once. Create another instance for another part.",
+            ));
+        }
         let key = &self.graph.facts.applications[&(f.file.clone(), start)];
         let Some(Expression::CallExpression(decl)) = self.graph.initializer(key) else {
             return Err(f.fail("expected a provider declaration"));
@@ -303,7 +312,6 @@ impl<'a> Lower<'a, '_> {
             },
             trace,
         );
-        let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&provider.site]);
         let site = self
             .lock
             .site_id(&provider.site)
@@ -722,7 +730,12 @@ impl<'a> Lower<'a, '_> {
                         && self.provider_call(f, e).is_some() =>
                 {
                     let call = self.provider_call(f, e).unwrap();
-                    if let Expression::Identifier(child) = e.get_inner_expression() {
+                    if let Expression::Identifier(child) = e.get_inner_expression()
+                        && self
+                            .applications
+                            .get(&(f.file.clone(), call.span.start))
+                            .is_some_and(|provider| provider.has_view)
+                    {
                         let made = match call.callee.get_inner_expression() {
                             Expression::Identifier(id) => Some(id.name.as_str()),
                             other => other

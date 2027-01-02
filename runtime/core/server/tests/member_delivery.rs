@@ -45,6 +45,7 @@ async fn call(socket: &mut Socket, hash: PlanHash, id: u8, handle: Id) -> Outcom
         target: None,
         causes: Default::default(),
         session_values: Default::default(),
+        spare_values: Default::default(),
         owning_row: None,
         provenance: Default::default(),
         created_at: SystemTime::now()
@@ -275,8 +276,13 @@ async fn exercise(kind: Call) {
     ));
     let receipt = call(&mut sender, parent, 42, child_id).await;
     if kind != Call::Admitted {
+        // The same class as for an event that a person sends to the verb.
+        let expected = match kind {
+            Call::Unproved => ReasonClass::NotFound,
+            _ => ReasonClass::Policy,
+        };
         assert!(
-            matches!(&receipt, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+            matches!(&receipt, Outcome::Refused { reason } if reason.class() == expected),
             "{receipt:?}"
         );
     } else {

@@ -293,6 +293,18 @@ pub(crate) trait Source {
     fn session_lock(&mut self, _id: [u8; 32]) -> Option<PlanLock> {
         None
     }
+    /// A referenced declaration and its nested parts use the lock of
+    /// their source. The page supplies the lock for its own declarations.
+    fn part_lock<'a>(
+        &mut self,
+        program: Option<&'a Program>,
+        instance: &[u8],
+    ) -> Option<Cow<'a, PlanLock>> {
+        match program {
+            Some(program) => Some(Cow::Borrowed(program.declaration().lock)),
+            None => self.session_lock(instance.try_into().ok()?).map(Cow::Owned),
+        }
+    }
     /// The address of an instance, wherever it is stored.
     fn part(&mut self, id: Id) -> Option<String>;
     /// Those who can see that a person opened `id`. `None` means nobody.
@@ -685,6 +697,7 @@ fn mount(
             let mut captures = site.bindings.clone();
             captures.extend(bindings.clone());
             let mut configured = BTreeMap::new();
+            let mut choice = None;
             let (hash, program) = match site.target {
                 SubPlanTarget::Plan { hash } => (hash, parts.program.clone()),
                 SubPlanTarget::Reference { interface } => {
@@ -694,6 +707,7 @@ fn mount(
                         return None;
                     };
                     let value = row.field(field).ok()?;
+                    choice = Some(value);
                     if source.opens_parts() {
                         selection.to_mut().chosen(value, labels);
                     }
@@ -740,6 +754,11 @@ fn mount(
                 hash
             })?;
             let child = assets.entries.get(&hash)?.installed.verified();
+            let Some(view) = drawn_view(host, *sub_plan, &child) else {
+                // A place that needs an output which the part lacks has failed.
+                let output = host.interface.ref_outputs.contains_key(sub_plan);
+                return (!output).then_some(());
+            };
             let (mut values, relations) =
                 captured(eval, &child, row, &captures, configured, labels)?;
             // A position whose child has a failed input shows nothing (LANG-92).
@@ -752,7 +771,7 @@ fn mount(
                 }
             };
             let mut kept = Default::default();
-            if matches!(site.target, SubPlanTarget::Plan { .. }) && source.reader().is_some() {
+            if source.reader().is_some() {
                 let instance = request.instance.as_slice().try_into().ok()?;
                 place = Some(part_state::Place::at(
                     parts.parent.as_ref(),
@@ -760,24 +779,22 @@ fn mount(
                     host.header.lineage,
                     site,
                     owner,
+                    choice.map(|value| (child.header.lineage, view, value)),
                     labels,
                 )?);
             }
-            if matches!(site.target, SubPlanTarget::Plan { .. })
-                && part_state::keeps(&assets, &child, |id| captures.contains_key(id))
-                && source.reader().is_some()
+            if let Some(here) = &place
+                && part_state::keeps(&assets, &child, true, |id| captures.contains_key(id))
             {
-                let instance = request.instance.as_slice().try_into().ok()?;
                 let fields = match parts.fields.entry(hash) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {
-                        let lock = source.session_lock(instance)?;
+                        let lock = source.part_lock(program.as_deref(), &request.instance)?;
                         let mut fields = BTreeMap::new();
                         cursor::part_inputs(&child, &lock, &mut fields, false).ok()?;
                         entry.insert(fields)
                     }
                 };
-                let here = place.as_ref()?;
                 (state, kept) = part_state::bind(
                     source,
                     eval,
@@ -811,17 +828,9 @@ fn mount(
                 let fields = match parts.session.entry(hash) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {
-                        let bundle;
-                        let lock = match &program {
-                            Some(program) => program.declaration().lock,
-                            None => {
-                                bundle = source
-                                    .session_lock(request.instance.as_slice().try_into().ok()?)?;
-                                &bundle
-                            }
-                        };
+                        let lock = source.part_lock(program.as_deref(), &request.instance)?;
                         let mut fields = BTreeMap::new();
-                        cursor::session_inputs(&child, lock, &mut fields).ok()?;
+                        cursor::session_inputs(&child, &lock, &mut fields).ok()?;
                         entry.insert(fields)
                     }
                 };
@@ -961,7 +970,7 @@ fn mount(
                 &child,
                 row.id,
                 captured,
-                passed,
+                (own_program, passed),
                 labels,
             );
             let Some(mut world) = world else {
@@ -987,11 +996,6 @@ fn mount(
             }
             nested = &mut part.parts;
             nested.parent = place.clone();
-            let Some(view) = drawn_view(host, *sub_plan, &child) else {
-                // A place that needs an output which the part lacks has failed.
-                let output = host.interface.ref_outputs.contains_key(sub_plan);
-                return (!output).then_some(());
-            };
             (
                 hash,
                 Id::from_bytes(request.instance.as_slice().try_into().ok()?),
@@ -1034,6 +1038,7 @@ fn mount(
         &bindings,
         &authority,
     );
+    child.repeated_calls = eval.repeated_calls;
     let sub = BrowserSubscription {
         id: request.id,
         space: request.space.clone(),
@@ -1349,7 +1354,7 @@ fn application(
     row: Id,
     (mut values, mut relations): Captured,
     // Whether the page passes an input, also as a list that has no value here.
-    passed: impl Fn(&InputId) -> bool,
+    (named, passed): (bool, impl Fn(&InputId) -> bool),
     labels: &mut LabelDictionary,
 ) -> Option<World> {
     use commonfabric_core_exec::{
@@ -1362,6 +1367,9 @@ fn application(
     };
     let mut arrays = BTreeMap::new();
     let mut withheld = BTreeMap::new();
+    // No instance is stored for one that only computes values, so no projection has
+    // its fields. The child keeps them for the parts that it passes the instance to.
+    let mut computed = Vec::new();
     // The child reads an instance through its parent's projection. Both plans
     // have one ID for the contract, because an ID comes from the program's
     // lineage and the contract's shape. A part of another program reads it through
@@ -1372,8 +1380,18 @@ fn application(
         let Some(instance) = values.get(&member.instance) else {
             continue;
         };
+        let named = match &*instance.value {
+            Value::Some(named) => named,
+            // The list of an absent instance is absent as well.
+            Value::Undefined => {
+                let instance = instance.clone();
+                values.entry(id).or_insert(instance);
+                continue;
+            }
+            _ => instance,
+        };
         let (Value::Reference(Reference::Handle(handle)), Some(interface)) = (
-            &*instance.value,
+            &*named.value,
             instance_interface(child, child.inputs.get(&member.instance)?),
         ) else {
             return None;
@@ -1384,19 +1402,33 @@ fn application(
             withheld.insert(id, source);
             continue;
         }
-        let Some(mut value) = projected_member(context, *handle, interface, export) else {
+        if let Some(value) = values.get(&id) {
+            computed.push((slot, value.clone()));
+            continue;
+        }
+        let projected = projected_member(context, *handle, interface, export);
+        let received = projected.is_none();
+        let value =
+            projected.or_else(|| received_member(eval, *handle, child, (interface, export)));
+        let Some(mut value) = value else {
             continue;
         };
-        let by = labels.observed(&instance.label).ok()?;
+        let mut by = labels.observed(&instance.label).ok()?;
+        if matches!(*instance.value, Value::Some(_)) {
+            labels.depend(&mut by, &named.label).ok()?;
+        }
         value.label = labels
             .passed_on(&[&value.label], commonfabric_core_kernel::LedBy::Data(&by))
             .ok()?;
+        if received {
+            computed.push((slot, value.clone()));
+        }
         if array_input(id)? && !matches!(*value.value, Value::Reason(_)) {
             arrays.insert(id, ArraySource::Passed(*handle, value.clone()));
         }
-        values.entry(id).or_insert(value);
+        values.insert(id, value);
     }
-    let left_out = left_out(child, |id| passed(id) || values.contains_key(id))
+    let left_out = left_out(child, named, |id| passed(id) || values.contains_key(id))
         .map(|id| (id, row))
         .collect();
     let mut parameters = BTreeMap::new();
@@ -1449,9 +1481,11 @@ fn application(
         }
     };
     own.label_own_lists(child, &relations, &mut world, labels);
+    world.own_created_instances(child, row, &labels.public());
     world.inputs.extend(inputs);
     world.query_parameters.extend(parameters);
     world.member_arrays.extend(arrays);
+    world.member_values.extend(computed);
     world.left_out = left_out;
     for (input, source) in withheld {
         world.withheld.input(input, source);
@@ -1466,6 +1500,27 @@ fn application(
     Some(world)
 }
 
+/// Finds a field of an instance that the part in `eval` received and passes on to
+/// `child` under another contract. A part can ask for fewer fields than it was given,
+/// but a field keeps its name.
+fn received_member(
+    eval: &Evaluator,
+    instance: Id,
+    child: &VerifiedPlan,
+    (interface, export): (InterfaceId, ExportFieldId),
+) -> Option<Datum> {
+    use commonfabric_core_exec::space_instance::instance_interface;
+    let plan = eval.plan();
+    let contract = child.interface.requires.get(&interface)?;
+    let name = &contract.outputs.get(&export)?.name.current;
+    plan.interface.member_inputs.values().find_map(|member| {
+        let given = instance_interface(plan, plan.inputs.get(&member.instance)?)?;
+        let contract = plan.interface.requires.get(&given)?;
+        let same = contract.outputs.get(&member.export)?.name.current == *name;
+        same.then(|| projected_member(eval.world, instance, given, member.export))?
+    })
+}
+
 /// A mounted child inherits the authenticated context of `parent`, but none of
 /// its policies, and of its rows only those of `relations`.
 pub(crate) fn captured_world(
@@ -1475,6 +1530,7 @@ pub(crate) fn captured_world(
     let mut world = World {
         prediction_lists: None,
         issue_instance: parent.issue_instance,
+        unread_states: parent.unread_states.clone(),
         issues: None,
         lent: Default::default(),
         requests: Some(std::rc::Rc::new(commonfabric_core_exec::requests::Unsent)),
@@ -1508,6 +1564,8 @@ pub(crate) fn captured_world(
         policies: Default::default(),
         rows: Default::default(),
         tombstones: parent.tombstones.clone(),
+        partial: parent.partial,
+        held: Default::default(),
         existence: parent.existence.clone(),
         existence_ceilings: parent.existence_ceilings.clone(),
         omitted: Default::default(),
@@ -1651,7 +1709,13 @@ impl Source for EditorSource<'_, '_> {
                 .directory_links
                 .get(&self.actor.id)
                 .and_then(|l| l.columns())
-                .and_then(|c| c.lock().expect("session columns").get(&key).cloned())
+                .and_then(|c| {
+                    c.lock()
+                        .expect("session columns")
+                        .columns
+                        .get(&key)
+                        .cloned()
+                })
         } else {
             at.read(self.snapshot, self.actor.principal, scope, field)
                 .ok()?
@@ -1764,7 +1828,14 @@ impl Source for Windows<'_, '_, '_> {
                 .directory_links
                 .get(&read.actor.id)
                 .and_then(|link| link.columns())
-                .and_then(|values| values.lock().expect("session columns").get(&key).cloned())
+                .and_then(|values| {
+                    values
+                        .lock()
+                        .expect("session columns")
+                        .columns
+                        .get(&key)
+                        .cloned()
+                })
         } else {
             read.store
                 .read_accounted(|s| at.read(s, read.actor.principal, scope, field))
@@ -1889,8 +1960,20 @@ impl Source for Windows<'_, '_, '_> {
                 None,
             )
             .ok()?;
-        read.host
-            .compose_inputs(
+        // No browser holds the session fields of an instance drawn here. One can
+        // name the instance that an input leads to. This projection never goes
+        // back to the cache, which other sessions read.
+        let projection = &mut *guard;
+        let shown = read.host.show_fields(
+            read.actor.id,
+            &verified,
+            &policy,
+            None,
+            &mut projection.world,
+            &mut projection.dictionary,
+        );
+        let composed = shown.and_then(|()| {
+            read.host.compose_inputs(
                 &mut guard,
                 read.actor,
                 read.session,
@@ -1902,15 +1985,18 @@ impl Source for Windows<'_, '_, '_> {
                 None,
                 &trail.restart(*id.as_bytes()),
             )
-            .ok()?;
-        read.roots
-            .check_local(read.actor, read.labels, guard.classes.keys().copied())
-            .ok()?;
+        });
+        let checked = composed.and_then(|_| {
+            read.roots
+                .check_projection(read.actor, read.labels, &mut guard)
+        });
+        let expiry = guard.next_expiry(policy.time);
+        let (mut world, mut labels) = guard.into_parts();
+        checked.ok()?;
         self.demand
             .expiry
             .include(ProviderExpiry::plan(&verified, policy.time));
-        self.demand.expiry.include(guard.next_expiry(policy.time));
-        let (mut world, mut labels) = guard.into_parts();
+        self.demand.expiry.include(expiry);
         let (session, display) = policy.session(read.session, 0, &labels).ok()?;
         let homes = read.roots.attach(read.actor, &verified, &mut world);
         homes.track(
@@ -2070,7 +2156,7 @@ mod tests {
             &self.identity
         }
 
-        fn materialize(&self, _: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
+        fn materialize(&self, _: &Session, labels: &mut LabelDictionary) -> Result<World, Refusal> {
             self.reads.fetch_add(1, Ordering::Relaxed);
             Ok(public_world(&self.plan(), labels))
         }

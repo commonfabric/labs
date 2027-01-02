@@ -438,13 +438,18 @@ states that the verb admits a principal whose role is `sender`, and
   `WriteAuthorizedBy<T, typeof h>` declares that the handler `h` writes
   the field and that no other code does (§8.15.1 of the CFC
   specification). On a field of a row type it governs that field in every
-  row. On a collection it governs adding a row to it, removing one from
-  it, and moving one in it. `WritePolicyAnyOf<T, [P, Q]>` lists several
+  row, including a write that deletes the row. On a collection it governs
+  adding a row to it, removing one from it, and moving one in it. `WritePolicyAnyOf<T, [P, Q]>` lists several
   such policies over `unknown`, and a write is admitted when one of them
   admits it whole. A handler names itself in its own state's types
-  through the written type of its `const` (LANG-102). A write by any
-  other handler is a compile error at the write (LANG-80), and the commit
-  check refuses it in a plan the compiler did not emit (LABEL-103).
+  through the written type of its `const` (LANG-102). An assignment by
+  another handler is a compile error at the write (LANG-80). The commit
+  checks writer authority for every write, including a removal, even
+  when the plan did not come from the compiler (LABEL-103).
+  A child drawn in a page can read such a field in its view and its handlers.
+  When only handlers of the page may write it, the child changes it through
+  a verb bound to one of them. For a separate instance that receives a list
+  at creation, the owner's writer requirement is checked at commit (LABEL-47).
   When a handler creates a row and leaves out such a field, the row starts
   with the field's declared default. Nobody writes that value (§8.15.4), so
   it needs neither the named writer, nor the gesture of LANG-121, nor the
@@ -697,7 +702,10 @@ ends.
   author changes the destination, the decision, or the declarations. No
   comment or annotation silences the report.
 - **LANG-44.** Removing a row removes what it owns
-  ([Data model](05-data-model.md#removal)). A handler does not list the
+  ([Data model](05-data-model.md#removal)). A removal writes the
+  membership and each field of the row (LANG-120, LABEL-47). A field
+  that requires a press therefore needs it for removal too (LANG-121).
+  A handler does not list the
   dependents. A statement about a removed row stays with its issuer and
   matches nothing, and an identifier is never minted twice, so nothing that
   referred to a removed row comes to refer to a later one. A handler that
@@ -707,7 +715,10 @@ ends.
   can visit the removed row. The handler reads the field into a `const`
   before the removal, or collects the rows and removes them after the
   loop. Where the compiler cannot tell that two names hold one row, the
-  read of a removed row refuses the event.
+  read of a removed row refuses the event. So does a read through a stored
+  reference to a row that an earlier event removed, unless the field that
+  holds the reference is optional and therefore `undefined`
+  ([DATA-15](05-data-model.md#references)).
 
 ### Derived values
 
@@ -862,7 +873,11 @@ ends.
   attributes are its inputs. Applied inside a `map`, it is applied per row,
   with its own state and its own handlers, and its state follows the row
   through a reorder
-  ([Data model](05-data-model.md#state-owned-by-a-row)).
+  ([Data model](05-data-model.md#state-owned-by-a-row)). When a page names
+  the sub-pattern directly and leaves out an optional input, the sub-pattern
+  reads its declared default or, without a default, `undefined`. Absence
+  needs no evidence and supplies none (LABEL-92). Fields kept for a person
+  or a tab, wishes and instance members have their own sources.
 - **LANG-55.** An element name that resolves to none of a known component,
   a pattern, a pattern reference (LANG-89), and a member of a collection
   of instances (LANG-84) is a compile error.
@@ -989,8 +1004,10 @@ ends.
   it and not a copy. Two sub-patterns that are passed the same field read
   and write the same field. A page can also pass an instance that it applies
   itself, as `note` in `const note = Note({})` and `<Card item={note} />`.
-  No server makes that instance yet, so a server cannot open such a page,
-  and the compiler says so in a notice.
+  If the instance only computes values, the page passes those values and
+  the part can pass them on. If the instance has a view, no server makes
+  that instance yet, so a server cannot open the page and the compiler
+  says so in a notice.
   An input whose type is an `interface` refers to a row if a pattern that
   uses this one has rows of that `interface`, in a list or in an input.
   Otherwise it is a record if a use of the pattern gives it, or if a pattern
@@ -1052,6 +1069,15 @@ ends.
   reference with another interface, and an element can follow a reference after
   `??` (LANG-96) or `||`. The spelling is a placeholder that
   [the language survey](#the-language-survey) settles.
+
+  A `map` in a child can go over a list of an instance that an optional field of
+  the state names, as in `s.board?.items.map(…)` and
+  `(s.board?.items ?? []).map(…)`. When the field is empty or the viewer cannot
+  read the reference, the list is `undefined` with the label of the field. If
+  the reference is readable but the target projection is unavailable, the
+  projection that needs it is also unavailable (VIEW-80). An empty field
+  keeps the label of what emptied it. A viewer who may not read that label gets
+  the list withheld, as any other value, whether the field is empty or not.
 - **LANG-85.** An interface can export a field typed `Writable<T>` and a
   verb. A reader writes such a field with `set`, and sends such a verb an
   event, through any member. The reader's plan declares the write and the

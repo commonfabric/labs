@@ -103,11 +103,18 @@ a restart and through a restore that the restore journal covers
 - **CALL-8.** Every admitted event settles, and settles once. Its outcome is
   one of four: committed, refused, `fault`, or `plan-changed`, with the
   meanings of [the outcome table](09-client-and-rendering.md#the-protocol).
-  An event that calls a verb in another space settles when that space has
-  answered (XSPACE-67). It stays admitted through a crash, because the call
-  is durable. A second sending waits for the same outcome, also after an
+  A press that calls verbs in other spaces settles when all its calls have
+  answers (XSPACE-67). It stays admitted through a crash because the calling
+  space saves the calls with its own writes. A second sending waits for the
+  same outcome, also after an
   upgrade of the calling pattern. A refusal by the other space, `not-found`
   included, is a recorded outcome of the event.
+  Calls within one space commit with the event. A verb called on an instance
+  that the event creates reads its initial inputs and the changes of earlier
+  calls. A failure of a local call leaves the instance and the event's other
+  writes uncommitted. So each change of the event, and each call into another
+  space, is checked against what all of its handlers in this space read
+  (LABEL-132).
   An outcome never changes after it is recorded. A verb's _argument
   contract_ is its event type and the requirements a caller has to meet
   (PLAN-51). Where the plan an event states (CALL-2) is not the plan its
@@ -236,7 +243,7 @@ enum Shown<T> { Value(T), Withheld }
   | `not-found` | The target or a reference names nothing this session may name: a missing row, a removed one and one the principal may not read are the same (DATA-61). A session that may not read the space also gets it for every verb that it may not send | None | `rejected` |
   | `expired` | The created time is outside the retry window (STORE-17), or further ahead of the server's clock than CALL-6 allows | The window | `rejected` |
   | `expired-burst` | A standalone `seal` or an `event` carrying `LiveBurst` names a burst whose seal deadline passed or whose live slot is no longer open on this session, leaving `burst_id` and `client_event_id` unconsumed for recovery (CLIENT-116) | The `burst_id` | `rejected` |
-  | `dependency` | An event this one depends on was refused, or is not known (CLIENT-47) | The identifier of that event | Refused |
+  | `dependency` | An event this one depends on was refused, or is not known (CLIENT-47). Or the event names an earlier one, and the server does not have what that one left in the tab. The page then sends the event again with the values (CLIENT-53) | The identifier of that event, in the first case | Refused, and `rejected` without a recorded outcome in the second case |
   | `handler` | The handler refused with `throw` (LANG-40) | The handler's text | Refused |
   | `policy` | A commit check refused a write or a flow | The record of LABEL-88 | Refused |
   | `guard` | A guard on a row version failed (STORE-22), or a home already records the delegation (IDENT-19) | The row, where a guard on it failed | Refused, and `rejected` for a delegation |
@@ -253,19 +260,19 @@ enum Shown<T> { Value(T), Withheld }
   and the server's build, so they are delivered without a label. A client
   shows a class it does not know as a refusal with no detail, and `session`
   or `unsupported` with an entry it does not know as that class. The log keeps
-  `policy` without a detail in place of these three classes, because the
-  release before does not open a space whose log has a class that it does
-  not know. An event that is sent again gets its answer from the log.
+  the refusal class and its case. An event that is sent again gets that
+  verdict, even if the session's role has changed. A stored `policy` remains
+  `policy`.
 
   | Entry of `unsupported` | What the runtime cannot do yet |
   | --- | --- |
   | `branch` | Record this change in a rehearsal branch, or carry it out in a merge |
-  | `call` | Call another instance from a rule, a response, a branch, an agent's session or a called handler, or together with other changes |
-  | `argument` | Send a reference, a file or a vector to another space |
+  | `call` | Call another instance in the same space from a response handler, or make a call between spaces that XSPACE-70 excludes |
+  | `argument` | Send an argument that XSPACE-70 excludes, such as a row reference or a file |
   | `tab-value` | Use a value of a tab in an event that no page of the instance sent |
   | `file` | Store a file that belongs to another space |
   | `linked` | Change a field or a collection that belongs to another instance, or link an input to a field in the user or the session scope (DATA-23) |
-  | `instance` | Create an instance from a rule or a response, or more than one in an event |
+  | `instance` | Create an instance from a rule or a response |
   | `tables` | Create an instance whose plan has a field that the space's table lacks or stores with another type (LIFE-15), or write a row that does not fit its table (STORE-23) |
   | `service` | Send a request to a service that the server does not offer |
   | `agent-queue` | Send this event to the queue of agent requests |
@@ -291,6 +298,7 @@ enum Shown<T> { Value(T), Withheld }
   | `call-depth` | A run's calls would nest deeper than a run's calls may ([CORE-73](04-core-execution.md#fuel)) |
   | `value-depth` | A value's records and arrays would nest deeper than a value's may (CORE-72) |
   | `daily-calls` | The space has sent its number of paid requests for the day (EFFECT-87) |
+  | `delegation-lifetime-ms` | The delegation exceeds this kind's maximum lifetime in milliseconds (IDENT-8). The reply names the cap. The log keeps only the class `budget` for this limit |
   | `unsealed-chain` | A session's unsealed `micro` chain would exceed `max_unsealed_frames` or `max_unsealed_bytes` ([CLIENT-115](09-client-and-rendering.md)) before a seal arrives |
   | `batch-pair` | An `event` carrying a `sealed_burst` attachment and its burst together exceed what one empty batch of SERVER-22 admits ([CLIENT-115](09-client-and-rendering.md)). The message is `rejected` before admission without consuming either retry key so the caller seals the burst separately first |
 - **CALL-30.** Each bound of CALL-29 is a constant of the deployment, and

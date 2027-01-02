@@ -42,6 +42,11 @@ fn oracle_world(world: &World) -> oracle::World {
             .collect(),
         field_labels: BTreeMap::clone(&world.field_labels),
         integrity: BTreeMap::clone(&world.integrity),
+        existence_ceilings: world
+            .existence_ceilings
+            .iter()
+            .map(|(&id, label)| (id, label.clone()))
+            .collect(),
         query_parameters: world
             .query_parameters
             .iter()
@@ -1935,9 +1940,8 @@ fn a_writer_policy_controls_admission_and_leaves_the_press_unconfirmed() {
     })
     .unwrap();
     let batch = core.tick(2.).unwrap();
-    if !batch.changes.is_empty() {
-        hole(&batch, 1);
-    }
+    // The new grant position ends the earlier paint without changing the value.
+    assert_eq!(batch.changes, [Change::Baseline]);
     let press = core.submit(click(instance), 3.).unwrap();
     assert!(press.event.is_some());
     assert!(press.render.changes.is_empty());
@@ -3012,8 +3016,8 @@ fn ordinary_lookup_retains_the_source_on_a_miss_and_skip_audits_withheld_rows() 
     assert_eq!(*result.rows[0].field(COUNT).unwrap().value, Value::Int(1));
     assert_eq!(skipped.into_inner(), vec![key(&identity, 3)]);
 
-    // The host left out a row. A listing and a lookup of another row still work.
-    // A total and a lookup of the row itself are refused.
+    // The host left out a row. A listing and a lookup of another row still work,
+    // and a lookup of the row itself finds nothing. A total is refused.
     world.rows.remove(&key(&identity, 3));
     let mut strict = plan.clone();
     strict.queries.get_mut(&QUERY).unwrap().row_set_mode = RowSetMode::Strict;
@@ -3027,7 +3031,7 @@ fn ordinary_lookup_retains_the_source_on_a_miss_and_skip_audits_withheld_rows() 
         (key(&identity, 3), &verified, lookup, true),
         (key(&identity, 3), &strict, QUERY, false),
         (elsewhere, &strict, QUERY, true),
-        (key(&identity, 1), &verified, lookup, false),
+        (key(&identity, 1), &verified, lookup, true),
     ] {
         world.omitted = [(withheld.clone(), ())].into();
         let result = Evaluator::new(plan, &world, &viewer, &identity, &bindings, &writers).query(
@@ -3897,7 +3901,8 @@ fn tick_composed_removes_only_the_expired_child() {
         Err(Refusal::Refused)
     ));
     let after = core.tick_composed(3000.).unwrap();
-    assert!(after.roots.changes.is_empty());
+    // Losing the child changes which controls a press can reach.
+    assert_eq!(after.roots.changes, [Change::Baseline]);
     assert!(matches!(after.children.as_slice(),
         [Command::Render(Change::Unmount { instance: InstanceRef::Explicit(id) })] if *id == expired));
     assert!(core.tick_composed(4000.).unwrap().children.is_empty());
@@ -4701,10 +4706,12 @@ fn checked_frames_require_this_recipients_prior_rows_and_event() {
             relation: RelationId(1),
             id: [3; 32],
         },
-        RowEdit::Put(Box::new(linked(2, 3))),
     ] {
         assert!(CheckedFrame::check(&delta(3, vec![edit]), &[], &state, &releases).is_err());
     }
+    // The row that a reference names can be gone (DATA-15).
+    let dangling = delta(3, vec![RowEdit::Put(Box::new(linked(2, 3)))]);
+    assert!(CheckedFrame::check(&dangling, &[], &state, &releases).is_ok());
     let remove = delta(
         3,
         vec![RowEdit::Remove {
@@ -4885,8 +4892,10 @@ fn mixed_editor() -> ExecutablePlan {
     plan
 }
 
+/// Both presses send a value of a row of the tab, and the first one can change
+/// it. The second one repeats the first, so it ends with it.
 #[test]
-fn refusing_a_scalar_source_cancels_follow_up_gestures() {
+fn a_press_ends_with_the_refused_one_that_could_change_its_row() {
     let plan = mixed_editor();
     verify_plan(&plan).unwrap();
     let mut first = baseline(&plan);
@@ -4894,17 +4903,19 @@ fn refusing_a_scalar_source_cancels_follow_up_gestures() {
     let mut core = BrowserCore::default();
     core.first(first).unwrap();
     let instance = hole(&core.tick(0.).unwrap(), 7);
-    let a = core.submit(click(instance), 1.).unwrap().event.unwrap();
-    let b = core.submit(click(instance), 2.).unwrap().event.unwrap();
-    assert_eq!(b.dependencies, vec![a.id.clone()]);
-    core.frame(settled(2, a.id, refusal_outcome())).unwrap();
-    assert!(
-        core.tick(3.)
-            .unwrap()
-            .changes
-            .iter()
-            .any(|c| matches!(c,Change::Refused{event:Some(id), reason} if *id==b.id && reason.class() == commonfabric_core_store::schema::outcome::ReasonClass::Dependency))
-    );
+    let first = core.submit(click(instance), 1.).unwrap().event.unwrap();
+    let second = core.submit(click(instance), 2.).unwrap();
+    assert!(second.event.is_none());
+    let wait = second.wait.unwrap();
+    assert_eq!(wait.earlier, std::slice::from_ref(&first.id));
+    core.frame(settled(2, first.id, refusal_outcome())).unwrap();
+    core.tick(3.).unwrap();
+    let mode = GestureMode::Commit {
+        behind: 0,
+        waited: wait.number,
+    };
+    let again = core.gesture_with(click(instance), 4., mode, Ok).unwrap();
+    assert!(again.event.is_none() && again.wait.is_none());
 }
 
 /// The editor and the count belong to the same instance. Losing the target
@@ -7151,8 +7162,15 @@ fn compile_version(
 mod derived_requests;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "support/wrapped_fields.rs"]
+mod wrapped_fields;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/handler_admission.rs"]
 mod handler_admission;
+
+#[path = "execution/handler_inputs.rs"]
+mod handler_inputs;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/failed_statements.rs"]
@@ -7168,6 +7186,10 @@ mod session_draft;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/updated_pattern.rs"]
 mod updated_pattern;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/waiting_press.rs"]
+mod waiting_press;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/arrays.rs"]
@@ -7192,6 +7214,10 @@ mod new_rows;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/loops.rs"]
 mod loops;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/filters.rs"]
+mod filters;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/generic_helpers.rs"]
@@ -7999,25 +8025,54 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
         space: [7; 32],
     };
     let mut labels = LabelDictionary::new();
-    let private = labels
-        .intern(Label {
-            confidentiality: vec![vec![Atom::ModulePolicy(Box::new(reference.clone()))]],
-            ..Default::default()
-        })
-        .unwrap();
+    let policy = Atom::ModulePolicy(Box::new(reference.clone()));
+    let [private, shared] =
+        [vec![policy.clone()], vec![Atom::User("ana".into()), policy]].map(|clause| {
+            labels
+                .intern(Label {
+                    confidentiality: vec![clause],
+                    ..Default::default()
+                })
+                .unwrap()
+        });
     labels.install_exchange(vec![kernel::ModulePolicy {
         reference,
-        rules: vec![kernel::ExchangeRule::Transform {
-            required: vec![kernel::Operation::Verified {
-                code_hash: module,
-                operation: "tally".into(),
-            }],
-            to_seal: false,
-        }],
+        rules: vec![
+            kernel::ExchangeRule::Reader,
+            kernel::ExchangeRule::Transform {
+                required: vec![kernel::Operation::Verified {
+                    code_hash: module,
+                    operation: "tally".into(),
+                }],
+                to_seal: false,
+            },
+        ],
     }]);
     let viewer = session(&labels, "reader", 0);
     let world = world(&labels);
     let identity = SpaceIdentity::new(&[42; 32]);
+    let tally =
+        |installed: &InstalledPlan, input: &kernel::TimedLabel, labels: &mut LabelDictionary| {
+            let verified = installed.verified();
+            let run = Evaluator::new(
+                &verified,
+                &world,
+                &viewer,
+                &identity,
+                &Default::default(),
+                &Default::default(),
+            )
+            .function(
+                id,
+                vec![Datum::new(Value::Int(3), input.clone())],
+                labels,
+                1000,
+            )
+            .unwrap();
+            let result = run.result.unwrap();
+            assert_eq!(*result.value, Value::Int(3));
+            result
+        };
     let mut check = |installed: &InstalledPlan, allowed| {
         let verified = installed.verified();
         let bindings = Default::default();
@@ -8038,16 +8093,7 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
             labels.can_write_ids(&result.label, &labels.public()),
             Ok(false)
         );
-        let run = evaluator
-            .function(
-                id,
-                vec![Datum::new(Value::Int(3), private.clone())],
-                &mut labels,
-                1000,
-            )
-            .unwrap();
-        let result = run.result.unwrap();
-        assert_eq!(*result.value, Value::Int(3));
+        let result = tally(installed, &private, &mut labels);
         assert_eq!(
             labels.can_write_ids(&result.label, &labels.public()),
             Ok(allowed)
@@ -8065,6 +8111,27 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
             .is_err()
     );
     check(&installed, false);
+
+    // Ana or a reader of the space may read the input. The release needs both
+    // alternatives, so the result stays readable to that reader.
+    installed.endorse_operations(hash, &[binding]).unwrap();
+    let facts = [
+        Atom::User("bob".into()),
+        Atom::SpaceReader {
+            space: [7; 32],
+            principal: "bob".into(),
+        },
+    ];
+    let bob = kernel::Clearance::new(
+        &kernel::make_principal(0, &facts),
+        &[],
+        kernel::MemoPosition::default(),
+        None,
+    );
+    let result = tally(&installed, &shared, &mut labels);
+    for label in [&shared, &result.label] {
+        assert_eq!(labels.can_access_id(&bob, label), Ok(true));
+    }
 }
 
 #[test]
@@ -9064,8 +9131,21 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/stored_evidence.rs"]
+mod stored_evidence;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/failures.rs"]
 mod failures;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/generated_lists.rs"]
+mod generated_lists;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/removed_targets.rs"]
+mod removed_targets;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/repeated_calls.rs"]
+mod repeated_calls;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/row_events.rs"]
 mod row_events;

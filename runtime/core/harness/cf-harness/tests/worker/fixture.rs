@@ -17,7 +17,7 @@ use commonfabric_core_identity::{Delegation, Kind, Scope, SigningKey};
 use commonfabric_core_ir::plan::{LineageId, Number, PlanHash, Text, WorkCounts};
 use commonfabric_core_kernel::{IntegrityAtom, Label};
 use commonfabric_core_protocol::{
-    argument::{Argument, encode_arguments},
+    argument::{Argument, encode_arguments, encode_parameters},
     describe::{Callable, Describe, Described, Export, ExportKind, Field, Type},
     interaction,
     lifecycle::{PROTOCOL, sign_description, welcome_bytes},
@@ -45,6 +45,7 @@ pub const RENEW: u32 = 2;
 pub const RESULT: u32 = 3;
 pub const PROGRESS: u32 = 4;
 const ANNOUNCE: u32 = 5;
+const HOPS: u32 = 6;
 pub const PROMPT: &str = "Order two loaves.";
 /// The reason that ends a request whose profile may not see its space.
 pub const PRIVATE_SPACE: &str = "Your agent did not run. Not everyone can read this space, and \
@@ -73,6 +74,7 @@ pub struct Pattern {
     pub author: Option<u8>,
     pub response: Option<Label>,
     trigger: Option<Label>,
+    pub pressed: bool,
     /// The deployment signs the queue's plan as its own request pattern.
     pub connector: bool,
     /// The queue gets another plan after its description was read.
@@ -85,6 +87,10 @@ pub struct Pattern {
     pub result: Option<String>,
     /// The requester has canceled the request.
     pub canceled: bool,
+    /// Whether the queue has the export that states the count of a request
+    /// (VIEW-70). An earlier queue has none.
+    pub counted: bool,
+    pub count: Option<f64>,
     /// A server list names a source and a request without the prompt.
     pub listing: Option<&'static str>,
 }
@@ -101,6 +107,7 @@ impl Pattern {
             author: Some(1),
             response: None,
             trigger: None,
+            pressed: false,
             connector: true,
             replaced: false,
             space: Label::default(),
@@ -109,6 +116,8 @@ impl Pattern {
             until: 0,
             result: None,
             canceled: false,
+            counted: false,
+            count: None,
             listing: None,
         }
     }
@@ -209,6 +218,7 @@ impl Pattern {
             anchor,
             seq: 0,
             sub: 0,
+            counted: self.counted,
             space: self.space.clone(),
             replaced: self.replaced,
             resolved: 0,
@@ -262,16 +272,27 @@ impl Pattern {
             fields.insert(9, Data::Bool(true));
         }
         if self.trigger.is_some() {
-            let authored = Label {
-                integrity: vec![IntegrityAtom::AuthoredBy {
+            let author = if self.pressed {
+                IntegrityAtom::PromptSlotBound(Box::new(commonfabric_core_kernel::CommandCapture {
+                    kernel_name: "bakery.test".into(),
+                    subject: did(self.requester),
+                    surface: "bakery".into(),
+                    event_id: "press".into(),
+                    value_digest: harness_records::Digest::of(PROMPT.as_bytes()).to_bytes(),
+                }))
+            } else {
+                IntegrityAtom::AuthoredBy {
                     sender: did(self.requester),
                     message_id: None,
-                }],
+                }
+            };
+            let authored = Label {
+                integrity: vec![author],
                 ..Default::default()
             };
             let text = |s: &str| Data::text(&s.into());
             fields = [
-                (0, principal(2)),
+                (0, fields.remove(&0).unwrap()),
                 (1, fields.remove(&1).unwrap()),
                 (3, text("{}")),
                 (4, seconds(self.until)),
@@ -558,7 +579,7 @@ fn send(ws: &mut Socket, bytes: Vec<u8>) {
     ws.send(Message::Binary(bytes.into())).unwrap()
 }
 
-fn exports() -> Vec<Export> {
+fn exports(counted: bool) -> Vec<Export> {
     let verb = |id, name: &str, fields: &[&str]| Export {
         id,
         name: name.into(),
@@ -602,7 +623,7 @@ fn exports() -> Vec<Export> {
         effects: vec![],
         ..verb(id, name, &[])
     };
-    vec![
+    let mut exports = vec![
         query(0, "requests"),
         verb(CLAIM, "claim", &["requestId", "leaseMs"]),
         verb(RENEW, "renew", &["requestId", "leaseMs"]),
@@ -613,7 +634,11 @@ fn exports() -> Vec<Export> {
             "announceAgent",
             &["space", "requestId", "queue", "status"],
         ),
-    ]
+    ];
+    if counted {
+        exports.push(query(HOPS, "hops"));
+    }
+    exports
 }
 
 pub struct Worker {
@@ -626,6 +651,8 @@ pub struct Worker {
     anchor: [u8; 32],
     seq: u64,
     sub: u32,
+    /// Whether the queue states counts.
+    counted: bool,
     space: Label,
     replaced: bool,
     /// How often the worker resolved the address of the queue.
@@ -752,7 +779,7 @@ impl Worker {
                     lineage: LineageId(INSTANCE),
                     plan_hash: self.plan(),
                     system: false,
-                    exports: exports(),
+                    exports: exports(self.counted),
                     existence: Some(ObservationLabel {
                         id: 1,
                         label: if d.instance == SPACE {
@@ -820,6 +847,35 @@ impl Worker {
         assert_eq!(sub.window.cursor, [after; 32]);
         self.sub = sub.sub_id;
         self.first(sub, pattern.projection(false));
+    }
+
+    /// Answers the read of the request's count, which comes before the claim.
+    pub fn count(&mut self, pattern: &Pattern) {
+        let ClientMessage::Subscribe(sub) = self.next() else {
+            panic!("Expected a read of the count")
+        };
+        assert_eq!(sub.view, HOPS);
+        let request = Argument::Text(pattern.id().as_str().into());
+        assert_eq!(sub.parameters, encode_parameters(&[request]).unwrap());
+        let mut w = Writer::payload();
+        for n in [0, 1, HOPS, 0, u32::from(pattern.count.is_some())] {
+            w.u32(n).unwrap();
+        }
+        if let Some(count) = pattern.count {
+            w.byte(2).unwrap();
+            w.bytes(&pattern.row_id()).unwrap();
+            w.byte(1).unwrap();
+            w.u32(0).unwrap();
+            evidence::encode(&mut w, &Label::default()).unwrap();
+            // The only field, and its value without a label or a reference.
+            w.u32(1).unwrap();
+            w.u32(0).unwrap();
+            w.bytes(&[1, 0, 1]).unwrap();
+            server::values(&mut w, &Data::number(count), 0).unwrap();
+            w.u32(0).unwrap();
+            w.u32(0).unwrap();
+        }
+        self.first(sub, w.finish());
     }
 
     pub fn event(&mut self, handler: u32) -> EventMessage {

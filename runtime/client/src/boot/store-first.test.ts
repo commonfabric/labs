@@ -2,6 +2,11 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
+import {
+  type EventStorage,
+  PendingEventsStore,
+} from "../host/pending-events.ts";
+import { encodeMessage, type EventMessage } from "../protocol/mod.ts";
 import { StoreFirst, type StoreFirstOptions } from "./store-first.ts";
 
 /** A sender whose store answers when the test says so. */
@@ -137,5 +142,88 @@ describe("StoreFirst", () => {
     await stored(0);
     await closed;
     expect(sent).toEqual([1, 2, 3]);
+  });
+
+  describe("an event whose message is replaced", () => {
+    const first: EventMessage = {
+      kind: "event",
+      clientEventId: "01",
+      space: "aa",
+      instance: "ab",
+      handler: 0,
+      createdAtMs: 123,
+      arguments: Uint8Array.of(1),
+      sessionValues: Uint8Array.of(2),
+      dependencies: [],
+    };
+    const stated = { ...first, sessionValues: Uint8Array.of(3) };
+
+    /** A page that has sent `first` and then replaces it by `stated`. */
+    async function replaced() {
+      let stored: Uint8Array[] = [];
+      let gate = Promise.resolve();
+      const disk: EventStorage = {
+        read: () => undefined,
+        async write(_key, records) {
+          await gate;
+          stored = (records ?? []).map(({ bytes }) => bytes);
+        },
+        update() {},
+      };
+      const events = new PendingEventsStore("server", "actor", "tab", disk);
+      /** Each message with what the store held when it went out. */
+      const sent: { bytes: Uint8Array; stored: Uint8Array[] }[] = [];
+      let went = Promise.withResolvers<void>();
+      const messages = new StoreFirst({
+        store: () => events.persist(),
+        onError(error) {
+          throw error;
+        },
+        transmit(bytes) {
+          sent.push({ bytes, stored });
+          went.resolve();
+          return true;
+        },
+      });
+      events.track(first, "Save");
+      messages.send(encodeMessage(first), true);
+      await went.promise;
+      went = Promise.withResolvers();
+      const write = Promise.withResolvers<void>();
+      gate = write.promise;
+      events.restate(stated);
+      messages.store();
+      return {
+        sent,
+        messages,
+        write,
+        stored: () => stored,
+        next: went.promise,
+      };
+    }
+
+    it("goes out only after its new message is stored", async () => {
+      const { sent, messages, write, next } = await replaced();
+      const before = encodeMessage(first);
+      const after = encodeMessage(stated);
+      expect(sent).toEqual([{ bytes: before, stored: [before] }]);
+      messages.send(after, true);
+      expect(sent.length).toBe(1);
+      write.resolve();
+      await next;
+      expect(sent.slice(1)).toEqual([{ bytes: after, stored: [after] }]);
+    });
+
+    it("is stored before a page has closed that does not send it", async () => {
+      const { sent, messages, write, stored } = await replaced();
+      let closed = false;
+      const closing = messages.close().then(() => closed = true);
+      expect(stored()).toEqual([encodeMessage(first)]);
+      expect(closed).toBe(false);
+      write.resolve();
+      await closing;
+      expect(stored()).toEqual([encodeMessage(stated)]);
+      expect(sent.length).toBe(1);
+    });
   });
 });

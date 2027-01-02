@@ -89,6 +89,11 @@ and the statement as a byte string whose head takes its shortest form, under the
 empty ML-DSA context. The statement is `cf-row/open-v2`, a zero byte, the
 challenge's nonce, the deployment's identity and the authority.
 
+Open tag 18 holds how many firings of rules lead from an act of a person to the
+request that a harness run works on, as a four-byte little-endian u32 that is
+not zero (VIEW-70). A client that works on no such request omits it. The
+signature does not cover it.
+
 Tag 13 carries the connection-local session number as a four-byte little-endian
 u32. The first session uses no tag. A further welcome assigns a nonzero number.
 Each session message repeats its number, including renewals, closings and
@@ -155,21 +160,38 @@ canonical envelopes.
   first blob is empty. Each subscription must resume through a catch-up or a
   fresh baseline before a live resync can reuse its confirmed request. The first
   accepted baseline names the new session.
+- The host says whether the server of a connection offers `called-values` and
+  `unanswered-events` (CLIENT-53) with a local control of kind `0x48`. Its body
+  is one byte and an empty list of optional fields. The byte is 0 for neither
+  feature, 1 for the first and 3 for both. The host calls `deliver` with it
+  before the first message on a connection whose offer differs from the last
+  one. A new core expects no offer. The control consumes no delivery number, and
+  its success payload is empty.
 - `submit` accepts a binary64 host time in milliseconds, an instance reference,
   a u32 binding index, its event type as text, a list of named handles, a list
-  of named payload fields, and a u32 with the number of Baseline commands that
-  the page applied after the person made the gesture. The number counts all
+  of named payload fields, a u32 with the number of Baseline commands that the
+  page applied after the person made the gesture, and a u32 with the number of
+  the press that has waited, or zero. The first of these numbers counts all
   views. The core finds out which of them concern the view of the gesture. It
-  keeps what the page showed of each view before the last new baseline, so it
-  refuses a gesture that two new baselines of its own view overtook. Each entry
-  of a list is text then a value. Payload values use tags 0, 1, 2, 3, 4, 5, and
-  8 below. Handles use tags 10, 21, and 22. The core resolves each reference
-  against the mounted row or one of its reference fields. Missing or ill-typed
-  arguments refuse only that gesture. The reply is a render batch followed by an
-  optional u32 subscription number and a blob containing the complete CRAB
-  `event` message. After the blob follows a list with the identifiers of the
-  pending events that this one can run before
-  ([CLIENT-139](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md)).
+  keeps the values of a control while a gesture made on it can still arrive.
+  Each entry of a list is text then a value. Payload values use tags 0, 1, 2, 3,
+  4, 5, and 8 below. Handles use tags 10, 21, and 22. The core resolves each
+  reference against the mounted row or one of its reference fields. Missing or
+  ill-typed arguments refuse only that gesture. The reply is a render batch
+  followed by an outcome byte. Outcome 0 has no payload. After 1 come a u32
+  subscription number and a blob containing the complete CRAB `event` message,
+  then the list of identifiers of pending events that this event can run before
+  (CLIENT-139). After 2 come a u32 subscription number, the u32 number of the
+  press, a blob with the identifier that its event would have, a byte that is 1
+  if the press repeats an earlier one, and a list of blobs with the identifiers
+  of the presses that it waits for (CLIENT-141). When each of these has ended,
+  the host submits the same gesture again with the number of the press. The core
+  checks the control and its displayed arguments separately from the values the
+  handler reads. On retry the handler reads the tab as it was at the press, with
+  the changes from the earlier answers. Typing after the press does not change
+  those inputs. The optional publications extension can follow any of the three
+  outcomes.
+
   The instance identifier names the durable event target. Tagged field 1 carries
   the 32-byte hash of the plan that supplied the binding. The field may occur
   only once. Tagged field 12 holds a
@@ -180,11 +202,27 @@ canonical envelopes.
   u32 0xffffffff and one target — tag 0 with u32 handler and captured value
   list, tag 1 with a 32-byte verb handle, or tag 2 with row target and u32
   field. The session input blob is empty or a list of row target, u32 field, and
-  value triples. If the event carries lists of the tab, a list of them follows:
-  each is a u32 relation and a list of its rows in order, which can be empty,
-  and each row is its 32-byte identifier and a list of u32 field numbers and
-  values. An expected refusal succeeds with a Refused, a Threw, or an Outdated
-  command and no outbound event.
+  value triples. The value tag 18 with byte 2 names a field of a called instance
+  whose value the browser holds and may not send (CLIENT-53). If the event
+  carries lists of the tab, a list of them follows: each is a u32 relation and a
+  list of its rows in order, which can be empty, and each row is its 32-byte
+  identifier and a list of u32 field numbers and values. If the event names
+  lists of called instances, a list with one item for each of these instances
+  follows, and the list before it can then be empty. An item has the 32-byte
+  identity of the instance and a list of its lists: the u32 relation, a byte
+  that is 1 if the rows follow, and the rows. The byte is 0 if the browser may
+  not send the rows or they do not fit. If a called verb wrote fields in this
+  tab, a list of the instances in which it did so follows. An item has the
+  32-byte identity of the instance and a list of these fields, each a u32
+  relation and a u32 field. If the event names earlier ones that the page has no
+  answer to, a list of them comes last. Each list before one that is present can
+  be empty. An item has the identifier of the event, a list of the fields that
+  it can still change, each a u32 relation, a 32-byte row and a u32 field, and a
+  list of the lists that it can still change, each the 32-byte identity of the
+  instance and a u32 relation. After the list of the events that the new one can
+  run before comes a byte that is 1 if the event names earlier ones, else 0. An
+  expected refusal succeeds with a Refused, a Threw, or an Outdated command and
+  no outbound event.
 - `submit` with a u64 of `0xfffffffffffffffd` in place of the time, followed by
   a list of instance references, asks where the painted templates belong. The
   reply is a list with one optional entry for each: the u32 subscription, the
@@ -198,10 +236,11 @@ canonical envelopes.
   adds: the hole of the editor in the template, and the number that the host
   gave the editor when it mounted it. The mount number distinguishes two editors
   even when every other part of their address is the same.
-- `tick` accepts only the binary64 host time and replies with a render batch.
-  When a future stored deadline exists, the earliest one follows the batch as
-  u64 seconds. The host schedules another paint at that deadline, even if the
-  transport is idle.
+- `tick` accepts the binary64 host time and an optional u32 counting the
+  Baseline commands since the oldest queued gesture (zero by default). It
+  replies with a render batch. When a future stored deadline exists, the
+  earliest one follows the batch as u64 seconds. The host schedules another
+  paint at that deadline, even if the transport is idle.
 - `unsubscribe` accepts tag 0 with a u32 subscription or tag 1 with a session
   identifier. It replies with a render batch.
 
@@ -339,10 +378,16 @@ transport carries unchanged.
   count, then the policy record. A nonempty frame identifiers blob is a list of
   u32 subscription and policy record pairs. A split frame carries the full
   dictionary. Each fragment installs only its subscriptions' policy records.
-  When a policy carries child slots or member bindings, their tables follow the
-  policy records in subscription order. If any child has a durable event target,
-  one more table per policy follows in the same order. Each entry pairs a
-  32-byte child plan hash with a 32-byte instance ID.
+  Behind the floors, a policy record can carry a list of 32-byte row identities
+  in ascending order, marked by the reserved u32 0xFFFFFFFB. Optional references
+  in the values of the page name these rows, and this reader does not find them
+  (DATA-15). Only a session that understands `removed-rows` gets the list
+  (CONN-5). Every first message of one session names the same session
+  identifier, whichever space and instance it is for. When a policy carries
+  child slots or member bindings, their tables follow the policy records in
+  subscription order. If any child has a durable event target, one more table
+  per policy follows in the same order. Each entry pairs a 32-byte child plan
+  hash with a 32-byte instance ID.
 - A first or correlated delta carries the subscribe or window request ID it
   answers. Zero on a delta denotes an unsolicited update. The server checks the
   requested slice and the browser applies the same window to its confirmed query
@@ -370,32 +415,48 @@ transport carries unchanged.
   pending, 1 syncing, 2 refused, 3 error, 4 obsolete). After each state come the
   list of labels and the list of row references. A field with a reason has
   exactly one label, which is the label of the reason.
+- With `compact-views`, view edit tag 6 carries an ordinary update (tag 2)
+  without the row identifier. The immediately preceding edit in the same window
+  must be a placement (tag 1) of that row. A field with one label and no
+  references can use presence 2, the same state and value as presence 1, and the
+  single label index with its definition on first use. Presence 3 (text) and 4
+  (wrapped text) carry a UTF-8 blob and the same single label. All three omit
+  the two list counts. Each text is encoded independently and the limit still
+  counts UTF-16 code units. Unpaired surrogates travel as UTF-16. These forms
+  apply to checked view edits, including mounted windows. Stored rows and the
+  edits of a tab use their own encodings.
 - A frame delta is a list of row edits. Tag 0 carries a row. Tag 1 carries a u32
   relation and a row identity to remove. Tag 2 carries a support row. A tag 0
   update preserves an existing row's support status. Tag 3 carries the edits of
   the views. Tag 4 carries a blob with the values that one event of this session
-  left in its session fields: the identifier of the event, a plan hash, and a
-  list of values. A value is a u32 relation, a u32 field, the state and value of
-  a view field, a list of label blobs, and a list of row references, each with
-  its u32 relation. Tag 5 carries a blob with the changes that the event made in
-  the tab. The same identifier and plan hash precede a byte that is 1 if a list
-  of lists follows and 0 otherwise. The lists have ascending relations. Each is
-  a u32 relation, a label blob that says who may know its rows, a byte that is 1
-  if the tab may not learn the changes and 0 otherwise, and its steps in order.
-  A list with flag 1 has zero steps. A step is a byte and the 32-byte identifier
-  of a row. After 0, which removes the row, nothing follows. After 1 the row
-  stays in its place. After 2 it is new and the last one, and the 32-byte site
-  and the u64 number of its creation follow, as in a receipt. After 3 it goes
-  behind the row whose identifier follows. Then 1, 2 and 3 have a strictly
-  ascending list of u32 field numbers. Each number is followed by a byte that is
-  0 if the tab may not learn the value, or 1 followed by the field state and
-  value, label blobs and row references of tag 4. The relation and field numbers
-  do not repeat here. In both tags the references ascend strictly by row
-  identifier. After the optional lists comes a list of the fields whose values
-  the tab keeps, each a u32 relation and a u32 field. Both this list and the
-  fields of tag 4 ascend strictly by relation and field. The server sends tag 5
-  only to a session that names `tab-list-changes`. A tag 5 blob always begins
-  with the event identifier and plan hash.
+  left in the session fields of its own instance: the identifier of the event, a
+  plan hash, and a list of values. A value is a u32 relation, a u32 field, the
+  state and value of a view field, a list of label blobs, and a list of row
+  references, each with its u32 relation. Tag 5 carries a blob with the changes
+  that the event made in the tab. The same identifier and plan hash precede a
+  byte that is 1 if a list of lists follows and 0 otherwise. The lists have
+  ascending relations. Each is a u32 relation, a label blob that says who may
+  know its rows, a byte that is 1 if the tab may not learn the changes and 0
+  otherwise, and its steps in order. A list with flag 1 has zero steps. A step
+  is a byte and the 32-byte identifier of a row. After 0, which removes the row,
+  nothing follows. After 1 the row stays in its place. After 2 it is new and the
+  last one, and the 32-byte site and the u64 number of its creation follow, as
+  in a receipt. After 3 it goes behind the row whose identifier follows. Then 1,
+  2 and 3 have a strictly ascending list of u32 field numbers. Each number is
+  followed by a byte that is 0 if the tab may not learn the value, or 1 followed
+  by the field state and value, label blobs and row references of tag 4. The
+  relation and field numbers do not repeat here. In both tags the references
+  ascend strictly by row identifier. After the optional lists comes a list of
+  the fields whose values the tab keeps, each a u32 relation and a u32 field.
+  Both this list and the fields of tag 4 ascend strictly by relation and field.
+  The server sends tag 5 only to a session that names `tab-list-changes`. A tag
+  5 blob always begins with the event identifier and plan hash.
+- Tag 6 carries what the event left for an instance if a handler of the event
+  called its verb and the verb changed the tab (CLIENT-54). That instance can be
+  the event's own. The tag has a blob with the 32-byte identity of the instance,
+  a byte 4 or 5, the blob that this tag has, and a list of the fields that
+  called verbs wrote, each a u32 relation and a u32 field. The server sends tag
+  6 only to a session that understands `called-values`.
 - A zero-length frame delta blob leaves rows unchanged. To confirm a window
   change, the correlated delta appends an optional 32-byte cursor and a u32
   count after the edit list, including an explicit zero edit count when the rows
@@ -481,30 +542,30 @@ through 4 are column (u32), compute (u32), handle (text), constant (u32), and
 payload (text). Prediction tags are 0 confirmed only, 1 with a list of u32 hole
 numbers, and 2 session local.
 
-| Command     | Tag | Payload                                                                |
-| ----------- | --- | ---------------------------------------------------------------------- |
-| Mount       | 0   | u32 instance, plan hash, u32 template, parent                          |
-| Unmount     | 1   | Instance reference                                                     |
-| SetHole     | 2   | Instance reference, u32 hole, value                                    |
-| SetRegion   | 3   | Instance reference, u32 region, optional u32 arm                       |
-| ListInsert  | 4   | List reference, row identity, optional row identity before, u32 item   |
-| ListMove    | 5   | List reference, row identity, optional row identity before             |
-| ListRemove  | 6   | List reference, row identity                                           |
-| Rekey       | 7   | List reference, old row identity, new row identity                     |
-| Refused     | 8   | Optional event identifier and the event reply reason                   |
-| Threw       | 11  | Text with the message of a handler that refused in the browser         |
-| Outdated    | 12  | Nothing. See below                                                     |
-| Baseline    | 13  | Nothing. The batch paints a new baseline of a view already on the page |
-| TextLost    | 15  | Nothing. See below                                                     |
-| ViewRefused | 16  | u32 subscription whose view is withheld                                |
-| Ended       | 17  | u32 subscription ended by the server                                   |
-| Unreturned  | 18  | Event identifier. See below                                            |
+| Command     | Tag | Payload                                                              |
+| ----------- | --- | -------------------------------------------------------------------- |
+| Mount       | 0   | u32 instance, plan hash, u32 template, parent                        |
+| Unmount     | 1   | Instance reference                                                   |
+| SetHole     | 2   | Instance reference, u32 hole, value                                  |
+| SetRegion   | 3   | Instance reference, u32 region, optional u32 arm                     |
+| ListInsert  | 4   | List reference, row identity, optional row identity before, u32 item |
+| ListMove    | 5   | List reference, row identity, optional row identity before           |
+| ListRemove  | 6   | List reference, row identity                                         |
+| Rekey       | 7   | List reference, old row identity, new row identity                   |
+| Refused     | 8   | Optional event identifier and the event reply reason                 |
+| Threw       | 11  | Text with the message of a handler that refused in the browser       |
+| Outdated    | 12  | Nothing. See below                                                   |
+| Baseline    | 13  | Nothing. The batch replaces a view or what a control stands for      |
+| TextLost    | 15  | Nothing. See below                                                   |
+| ViewRefused | 16  | u32 subscription whose view is withheld                              |
+| Ended       | 17  | u32 subscription ended by the server                                 |
+| Unreturned  | 18  | Event identifier. See below                                          |
+| Restated    | 19  | Blob with an `event` message. See below                              |
 
 An Outdated command answers a gesture that lacks evidence for what it would act
-on. Its element is gone, or stands for another row, template or view, or two new
-baselines of its view overtook the gesture. A reviewed gesture also gets it if
-one new baseline of its view overtook it, because the evidence names an earlier
-delivery (CLIENT-65).
+on. Its element is gone or stands for another row, template, handler or view. A
+binding the element never offered gives a Refused command. Both outcomes use a
+successful reply envelope.
 
 A TextLost command follows the first paint of a new version of the pattern that
 has no place for a text that the person typed (CLIENT-26).
@@ -512,6 +573,13 @@ has no place for a text that the person typed (CLIENT-26).
 An Unreturned command names an event that was saved without telling the page
 what it changed in the tab. The core could not find it out itself. The host
 shows a message if it had to ask for the outcome (CLIENT-144).
+
+A Restated command has the new message of a pending event. The server had
+answered the first one with `rejected` and the reason `dependency`, because it
+lacked what an earlier event left in the tab (CLIENT-53). The host keeps the
+event pending after that answer. It replaces the message, keeps the evidence,
+the branch and the number of the delivery that it had added, and sends it. A
+Refused command for the event says that the answer is final.
 
 No view has instance 0. An Unmount of it is only the first command of the core's
 first tick. It tells the host to remove everything that it painted from the

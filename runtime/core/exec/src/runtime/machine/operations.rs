@@ -166,6 +166,17 @@ impl Machine<'_, '_, '_> {
                 return self.immutable_result(Value::Undefined);
             }
         }
+        // A stored row can change, and a snapshot decides which refused fields
+        // of a record stop the read.
+        #[cfg(not(target_arch = "wasm32"))]
+        if match source.value.as_ref() {
+            Value::Record(data) => data.get(&field.0).is_some_and(|item| {
+                matches!(*item.value, Value::Reason(UnavailableReason::Refused))
+            }),
+            _ => true,
+        } {
+            self.varies();
+        }
         match source.value.as_ref() {
             Value::Record(data) => match data.get(&field.0) {
                 None => self.immutable_result(Value::Undefined),
@@ -690,11 +701,13 @@ impl Machine<'_, '_, '_> {
             } => {
                 if *op == LibraryOpId::UNAVAILABLE
                     && let [value] = arguments.as_slice()
-                    && matches!(*self.datum(frame.slot(*value)?)?.value, Value::Reason(_))
+                    && let slot = frame.slot(*value)?
+                    && matches!(*self.peek(slot)?.value, Value::Reason(_))
                 {
                     if self.environment.partial {
                         return Err(Failure::unavailable());
                     }
+                    self.datum(slot)?;
                     self.branch_on()?;
                     self.charge(1)?;
                     return self.immutable_result(Value::Bool(true));
@@ -1001,7 +1014,10 @@ impl Machine<'_, '_, '_> {
                 if unavailable.is_some() && self.handler.is_some() {
                     return Err(Failure::read_refused());
                 }
-                // A row can lack the field, and a view then goes on without it.
+                // A handler in the browser does not run without the row, since the
+                // server can have it. A row can also lack the field, and a view
+                // then goes on without it.
+                let known = self.handler.is_none() || !self.environment.world.partial;
                 let unavailable = match unavailable {
                     None => match self.read_field(key, *field, &link) {
                         // A delivered row holds the reason in place of the value.
@@ -1009,6 +1025,9 @@ impl Machine<'_, '_, '_> {
                             Value::Reason(reason) => Some(reason),
                             _ => None,
                         },
+                        Err(failure) if known && failure.is_removed_row() => {
+                            Some(UnavailableReason::Error)
+                        }
                         Err(failure) if self.isolated => Some(failure.reason().ok_or(failure)?),
                         Err(failure) => return Err(failure),
                     },
@@ -1449,21 +1468,68 @@ impl Machine<'_, '_, '_> {
                 };
                 let types = &self.plan.types;
                 let author = Key::of_author(types, ty, &key.value);
-                let row = name(&author.map_err(|_| Failure::invalid_value())?);
-                let mut prior = find(&row);
-                if prior.is_none() {
+                let mut row = crate::RowKey {
+                    relation: RelationId(rule.0),
+                    id: crate::issues::held(*rule, owner.unwrap_or(instance)),
+                };
+                if !world.rows.contains_key(&row) {
+                    row = name(&author.map_err(|_| Failure::invalid_value())?);
+                }
+                let mut state = find(&row);
+                if state.is_none() {
                     // A marker stored by position still suppresses delivery.
                     // Sending the event twice could send a second message.
                     let place = Key::by_place(types, ty, &key.value);
                     let place = place.map_err(|_| Failure::invalid_value())?;
-                    prior = place.and_then(|key| find(&name(&key)));
-                }
-                if let Some(prior) = prior {
-                    self.use_read_label(&prior.existence)?;
-                    if let Some(out) = prior.fields.get(&FieldId(11)) {
-                        self.use_read_label(&out.label)?;
-                        return Ok(Some(Slot::immutable(self.with_branch(out.clone())?)));
+                    if let Some(key) = place {
+                        let alternate = name(&key);
+                        if let Some(prior) = find(&alternate) {
+                            state = Some(prior);
+                            row = alternate;
+                        }
                     }
+                }
+                let mut out = state.and_then(|state| state.fields.get(&FieldId(11)).cloned());
+                let mut state = state.map(|state| &state.existence);
+                // A viewer reads a state that they may not know of as if nothing
+                // was sent. A result that they may not read withholds only the
+                // expression that shows it (VIEW-79). A page gets neither. The
+                // same holds for a session that may read less than its person.
+                #[cfg(not(target_arch = "wasm32"))]
+                match world.unread_states.get(&row) {
+                    Some(true) => out = None,
+                    Some(false) => state = None,
+                    None => {}
+                }
+                if cfg!(not(target_arch = "wasm32")) && self.isolated {
+                    let viewer = self.environment.session.clearance();
+                    if let Some(existence) = state
+                        && !self.labels.can_access_id(viewer, existence)?
+                    {
+                        state = None;
+                    }
+                    if let Some(output) = &out
+                        && !crate::cfc::readable(output, viewer, self.labels)?
+                    {
+                        out = None;
+                    }
+                }
+                if let Some(existence) = state {
+                    self.use_read_label(existence)?;
+                    if let Some(out) = out {
+                        self.use_read_label(&out.label)?;
+                        return Ok(Some(Slot::immutable(self.with_branch(out)?)));
+                    }
+                    if !self.environment.unread_as_pending {
+                        if let Some(needed) = self.environment.needed_unread {
+                            needed.set(true);
+                        }
+                        return Err(Failure::unavailable());
+                    }
+                } else if self.environment.partial {
+                    // When painting a list of the tab, a missing state cannot
+                    // tell us that a call is pending. Keep the server's answer.
+                    return Err(Failure::unavailable());
                 } else if let Some(pending) = &world.issues
                     && pending.rule == *rule
                     && !matches!(&*event.value, Value::Undefined)
@@ -1751,6 +1817,7 @@ impl Machine<'_, '_, '_> {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.varies();
             let &(lineage, hash) = self.environment.world.patterns.get(&number)?;
             Some(PatternName::Source(lineage, hash))
         }
