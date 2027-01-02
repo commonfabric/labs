@@ -631,12 +631,23 @@ pub(crate) struct Turn {
     pub(super) slot: OwnedMutexGuard<SpaceSlot>,
     lease: Lease,
     sweeping: bool,
+    /// Whether the turn runs an event. A panic then closes the space (CORE-76),
+    /// wherever it happens. A read leaves the space open.
+    pub(super) event: bool,
     /// The gate's admission of what this turn writes, or `None` in a
     /// directory that answers to no gate.
     pub(super) permit: Option<WritePermit>,
 }
 
 impl Turn {
+    /// Closes the space if a panic has left it open.
+    pub(super) fn close_after_panic(&mut self) {
+        if self.slot.live.is_some() {
+            let error = "The server panicked during an event";
+            self.slot.fence(&*Box::<dyn std::error::Error>::from(error));
+        }
+    }
+
     /// Finalizes this turn's gate permit, if one is still held.
     pub(super) fn finish_permit(&mut self) -> Result<(), GateRefusal> {
         match self.permit.take() {
@@ -667,6 +678,9 @@ impl std::error::Error for Unavailable {}
 
 impl Drop for Turn {
     fn drop(&mut self) {
+        if self.event && std::thread::panicking() {
+            self.close_after_panic();
+        }
         if self.slot.fenced() {
             // A panic can unwind a change without returning its error.
             if self.slot.faults.reopen_at.is_none() && self.slot.faults.damaged_at.is_none() {
@@ -759,6 +773,7 @@ impl Lease {
             slot,
             lease: self,
             sweeping: false,
+            event: false,
             permit: None,
         }
     }

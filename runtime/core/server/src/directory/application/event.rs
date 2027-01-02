@@ -1208,7 +1208,7 @@ impl Live {
         let faulted = attempt
             .as_ref()
             .is_some_and(|a| a.panics() >= Attempt::LIMIT);
-        let edit = peer.verified.paired(message).filter(|_| !faulted);
+        let edit = peer.verified.paired(message);
         // A pair needs consecutive IDs and shares one retry cache until
         // settlement, including when only one ID remains in the block.
         if edit.is_some()
@@ -2183,32 +2183,26 @@ impl Live {
         }
     }
 
-    /// Resolves a predicted row only in a receipt of a press on this page.
-    /// The original target stays the retry key even after the row has an ID.
+    /// Resolves a predicted row in the receipt of the press that created it. The
+    /// same person sent that press, perhaps before the session reconnected.
     fn resolve_dependencies(
         &self,
         peer: &Peer,
         message: &mut EventMessage,
     ) -> Result<(), ReasonClass> {
         use commonfabric_core_abi::{Core, NewRows};
+        let own = message.instance.as_slice().try_into();
+        let own = own.map_err(|_| ReasonClass::Invalid)?;
         let mut created = NewRows::default();
         let mut seen = std::collections::BTreeSet::new();
         for id in &message.dependencies {
             if id == &message.client_event_id || !seen.insert(id) {
                 return Err(ReasonClass::Dependency);
             }
-            let Some(target) = peer
-                .ids
-                .lock()
-                .unwrap()
-                .predecessor(self.core.space_id(), id)
-            else {
-                return Err(ReasonClass::Dependency);
-            };
-            let Some(mut receipt) = self
+            let Some((instance, mut receipt)) = self
                 .core
                 .store()
-                .space_receipt(peer.session.principal, target, id)
+                .predecessor(peer.session.principal, own, id)
                 .map_err(|_| ReasonClass::Unavailable)?
             else {
                 return Err(ReasonClass::Dependency);
@@ -2232,7 +2226,7 @@ impl Live {
                 .deliver_in(
                     self.core.store(),
                     &peer.verified,
-                    target.instance,
+                    instance,
                     &mut receipt,
                     Some(&self.application.plans),
                 )
@@ -6713,20 +6707,34 @@ struct Attempt {
     key: [u8; 32],
 }
 
+/// Under which key the server counts the panics of an event.
+pub(in crate::directory) fn attempt_key(
+    actor: PrincipalId,
+    message: &EventMessage,
+) -> Option<[u8; 32]> {
+    let key = Retry::from_message(actor, message)?;
+    let key = [key.principal, key.event, key.target].concat();
+    Some(commonfabric_core_ir::bundle::content_hash(&key))
+}
+
+/// Whether an event made the server panic so often that it only gets a refusal.
+pub(in crate::directory) fn gives_up(panics: u32) -> bool {
+    panics > Attempt::LIMIT
+}
+
 impl Attempt {
     /// After so many panics an event is refused and its handler does not run
-    /// again. An error takes the place of an answer. If the error makes the
-    /// server panic too, only that is stored, and neither the handler nor a rule
-    /// runs.
+    /// again. If the server panics while it stores the refusal, the refusal is
+    /// only sent ([`gives_up`]). An error takes the place of an answer. If the
+    /// error makes the server panic too, only that is stored, and neither the
+    /// handler nor a rule runs.
     const LIMIT: u32 = 2;
 
     /// A try to run `message` for `actor`.
     fn event(live: &Live, actor: PrincipalId, message: &EventMessage) -> Option<Self> {
-        let key = Retry::from_message(actor, message)?;
-        let key = [key.principal, key.event, key.target].concat();
         Some(Self {
             directory: live.application.directory.upgrade()?,
-            key: commonfabric_core_ir::bundle::content_hash(&key),
+            key: attempt_key(actor, message)?,
         })
     }
 

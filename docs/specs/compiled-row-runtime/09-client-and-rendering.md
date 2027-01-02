@@ -812,8 +812,9 @@ the only source of confirmed state.
   on a pending event it read nothing from.
   An event that carries session-scope values of another instance (CLIENT-53)
   depends on the pending events that changed those values, or the rows of a list
-  that it states. They can be events of that other instance. The server accepts
-  such a dependency if the event came from the same session.
+  that it states. They can be events of that other instance. The server finds
+  each of these events in its log by the person who sent it and its identifier,
+  so a dependency holds after a reconnect too.
 - **CLIENT-139.** An event can run before an earlier one of the same space if
   neither handler can change what the other reads or changes. The core decides
   this from what the plan states of the two handlers, which its verifier has
@@ -1268,8 +1269,8 @@ server's durable store (DATA-24).
   that this run called. It has the changed values of all other instances if
   the browser cannot run the handler, if the run read a value that the space
   stores, which the browser can lack, or if a called instance can pass the
-  call on to another one. The limit for all these values is 65,536 bytes. The
-  server keeps them with the event in its log. The message names a field
+  call on to another one. The browser sends at most 65,536 bytes of these values.
+  The server keeps them with the event in its log. The message names a field
   without its value, or a list without its rows, in these cases:
   - The value or the rows do not fit.
   - The server could not restore the confidentiality of the value from the

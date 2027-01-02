@@ -292,6 +292,34 @@ impl Store {
         }
     }
 
+    /// Finds the receipt of an earlier event of `actor` by the identifier that
+    /// its client chose, and the instance that the event addressed. The caller
+    /// need not know the event's target. An event of `instance` comes first, and
+    /// several that fit equally well name none.
+    pub fn predecessor(
+        &self,
+        actor: PrincipalId,
+        instance: [u8; 32],
+        client_event_id: &[u8],
+    ) -> Result<Option<([u8; 32], RecordedOutcome)>> {
+        let found = self.db().query(
+            "SELECT outcome, substr(target,1,32), substr(target,1,32) = ?3 AS own FROM events
+                WHERE principal = ?1 AND retry_key = ?2 AND outcome IS NOT NULL
+                ORDER BY own DESC LIMIT 2",
+            rusqlite::params![actor.0, client_event_id, instance],
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, [u8; 32]>(1)?)),
+        )?;
+        let (bytes, at) = match found.as_slice() {
+            [only] => only,
+            [own, other] if own.1 == instance && other.1 != instance => own,
+            _ => return Ok(None),
+        };
+        match EventOutcome::decode(bytes)? {
+            EventOutcome::Invocation { receipt, .. } => Ok(Some((*at, *receipt))),
+            _ => Ok(None),
+        }
+    }
+
     /// Returns the public delegation record for an event visible to the caller.
     pub fn event_provenance(&self, ingress: u64) -> Result<Option<Provenance>> {
         self.db()

@@ -844,7 +844,7 @@ pub(crate) fn resumed_controls(
     bytes: &[u8],
     labels: &LabelDictionary,
 ) -> Controls {
-    if bytes.is_empty() || bytes.len() > commonfabric_core_protocol::MAX_SESSION_VALUES {
+    if bytes.is_empty() {
         return Controls::default();
     }
     let fields = views::session_fields(plan, policy, plan.views.keys().copied());

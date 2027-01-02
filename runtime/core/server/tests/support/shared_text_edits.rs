@@ -1,10 +1,11 @@
 //! Which edits of a shared text a page and a handler read.
 
 use super::{
-    instance_bindings::{instance, pattern},
+    instance_bindings::{compiled, instance, pattern},
     part_lookups::{Tab, call, outcome, paints},
     *,
 };
+use commonfabric_core_abi::collaborative::{Action, Delivery, Editor, Request, Update};
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::plan::Number;
 use commonfabric_core_protocol::argument::Argument;
@@ -143,6 +144,55 @@ async fn a_position_of_an_earlier_version_moves_with_the_later_edits() {
     tab.follow("marked again", vec!["marked 1 to 3"]).await;
     let (_, shown) = note.tab(2).await;
     assert!(paints(&shown, "marked 1 to 3") && paints(&shown, "0 hits at version 46"));
+}
+
+/// The browser moves the positions that it shows with each edit that arrives. A
+/// view that came before the edit would have its positions moved twice.
+#[tokio::test]
+async fn an_open_page_gets_an_edit_before_the_positions_that_it_moved() {
+    let mut note = Note::open().await;
+    note.number("stamp", "at", 0.).await;
+    let (mut tab, shown) = note.tab(1).await;
+    assert!(paints(&shown, "marked 1 to 3"));
+    let plan = compiled(PAGE, &note.page);
+    let (view, holes) = plan.interface.text_editors.iter().next().unwrap();
+    let editor = Editor {
+        sub_id: note.page.views.active["entry#Page.[UI]"],
+        view: view.0,
+        hole: holes.keys().next().unwrap().0,
+        at: None,
+    };
+    let action = Action::Snapshot;
+    let request = Request { editor, action }.encode().unwrap();
+    tab.socket
+        .send(Message::Binary(request.into()))
+        .await
+        .unwrap();
+    let mut order = Vec::new();
+    let mut typed = false;
+    while order.last() != Some(&"positions") {
+        let wait = std::time::Duration::from_secs(20);
+        let message = timeout(wait, tab.socket.next())
+            .await
+            .unwrap_or_else(|_| panic!("Only {order:?}"));
+        let data = message.unwrap().unwrap().into_data();
+        if let Some(updates) = Delivery::decode(&data) {
+            for delivery in updates {
+                match &*delivery.update {
+                    Update::Snapshot { .. } => order.push("text"),
+                    Update::Edit { .. } => order.push("edit"),
+                    _ => {}
+                }
+            }
+        } else if matches!(ServerMessage::decode(&data), Ok(ServerMessage::Frame(_))) {
+            order.push("positions");
+        }
+        if !typed && order == ["text"] {
+            note.number("type", "times", 1.).await;
+            typed = true;
+        }
+    }
+    assert_eq!(order, ["text", "edit", "positions"]);
 }
 
 #[tokio::test]

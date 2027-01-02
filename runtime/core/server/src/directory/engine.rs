@@ -2518,6 +2518,13 @@ impl Engine {
                 run()?
             };
             self.paused().replace_labels(labels);
+            // An editor moves the positions that it shows with each edit that
+            // arrives. A view that came first would have them moved twice.
+            let mut running = self.paused.take().unwrap().resume(store);
+            running.directory_wrote(self.core.get_mut(), worlds);
+            self.editors_behind = false;
+            let (store, paused) = running.pause();
+            self.paused = Some(Box::new(paused));
             let mut frames = BTreeMap::new();
             for (&peer, client) in &self.clients {
                 let id = client.session.acting.id;
@@ -2577,7 +2584,6 @@ impl Engine {
                     }
                 }
             }
-            self.editors_behind = true;
             let store = self.drain(
                 store,
                 worlds,

@@ -845,6 +845,17 @@ impl Peer {
         self.defer_for(request, self.limits.retry_after_ms);
     }
 
+    /// Refuses an event without storing an outcome.
+    fn refuse_event(&self, event: &[u8], class: ReasonClass) {
+        let mut f = frame();
+        f.outcomes.push(EventOutcome {
+            client_event_id: event.to_vec(),
+            kind: crate::queue::rejected(class),
+        });
+        let refusal = ServerMessage::Frame(f).encode();
+        self.send(refusal.expect("bounded refusal"));
+    }
+
     fn defer_event(&self, event: &[u8], retry_after_ms: u32) {
         let mut f = frame();
         f.outcomes.push(EventOutcome {
@@ -2607,6 +2618,8 @@ impl Shared {
             let start = std::time::Instant::now();
             let mut batch_permits: Vec<Option<WritePermit>> = Vec::with_capacity(call_count);
             batch_permits.push(turn.permit.take());
+            let panics = batch.iter().map(|w| self.panics_of(&w.peer, w.event()));
+            let panics = panics.collect::<Vec<_>>();
             for item in &mut batch[1..call_count] {
                 batch_permits.push(item.permit.take());
             }
@@ -2615,11 +2628,12 @@ impl Shared {
                     .iter()
                     .map(|w| (&*w.peer, w.event()))
                     .collect::<Vec<_>>();
+                // The group leaves the events of a page to `dispatch`.
                 let staged = match turn.slot.live.as_ref() {
-                    Some(live) => self
+                    Some(live) if !batch[0].peer.engine => self
                         .stage_engine_rules(live.core.store(), id, &batch[0].peer)?
                         .is_some(),
-                    None => false,
+                    _ => false,
                 };
                 turn.slot.update(|live| {
                     if recorded.is_some() {
@@ -2673,14 +2687,18 @@ impl Shared {
                     false => Ok(()),
                 }
             };
-            let Ok(result) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) else {
-                drop(turn);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+            if !matches!(result, Ok(Ok(()))) {
                 let mut pending = self.pending.lock().unwrap();
                 let lane = pending.get_mut(&id).unwrap();
                 lane.in_flight = 0;
                 lane.bytes -= batch.iter().map(|w| w.bytes).sum::<usize>();
-                drop(pending);
-                for item in batch {
+            }
+            let Ok(result) = result else {
+                turn.close_after_panic();
+                drop(turn);
+                for (item, panics) in batch.into_iter().zip(panics) {
+                    self.count_panic(&item.peer, item.event(), panics);
                     item.interrupted(id);
                 }
                 return None;
@@ -2730,10 +2748,16 @@ impl Shared {
             let Request::View(ClientMessage::Event(event), _) = &request else {
                 unreachable!()
             };
-            let event = event.client_event_id.clone();
+            let event = event.clone();
+            let panics = self.panics_of(&peer, &event);
+            turn.event = true;
             let run = || {
                 if !peer.authenticated() {
                     return Err(SessionEnded.into());
+                }
+                if super::application::gives_up(panics) {
+                    peer.refuse_event(&event.client_event_id, ReasonClass::Handler);
+                    return Ok(());
                 }
                 self.dispatch(
                     Some(turn),
@@ -2747,7 +2771,8 @@ impl Shared {
             // The panic has closed the space. The session sends the event again.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
             let result = result.unwrap_or_else(|_| {
-                peer.interrupted(id, &event, order);
+                self.count_panic(&peer, &event, panics);
+                peer.interrupted(id, &event.client_event_id, order);
                 Ok(())
             });
             let held = aside.lock().unwrap().take();
@@ -3429,20 +3454,31 @@ impl Shared {
         {
             peer.ids.lock().unwrap().end(id, sub);
         }
-        if let Some(live) = slot.live.as_mut() {
-            self.finish_sources(live)?;
+        let mut publish = || -> HostResult<()> {
+            if let Some(live) = slot.live.as_mut() {
+                self.finish_sources(live)?;
+            }
+            if let Some(kind) = recorded
+                && let Some(live) = slot.live.as_ref()
+            {
+                super::work::record(kind, entered.elapsed(), live);
+            }
+            if home && write {
+                self.publish_home(id, slot)?;
+            }
+            if write && (result.is_ok() || slot.live.is_some()) {
+                self.invalidate_from(id, Some(RuleCause::session(peer)))?;
+            }
+            Ok(())
+        };
+        let published = publish();
+        // What was staged names the writer of this event. The space closes, so
+        // that it starts these rules when it reopens, before it takes another
+        // event.
+        if staged && let Err(error) = &published {
+            slot.fence(&**error);
         }
-        if let Some(kind) = recorded
-            && let Some(live) = slot.live.as_ref()
-        {
-            super::work::record(kind, entered.elapsed(), live);
-        }
-        if home && write {
-            self.publish_home(id, slot)?;
-        }
-        if write && (result.is_ok() || slot.live.is_some()) {
-            self.invalidate_from(id, Some(RuleCause::session(peer)))?;
-        }
+        published?;
         if staged {
             self.published_rules(slot)?;
         }
@@ -3459,6 +3495,24 @@ impl Shared {
             }
         }
         result
+    }
+
+    /// How often an event made the server panic.
+    fn panics_of(&self, peer: &Peer, event: &EventMessage) -> u32 {
+        let key = super::application::attempt_key(peer.session.principal, event);
+        let interrupted = self.interrupted.lock().unwrap();
+        key.and_then(|key| interrupted.get(&key).copied())
+            .unwrap_or(0)
+    }
+
+    /// Counts a panic during an event that had `before`, unless the attempt to run
+    /// the event has counted it. The work around an attempt can panic too.
+    fn count_panic(&self, peer: &Peer, event: &EventMessage, before: u32) {
+        if self.panics_of(peer, event) == before
+            && let Some(key) = super::application::attempt_key(peer.session.principal, event)
+        {
+            *self.interrupted.lock().unwrap().entry(key).or_default() += 1;
+        }
     }
 
     /// Forgets which rules of other spaces wait for an event of this one. Opening
@@ -18367,7 +18421,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         let hold = std::sync::atomic::Ordering::Relaxed;
         shared.hold_fences.store(true, hold);
         let lookups = Arc::new(crate::http::lookup_pool()?);
-        let mut sessions = (0..4).map(|_| connect(&host)).collect::<Vec<_>>();
+        let mut sessions = (0..5).map(|_| connect(&host)).collect::<Vec<_>>();
         // Sends events `n` that wait together for the space. Returns each answer.
         let mut send = async |events: &[u8]| -> HostResult<Vec<Outcome>> {
             let turn = shared.turn(id).await.unwrap();
@@ -18429,6 +18483,23 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         let outcomes = send(&[3]).await?;
         assert!(matches!(outcomes[0], Outcome::Fault), "{outcomes:?}");
         assert!(shared.interrupted.lock().unwrap().is_empty());
+
+        // If the server panics for this event before it can store a refusal, the
+        // event is refused and nothing else happens.
+        let event = message(&peer, 4, "title");
+        let event = EventMessage {
+            client_event_id: vec![5; 32],
+            ..event
+        };
+        let key = super::super::application::attempt_key(peer.session.principal, &event);
+        shared.interrupted.lock().unwrap().insert(key.unwrap(), 3);
+        let before = tries.lock().unwrap().len();
+        let outcomes = send(&[5]).await?;
+        assert!(
+            matches!(&outcomes[0], Outcome::Refused { reason } if reason.class() == ReasonClass::Handler),
+            "{outcomes:?}"
+        );
+        assert_eq!(tries.lock().unwrap().len(), before);
         Ok(())
     }
 
@@ -24900,6 +24971,51 @@ export const Note=pattern((s:PatternState<{title:Default<string,"Hello">}>)=>({t
         // Another restart evaluates nothing for the same change.
         let directory = open_watched(dir.path())?;
         assert!(directory.shared.catalog.pending_rules(None)?.is_empty());
+        Ok(())
+    }
+
+    /// The catalog cannot take the rules of a committed change. The space closes
+    /// and starts them when it opens again, before it runs another event.
+    #[tokio::test]
+    async fn a_rule_runs_for_a_change_that_the_catalog_did_not_take() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let watcher = RuleSpace::install(&directory, &peer, WATCHER, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+        let shared = &directory.shared;
+        shared
+            .hold_fences
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut turn = shared.turn(watcher.id).await.unwrap();
+        watcher.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+        drop(turn);
+        let add = async |n| {
+            let turn = shared.turn(board.id).await.unwrap();
+            let request = ClientMessage::Event(board.message(n, "add", None));
+            shared.dispatch(
+                Some(turn),
+                Default::default(),
+                &peer,
+                Request::View(request, Default::default()),
+                Default::default(),
+                Default::default(),
+            )
+        };
+        let rename = |from, to| {
+            let writer = rusqlite::Connection::open(dir.path().join("catalog.sqlite"))?;
+            writer.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+        };
+        rename("rule_intents", "hidden")?;
+        assert!(add(2).await.is_err());
+        rename("hidden", "rule_intents")?;
+        let turn = shared.turn(board.id).await.unwrap();
+        assert!(turn.slot.fenced());
+        shared.reopen_fenced(turn);
+        add(3).await?;
+        rules_have_run(shared).await?;
+        assert_eq!(watcher.sent(dir.path())?, 1);
         Ok(())
     }
 

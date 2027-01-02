@@ -690,7 +690,13 @@ not keep a space awake (REPLICA-28).
   the handler does. No new ones are added from now on, except where the server has
   to answer, such as a reviewed control. The count shows which controls still need
   one.
-- `prediction_rows` and support rows as mechanisms of their own, after R6.
+- `prediction_rows` and support rows as mechanisms of their own, after R6. That
+  includes `reader_rows` (`exec_core/seed.rs`) and `Demand::support`
+  (`exec_core/demand.rs`). Both also give a page its first rows, the rows after a
+  reconnect and the rows that a changed row refers to. Such a row tells its reader
+  whether a private field has a value: the page opens while the row lacks the
+  field, and is refused once it has one. If a page still needs one of these rows,
+  the field counts as withheld in both cases.
 - `client/src/boot/retention.ts`, which only its test uses, after R4.
 - `show-changes-at-once.md` moves to the history after R6.
 

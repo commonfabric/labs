@@ -23,11 +23,11 @@ Paths are in `runtime/core/server/src/` unless they start with `runtime/`.
 space's turn, and every event runs in `Live::invoke_application`,
 `Execution::run`, `prepare` and `commit_batch` in
 `directory/application/event.rs`. `invocation` (`directory/engine.rs`) says
-whether an event names a handler of a page or an exported verb. Nothing sends an
-event to the older implementation any more: `Live::engine_turn`,
-`queue/worker.rs`, `SpaceCore::batch`, `BrowserBindings::evaluate`
-(`exec_core.rs`) and `Transaction::deliver` (`exec_core/dispatch.rs`). Only its
-own tests call it.
+whether an event names a handler of a page or an exported verb. An older
+implementation is still there: `BrowserBindings::evaluate` (`exec_core.rs`),
+`Transaction::deliver` (`exec_core/dispatch.rs`) and the event part of
+`queue.rs` and `queue/worker.rs`. Only its own tests send it events. The rest of
+`queue/worker.rs`, which `Live::engine_turn` calls, delivers the pages.
 
 **In `cf test`.** `Runner::execute`
 (`runtime/core/workloads/src/pattern_test/execution.rs`) is another

@@ -73,7 +73,7 @@ use commonfabric_core_store::{
     sequencer::{EventOverlay, RowKey, SpacePositions},
 };
 use commonfabric_core_verify::VerifiedPlan;
-pub(super) use event::{ISSUE_SCANS, RuleKey, RuleRetry, Setter};
+pub(super) use event::{ISSUE_SCANS, RuleKey, RuleRetry, Setter, attempt_key, gives_up};
 use std::{
     cell::RefCell,
     collections::BTreeMap,

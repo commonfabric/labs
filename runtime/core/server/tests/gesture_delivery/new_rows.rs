@@ -102,8 +102,9 @@ async fn a_press_that_waited_names_the_row_that_the_server_chose() {
     }
 }
 
+/// The second tab stands for the first one after a reconnect.
 #[tokio::test]
-async fn the_server_resolves_a_new_row_only_for_the_tab_that_added_it() {
+async fn the_server_resolves_a_new_row_in_every_tab_of_the_person_who_added_it() {
     let plan = compile(&lines("PerSpace", &format!(r#"put("mine"); {CHOOSE}"#)));
     let mut app = Harness::install(plan, &[1, 1]).await;
     app.never_waits(0);
@@ -129,7 +130,17 @@ async fn the_server_resolves_a_new_row_only_for_the_tab_that_added_it() {
     other.event.as_mut().unwrap().dependencies = dependencies;
     let result = app.settle(other).await;
     assert!(
-        matches!(result.outcome, Some(Outcome::Rejected { reason } | Outcome::Refused { reason }) if reason.class() == ReasonClass::Dependency)
+        matches!(result.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        result.outcome
+    );
+    let mut unknown = app.submit(1, click("Close"));
+    unknown.event.as_mut().unwrap().dependencies = vec![vec![7; 32]];
+    let answer = app.settle(unknown).await;
+    assert!(
+        matches!(&answer.outcome, Some(Outcome::Refused { reason }) if reason.class() == ReasonClass::Dependency),
+        "{:?}",
+        answer.outcome
     );
     app.shutdown().await;
 }
@@ -825,10 +836,10 @@ async fn a_press_after_an_edit_reaches_no_other_row() {
         r#"put("first"); put("mine");"#,
         r#"put("mine"); put("first");"#,
     );
-    for (late, shown) in [
-        (false, ["first:", "mine:"].as_slice()),
+    for (late, class, shown) in [
+        (false, ReasonClass::Evidence, ["first:", "mine:"].as_slice()),
         // The server does not run a press of the older page any more.
-        (true, &[]),
+        (true, ReasonClass::Dependency, &[]),
     ] {
         let compiled = compile(&source);
         let lock = compiled.updated_lock.clone();
@@ -859,8 +870,7 @@ async fn a_press_after_an_edit_reaches_no_other_row() {
         press.session_values[named.start + 4..][..id.len()].copy_from_slice(id);
         press.dependencies = vec![id.clone()];
         let answer = app.settle(pressed).await;
-        // The session of the edited page did not send the first press.
-        refused(&app, &answer, ReasonClass::Dependency, "an edit");
+        refused(&app, &answer, class, "an edit");
         assert_eq!(texts(app.view(0), "p"), shown);
         app.shutdown().await;
     }
