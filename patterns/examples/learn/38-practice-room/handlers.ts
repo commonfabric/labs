@@ -38,7 +38,9 @@ export const choose = handler<{ piece: Piece }, State>(({ piece }, s) => {
   s.tempo = undefined;
 });
 
+/** The nearest tempo that the metronome can play. */
 function inRange(tempo: number): number {
+  if (Number.isNaN(tempo)) throw new Error("That is not a tempo.");
   return Math.max(SLOWEST, Math.min(FASTEST, Math.round(tempo)));
 }
 
@@ -123,7 +125,8 @@ export const save = handler<
     // The page reads the whole log, and it does not open if that is too much work.
     // These are four entries a day for four years.
     if (s.log.length >= 6000) throw new Error("The log is full.");
-    const { piece, tempo } = e;
+    const { piece } = e;
+    const tempo = inRange(e.tempo);
     // Days are UTC days: late in the evening in America, it is already tomorrow.
     s.log.push({ piece, by: me, minutes, tempo, note, day: utcDay });
   },
@@ -178,10 +181,14 @@ export const addPiece = handler<{ start: number }, State>((e, s) => {
   if (goal === 0) {
     throw new Error("Enter a goal from 30 to 240 beats in a minute.");
   }
+  const beats = Number(s.newBeats);
+  if (![2, 3, 4, 6].includes(beats)) {
+    throw new Error("Choose 2, 3, 4 or 6 beats in a bar.");
+  }
   s.pieces.push({
     title,
-    beats: Number(s.newBeats),
-    start: Math.min(e.start, goal),
+    beats,
+    start: Math.min(inRange(e.start), goal),
     goal,
   });
 });

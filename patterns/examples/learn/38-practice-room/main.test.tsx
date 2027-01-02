@@ -76,11 +76,20 @@ export const checks = test("refuses what is no practice", (t) => {
     ada.sends(room.stopped, { seconds: -5 }).refused("handler"),
     ada.sends(room.setTempo, { tempo: 900 }),
     ada.sees(room.tempo, 240),
+    ada.sends(room.slide, { value: "fast" }).refused("handler"),
+    ada.sees(room.tempo, 240),
+    ada.sends(room.save, ({ read }) => ({
+      piece: read(room.pieces)[0],
+      tempo: -5,
+      minutes: "10",
+    })),
+    ada.sees(room.log, [{ minutes: 10, tempo: 30 }]),
   ];
 });
 
 export const newPiece = test("adds a piece at the present tempo", (t) => {
   const ada = t.owner("Ada");
+  const cleo = t.reader("Cleo");
   const room = PracticeRoom({});
   return [
     ada.presses(button("Add a piece")),
@@ -91,6 +100,20 @@ export const newPiece = test("adds a piece at the present tempo", (t) => {
     ada.presses(button("Ode to Joy, Beethoven, 72 of 120")),
     ada.sees(room.beats, 4),
     ada.sees(room.pieces, (pieces) => pieces.length === 4),
+
+    ada.presses(button("Add a piece")),
+    ada.fills(field("Title"), "Clair de lune, Debussy"),
+    ada.fills(field("Goal"), "60"),
+    ada.sends(room.pickBeats, { value: "many" }),
+    ada.presses(button("Add")).refused("handler"),
+    ada.sends(room.pickBeats, { value: "3" }),
+    // A start that the metronome cannot play
+    ada.sends(room.addPiece, { start: -5 }),
+    ada.sees(
+      room.pieces,
+      (pieces) => pieces[4].beats === 3 && pieces[4].start === 30,
+    ),
+    cleo.lacks(button("Add a piece")),
   ];
 });
 

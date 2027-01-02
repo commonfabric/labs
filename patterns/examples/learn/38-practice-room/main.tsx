@@ -13,6 +13,7 @@
 
 import {
   guest,
+  myRole,
   pattern,
   type PatternState,
   TITLE,
@@ -129,6 +130,8 @@ function pieceStyle(chosen: boolean): string {
 
 export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   const me = s.people.find((p) => p.principal === viewer);
+  const role = myRole();
+  const canAdd = role === "owner" || role === "writer";
   const piece = s.pieces.find((p) => p === s.chosen) ?? s.pieces.at(0);
   // A tab that has not moved the metronome begins where its person left off.
   const tempo = s.tempo ??
@@ -156,7 +159,10 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
     setTempo: set,
     step: change,
     stopped: stopped(s),
+    slide: slide(s),
     save: store,
+    pickBeats: pickBeats(s),
+    addPiece: add,
     forget: drop,
     [TITLE]: "Practice room",
     [UI]: (
@@ -300,12 +306,12 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                     <Track piece={p} people={s.people} log={s.log} />
                   </div>
                 ))}
-                {!s.adding && (
+                {canAdd && !s.adding && (
                   <cf-button variant="ghost" onClick={openForm(s)}>
                     Add a piece
                   </cf-button>
                 )}
-                {s.adding && (
+                {canAdd && s.adding && (
                   <form
                     role="form"
                     aria-label="New piece"
