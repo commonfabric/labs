@@ -101,7 +101,14 @@ const stopWriting = handler<void, State>((_, s) => {
   s.draft = undefined;
 });
 
-const save = handler<{ text: string }, State>(({ text }, s) => {
+/**
+ * The button sends no text, and the handler takes the stored draft. What the page
+ * shows can lack the last letter if somebody presses right after typing it.
+ */
+const save = handler<{ text?: string }, State>((event, s) => {
+  const text = event.text ?? s.draft;
+  // The second of two quick presses finds no draft.
+  if (text === undefined) return;
   if (problemWith(text) !== "") throw new Error("The song is not complete.");
   const song = s.editing;
   // Somebody else can remove the song meanwhile. Then the field is undefined
@@ -191,7 +198,7 @@ export default pattern((s: PatternState<State>) => {
                     variant="solid"
                     disabled={problem !== ""}
                     onClick={() =>
-                      save(s)({ text: draft })}
+                      save(s)({})}
                   >
                     Keep this song
                   </cf-button>
