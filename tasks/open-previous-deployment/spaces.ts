@@ -298,6 +298,8 @@ export async function download(
       () => token,
       space,
       instance,
+      // The server finishes this list, so it knows each file by its place.
+      () => false,
     );
     const first = Promise.withResolvers<FirstMessage>();
     socket.addEventListener("message", ({ data }) => {
