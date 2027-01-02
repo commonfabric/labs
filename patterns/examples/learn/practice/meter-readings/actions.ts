@@ -120,7 +120,7 @@ export const save = handler<{ sure: boolean }, State>(
     const { value, oldEnd } = verdict;
     const isNew = entry.isNew;
     if (saved === undefined) {
-      // The page opened with 2,100 readings and not with 3,300. So each of the
+      // The page opened with 2,700 readings and not with 3,000. So each of the
       // three meters can have 500, which is one a week for more than nine years.
       if (readings.length >= 500) {
         throw new Error("This meter has 500 readings. Remove old ones first.");

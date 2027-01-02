@@ -110,15 +110,27 @@ export function judge(
     daily(rate, meter.kind)
   } a day`;
   const usual = usualPerDay(points, before.day);
-  if (usual !== undefined && usual > 0 && rate > 5 * usual) {
-    return {
-      kind: "odd",
-      text: `${text}. That is ${
-        Math.round(rate / usual)
-      } times as much as usual. Check the digits.`,
-      value,
-      oldEnd,
-    };
+  if (usual !== undefined && usual > 0) {
+    let problem = "";
+    if (rate > 5 * usual) {
+      problem = `That is ${Math.round(rate / usual)} times as much as usual.`;
+    } else if (after !== undefined && after.isNew !== true) {
+      // A number that is too low leaves too much for the days after it.
+      const rest = (after.value - value) / (after.day - day);
+      if (rest > 5 * usual) {
+        problem = `That leaves ${daily(rest, meter.kind)} a day until ${
+          shortDate(after.day)
+        }.`;
+      }
+    }
+    if (problem !== "") {
+      return {
+        kind: "odd",
+        text: `${text}. ${problem} Check the digits.`,
+        value,
+        oldEnd,
+      };
+    }
   }
   return { kind: "good", text: `${text}.`, value, oldEnd };
 }

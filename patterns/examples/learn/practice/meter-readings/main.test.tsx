@@ -230,6 +230,64 @@ export const forgotten = test("adds a reading that somebody forgot", (t) => {
   ];
 });
 
+export const tooLow =
+  test("asks about a forgotten number that is too low", (t) => {
+    const ada = t.owner("Ada");
+    const page = MeterReadings({
+      readings: [
+        { kind: "Electricity", day: 19248, value: 1000000 },
+        { kind: "Electricity", day: 19448, value: 3000000 },
+        { kind: "Electricity", day: 19670, value: 5220000 },
+      ],
+    });
+    return [
+      ada.fills(field("Read on"), "2023-11-04"),
+      // 5100 was meant.
+      ada.fills(field("Number on the meter"), "3100"),
+      ada.sees(
+        page.verdict,
+        "100.0 kWh since Apr 1, 2023, or 0.5 kWh a day. That leaves 424.0 kWh a day until Nov 9, 2023. Check the digits.",
+      ),
+      ada.sends(page.save, { sure: false }).refused("handler"),
+      ada.fills(field("Number on the meter"), "5100"),
+      ada.sees(
+        page.verdict,
+        "2,100.0 kWh since Apr 1, 2023, or 9.7 kWh a day.",
+      ),
+      ada.presses(button("Save")),
+      ada.sees(page.perDay, "24.0 kWh a day"),
+    ];
+  });
+
+export const yearly =
+  test("does not take a year's average for some weeks", (t) => {
+    const ada = t.owner("Ada");
+    const page = MeterReadings({
+      readings: [
+        // 10 m³ a day in a whole year, and 25 in four cold weeks.
+        { kind: "Gas", day: 19282, value: 1000000 },
+        { kind: "Gas", day: 19647, value: 4650000 },
+        { kind: "Gas", day: 19675, value: 5350000 },
+        // 516 days without a reading, which last year has a part of.
+        { kind: "Electricity", day: 18947, value: 1000000 },
+        { kind: "Electricity", day: 19159, value: 3000000 },
+        { kind: "Electricity", day: 19675, value: 8220000 },
+        // One reading a year can be compared with the year before.
+        { kind: "Water", day: 18945, value: 1000 },
+        { kind: "Water", day: 19310, value: 74000 },
+        { kind: "Water", day: 19675, value: 110500 },
+      ],
+    });
+    return [
+      ada.sees(page.comparison, "The same weeks last year are not known yet."),
+      ada.presses(button("Gas")),
+      ada.sees(page.perDay, "25.0 m³ a day"),
+      ada.sees(page.comparison, "The same weeks last year are not known yet."),
+      ada.presses(button("Water")),
+      ada.sees(page.comparison, "50% less than in the same weeks last year."),
+    ];
+  });
+
 export const corrects = test("corrects, removes and brings back", (t) => {
   const ada = t.owner("Ada");
   const page = MeterReadings({

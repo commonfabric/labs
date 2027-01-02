@@ -40,3 +40,18 @@ comparison and an estimate. It opened with 75, 315, 780, 1,095 and 2,100 reading
 and was refused with 3,300, 4,800 and 7,200, each time with
 `reached the limit “value-bytes” (33554432)`. The limit for work, `fuel`, did not
 come first. The pattern takes 500 readings for each of its three meters.
+
+### A date field loses the first digit of a year when the page has just stored a day
+
+Kind: bug, more about finding 15. Severity: medium, because the field then shows
+another day than the page uses. Checked: run with real keys in Chrome on a local
+server: 2 of 4 tries at 60 ms a key, and 2 of 15 at 150 and 200 ms. `onInput` and
+`onChange` both do it.
+
+The field shows 01/02/2027, and a person types 11032025. After "1103" it holds
+2027-11-03, which is a good day, so the handler stores it. The page writes that day
+back into the field after the first digit of the year, and the field begins the year
+again. It ends as 0025-11-03, and the page goes on with 2027-11-03. To ignore `""`
+and early years does not help, because the day that comes back is a good one. We
+found no way to prevent it in a pattern. The repair in finding 15 has to hold while
+the field contains a whole date too, and not only while `validity.badInput` is true.

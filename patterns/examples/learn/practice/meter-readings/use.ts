@@ -76,7 +76,10 @@ export type Comparison = {
   from: number;
   rate: number;
 
-  /** Absent if less than half of those weeks is known. */
+  /**
+   * Absent if less than half of those weeks is known. The average of a whole
+   * year does not count, because a home needs more gas in winter.
+   */
   before?: number;
 };
 
@@ -86,11 +89,17 @@ export function compare(spans: readonly Span[]): Comparison | undefined {
   if (last === undefined) return undefined;
   const from = Math.min(last.from, last.to - 28);
   const now = total(spans, from, last.to);
-  const then = total(spans, from - YEAR, last.to - YEAR);
+  const weeks = last.to - from;
+  // More than a year after the reading before, last year has some of the same
+  // days. They are left out too.
+  const near = spans.filter((span) =>
+    span.to <= from && span.to - span.from <= 2 * weeks
+  );
+  const then = total(near, from - YEAR, last.to - YEAR);
   return {
     from: Math.max(from, spans[0]?.from ?? from),
     rate: now.use / now.days,
-    before: 2 * then.days < last.to - from ? undefined : then.use / then.days,
+    before: 2 * then.days < weeks ? undefined : then.use / then.days,
   };
 }
 
@@ -127,8 +136,8 @@ export type Bill = {
 /**
  * Adds up the days of the bill. Until the last reading, it takes the use that was
  * read. Each later day counts like the same day a year before, so a winter that
- * is still to come counts as a winter. A day about which nothing is known counts
- * as the average of the last year.
+ * is still to come counts as a winter if there are readings from the last one. A
+ * day about which nothing is known counts as the average of the last year.
  */
 export function billOf(
   points: readonly Point[],

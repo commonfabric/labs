@@ -39,8 +39,8 @@ export const Face = pattern((p: PatternState<FaceInput>) => ({
       <strong>{p.kind}, {p.unit}</strong>
       <div
         role="img"
-        aria-label={`The drums show ${p.digits.slice(0, p.whole)} point ${
-          p.digits.slice(p.whole)
+        aria-label={`The drums show ${p.digits.slice(0, p.whole)}${
+          p.digits.length > p.whole ? ` point ${p.digits.slice(p.whole)}` : ""
         }`}
         style={DRUMS}
       >
