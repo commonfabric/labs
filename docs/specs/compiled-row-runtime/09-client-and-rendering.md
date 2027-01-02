@@ -2315,7 +2315,9 @@ collaboration were compared against the real-time targets:
 
   Every act but `create` is on one space: the one the instance is in, or
   the one that holds what a reference the view passes names. When the
-  person uses the control, the shell opens its own surface (CLIENT-73).
+  person uses the control to create a private space with no grants,
+  creation starts immediately. For a reviewed act the shell opens its own
+  surface (CLIENT-73).
   The surface shows the act, the space, every proposed argument, and
   what [SPACE-18](21-spaces-and-membership.md#the-space-instance) adds.
   What the view proposed is a value a hole was sent, and it proves
@@ -2337,9 +2339,9 @@ collaboration were compared against the real-time targets:
   pattern's instance, the step comes before the act, and in every other
   case after it. The event's arguments are arguments a client supplied
   (LANG-32) and prove nothing about what was granted, so a roster verb
-  that only an owner may send declares that (SHARE-23). No handler, rule,
-  effect, or tool sends `create` or a reviewed verb of a space instance
-  (SPACE-4, SPACE-18). The name is a placeholder.
+  that only an owner may send declares that (SHARE-23). A handler can
+  create a space directly with `createSpace(root)` (SPACE-4). Any grant
+  still needs its own evidence (SPACE-18).
 
 What a server cannot establish is stated to policy as a lower assurance
 level: that the values were drawn as specified, that nothing covered them,
@@ -3016,8 +3018,8 @@ run in a native application in place of a browser.
 - **T-CLIENT-27. The space control.** A view proposes a `grant` of
   `writer` to one principal while its own elements name another. The
   shell's surface shows the principal and the role proposed, and the
-  member relation gains that entry and no other. A `create` that
-  proposes three subjects is confirmed by one act, and each `grant`
+  member relation gains that entry and no other. A private `create`
+  with no grants opens no review. A `create` that proposes three subjects is confirmed by one act, and each `grant`
   carries zero-round-trip evidence bound to its own client event
   identifier and the session anchor. The control opens no surface in a
   session with an `acts-for` link, for a writer where the act needs an

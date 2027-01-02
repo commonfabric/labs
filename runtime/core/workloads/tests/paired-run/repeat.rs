@@ -278,7 +278,7 @@ impl Run<'_> {
         );
         // The page and the server each read their own clock, so a time in the page
         // can differ.
-        if class == Class::Different && second() != pressed {
+        if class == Class::Different && second() != pressed && self.fixture.reads_time() {
             return left_out("the second changed before the answer");
         }
         let lacks = matches!(class, Class::Waited | Class::Partly | Class::Different)

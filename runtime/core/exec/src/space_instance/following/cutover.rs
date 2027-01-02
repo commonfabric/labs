@@ -250,6 +250,77 @@ pub fn retain_imports(store: &mut Store, imports: Vec<(PlanHash, Vec<u8>)>) -> b
 }
 
 impl SpaceInstance {
+    fn generation_rows(
+        &self,
+        plan: &VerifiedPlan<'_>,
+        lock: &[u8],
+        dependencies: &[(Hash, Vec<u8>)],
+    ) -> binding::Result<(projection::Rows, commonfabric_core_store::kept::Element)> {
+        let hash = plan.hash();
+        let executable = encode_executable(plan.executable())?;
+        let mut rows = projection::load(&self.store, GENERATIONS)?;
+        let mut row = projection::row(hash.0, 0, Value::Bytes(executable));
+        row.fields.insert(2, Value::Bytes(lock.to_vec()));
+        let mut imports = vec![];
+        for (key, bytes) in dependencies {
+            if content_hash(bytes) != *key {
+                return Err(INVALID);
+            }
+            imports.extend(key);
+            rows.entry(*key)
+                .or_insert_with(|| projection::row(*key, 0, Value::Bytes(bytes.clone())));
+        }
+        row.fields.insert(3, Value::Bytes(imports));
+        Ok((rows, row))
+    }
+
+    /// Installs the linked executable named by a new space's genesis.
+    pub fn install_root_plan(
+        &mut self,
+        actor: PrincipalId,
+        plan: &VerifiedPlan<'_>,
+        lock: &[u8],
+        imports: &[(Hash, Vec<u8>)],
+        now_ms: i64,
+    ) -> binding::Result<()> {
+        let lineage = plan.header.lineage;
+        let hash = plan.hash();
+        if self.metadata.root_lineage != Some(lineage)
+            || self.role(actor) != Some(super::super::Role::Owner)
+        {
+            return Err(INVALID);
+        }
+        if let Some(saved) = self.running(lineage) {
+            return (saved.plan_hash == hash).then_some(()).ok_or(INVALID);
+        }
+        let (mut rows, mut row) = self.generation_rows(plan, lock, imports)?;
+        let call = self.handler_invocation(
+            actor,
+            super::super::admin::SAVE_HANDLER,
+            None,
+            hash.0,
+            now_ms,
+        )?;
+        let mut batch = 0;
+        call.commit(&mut self.store, |tx| {
+            batch = tx.positions.batch;
+            tx.writer.install_child(plan.executable())?;
+            row.position = batch;
+            rows.insert(hash.0, row);
+            projection::publish(tx.writer, GENERATIONS, rows)?;
+            tx.record_admin(AdminChange::Install {
+                lineage: lineage.0,
+                plan: hash.0,
+                bundle: None,
+                writer_changes: None,
+            })?;
+            Ok(Value::Unit)
+        })?;
+        self.releases.take();
+        self.admin
+            .applied_release(actor, lineage, hash, None, batch)
+    }
+
     /// Each call borrows the writer for one bounded migration turn.
     /// Starts a new release or replays one from the installation journal.
     pub fn begin_release<'a>(
@@ -560,20 +631,7 @@ impl SpaceInstance {
         };
         let hash = offer.plan.hash();
         let lineage = offer.plan.header.lineage;
-        let executable = encode_executable(offer.plan.executable())?;
-        let mut rows = projection::load(&self.store, GENERATIONS)?;
-        let mut row = projection::row(hash.0, 0, Value::Bytes(executable.clone()));
-        row.fields.insert(2, Value::Bytes(offer.lock.to_vec()));
-        let mut imports = vec![];
-        for (key, bytes) in offer.imports {
-            if content_hash(bytes) != *key {
-                return Err(INVALID);
-            }
-            imports.extend(key);
-            rows.entry(*key)
-                .or_insert_with(|| projection::row(*key, 0, Value::Bytes(bytes.clone())));
-        }
-        row.fields.insert(3, Value::Bytes(imports));
+        let (mut rows, mut row) = self.generation_rows(offer.plan, offer.lock, offer.imports)?;
         let bundle = if let Some(source) = offer.bundle {
             let bytes = source.encode()?;
             row.fields.insert(4, Value::Bytes(bytes));
