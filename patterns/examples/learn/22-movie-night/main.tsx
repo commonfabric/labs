@@ -17,6 +17,7 @@ import {
   pattern,
   type PatternState,
   type PerUser,
+  type Principal,
   type RequiresOwner,
   TITLE,
   UI,
@@ -53,16 +54,21 @@ interface State extends People {
   stay: PerUser<Default<number, 0>>;
 }
 
+/** Votes and the list of films change only for people with a name, until the end. */
+function checkOpen(s: PatternState<State>, sender: Principal) {
+  if (s.chosen !== undefined) throw new Error("The vote is closed.");
+  if (!s.people.some((p) => p.principal === sender)) {
+    throw new Error("Say who you are first.");
+  }
+}
+
 /**
  * Gives the sender's vote to a film, or takes it back from the film. A person
  * has at most one row in `votes`, so a vote for another film moves it.
  */
 const vote = handler<{ film: Film; yes: boolean }, State>(
   ({ film, yes }, s, { issuer }) => {
-    if (s.chosen !== undefined) throw new Error("The vote is closed.");
-    if (!s.people.some((p) => p.principal === issuer)) {
-      throw new Error("Say who you are first.");
-    }
+    checkOpen(s, issuer);
     if (!s.films.includes(film)) throw new Error("That film is gone.");
     const mine = s.votes.find((v) => v.by === issuer);
     if (!yes) {
@@ -93,17 +99,21 @@ const setStay = handler<{ minutes: number }, State>(({ minutes }, s) => {
   s.stay = minutes;
 });
 
-const suggest = handler<{ title: string }, State>(({ title }, s) => {
-  const trimmed = title.trim();
-  if (trimmed === "") throw new Error("Which film?");
-  s.films.push({ title: trimmed, about: "", icon: "🎬" });
-});
+const suggest = handler<{ title: string }, State>(
+  ({ title }, s, { issuer }) => {
+    checkOpen(s, issuer);
+    const trimmed = title.trim();
+    if (trimmed === "") throw new Error("Which film?");
+    s.films.push({ title: trimmed, about: "", icon: "🎬" });
+  },
+);
 
 /**
  * The next film moves up, so the second of two quick presses can remove that one
  * too. `putBack` is for that film.
  */
-const removeFilm = handler<{ film: Film }, State>(({ film }, s) => {
+const removeFilm = handler<{ film: Film }, State>(({ film }, s, { issuer }) => {
+  checkOpen(s, issuer);
   if (s.votes.some((v) => v.film === film)) {
     throw new Error("Somebody wants to see this one.");
   }
@@ -112,7 +122,8 @@ const removeFilm = handler<{ film: Film }, State>(({ film }, s) => {
   s.films.remove(film);
 });
 
-const putBack = handler<void, State>((_, s) => {
+const putBack = handler<void, State>((_, s, { issuer }) => {
+  checkOpen(s, issuer);
   if (s.removed === undefined) return;
   const { title, about, icon, minutes } = s.removed;
   s.films.push({ title, about, icon, minutes });

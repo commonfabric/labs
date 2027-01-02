@@ -43,7 +43,13 @@ export const guests = test("only people with a name can vote", (t) => {
       ({ read }) => ({ film: read(night.films)[0].film, yes: true }),
     )
       .refused("handler"),
+    ben.sends(night.suggest, { title: "Jaws" }).refused("handler"),
+    ben.sends(
+      night.removeFilm,
+      ({ read }) => ({ film: read(night.films)[0].film }),
+    ).refused("handler"),
     ada.sees(night.result, "What shall we watch?"),
+    ada.sees(night.films, (f) => f.length === 6),
   ];
 });
 
@@ -59,14 +65,21 @@ export const closes = test("the owner closes the vote", (t) => {
     ben.presses(button("Vote: Spirited Away")),
     ben.lacks(button("Close the vote")),
     ben.sends(night.close, undefined).refused("role"),
-    // The second of two quick presses does not draw again.
+    // Chance decides after a tie. In a test it always decides in the same way.
+    ada.presses(button("Close the vote")),
+    ben.sees(night.result, "Paddington 2"),
+    // The second of two quick presses does not draw again. Each of these would
+    // change the film in half of all cases.
     ada.sends(night.close, undefined),
     ada.sends(night.close, undefined),
-    // Chance decides after a tie, for both in the same way.
-    ben.sees(
-      night.result,
-      (title) => title === "Paddington 2" || title === "Spirited Away",
-    ),
+    ada.sends(night.close, undefined),
+    ada.sends(night.close, undefined),
+    ben.sees(night.result, "Paddington 2"),
+    ben.sends(night.suggest, { title: "Jaws" }).refused("handler"),
+    ben.sends(
+      night.removeFilm,
+      ({ read }) => ({ film: read(night.films)[2].film }),
+    ).refused("handler"),
     ben.lacks(button("Vote: Paddington 2")),
     ben.sends(
       night.vote,
