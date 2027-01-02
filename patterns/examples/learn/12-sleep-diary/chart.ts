@@ -44,13 +44,12 @@ export function exampleMonth(end: Temporal.PlainDate): Bar[] {
   return bars;
 }
 
-/** The saved nights of the thirty days that end on the day `end`. */
+/** The bars of these nights, which are at most 29 days before the day `end`. */
 export function lastMonth(nights: Night[], end: Temporal.PlainDate): Bar[] {
   const bars: Bar[] = [];
   for (const { morning, asleep, awake } of nights) {
     const day = Temporal.PlainDate.from(morning);
     const ago = day.until(end).days;
-    if (ago < 0 || ago > 29) continue;
     bars.push({ ago, weekend: day.dayOfWeek >= 6, asleep, awake });
   }
   return bars;

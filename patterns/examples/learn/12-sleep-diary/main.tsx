@@ -112,7 +112,15 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
     night.morning === tomorrow.toString()
   );
   const end = hasTomorrow ? tomorrow : today;
-  const bars = isExample ? exampleMonth(end) : lastMonth(s.nights, end);
+  // Days that are written like "2027-01-23" sort correctly as texts, so this needs
+  // no dates. Making a date of every night would be so much work after three
+  // years that the page could not be opened any more.
+  const firstDay = end.subtract({ days: 29 }).toString();
+  const lastDay = end.toString();
+  const month = s.nights.filter((night) =>
+    night.morning >= firstDay && night.morning <= lastDay
+  );
+  const bars = isExample ? exampleMonth(end) : lastMonth(month, end);
   const asleep = average(bars.map((bar) => bar.asleep));
   const awake = average(bars.map((bar) => bar.awake));
 
