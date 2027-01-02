@@ -9,7 +9,7 @@ import {
   UI,
   type Verb,
 } from "@commonfabric/pattern-language";
-import { isFree, type Period } from "./plan.ts";
+import { type Change, isUnused, type Period } from "./plan.ts";
 import {
   COLUMNS,
   FIELD,
@@ -24,13 +24,17 @@ interface SettingsInput {
   title: string;
   zone: string;
 
-  /** The time in this zone, such as "08:05". */
+  /** The time there, in words. */
   now: string;
+  today: number;
+  changes: Change[];
+  removing: boolean;
   periods: Period[];
   rename: Verb<{ value: string }>;
   move: Verb<{ zone: string }>;
   setTime: Verb<{ period: Period; from?: string; to?: string }>;
   addPeriod: Verb<void>;
+  ask: Verb<{ removing: boolean }>;
   removePeriod: Verb<{ period: Period }>;
   tidySubjects: Verb<void>;
 }
@@ -61,7 +65,7 @@ export const Settings = pattern((p: PatternState<SettingsInput>) => ({
                 value={line.to}
                 onChange={(e) => p.setTime({ period: line, to: e.value })}
               />
-              {isFree(line) && (
+              {p.removing && isUnused(line, p.changes, p.today) && (
                 <cf-button
                   variant="ghost"
                   aria-label={`Remove lesson ${p.periods.indexOf(line) + 1}`}
@@ -76,6 +80,14 @@ export const Settings = pattern((p: PatternState<SettingsInput>) => ({
             <cf-button variant="outline" onClick={p.addPeriod}>
               One more lesson a day
             </cf-button>
+            {p.periods.some((line) => isUnused(line, p.changes, p.today)) && (
+              <cf-button
+                variant="ghost"
+                onClick={() => p.ask({ removing: !p.removing })}
+              >
+                {p.removing ? "Keep all lines" : "Remove an empty line"}
+              </cf-button>
+            )}
             <cf-button variant="ghost" onClick={p.tidySubjects}>
               Remove subjects that nothing uses
             </cf-button>
@@ -112,14 +124,14 @@ export const Settings = pattern((p: PatternState<SettingsInput>) => ({
               <option value="Europe/Berlin">Berlin</option>
               <option value="Africa/Nairobi">Nairobi</option>
               <option value="Asia/Dubai">Dubai</option>
-              <option value="Asia/Kolkata">Delhi</option>
+              <option value="Asia/Kolkata">Delhi and Kolkata</option>
               <option value="Asia/Singapore">Singapore</option>
               <option value="Asia/Tokyo">Tokyo</option>
               <option value="Australia/Sydney">Sydney</option>
               <option value="Pacific/Auckland">Auckland</option>
             </select>
           </label>
-          <span style={MUTED}>It is about {p.now} there.</span>
+          <span style={MUTED}>{p.now}.</span>
         </section>
       </div>
     </details>

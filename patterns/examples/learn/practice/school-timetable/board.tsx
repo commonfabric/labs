@@ -11,6 +11,9 @@ interface BoardInput {
   headline: string;
   detail: string;
 
+  /** The time at the school, for somebody who is in another place. */
+  now: string;
+
   /** A picture for each lesson of that day, such as "📐 📖 ⚽". */
   pictures: string;
 }
@@ -29,6 +32,7 @@ export const Board = pattern((p: PatternState<BoardInput>) => ({
           {p.headline}
         </p>
         <span>{p.detail}</span>
+        <span style="font-size:0.9375rem;opacity:0.85">{p.now}</span>
       </div>
       <span aria-hidden="true" style="font-size:1.5rem;letter-spacing:0.25rem">
         {p.pictures}

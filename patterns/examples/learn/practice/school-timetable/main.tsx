@@ -13,7 +13,7 @@
  * and the calculations, and `actions.ts` the handlers.
  *
  * A page cannot find out where it is, so somebody has to choose the time zone of
- * the school. The board can be five minutes late. Weeks go from Monday to
+ * the school. The board says which town that is. It can be five minutes late. Weeks go from Monday to
  * Friday. The page cannot tell a parent from a child: everybody who may write
  * here can change the timetable. A second child needs a page of their own.
  */
@@ -28,6 +28,7 @@ import {
 import {
   addPeriod,
   addThing,
+  askTime,
   askWhat,
   chooseDaily,
   chooseOnce,
@@ -52,6 +53,7 @@ import { Bag } from "./bag.tsx";
 import { Board } from "./board.tsx";
 import {
   clockIn,
+  clockText,
   dateName,
   dateNumber,
   dayName,
@@ -122,7 +124,10 @@ export default pattern((s: PatternState<State>, { time }) => {
     colors.set(subject.name, subject.color);
   }
 
-  const hint = hintFor(s.example, periods, week.length > 0);
+  const dashed = week.some((c) =>
+    c.period !== undefined && isChanged(c.period, c.day, week)
+  );
+  const hint = hintFor(s.example, periods, dashed);
 
   return {
     clock,
@@ -155,6 +160,7 @@ export default pattern((s: PatternState<State>, { time }) => {
             title={s.title}
             headline={moment.headline}
             detail={moment.detail}
+            now={clockText(s.zone, clock)}
             pictures={lessonsOn(periods, s.changes, moment.day)
               .map((name) =>
                 pictures.get(name) ?? ""
@@ -383,12 +389,16 @@ export default pattern((s: PatternState<State>, { time }) => {
             <Settings
               title={s.title}
               zone={s.zone}
-              now={clock.time}
+              now={clockText(s.zone, clock)}
+              today={today}
+              changes={s.changes}
+              removing={s.removingTime}
               periods={s.periods}
               rename={rename(s)}
               move={move(s)}
               setTime={setTime(s)}
               addPeriod={addPeriod(s)}
+              ask={askTime(s)}
               removePeriod={removePeriod(s)}
               tidySubjects={tidySubjects(s)}
             />

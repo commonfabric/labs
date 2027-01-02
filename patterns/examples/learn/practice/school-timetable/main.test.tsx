@@ -73,6 +73,20 @@ export const packs = test("keeps the check marks until school begins", (t) => {
   ];
 });
 
+export const breaks = test("knows a break and the last lesson", (t) => {
+  const ada = t.owner("Ada");
+  const page = Timetable({});
+  return [
+    // It is 8:45 on Wednesday, and then 13:45 and 13:50.
+    wait({ hours: 15, minutes: 32 }),
+    ada.sees(page.board, "Next: Reading. Today at 08:50"),
+    wait({ hours: 5 }),
+    ada.sees(page.board, "Now: Art. Until 13:50, then school is out"),
+    wait({ minutes: 5 }),
+    ada.sees(page.board, "Next: Science. Tomorrow, Thursday, at 08:00"),
+  ];
+});
+
 export const swims = test("packs for swimming instead of music", (t) => {
   const ada = t.owner("Ada");
   const page = Timetable({});
@@ -105,6 +119,45 @@ export const swims = test("packs for swimming instead of music", (t) => {
     })),
     ada.sees(page.changes, []),
     ada.sees(page.bag, [{}, {}, { name: "Recorder" }]),
+  ];
+});
+
+export const settles = test("forgets a change that became usual", (t) => {
+  const ada = t.owner("Ada");
+  const page = Timetable({});
+  return [
+    ada.sends(page.setLesson, ({ read }) => ({
+      period: read(page.periods)[2],
+      day: 19678,
+      subject: "Swimming",
+      once: true,
+    })),
+    ada.sends(page.setLesson, ({ read }) => ({
+      period: read(page.periods)[0],
+      day: 19678,
+      subject: "",
+      once: true,
+    })),
+    ada.sees(page.coming, [
+      "Friday, November 17: Swimming instead of Music",
+      "Friday, November 17: No lesson instead of Reading",
+    ]),
+    ada.sends(page.setLesson, ({ read }) => ({
+      period: read(page.periods)[2],
+      day: 19685,
+      subject: "Swimming",
+      once: false,
+    })),
+    ada.sees(page.coming, [
+      "Friday, November 17: No lesson instead of Reading",
+    ]),
+    ada.sends(page.setLesson, ({ read }) => ({
+      period: read(page.periods)[0],
+      day: 19678,
+      subject: "",
+      once: false,
+    })),
+    ada.sees(page.coming, []),
   ];
 });
 
@@ -242,6 +295,8 @@ export const letter = test("asks for a letter on one day only", (t) => {
     ada.fills(field("One more thing"), "Key"),
     ada.presses(field("One more thing")),
     wait({ days: 1 }),
+    // Wednesday is not over yet. Its letter goes away with a later change.
+    ada.sees(page.things, (things) => things.length === 9),
     ada.sees(page.bag, [
       { name: "Lunch box" },
       { name: "Water bottle" },
@@ -257,6 +312,12 @@ export const letter = test("asks for a letter on one day only", (t) => {
       { name: "Sports shoes" },
       { name: "Key" },
     ]),
+    wait({ days: 1 }),
+    ada.sends(page.addThing, { name: "Map" }),
+    ada.sees(
+      page.things,
+      (things) => !things.some((thing) => thing.name === "Signed letter"),
+    ),
   ];
 });
 
@@ -264,7 +325,14 @@ export const clears = test("starts with an empty week", (t) => {
   const ada = t.owner("Ada");
   const page = Timetable({});
   return [
+    ada.sends(page.setLesson, ({ read }) => ({
+      period: read(page.periods)[0],
+      day: 19677,
+      subject: "",
+      once: true,
+    })),
     ada.presses(button("Start with an empty week")),
+    ada.sees(page.changes, []),
     ada.sees(page.week, ["", "", "", "", ""]),
     ada.sees(page.board, "No lessons. Nothing is planned"),
     ada.sees(page.bag, []),
@@ -313,10 +381,23 @@ export const times = test("follows other times and one more lesson", (t) => {
     })).refused("handler"),
     ada.sends(page.addPeriod, undefined),
     ada.presses(button("Monday 13:55, free")),
+    // A trip on one date is a lesson too.
+    ada.sends(page.setLesson, ({ read }) => ({
+      period: read(page.periods)[6],
+      day: 19678,
+      subject: "Trip",
+      once: true,
+    })),
+    ada.sends(page.removePeriod, ({ read }) => ({
+      period: read(page.periods)[6],
+    })).refused("handler"),
+    ada.presses(button("Friday 13:55, Trip")),
+    wait({ days: 4 }),
     ada.sends(page.removePeriod, ({ read }) => ({
       period: read(page.periods)[6],
     })),
     ada.lacks(button("Monday 13:55, free")),
+    ada.sees(page.changes, []),
     // The first line has lessons in it.
     ada.sends(page.removePeriod, ({ read }) => ({
       period: read(page.periods)[0],

@@ -11,7 +11,7 @@ import {
   bagDay,
   type Change,
   dayOff,
-  isFree,
+  isUnused,
   type Period,
   pictureFor,
   type StartingPeriods,
@@ -34,7 +34,7 @@ export interface State {
 
   /**
    * Where the school is. The page cannot find this out, so it starts with a
-   * guess, and shows the time there beside the choice.
+   * guess, and the board names the town and the time there.
    */
   zone: Default<string, "America/New_York">;
 
@@ -49,6 +49,8 @@ export interface State {
   once: PerSession<Default<boolean, false>>;
   /** Whether each thing has a button that takes it off the list. */
   removing: PerSession<Default<boolean, false>>;
+  /** Whether each line without a lesson has a button that removes it. */
+  removingTime: PerSession<Default<boolean, false>>;
   /** Whether a new thing is for every day, and not only for the next one. */
   daily: PerSession<Default<boolean, false>>;
 }
@@ -92,6 +94,17 @@ function setUsual(period: Period, day: number, subject: string): void {
   }
 }
 
+/** A change to what the timetable says for every week is a change no more. */
+function forgetEqual(s: PatternState<State>): void {
+  for (
+    const old of s.changes.filter((c) =>
+      c.period !== undefined && c.subject === usual(c.period, c.day)
+    )
+  ) {
+    s.changes.remove(old);
+  }
+}
+
 /**
  * Puts a subject at a place in the timetable, for every week or for one date. A
  * name that is not in the list yet becomes a new subject. "" is a free lesson.
@@ -124,6 +137,7 @@ export const setLesson = handler<
   }
   if (!once) {
     setUsual(period, day, name);
+    forgetEqual(s);
     s.example = false;
     return;
   }
@@ -279,6 +293,7 @@ export const startEmpty = handler<void, State>((_, s) => {
     // Day 4 was a Monday.
     for (const day of [4, 5, 6, 7, 8]) setUsual(period, day, "");
   }
+  forgetEqual(s);
   s.example = false;
 });
 
@@ -331,12 +346,20 @@ export const addPeriod = handler<void, State>((_, s) => {
   });
 });
 
-/** Only for a line that is free on all days, so nothing can get lost. */
-export const removePeriod = handler<{ period: Period }, State>((e, s) => {
+export const askTime = handler<{ removing: boolean }, State>((e, s) => {
+  s.removingTime = e.removing;
+});
+
+/**
+ * Only for a line without a lesson, so nothing can get lost. The buttons go
+ * away here too, or a double click would also remove the next line.
+ */
+export const removePeriod = handler<{ period: Period }, State>((e, s, ctx) => {
   const period = e.period;
-  if (!isFree(period)) {
+  if (!isUnused(period, s.changes, clockIn(s.zone, ctx.time).day)) {
     throw new Error("Take the lessons out of this line first.");
   }
+  s.removingTime = false;
   for (const change of s.changes.filter((c) => c.period === period)) {
     s.changes.remove(change);
   }

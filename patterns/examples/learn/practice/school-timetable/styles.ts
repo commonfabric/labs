@@ -21,8 +21,9 @@ export function cellStyle(
   const fill = color === undefined
     ? "background-color:transparent;color:var(--cf-theme-color-text-muted)"
     : `background-color:${crayon(color)};color:#1f1a14`;
+  // The second pixel is a shadow, or a long name has no room on a small phone.
   const frame = marked
-    ? "2px solid var(--cf-theme-color-text)"
+    ? "1px solid var(--cf-theme-color-text);box-shadow:inset 0 0 0 1px var(--cf-theme-color-text)"
     : changed
     ? "2px dashed var(--cf-theme-color-text)"
     : color === undefined

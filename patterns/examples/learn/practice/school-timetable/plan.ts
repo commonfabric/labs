@@ -166,6 +166,16 @@ export function isFree(period: Period): boolean {
   return [4, 5, 6, 7, 8].every((day) => usual(period, day) === "");
 }
 
+/** Whether no week has a lesson at this time, and no coming change adds one. */
+export function isUnused(
+  period: Period,
+  changes: readonly Change[],
+  today: number,
+): boolean {
+  return isFree(period) &&
+    !changes.some((c) => c.period === period && c.day >= today);
+}
+
 /** The change that makes this a day without school, or `undefined`. */
 export function dayOff(
   changes: readonly Change[],

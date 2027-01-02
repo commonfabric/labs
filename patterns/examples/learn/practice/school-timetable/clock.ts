@@ -26,6 +26,13 @@ export function clockIn(zone: string, seconds: number): Clock {
   };
 }
 
+/** Such as "In New York it is Tuesday, about 10:20". */
+export function clockText(zone: string, clock: Clock): string {
+  // A zone has the name of a town in it, such as "America/New_York".
+  const town = zone.slice(zone.lastIndexOf("/") + 1).replaceAll("_", " ");
+  return `In ${town} it is ${weekdayName(clock.day)}, about ${clock.time}`;
+}
+
 /** Minutes after midnight as a text, such as 485 as "08:05". */
 export function textOf(minutes: number): string {
   const hour = `${Math.floor(minutes / 60)}`.padStart(2, "0");
