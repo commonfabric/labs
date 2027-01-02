@@ -50,6 +50,8 @@ mod reviewed_arguments;
 mod shown_tab_lists;
 #[path = "gesture_delivery/tab_lists.rs"]
 mod tab_lists;
+#[path = "gesture_delivery/typed_text.rs"]
+mod typed_text;
 #[path = "gesture_delivery/updated_pattern.rs"]
 mod updated_pattern;
 #[path = "gesture_delivery/waiting_press.rs"]

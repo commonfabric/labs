@@ -315,6 +315,13 @@ interface Press {
   /** The control, with the values that it showed at the press. */
   readonly target: ReviewTarget;
 
+  /**
+   * Whether the server had yet to confirm those values, such as a text that the
+   * person had just typed. The press then takes the other values that it sends
+   * from the page that shows the answer (CLIENT-67).
+   */
+  readonly unconfirmed: boolean;
+
   /** Whether an answer can still confirm those values. */
   readonly waits: () => boolean;
 
@@ -1145,6 +1152,7 @@ export class RowClientHost {
         (event.eventType === "submit" && !target.form));
       const time = this.#clock.now();
       const texts = this.#renderer.sentTexts;
+      const unconfirmed = activate && disclosure() === "unconfirmed";
       if (
         activate && (
           !mounted?.() || globalThis.top !== globalThis.window ||
@@ -1211,7 +1219,7 @@ export class RowClientHost {
           submitted = true;
           this.#submit(
             event,
-            { target, waits, sign },
+            { target, unconfirmed, waits, sign },
             undefined,
             undefined,
             undefined,
@@ -1588,7 +1596,7 @@ export class RowClientHost {
       try {
         bytes = codec.encodeGesture(
           { ...event, instance },
-          replaced ? 0 : this.#baselines - baselines,
+          replaced || press?.unconfirmed ? 0 : this.#baselines - baselines,
           waited?.number,
         );
       } catch (error) {
