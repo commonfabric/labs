@@ -47,7 +47,7 @@ const PRINT =
 
 /** A form submits only with a native button. */
 const SUBMIT =
-  "justify-self:start;min-height:2.125rem;padding:0 0.75rem;border:0;border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-primary);color:var(--cf-theme-color-primary-foreground);font-family:inherit;font-size:0.8125rem;cursor:pointer";
+  "justify-self:start;min-height:2.125rem;padding:0 0.75rem;border:0;border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-primary);color:var(--cf-theme-color-primary-foreground);font-family:inherit;font-size:0.8125rem";
 
 function counted(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`;

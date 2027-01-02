@@ -42,7 +42,7 @@ interface Input {
 
 /** The whole line is the checkbox, so that a thumb in the shop can hit it. */
 const CHECK =
-  "flex:1;min-width:0;display:flex;align-items:center;gap:0.75rem;min-height:3.25rem;padding:0.25rem 0;border:0;background-color:transparent;color:var(--cf-theme-color-primary);font-family:inherit;font-size:1.0625rem;text-align:left;cursor:pointer";
+  "flex:1;min-width:0;display:flex;align-items:center;gap:0.75rem;min-height:3.25rem;padding:0.25rem 0;border:0;background-color:transparent;color:var(--cf-theme-color-primary);font-family:inherit;font-size:1.0625rem;text-align:left";
 
 function nameStyle(got: boolean): string {
   return got

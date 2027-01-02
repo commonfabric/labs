@@ -82,6 +82,8 @@ export const finish = handler<{ chore: Chore }, State>(
       if (last?.by === issuer) return;
       throw new Error("Somebody has just done that.");
     }
+    // `outdated` counts UTC days. That may keep a turn for a day more or less,
+    // and nobody sees it, because this page does not count the turns of a week.
     const mine = turns.filter((t) => t.by === issuer);
     for (const turn of outdated(mine, today)) s.turns.remove(turn);
     s.turns.push({ chore, by: issuer, at: time });
