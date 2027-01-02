@@ -11,8 +11,8 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_identity::{
     Authority, Covered, Delegation, DelegationId, KeyOf, Kind, LineageId, MlDsa65Did, PublicKey,
-    ReadAuthority, ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target,
-    verify_chain, verify_cose, verify_sign1,
+    ReadAuthority, ReadDelegation, Revocation, Role as Ceiling, Scope, SignedDelegation, SpaceId,
+    Target, verify_chain, verify_cose, verify_sign1,
 };
 use commonfabric_core_kernel::{Atom, Label, ReadLimit, is_more_restrictive_cnf};
 use commonfabric_core_store::events::PrincipalId;
@@ -38,6 +38,13 @@ pub trait Revocations: Send + Sync {
 
     fn revoked(&self, issuer: &MlDsa65Did, id: DelegationId, delegate: &MlDsa65Did)
     -> Option<bool>;
+
+    /// Whether `issuer` has a Home on this server. [`Self::revoked`] can give
+    /// no answer for it while the server cannot open or read that Home.
+    fn has_home(&self, _issuer: &MlDsa65Did) -> bool {
+        false
+    }
+
     fn record(&self, issuer: &MlDsa65Did, target: &Target) -> HostResult<()>;
 }
 
@@ -100,10 +107,17 @@ impl Policy {
         }
     }
 
-    fn revoked(&self, link: &Delegation) -> bool {
-        self.revocations
+    /// A client can wait for a registered Home whose revocations cannot be
+    /// read. A missing Home needs enrollment and a revoked link needs replacing.
+    fn check_revocation<K>(&self, link: &SignedDelegation<K>) -> Result<(), Refused> {
+        match self
+            .revocations
             .revoked(&link.issuer, link.id, &link.delegate)
-            != Some(false)
+        {
+            Some(false) => Ok(()),
+            None if self.revocations.has_home(&link.issuer) => Err(Refused::Unavailable),
+            _ => Err(Refused::Authentication),
+        }
     }
 
     /// Whether the revocation of one of `session`'s delegations, or of its
@@ -624,6 +638,16 @@ pub(crate) fn verify_delegated(
             return Err(invalid);
         }
     }
+    // The signature checks take a yes-or-no revocation test and stop at
+    // its first refusal. Keep the reason for the client that opened the session.
+    let refusal = std::cell::Cell::new(invalid);
+    let refused = |check| {
+        if let Err(reason) = check {
+            refusal.set(reason);
+            return true;
+        }
+        false
+    };
     let authority = verify_chain(&links, &signer, stated.as_ref(), time, |link| {
         let Some(p) = policy else { return true };
         // The device proof and its one signed link have both passed. Only
@@ -636,9 +660,9 @@ pub(crate) fn verify_delegated(
                 return true;
             }
         }
-        p.revoked(link)
+        refused(p.check_revocation(link))
     })
-    .map_err(|_| invalid)?;
+    .map_err(|_| refusal.get())?;
     let read = reads_for
         .map(|bytes| {
             let p = policy.ok_or(invalid)?;
@@ -659,10 +683,8 @@ pub(crate) fn verify_delegated(
             let mut actor = authority.clone();
             actor.principal = authority.issuer.clone();
             let access = actor
-                .verify_reads_for(&grant, time, |g| {
-                    p.revocations.revoked(&g.issuer, g.id, &g.delegate) != Some(false)
-                })
-                .map_err(|_| invalid)?;
+                .verify_reads_for(&grant, time, |g| refused(p.check_revocation(g)))
+                .map_err(|_| refusal.get())?;
             Ok((grant, access))
         })
         .transpose()?;
@@ -953,7 +975,9 @@ impl Verified {
     }
 
     pub(crate) fn revoked(&self, link: &Delegation) -> bool {
-        self.policy.as_ref().is_none_or(|p| p.revoked(link))
+        self.policy
+            .as_ref()
+            .is_none_or(|p| p.check_revocation(link).is_err())
     }
 
     /// Whether one of `revocations` revokes a link of the chain or the read
@@ -1075,25 +1099,35 @@ impl Verified {
     /// RULING-PENDING(IDENT-20) Signatures and scopes are immutable. Recheck
     /// all time intervals and home records at the operation's clock position.
     pub fn live(&self, time: u64) -> Result<(), Closing> {
-        if let Some((grant, _)) = &self.read
-            && (!grant.holds_at(time)
-                || self.policy.as_ref().is_none_or(|p| {
-                    p.revocations
-                        .revoked(&grant.issuer, grant.id, &grant.delegate)
-                        != Some(false)
-                }))
-        {
-            return Err(Closing::Authority);
+        self.check_live(time).map_err(|_| Closing::Authority)
+    }
+
+    /// The last check before welcome can find a Home unavailable even if
+    /// the server could read it when it checked the signatures.
+    pub(super) fn check_live(&self, time: u64) -> Result<(), Refused> {
+        let invalid = Refused::Authentication;
+        if let Some((grant, _)) = &self.read {
+            if !grant.holds_at(time) {
+                return Err(invalid);
+            }
+            self.policy
+                .as_ref()
+                .ok_or(invalid)?
+                .check_revocation(grant)?;
         }
         for link in &self.links {
-            if !link.holds_at(time) || self.policy.as_ref().is_none_or(|p| p.revoked(link)) {
-                return Err(Closing::Authority);
+            if !link.holds_at(time) {
+                return Err(invalid);
             }
+            self.policy
+                .as_ref()
+                .ok_or(invalid)?
+                .check_revocation(link)?;
         }
         // RULING-PENDING(IDENT-20) Work that goes on without its session ends with
         // the session's delegation.
         if self.kept_withdrawn(time) != Some(false) {
-            return Err(Closing::Authority);
+            return Err(invalid);
         }
         Ok(())
     }
