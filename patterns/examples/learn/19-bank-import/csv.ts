@@ -7,16 +7,18 @@ export interface CsvRow {
   unclosed: boolean;
 }
 
-/** Takes one row apart. Two quotation marks inside a field stand for one. */
-function readFields(row: string, separator: string): string[] {
-  // The parts with an odd index were between quotation marks.
-  const parts = row.split('"');
+/**
+ * Makes fields from a row that was split at its quotation marks. Parts with an
+ * odd index were inside quotation marks, where a separator is ordinary text.
+ */
+function readFields(parts: string[], separator: string): string[] {
   const fields: string[] = [];
   let field = "";
   for (const [i, part] of parts.entries()) {
     if (i % 2 === 1) {
       field += part;
     } else if (part === "" && i > 0 && i < parts.length - 1) {
+      // Two quotation marks inside a field stand for one.
       field += '"';
     } else {
       const [end = "", ...others] = part.split(separator);
@@ -42,14 +44,18 @@ export function readCsv(text: string): CsvRow[] {
   for (const [i, line] of lines.entries()) {
     row += line;
     // With an odd number of quotation marks, a field goes on in the next line.
-    const unclosed = row.split('"').length % 2 === 0;
+    const parts = row.split('"');
+    const unclosed = parts.length % 2 === 0;
     if (unclosed && i < lines.length - 1) {
       row += "\n";
       continue;
     }
     if (row.trim() !== "") {
-      const fields = readFields(row, separator);
-      rows.push({ line: start, fields, unclosed });
+      rows.push({
+        line: start,
+        fields: readFields(parts, separator),
+        unclosed,
+      });
     }
     row = "";
     start = i + 2;

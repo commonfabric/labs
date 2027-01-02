@@ -19,19 +19,17 @@ import {
   TITLE,
   UI,
 } from "@commonfabric/pattern-language";
+import { money, monthName, plural, shortDay, signed } from "./format.ts";
 import { type November, sampleStatement } from "./sample.ts";
-import { type Category, guessCategory, readStatement } from "./statement.ts";
+import {
+  categories,
+  type Category,
+  guessCategory,
+  readStatement,
+} from "./statement.ts";
 
-/** A saved payment. */
+/** A payment, saved or in the preview. */
 interface Payment {
-  day: string;
-  payee: string;
-  spent: number;
-  category: Category;
-}
-
-/** A payment in the preview. */
-interface Found {
   day: string;
   payee: string;
   spent: number;
@@ -53,10 +51,13 @@ interface State {
   /** Whether the invented payments are still there. */
   example: Default<boolean, true>;
 
+  /** Whether the page asks if all payments should go. */
+  removing: PerSession<Default<boolean, false>>;
+
   // The import that is under way. With `PerUser` each person has their own, and
   // finds it again after closing the page.
   text: PerUser<Default<string, "">>;
-  found: PerUser<Default<Found[], []>>;
+  found: PerUser<Default<Payment[], []>>;
   problems: PerUser<Default<Problem[], []>>;
 
   /** How many payments of the text are saved already. */
@@ -66,15 +67,23 @@ interface State {
   compared: PerUser<Default<number, 0>>;
 }
 
+/** Empties the preview. */
+function dropPreview(s: PatternState<State>): void {
+  for (const payment of s.found) s.found.remove(payment);
+  for (const problem of s.problems) s.problems.remove(problem);
+  s.known = 0;
+}
+
 const write = handler<{ value: string }, State>(({ value }, s) => {
   s.text = value;
+  // The preview belongs to the text before. Saving it now would be a mistake.
+  dropPreview(s);
 });
 
 /** Reads the text and stores the result as the preview. */
 const read = handler<{ sample: boolean }, State>(({ sample }, s) => {
   if (sample) s.text = sampleStatement();
-  for (const payment of s.found) s.found.remove(payment);
-  for (const problem of s.problems) s.problems.remove(problem);
+  dropPreview(s);
 
   const { bookings, mistakes } = readStatement(s.text);
   for (const { place, reason } of mistakes) s.problems.push({ place, reason });
@@ -106,10 +115,8 @@ const read = handler<{ sample: boolean }, State>(({ sample }, s) => {
 });
 
 const clear = handler<void, State>((_, s) => {
-  for (const payment of s.found) s.found.remove(payment);
-  for (const problem of s.problems) s.problems.remove(problem);
   s.text = "";
-  s.known = 0;
+  dropPreview(s);
 });
 
 const save = handler<void, State>((_, s) => {
@@ -121,11 +128,9 @@ const save = handler<void, State>((_, s) => {
   for (const { day, payee, spent, category } of s.found) {
     s.payments.push({ day, payee, spent, category });
   }
-  for (const payment of s.found) s.found.remove(payment);
-  for (const problem of s.problems) s.problems.remove(problem);
   s.text = "";
-  s.known = 0;
   s.month = "";
+  dropPreview(s);
 });
 
 /** A payee has one category, which later statements use too. */
@@ -143,62 +148,20 @@ const showMonth = handler<{ month: string }, State>(({ month }, s) => {
   s.month = month;
 });
 
+const askToRemove = handler<{ ask: boolean }, State>(({ ask }, s) => {
+  s.removing = ask;
+});
+
 const removeAll = handler<void, State>((_, s) => {
   for (const payment of s.payments) s.payments.remove(payment);
   s.example = false;
   s.month = "";
+  s.removing = false;
 });
 
 /** How a payment is laid out, in the preview and in the list. */
 const ROW =
   "display:grid;grid-template-columns:3.5rem 1fr auto;gap:0.125rem 0.75rem;padding:0.5rem 0;border-bottom:1px solid var(--cf-theme-color-border-muted)";
-
-function categories(): Category[] {
-  return [
-    "Groceries",
-    "Home",
-    "Eating out",
-    "Transport",
-    "Health",
-    "Fun",
-    "Income",
-    "Other",
-  ];
-}
-
-/** Writes 115000 as "1,150.00" and leaves out the sign. */
-function money(cents: number): string {
-  const total = Math.abs(cents);
-  let whole = String(Math.floor(total / 100));
-  let groups = "";
-  while (whole.length > 3) {
-    groups = `,${whole.slice(-3)}${groups}`;
-    whole = whole.slice(0, -3);
-  }
-  return `${whole}${groups}.${String(total % 100).padStart(2, "0")}`;
-}
-
-/** Money that came in gets a plus. */
-function signed(spent: number): string {
-  return spent < 0 ? `+${money(spent)}` : money(spent);
-}
-
-/** Writes "2026-12" as "December 2026". */
-function monthName(month: string): string {
-  const names =
-    "January February March April May June July August September October November December"
-      .split(" ");
-  return `${names[Number(month.slice(5, 7)) - 1] ?? ""} ${month.slice(0, 4)}`;
-}
-
-/** Writes "2026-12-05" as "Dec 5". */
-function shortDay(day: string): string {
-  return `${monthName(day).slice(0, 3)} ${Number(day.slice(8))}`;
-}
-
-function plural(count: number, one: string): string {
-  return count === 1 ? `1 ${one}` : `${count} ${one}s`;
-}
 
 export default pattern((s: PatternState<State>) => {
   const latest = s.payments
@@ -448,12 +411,35 @@ export default pattern((s: PatternState<State>) => {
             <div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem">
               {s.example && (
                 <span style="color:var(--cf-theme-color-text-muted)">
-                  These payments are invented.
+                  The payments of November 2026 are invented.
                 </span>
               )}
-              <cf-button variant="ghost" onClick={removeAll(s)}>
-                Remove all payments
-              </cf-button>
+              {s.removing
+                ? (
+                  <>
+                    <strong>
+                      Remove {plural(s.payments.length, "payment")}{" "}
+                      for everyone?
+                    </strong>
+                    <cf-button variant="outline" onClick={removeAll(s)}>
+                      Yes, remove them
+                    </cf-button>
+                    <cf-button
+                      variant="ghost"
+                      onClick={() => askToRemove(s)({ ask: false })}
+                    >
+                      Keep them
+                    </cf-button>
+                  </>
+                )
+                : (
+                  <cf-button
+                    variant="ghost"
+                    onClick={() => askToRemove(s)({ ask: true })}
+                  >
+                    Remove all payments
+                  </cf-button>
+                )}
             </div>
           )}
         </main>

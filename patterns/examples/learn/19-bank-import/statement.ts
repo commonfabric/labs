@@ -11,6 +11,19 @@ export type Category =
   | "Income"
   | "Other";
 
+export function categories(): Category[] {
+  return [
+    "Groceries",
+    "Home",
+    "Eating out",
+    "Transport",
+    "Health",
+    "Fun",
+    "Income",
+    "Other",
+  ];
+}
+
 /** One payment of a statement. */
 export interface Booking {
   /** The day as YYYY-MM-DD. Such texts sort in the order of the days. */
@@ -46,17 +59,33 @@ interface Entries {
   mistakes: Mistake[];
 }
 
-/** Reads "-1,234.50", "1.234,50" and "12". Anything else gives undefined. */
+/**
+ * Reads "-1,234.50", "1.234,50" and "12" as whole cents. Anything else gives
+ * undefined, so that a wrong guess never ends up in a sum.
+ */
 export function readCents(text: string): number | undefined {
+  // Some banks write the minus of printed text, which is another character.
+  const amount = text.replace("\u2212", "-");
   // The last mark separates the cents if at most two digits follow it. Every
-  // other mark only groups the digits.
-  const mark = Math.max(text.lastIndexOf("."), text.lastIndexOf(","));
-  const hasCents = mark >= 0 && text.length - mark <= 3;
-  const whole = hasCents ? text.slice(0, mark) : text;
-  const cents = hasCents ? text.slice(mark + 1) : "";
-  const digits = whole.replaceAll(",", "").replaceAll(".", "") +
-    cents.padEnd(2, "0");
-  return /^[+-]?\d{3,}$/.test(digits) ? Number(digits) : undefined;
+  // other mark only groups the digits by three.
+  const mark = Math.max(amount.lastIndexOf("."), amount.lastIndexOf(","));
+  const hasCents = mark >= 0 && amount.length - mark <= 3;
+  const whole = hasCents ? amount.slice(0, mark) : amount;
+  const cents = hasCents ? amount.slice(mark + 1) : "";
+  const [first = "", ...groups] = whole.split(
+    (amount.charAt(mark) === ".") === hasCents ? "," : ".",
+  );
+  if (groups.length > 0) {
+    const size = Math.abs(Number(first));
+    const grouped = size >= 1 && size <= 999 &&
+      groups.every((group) => group.length === 3);
+    if (!grouped) return undefined;
+  }
+  const digits = `${first}${groups.join("")}${cents.padEnd(2, "0")}`;
+  const total = Number(digits);
+  return /^[+-]?\d{3,}$/.test(digits) && Number.isSafeInteger(total)
+    ? total
+    : undefined;
 }
 
 /** Reads 2026-12-24 and 24.12.2026, and gives the first form. */
@@ -151,14 +180,19 @@ function fromJson(text: string): Entries {
  * stop the others.
  */
 export function readStatement(text: string): Reading {
-  const bookings: Booking[] = [];
-  const { entries, mistakes } = text.trim().startsWith("[")
-    ? fromJson(text)
-    : fromCsv(text);
   // One press can do a limited amount of work. So refuse a long text with a
-  // sentence that helps.
-  if (entries.length > 120) {
-    throw new Error("Paste at most 120 payments at a time.");
+  // sentence that helps, before any work on it.
+  if (text.length > 12_000) {
+    throw new Error("This text is too long. Paste a part of it at a time.");
+  }
+  const bookings: Booking[] = [];
+  // Some files start with an invisible mark (U+FEFF), which `trim` removes too.
+  const json = text.trim();
+  const { entries, mistakes } = json.startsWith("[")
+    ? fromJson(json)
+    : fromCsv(text);
+  if (entries.length > 80) {
+    throw new Error("Paste at most 80 payments at a time.");
   }
   for (const { place, date, payee, amount } of entries) {
     const day = readDay(date);

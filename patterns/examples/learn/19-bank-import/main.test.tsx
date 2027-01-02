@@ -4,7 +4,6 @@ import {
   button,
   control,
   field,
-  including,
   test,
 } from "@commonfabric/pattern-language/test";
 import BankImport from "./main.tsx";
@@ -53,6 +52,23 @@ export const skipsKnown = test("does not save a statement twice", (t) => {
   ];
 });
 
+export const twoPeople = test("two people import the same statement", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const bank = BankImport({ payments: [] });
+  return [
+    ada.presses(button("Try it with a sample statement")),
+    ben.sees(bank.found, []),
+    ben.presses(button("Try it with a sample statement")),
+    ada.presses(button("Save 16 payments")),
+    // What Ben sees as new is saved now, which the preview does not know.
+    ben.presses(button("Save 16 payments")).refused("handler"),
+    ben.presses(button("Read it again")),
+    ben.sees(bank.known, 16),
+    ben.sees(bank.found, []),
+  ];
+});
+
 export const countsEqual =
   test("keeps equal payments of one day apart", (t) => {
     const ada = t.owner("Ada");
@@ -81,7 +97,7 @@ export const readsQuotes = test("reads fields in quotation marks", (t) => {
   return [
     ada.fills(
       field("Statement"),
-      'Date,Payee,Amount\r\n2026-12-03,"Ferro, Pizza ""& Wine""","-1,037.50"\r\n\r\n2026-12-04,"Two\nlines",-3\r\n2026-12-05,Too,many,fields\r\n2026-12-06,"Never closed,-5',
+      '\ufeffDate,Payee,Amount\r\n2026-12-03,"Ferro, Pizza ""& Wine""","-1,037.50"\r\n\r\n2026-12-04,"Two\nlines",-3\r\n2026-12-05,Too,many,fields\r\n2026-12-06,"Never closed,-5',
     ),
     ada.presses(button("Read it")),
     ada.sees(bank.found, [
@@ -117,10 +133,68 @@ export const readsOtherForms = test("reads semicolons and commas", (t) => {
       { day: "2026-02-01", spent: -50, category: "Income" },
     ]),
     ada.sees(bank.problems, [{ reason: '"31.02.2026" is not a date.' }]),
+    // Another text takes the preview of the first one away.
     ada.fills(field("Statement"), "When,What\n2026-12-24,Bike"),
-    ada.presses(button("Read it again")),
     ada.sees(bank.found, []),
+    ada.lacks(button("Save")),
+    ada.presses(button("Read it")),
     ada.sees(bank.problems, [{ place: "Line 1" }]),
+  ];
+});
+
+export const readsAmounts = test("reads only amounts that are clear", (t) => {
+  const ada = t.owner("Ada");
+  const bank = BankImport({ payments: [] });
+  return [
+    ada.fills(
+      field("Statement"),
+      // The first amount has a minus sign that is not the one on a keyboard.
+      "Date;Payee;Amount\n2026-12-01;A;\u221212.50\n2026-12-02;B;-1,234,567.89\n2026-12-03;C;-0.125\n2026-12-04;D;-1,234.567\n2026-12-05;E;-1.5.3\n2026-12-06;F;99999999999999999",
+    ),
+    ada.presses(button("Read it")),
+    ada.sees(bank.found, [
+      { payee: "A", spent: 1250 },
+      { payee: "B", spent: 123456789 },
+    ]),
+    ada.sees(bank.problems, [
+      { place: "Line 4", reason: '"-0.125" is not an amount.' },
+      { place: "Line 5" },
+      { place: "Line 6" },
+      { place: "Line 7" },
+    ]),
+  ];
+});
+
+export const limitsText = test("reads eighty payments and no more", (t) => {
+  const ada = t.owner("Ada");
+  const bank = BankImport({ payments: [] });
+  return [
+    // A test cannot compute a text, so these are written out.
+    ada.fills(
+      field("Statement"),
+      "Date,Payee,Amount\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20",
+    ),
+    ada.presses(button("Read it")),
+    ada.presses(button("Save 80 payments")),
+    ada.sees(bank.spent, 33600),
+    ada.fills(
+      field("Statement"),
+      "Date,Payee,Amount\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20\n1.12.2026,Bus,-4.20",
+    ),
+    ada.presses(button("Read it")).refused("handler"),
+  ];
+});
+
+export const removesPayments = test("asks before it removes all", (t) => {
+  const ada = t.owner("Ada");
+  const bank = BankImport({});
+  return [
+    ada.presses(button("Remove all payments")),
+    ada.presses(button("Keep them")),
+    ada.sees(bank.spent, 156690),
+    ada.presses(button("Remove all payments")),
+    ada.presses(button("Yes, remove them")),
+    ada.sees(bank.payments, []),
   ];
 });
 
@@ -130,7 +204,7 @@ export const readsJson = test("reads JSON and keeps the good items", (t) => {
   return [
     ada.fills(
       field("Statement"),
-      '[{"date":"2026-12-02","payee":"Halden Market","amount":-48.1},{"date":"2026-12-03","payee":"Cafe","amount":"4"},{"date":"2026-12-04","payee":"Shop","amount":-0.29}]',
+      '\ufeff[{"date":"2026-12-02","payee":"Halden Market","amount":-48.1},{"date":"2026-12-03","payee":"Cafe","amount":"4"},{"date":"2026-12-04","payee":"Shop","amount":-0.29}]',
     ),
     ada.presses(button("Read it")),
     ada.sees(bank.found, [
@@ -139,10 +213,10 @@ export const readsJson = test("reads JSON and keeps the good items", (t) => {
     ]),
     ada.sees(bank.problems, [{ place: "Item 2" }]),
 
-    // A text that is no JSON at all is refused, and the preview stays.
+    // A text that is no JSON at all is refused.
     ada.fills(field("Statement"), '[{"date":"2026-12-02"'),
-    ada.presses(button("Read it again")).refused("handler"),
-    ada.sees(bank.found, including([{ payee: "Shop" }])),
+    ada.presses(button("Read it")).refused("handler"),
+    ada.sees(bank.found, []),
   ];
 });
 
@@ -156,6 +230,7 @@ export const learnsCategories =
       ],
     });
     return [
+      ada.sees(bank.payments, [{ day: "2026-12-02" }, { day: "2026-12-01" }]),
       ada.fills(control("combobox", "Category of Zig on Dec 2"), "Fun"),
       ada.sees(bank.parts, [{ name: "Fun", spent: 1200 }]),
       ada.fills(field("Statement"), "Date,Payee,Amount\n2026-12-09,Zig,-3"),
