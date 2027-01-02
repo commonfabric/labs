@@ -36,8 +36,12 @@ use commonfabric_core_ir::identity::Id;
 pub use prediction::{AllocationCause, Creation, Target};
 pub mod release;
 mod session;
+#[cfg(not(target_arch = "wasm32"))]
+pub use image::settle_tab_values;
 pub use image::{
-    ConfirmedRow, RowEdit, decode_field, encode_field, encode_result, materialize, session_key,
+    ConfirmedRow, Gone, MissingTarget, Replaced, RowEdit, SessionValue, Targets, Unsettled,
+    decode_field, decode_rows, encode_field, encode_result, materialize, materialize_restricted,
+    materialize_with, optional_field_targets, optional_targets, session_key, settle_rows,
     storage_columns, unresolved, update_rows, valid_input,
 };
 use session::calls_member;
@@ -62,6 +66,9 @@ pub struct BrowserPolicy {
     pub mounts: Option<Vec<views::Mount>>,
     /// Sub-patterns that have no window in `mounts`.
     pub undrawn: Vec<views::Undrawn>,
+    /// Rows that optional references in the values of the page name and that
+    /// this reader does not find (DATA-15), in ascending order.
+    pub removed: Vec<Id>,
     /// The instance owning the subscription's session rows.
     pub instance: [u8; 32],
     /// Durable event targets for independently installed children.
@@ -292,6 +299,20 @@ fn session_payload(
         field_payload(plan, ty, value, labels)?;
     }
     Ok(fields)
+}
+
+/// As `session_payload`, for an event. It carries the references that the tab
+/// holds, also those that read as absent in `world`.
+fn event_payload(
+    plan: &ExecutablePlan,
+    world: &World,
+    mut fields: SessionFields,
+    labels: &mut LabelDictionary,
+) -> Result<SessionFields, Refusal> {
+    for ((row, field), value) in fields.iter_mut() {
+        world.restore_reference(row, *field, value);
+    }
+    session_payload(plan, fields, labels)
 }
 
 /// The field must restore at least the confidentiality of the draft on every read.
@@ -901,6 +922,9 @@ impl BrowserCore {
             request.view,
             snapshot.views.keys().map(|key| key.0),
         );
+        if ended {
+            self.forget_removed(&request, &policy, verified.header.lineage)?;
+        }
         let inputs = views::session_fields(verified.executable(), &policy, views.into_iter());
         // A new version can move the view to the server. Its first result
         // needs the public text typed into the view that ran in the browser.
@@ -1018,6 +1042,45 @@ impl BrowserCore {
             self.session_local.retain(|state| !state.edits.is_empty());
         }
         session_payload(verified.executable(), values, &mut self.labels).map(Some)
+    }
+
+    /// Clears the references of this tab that lead to a missing row. A new
+    /// session does not know that the tab has them, so nothing would tell the tab
+    /// again that the row is missing.
+    fn forget_removed(
+        &mut self,
+        request: &BrowserSubscription,
+        policy: &BrowserPolicy,
+        lineage: LineageId,
+    ) -> Result<(), Refusal> {
+        if policy.removed.is_empty() || self.session_local.is_empty() {
+            return Ok(());
+        }
+        let held = self.world(request, policy)?.held;
+        let forget = |key: &crate::RowKey, field: FieldId, value: &mut Datum| {
+            if let Some((shown, reference)) = held.get(&(key.clone(), field))
+                && value == reference
+            {
+                *value = shown.clone();
+            }
+        };
+        for overlay in &mut self.session_local {
+            if !overlay.belongs(&request.space, &request.instance, lineage) {
+                continue;
+            }
+            for edit in &mut overlay.edits {
+                match &mut edit.change {
+                    RowChange::Set(key, field, value) => forget(key, *field, value),
+                    RowChange::Create(key, row) => {
+                        for (field, value) in row.fields.iter_mut() {
+                            forget(key, *field, value);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Says whether the server of the current session offers `called-values`. An
@@ -3061,13 +3124,18 @@ impl BrowserCore {
                     Some(target),
                 ),
             };
-            let payload = session_payload(
+            let payload = event_payload(
                 verified.executable(),
+                &world,
                 session_values.clone(),
                 &mut self.labels,
             )?;
-            let stated =
-                tab_lists::payload(verified.executable(), lists.clone(), &mut self.labels)?;
+            let stated = tab_lists::payload(
+                verified.executable(),
+                &world,
+                lists.clone(),
+                &mut self.labels,
+            )?;
             if !preview {
                 let runs = handler.or(remote);
                 let own = runs.filter(|_| !projected);
@@ -3783,6 +3851,22 @@ impl BrowserCore {
             &plan,
             snapshot.policy.partition,
         );
+        if !policy.removed.is_empty() || !world.omitted.is_empty() {
+            // The index covers only references to rows named by the policy.
+            let index = &snapshot.decoded.referring;
+            let referring = world.omitted.is_empty().then_some(index);
+            let browser = self.session.as_ref().ok_or(Refusal::Missing)?;
+            let (session, _) = policy.session(browser, 0, &self.labels)?;
+            let reader = session.clearance();
+            image::settle_removed(
+                &mut world,
+                policy,
+                plan.executable(),
+                referring,
+                reader,
+                &mut self.labels,
+            )?;
+        }
         for ((sub, field), rows) in &self.presence {
             if *sub == request.id {
                 world.presence.insert(field.clone(), rows.clone());

@@ -5,18 +5,18 @@
 
 use super::{lent::Lenders, *};
 use crate::directory::application::{context, inputs, pattern};
-use crate::exec_core::{columns, composition};
+use crate::exec_core::{columns, composition, observed};
 use commonfabric_core_exec::{
     Reference, RowKey, World,
     cfc::Session,
     client::{BrowserPolicy, BrowserSession},
     eval::EventAllocations,
     runtime::{
-        Staged,
+        Staged, admit_calls, caused_by,
         collaborative::{Address, TextWrite},
     },
 };
-use commonfabric_core_kernel::{Clearance, Label, TimedLabel};
+use commonfabric_core_kernel::{Clearance, TimedLabel};
 use commonfabric_core_store::schema::outcome::ObservationLabel;
 use std::{collections::BTreeSet, ops::Deref};
 
@@ -248,6 +248,8 @@ pub(super) struct Calls<'a> {
     /// the person states.
     pub carried: Option<(&'a columns::Carried, &'a TimedLabel)>,
     pub revision: u64,
+    /// What the handlers of the event read, if it runs again with their label.
+    pub together: Option<&'a TimedLabel>,
     /// Whether the event's own instance has all its rows loaded.
     pub full: bool,
 }
@@ -284,19 +286,6 @@ pub(super) enum Delivered {
     /// The verb belongs to the event's own instance, which has only the rows
     /// that its first handler reads.
     Reload,
-}
-
-/// What the caller learns with an outcome that has this label. `None` if they
-/// may not know it.
-fn observed(
-    labels: &mut LabelDictionary,
-    viewer: &Clearance,
-    label: &TimedLabel,
-) -> Option<ObservationLabel> {
-    let shown = labels.can_access_id(viewer, label) == Ok(true);
-    let label = shown.then(|| labels.resolve(label).ok())??;
-    let label = super::super::bindings::portable(label)?;
-    Some(ObservationLabel { id: 0, label })
 }
 
 impl Execution<'_> {
@@ -340,6 +329,14 @@ impl Execution<'_> {
         // What chose the receiver also decides why a call fails.
         let mut cause = None;
         let called = self.call(calls, participants, sent, labels, fuel, &mut cause);
+        // The error of a rule's event depends on it as well.
+        if matches!(calls.input, Input::Issue(..))
+            && !matches!(called, Ok(Delivered::Ran(_)))
+            && let Some(cause) = &cause
+        {
+            let cause = labels.resolve(cause).map_err(|_| ReasonClass::Policy)?;
+            self.used.add(cause);
+        }
         match (called, cause) {
             // An event that waits for a space is sent again.
             (Err(class), Some(cause))
@@ -521,7 +518,6 @@ impl Execution<'_> {
             calls.revision,
         );
         let argument = frame.receive(&source.declaration(), &destination, &routed, labels, number);
-        part.world = frame.world;
         match received {
             Some(origins) => {
                 part.origins = origins;
@@ -537,12 +533,20 @@ impl Execution<'_> {
                 &part.installed,
                 handler,
                 calls.written,
-                &mut part.world,
+                &mut frame.world,
                 labels,
             )?;
         }
-        self.show_argument(calls, (live, peer), part, handler, &mut argument, labels)?;
-        self.admit_calls(plan, handler, &mut part.world, labels)?;
+        self.show_argument(
+            (live, peer),
+            (&part.installed, handler),
+            &mut frame,
+            (calls.known, calls.carried.is_some()),
+            &mut argument,
+            labels,
+        )?;
+        part.world = frame.world;
+        admit_calls(plan, handler, &mut part.world, labels).map_err(unlabeled)?;
         part.lenders.extend(self.lend(
             actor,
             (plan, handler),
@@ -552,14 +556,7 @@ impl Execution<'_> {
             labels,
         ));
 
-        // What the callers read decided that there is a call. That the handler
-        // ran shows it, even if it reads no argument.
-        let shape = labels.resolve(&argument.label).map_err(unlabeled)?;
-        let caused = Label {
-            confidentiality: shape.confidentiality().to_vec(),
-            ..Default::default()
-        };
-        let trigger = labels.intern(caused).map_err(unlabeled)?;
+        let trigger = caused_by(&argument.label, labels).map_err(unlabeled)?;
         let (bindings, authority) = Default::default();
         let verified = destination.plan;
         let world = &part.world;
@@ -573,8 +570,11 @@ impl Execution<'_> {
         );
         evaluator.origin = EventOrigin::Engine;
         evaluator.allocations = Some(calls.allocations);
-        if !labels.is_public(&trigger) {
-            evaluator.trigger = Some(&trigger);
+        evaluator.trigger = Some(&trigger);
+        evaluator.together = calls.together;
+        if matches!(calls.input, Input::Issue(..)) {
+            self.used.begin();
+            evaluator.used = Some(&self.used);
         }
         let edits = self.edits_since(plan);
         evaluator.text_edits = Some(&edits);
@@ -781,17 +781,20 @@ impl Execution<'_> {
     /// Lets a called handler read the instances that its argument and the values of
     /// its tab name. One that the person cannot read fails only a handler that
     /// reads it.
-    fn show_argument(
+    pub(super) fn show_argument(
         &self,
-        calls: &Calls<'_>,
         (live, peer): (&Live, &Peer),
-        part: &mut Participant<'_>,
-        handler: HandlerId,
+        (installed, handler): (&InstancePlan, HandlerId),
+        frame: &mut composition::Frame,
+        (known, carried): (
+            &BTreeMap<Id, commonfabric_core_store::instances::ExternalInstance>,
+            bool,
+        ),
         argument: &mut Datum,
         labels: &mut LabelDictionary,
     ) -> Result<(), ReasonClass> {
         use commonfabric_core_exec::{instances::visit_handles, issues::reads_instance};
-        let plan = part.installed.plan.clone();
+        let plan = installed.plan.clone();
         let definition = &plan.handlers[&handler];
         let mut edges = BTreeSet::new();
         visit_handles(
@@ -803,19 +806,21 @@ impl Execution<'_> {
             },
         )
         .map_err(|_| ReasonClass::Policy)?;
-        for (key, row) in &part.world.rows {
-            let relation = &plan.relations[&key.relation];
-            if relation.scope != Scope::PerSession || calls.carried.is_none() {
-                continue;
-            }
-            for (id, value) in &row.fields {
-                let Some(def) = relation.fields.get(id) else {
+        if carried {
+            for (key, row) in &frame.world.rows {
+                let relation = &plan.relations[&key.relation];
+                if relation.scope != Scope::PerSession {
                     continue;
-                };
-                visit_handles(&plan, def.ty.ty, value, &mut |id, interface| {
-                    edges.insert((id, interface));
-                })
-                .map_err(|_| ReasonClass::Policy)?;
+                }
+                for (id, value) in &row.fields {
+                    let Some(def) = relation.fields.get(id) else {
+                        continue;
+                    };
+                    visit_handles(&plan, def.ty.ty, value, &mut |id, interface| {
+                        edges.insert((id, interface));
+                    })
+                    .map_err(|_| ReasonClass::Policy)?;
+                }
             }
         }
         edges.retain(|&(_, interface)| reads_instance(&plan, definition.function, interface));
@@ -824,29 +829,21 @@ impl Execution<'_> {
         }
         let assets = self
             .application
-            .assets(self.store, part.installed.hash)
+            .assets(self.store, installed.hash)
             .map_err(|_| ReasonClass::Invalid)?;
         let verified = assets
-            .root(part.installed.hash)
+            .root(installed.hash)
             .ok_or(ReasonClass::Invalid)?
             .installed
             .verified();
-        let mut frame = composition::Frame::directory(
-            part.installed.hash,
-            Id::from_bytes(part.instance),
-            calls.session.clone(),
-            part.caller.clone(),
-            std::mem::take(&mut part.world),
-            calls.revision,
-        );
-        let trail = Trail::argument(&part.installed);
+        let trail = Trail::argument(installed);
         let mut protected = BTreeMap::new();
         for (id, interface) in edges {
-            let target = self.foreign_instance(calls.known, id)?;
+            let target = self.foreign_instance(known, id)?;
             let mut audience = labels.public();
             let shown = live.project_handle(
                 peer,
-                &mut frame,
+                frame,
                 &verified,
                 (id, interface, &mut audience),
                 target,
@@ -861,7 +858,6 @@ impl Execution<'_> {
                 protected.insert(id, audience);
             }
         }
-        part.world = frame.world;
         if !protected.is_empty() {
             inputs::observe_instances(argument, &protected, labels).ok_or(ReasonClass::Policy)?;
         }

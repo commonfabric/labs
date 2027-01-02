@@ -56,7 +56,24 @@ impl Machine<'_, '_, '_> {
         }
     }
 
+    /// The row that a reference leads to. A row that this reader may not know of
+    /// reads as one that is gone (DATA-15).
     pub(super) fn row(&self, key: &RowKey) -> Option<&Row> {
+        let gone = self
+            .environment
+            .gone
+            .is_some_and(|gone| gone.contains_key(key));
+        let world = self.environment.world;
+        if (gone || world.tombstones.contains_key(key) || world.omitted.contains_key(key))
+            && !self.overlay.rows.contains_key(key)
+        {
+            return None;
+        }
+        self.scanned_row(key)
+    }
+
+    /// The row that a scan of its list comes to.
+    fn scanned_row(&self, key: &RowKey) -> Option<&Row> {
         self.row_with(key, || self.environment.world.rows.get(key))
     }
 
@@ -143,10 +160,14 @@ impl Machine<'_, '_, '_> {
         if self.trace_reads {
             self.overlay.reads.rows.insert(key.clone());
         }
-        let row = self.row_existence(key)?;
+        // A row that the host left out has the label of a row that is gone.
+        let row = crate::cfc::membership_bound(self.environment.world, key.relation, self.labels)
+            .map_err(|_| Failure::policy_unavailable())?;
         Self::join(self.labels, &row, &link.label)
     }
 
+    /// Observes whether the row exists. A row that this reader may not know of
+    /// gives the failure of a row that is gone, under the same label (DATA-15).
     fn observe_existence(&mut self, key: &RowKey, link: &Datum) -> Step<()> {
         let label = self.link_label(key, link)?;
         self.use_read_label(&label)?;
@@ -169,24 +190,50 @@ impl Machine<'_, '_, '_> {
                     })
             })
             .or_else(|| {
-                self.environment
-                    .world
-                    .tombstones
-                    .get(key)
-                    .filter(|_| self.environment.in_scope(key))
-            });
+                let world = self.environment.world;
+                let removed = world.tombstones.get(key);
+                removed.filter(|_| self.environment.in_scope(key))
+            })
+            .or_else(|| self.environment.gone?.get(key));
         if let Some(actual) = last_existence.cloned() {
+            // The join can drop the evidence that releases the row's own label.
+            // That refuses the read, and it does not make the row look removed.
+            let clearance = self.environment.session.clearance();
+            if !self.labels.can_access_id(clearance, &actual)? {
+                return Err(Failure::removed_row());
+            }
             let label = Self::join(self.labels, &label, &actual)?;
             self.use_read_label(&label)?;
         }
         Ok(())
     }
 
+    /// Whether an earlier event or this one removed the missing row. A browser
+    /// cannot tell, and does not have every row.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn removed(&self, key: &RowKey) -> bool {
+        let world = self.environment.world;
+        let gone = &self.environment.gone;
+        world.partial
+            || world.omitted.contains_key(key)
+            || world.tombstones.contains_key(key)
+            || gone.is_some_and(|gone| gone.contains_key(key))
+            || self
+                .overlay
+                .staged
+                .iter()
+                .any(|entry| matches!(&entry.change, Change::Remove(row) if row == key))
+    }
+
     pub(super) fn existence(&mut self, key: &RowKey, link: &Datum) -> Step<&Row> {
         self.observe_existence(key, link)?;
         // Updating the observation leaves the overlay and snapshot unchanged.
         // Borrow the authenticated row so field reads copy only that field.
-        Ok(self.row(key).ok_or(RunFault::MissingRow)?)
+        match self.row(key) {
+            Some(row) => Ok(row),
+            None if self.removed(key) => Err(Failure::removed_row()),
+            None => Err(RunFault::MissingRow.into()),
+        }
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -326,8 +373,10 @@ impl Machine<'_, '_, '_> {
 
     pub(super) fn exists(&mut self, link: &Datum) -> Step<bool> {
         let key = Self::row_key(link)?;
-        self.observe_existence(key, link)?;
-        Ok(self.row(key).is_some())
+        match self.observe_existence(key, link) {
+            Err(failure) if failure.is_removed_row() => Ok(false),
+            observed => observed.map(|()| self.row(key).is_some()),
+        }
     }
 
     /// Reads the field from the current overlay. A handler cannot read a pattern
@@ -1380,6 +1429,12 @@ impl Machine<'_, '_, '_> {
             }
         }
         let attempted = self.operation_label()?;
+        // The handlers of one event commit together, so each change also shows that
+        // the other ones did not fail.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(decided) = self.environment.together {
+            self.labels.depend(&mut self.branch, decided)?;
+        }
         let mut replaced = vec![];
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
@@ -1844,7 +1899,7 @@ impl Machine<'_, '_, '_> {
             self.label_write(&key, *field, &mut value, true, None)?;
             values.insert(*field, value);
         }
-        if self.row(&key).is_some() {
+        if self.scanned_row(&key).is_some() {
             return Err(Failure::invalid_value());
         }
         let row = Row {

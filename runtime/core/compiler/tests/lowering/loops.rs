@@ -862,7 +862,7 @@ export default pattern((s: PatternState<State>) => ({{ run: run(s) }}));"
 
 /// The least work budget that compiles `request`, up to 1,000 more.
 fn least_work(mut request: CompileRequest) -> usize {
-    let (mut refused, mut accepted) = (0, 4 * 1024 * 1024);
+    let (mut refused, mut accepted) = (0, request.limits.work_budget);
     while accepted - refused > 1_000 {
         let budget = (refused + accepted) / 2;
         request.limits.work_budget = budget;

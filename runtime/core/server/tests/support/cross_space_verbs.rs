@@ -685,6 +685,176 @@ async fn a_call_carries_a_structured_argument() {
     spaces.stop().await;
 }
 
+/// A board can keep an instance without reading it, or read it in the call.
+const SHELF: &str = r#"
+import {handler,pattern,type PatternState,type InstanceRef,type Vector,type Default,principalOf}
+    from "@commonfabric/pattern-language";
+type Page = InstanceRef<{n:number}>;
+type State = {saved?:Page;point?:Vector<"numbers">;n:Default<number,7>};
+type Item = {page:Page;point:Vector<"numbers">};
+const keep = handler<{items:Item[]},State>(({items},s)=>{
+    for (const item of items) {
+        s.saved=item.page;
+        s.point=item.point;
+    }
+});
+const see = handler<{page?:Page},State>(({page},s)=>{s.n=page===undefined ? -1 : page.n;});
+export const Shelf = pattern((s:PatternState<State>)=>({
+    keep:keep(s),see:see(s),saved:s.saved,point:s.point,n:s.n,seen:s.saved?.n,
+    signed:principalOf(s.point,"authored-by")!==undefined
+}));
+"#;
+
+const SHARING: &str = r#"
+import {handler,pattern,type PatternState,type InstanceRef,type Verb,type Vector,toVector,type Default}
+    from "@commonfabric/pattern-language";
+type Page = InstanceRef<{n:number}>;
+type Item = {page:Page;point:Vector<"numbers">};
+type Board = InstanceRef<{n:number;keep:Verb<{items:Item[]}>;see:Verb<{page?:Page}>}>;
+type State = {board?:Board;previous?:Page;stored:Default<number,9>};
+const connect = handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const share = handler<{page:Page},State>(({page},s)=>{
+    if (s.board!==undefined) s.board.keep({items:[{page,point:toVector([-2,0.125,3])}]});
+});
+const shareStored = handler<{page:Page},State>(({page},s)=>{
+    if (s.board!==undefined) s.board.keep({items:[{page,point:toVector([s.stored,1])}]});
+});
+const see = handler<{page:Page},State>(({page},s)=>{
+    if (s.board!==undefined) s.board.see({page:s.previous});
+    s.previous=page;
+});
+export const View = pattern((s:PatternState<State>)=>({
+    connect:connect(s),share:share(s),shareStored:shareStored(s),see:see(s),n:42
+}));
+"#;
+
+#[tokio::test]
+async fn a_call_returns_a_reference_to_its_space_with_a_vector() {
+    let mut spaces = Spaces::with(SHELF, SHARING).await;
+    let called = spaces.verb("share", [spaces.receiver()]).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces
+        .board_shows("saved", Value::Ref(spaces.board.1))
+        .await;
+    let bits = [-2.0f32, 0.125, 3.0].map(f32::to_bits);
+    spaces
+        .board_shows("point", Value::Vector(bits.into()))
+        .await;
+    spaces.board_shows("signed", Value::Bool(false)).await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_vector_in_a_call_keeps_the_label_of_its_components() {
+    let mut spaces = Spaces::with(SHELF, SHARING).await;
+    let called = spaces.verb("shareStored", [spaces.receiver()]).await;
+    assert_eq!(refused(&called), Some(ReasonClass::Policy), "{called:?}");
+    spaces.restart(Spaces::open_view).await;
+    find(
+        spaces.server.as_ref().unwrap(),
+        &mut spaces.tab,
+        spaces.board,
+    )
+    .await;
+    let called = spaces.verb("shareStored", [spaces.receiver()]).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    let bits = [9.0f32, 1.0].map(f32::to_bits);
+    spaces
+        .board_shows("point", Value::Vector(bits.into()))
+        .await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_carries_a_local_reference_without_giving_access_to_its_space() {
+    let mut spaces = Spaces::with(SHELF, SHARING).await;
+    let (space, row) = spaces.view;
+    let page = Argument::Handle(row);
+    let called = spaces.verb("share", [page]).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    let target = ExternalInstance {
+        space,
+        instance: Id::from_bytes(row),
+    };
+    let saved = Value::Ref(*target.handle().as_bytes());
+    spaces.restart(|_| {}).await;
+    spaces.board_shows("saved", saved).await;
+    spaces
+        .board_shows("seen", Value::Number(42f64.to_bits()))
+        .await;
+    let nonce = spaces.next();
+    commit(
+        &mut spaces.owner,
+        spaces.home,
+        nonce,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    let mut reader = spaces.server.as_ref().unwrap().connect(3).await;
+    let field = |name| export(&spaces.board_shape, name).id;
+    let shown = read_rows(&mut reader, spaces.board, field("n")).await;
+    assert_value(&shown, Value::Number(7f64.to_bits()));
+    assert_hidden(&mut reader, spaces.board, field("seen")).await;
+    let address = format!(
+        "cf://{}/{}/cfrow1:{}",
+        spaces.server.as_ref().unwrap().addr,
+        did(&space),
+        hex::encode(row)
+    );
+    assert_eq!(
+        lookup_address(&mut reader, address).await,
+        Resolved::NotFound
+    );
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_keeps_the_address_of_a_third_space_and_checks_access_at_read_time() {
+    let mut spaces = Spaces::with(SHELF, SHARING).await;
+    let server = spaces.server.as_ref().unwrap();
+    let (home, other, _) = installed(server, 12, BOARD, &[]).await;
+    find(server, &mut spaces.tab, other).await;
+    let (space, instance) = other;
+    let page = Argument::ExternalInstance { space, instance };
+    let called = spaces.verb("share", [page]).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    let target = ExternalInstance {
+        space,
+        instance: Id::from_bytes(instance),
+    };
+    spaces
+        .board_shows("saved", Value::Ref(*target.handle().as_bytes()))
+        .await;
+    let seen = export(&spaces.board_shape, "seen").id;
+    let shown = read_rows(&mut spaces.tab, spaces.board, seen).await;
+    assert_value(&shown, Value::Number(0f64.to_bits()));
+    spaces.role_in(home, None).await;
+    assert_hidden(&mut spaces.tab, spaces.board, seen).await;
+    spaces
+        .board_shows("seen", Value::Number(0f64.to_bits()))
+        .await;
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_called_verb_reads_an_optional_instance_when_present() {
+    let mut spaces = Spaces::with(SHELF, SHARING).await;
+    spaces.restart(Spaces::open_view).await;
+    find(
+        spaces.server.as_ref().unwrap(),
+        &mut spaces.tab,
+        spaces.view,
+    )
+    .await;
+    for expected in [-1., 42.] {
+        let page = Argument::Handle(spaces.view.1);
+        let called = spaces.verb("see", [page]).await;
+        assert_eq!(refused(&called), None, "{called:?}");
+        spaces.count(expected).await;
+    }
+    spaces.stop().await;
+}
+
 /// The view with a draft, and a button that sends it.
 fn drafting() -> String {
     VIEW.replace("type Default,", "type Default,type PerSession,")
@@ -2583,6 +2753,224 @@ export const Board = pattern((s:PatternState<State>)=>({
     let started = spaces.direct("start", vec![]).await;
     assert_eq!(refused(&started), None, "{started:?}");
     spaces
+}
+
+/// The board's space runs the call from the view as an event of its own. Everybody who
+/// reads the board's count would learn from it whether the person's limit is large. The
+/// view's space has stored only the call before this is known.
+#[tokio::test]
+async fn a_called_space_does_not_show_whether_a_private_value_fails_a_nested_call() {
+    for (limit, reason) in [(1, ReasonClass::Policy), (100, ReasonClass::Handler)] {
+        let board = BOARD
+            .replace(
+                "{pattern,",
+                "{pattern,type InstanceRef,type Verb,type PerUser,type Confidential,type CurrentPrincipal,",
+            )
+            .replace(
+                "type State = {",
+                &format!(
+                    r#"type Own = readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}}];
+interface Checking {{check:Verb<void>}}
+type Limits = {{limit:PerUser<Confidential<Default<number,{limit}>,Own>>}};
+const check = handler<void,Limits>((_,s)=>{{
+    if (s.limit>10) throw new Error("The limit is too large.");
+}});
+const Limited = pattern<Limits,Checking>((s:PatternState<Limits>)=>({{check:check(s)}}));
+const start = handler<void,State>((_,s)=>{{
+    const guard: InstanceRef<Checking> = Limited({{}});
+    s.guard=guard;
+}});
+type State = {{guard?:InstanceRef<Checking>;"#
+                ),
+            )
+            .replace("s.last=issuer;", "s.last=issuer;\n    const guard = s.guard;\n    if (guard!==undefined) guard.check();")
+            .replace("add:add(s)", "add:add(s),start:start(s)");
+        let mut spaces = Spaces::with(&board, VIEW).await;
+        let started = spaces.direct("start", vec![]).await;
+        assert_eq!(refused(&started), None, "{started:?}");
+        let called = spaces.verb("addOne", []).await;
+        assert_eq!(refused(&called), Some(reason), "{limit}: {called:?}");
+        spaces.count(0.0).await;
+        spaces.stop().await;
+    }
+}
+
+/// The board gets a call only if the whole event of the view commits. So it would
+/// learn whether a private limit made another call of the event fail.
+#[tokio::test]
+async fn a_board_does_not_learn_whether_a_private_value_fails_a_call_beside_it() {
+    for (limit, reason) in [(1, ReasonClass::Policy), (100, ReasonClass::Handler)] {
+        let view = VIEW
+            .replace(
+                "{pattern,",
+                "{pattern,type PerUser,type Confidential,type CurrentPrincipal,",
+            )
+            .replace(
+                "type State = {board?:Board;",
+                &format!(
+                    r#"type Own = readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}}];
+interface Checking {{check:Verb<void>;open:Verb<void>}}
+type Limits = {{limit:PerUser<Confidential<Default<number,{limit}>,Own>>;size:Default<number,1>}};
+const check = handler<void,Limits>((_,s)=>{{
+    if (s.limit>10) throw new Error("The limit is too large.");
+}});
+const open = handler<void,Limits>((_,s)=>{{
+    if (s.size>10) throw new Error("The size is too large.");
+}});
+const Limited = pattern<Limits,Checking>((s:PatternState<Limits>)=>({{
+    check:check(s),open:open(s)
+}}));
+interface Passing {{take:Verb<{{board:Board}}>;pass:Verb<void>}}
+type Passed = {{board?:Board}};
+const take = handler<{{board:Board}},Passed>(({{board}},s)=>{{s.board=board;}});
+const pass = handler<void,Passed>((_,{{board}})=>{{
+    if (board===undefined) throw new Error("Not connected.");
+    board.add({{by:1}});
+}});
+const Relay = pattern<Passed,Passing>((s:PatternState<Passed>)=>({{
+    take:take(s),pass:pass(s)
+}}));
+type State = {{guard?:InstanceRef<Checking>;relay?:InstanceRef<Passing>;board?:Board;"#
+                ),
+            )
+            .replace(
+                "const reset =",
+                r#"const start = handler<void,State>((_,s)=>{
+    const guard: InstanceRef<Checking> = Limited({});
+    const relay: InstanceRef<Passing> = Relay({});
+    s.guard=guard;
+    s.relay=relay;
+});
+const link = handler<{board:Board},State>(({board},{relay})=>{
+    if (relay===undefined) throw new Error("Not started.");
+    relay.take({board});
+});
+const first = handler<void,State>((_,{board,guard})=>{
+    if (board===undefined || guard===undefined) throw new Error("Not connected.");
+    board.add({by:1});
+    board.add({by:1});
+    guard.check();
+});
+const last = handler<void,State>((_,{board,guard})=>{
+    if (board===undefined || guard===undefined) throw new Error("Not connected.");
+    guard.check();
+    board.add({by:1});
+});
+const onward = handler<void,State>((_,{relay,guard})=>{
+    if (relay===undefined || guard===undefined) throw new Error("Not connected.");
+    relay.pass();
+    guard.check();
+});
+const beside = handler<void,State>((_,{board,relay,guard})=>{
+    if (board===undefined || relay===undefined || guard===undefined)
+        throw new Error("Not connected.");
+    board.add({by:1});
+    relay.pass();
+    guard.open();
+});
+const reset ="#,
+            )
+            .replace(
+                "reset:reset(s),",
+                "start:start(s),link:link(s),first:first(s),last:last(s),onward:onward(s),beside:beside(s),\
+                 reset:reset(s),",
+            );
+        let mut spaces = Spaces::new(&view).await;
+        let started = spaces.verb("start", []).await;
+        assert_eq!(refused(&started), None, "{started:?}");
+        let receiver = spaces.receiver();
+        let linked = spaces.verb("link", [receiver]).await;
+        assert_eq!(refused(&linked), None, "{linked:?}");
+        // Everybody may know what the view has, so only the limit can matter.
+        spaces.restart(Spaces::open_view).await;
+        for name in ["first", "last", "onward"] {
+            let called = spaces.verb(name, []).await;
+            assert_eq!(
+                refused(&called),
+                Some(reason),
+                "{limit}: {name}: {called:?}"
+            );
+            spaces.count(0.0).await;
+        }
+        let called = spaces.verb("beside", []).await;
+        assert_eq!(refused(&called), None, "{limit}: {called:?}");
+        spaces.count(2.0).await;
+        spaces.stop().await;
+    }
+}
+
+/// Only the members of the view's space may know its data. The handler reads none, but a
+/// verb beside the call does, and the board gets the call only if that one commits.
+#[tokio::test]
+async fn a_board_does_not_learn_what_a_closed_space_decided_beside_its_call() {
+    let view = VIEW
+        .replace(
+            "type State = {board?:Board;",
+            r#"interface Checking {check:Verb<void>;still:Verb<void>}
+type Limits = {size:Default<number,1>};
+const check = handler<void,Limits>((_,s)=>{
+    if (s.size>10) throw new Error("The size is too large.");
+});
+const still = handler<void,Limits>(()=>{});
+const grow = handler<void,Limits>((_,s)=>{s.size=100;});
+const Limited = pattern((s:PatternState<Limits>)=>({
+    check:check(s),still:still(s),grow:grow(s)
+}));
+type State = {guard?:InstanceRef<Checking>;board?:Board;"#,
+        )
+        .replace(
+            "const reset =",
+            r#"const start = handler<void,State>((_,s)=>{
+    const guard: InstanceRef<Checking> = Limited({});
+    s.guard=guard;
+});
+type Both = {board:Board;guard:InstanceRef<Checking>};
+const first = handler<Both,State>(({board,guard})=>{ board.add({by:1}); guard.check(); });
+const last = handler<Both,State>(({board,guard})=>{ guard.check(); board.add({by:1}); });
+const quiet = handler<Both,State>(({board,guard})=>{ board.add({by:1}); guard.still(); });
+const reset ="#,
+        )
+        .replace(
+            "reset:reset(s),",
+            "start:start(s),first:first(s),last:last(s),quiet:quiet(s),reset:reset(s),",
+        );
+    let mut spaces = Spaces::new(&view).await;
+    let started = spaces.verb("start", []).await;
+    assert_eq!(refused(&started), None, "{started:?}");
+    let query = "SELECT id FROM instances WHERE id<>?";
+    let guard: [u8; 32] = spaces
+        .database(spaces.view)
+        .query_row(query, [spaces.view.1], |row| row.get(0))
+        .unwrap();
+    // The session learns the guard's address before it names it.
+    let shape = described(&mut spaces.tab, (spaces.view.0, guard)).await;
+    let both = |spaces: &Spaces| [spaces.receiver(), Argument::Handle(guard)];
+    let given = both(&spaces);
+    let quiet = spaces.verb("quiet", given).await;
+    assert_eq!(refused(&quiet), None, "{quiet:?}");
+    spaces.count(1.0).await;
+    for name in ["first", "last"] {
+        let given = both(&spaces);
+        let called = spaces.verb(name, given).await;
+        assert_eq!(
+            refused(&called),
+            Some(ReasonClass::Policy),
+            "{name}: {called:?}"
+        );
+        spaces.count(1.0).await;
+    }
+    let guard = (spaces.view.0, guard);
+    let grow = export(&shape, "grow").id;
+    let grow = spaces.event(guard, shape.plan_hash, grow, BTreeMap::new());
+    let grown = reply(&mut spaces.tab, grow).await;
+    assert_eq!(refused(&grown), None, "{grown:?}");
+    for name in ["first", "last"] {
+        let given = both(&spaces);
+        let called = spaces.verb(name, given).await;
+        assert_eq!(refused(&called), Some(ReasonClass::Handler), "{called:?}");
+        spaces.count(1.0).await;
+    }
+    spaces.stop().await;
 }
 
 #[tokio::test]

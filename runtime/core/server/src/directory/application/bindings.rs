@@ -11,7 +11,7 @@ use crate::{
 use commonfabric_core_exec::{
     cfc::integrity_floor,
     client::{
-        BrowserSubscription, RowEdit,
+        BrowserSubscription, RowEdit, SessionValue,
         release::{CheckedFrame, Recipient, Release},
         views,
     },
@@ -29,6 +29,8 @@ use std::{
 pub(in crate::directory) struct Ui {
     pub(super) inputs: Option<Vec<[u32; 3]>>,
     pub(super) edits: std::cell::RefCell<Controls>,
+    /// The rows that the values of the tab name which the last event carried.
+    pub(super) named: std::cell::RefCell<BTreeMap<FieldUse, BTreeSet<[u8; 32]>>>,
     /// What the last run leaves in the tab of its event (CLIENT-54).
     pub(super) returned: std::cell::RefCell<Option<client::TabChanges>>,
 }
@@ -67,8 +69,7 @@ impl Ui {
     pub(super) fn with_inputs(inputs: Vec<[u32; 3]>) -> Self {
         Self {
             inputs: Some(inputs),
-            edits: Default::default(),
-            returned: Default::default(),
+            ..Default::default()
         }
     }
 
@@ -131,7 +132,7 @@ impl Ui {
     }
 }
 
-pub(super) fn portable(shape: &FactoredLabel) -> Option<Label> {
+pub(crate) fn portable(shape: &FactoredLabel) -> Option<Label> {
     shape.exchange_units().is_empty().then(|| Label {
         confidentiality: shape.confidentiality().to_vec(),
         integrity: shape.integrity().to_vec(),
@@ -838,7 +839,7 @@ pub(crate) fn resumed_controls(
         .unwrap_or_default()
 }
 
-type Defaults = BTreeMap<FieldUse, (views::Field, Option<commonfabric_core_exec::Datum>)>;
+type Defaults = BTreeMap<FieldUse, (views::Field, client::Replaced)>;
 
 /// CLIENT-90 binds a review to the same session-scoped controls used to
 /// project the mounted template, including conditionally visible actions.
@@ -846,10 +847,20 @@ pub(super) fn apply_controls(
     controls: &State,
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
+    session: &BrowserSession,
+    complete: &BTreeSet<RelationId>,
     world: &mut World,
     labels: &mut LabelDictionary,
 ) -> Option<Defaults> {
-    apply_fields(&controls.lock().ok()?.controls, plan, policy, world, labels)
+    apply_fields(
+        &controls.lock().ok()?.controls,
+        plan,
+        policy,
+        session,
+        complete,
+        world,
+        labels,
+    )
 }
 
 /// Puts the session fields of one instance into its world. Returns the values
@@ -858,16 +869,23 @@ pub(super) fn apply_fields(
     fields: &Controls,
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
+    session: &BrowserSession,
+    complete: &BTreeSet<RelationId>,
     world: &mut World,
     labels: &mut LabelDictionary,
 ) -> Option<Defaults> {
+    let (session, _) = policy.session(session, 0, labels).ok()?;
+    let reader = session.clearance();
     let mut saved = BTreeMap::new();
     for (field, packed) in fields {
-        let key = client::session_key(policy.instance, field.relation, policy.partition);
         let ty = &plan.relations[&field.relation].fields[&field.field].ty;
         let value = packed.restore(plan, ty, labels).ok()?;
-        let default = world.rows.get_mut(&key)?.fields.insert(field.field, value);
-        saved.insert(field.clone(), (packed.clone(), default));
+        let loaded = |relation| complete.contains(&relation);
+        let at = (plan, policy);
+        let value = SessionValue::new(world, plan, ty, value, reader, &loaded, labels).ok()?;
+        let row = client::session_key(policy.instance, field.relation, policy.partition);
+        let replaced = value.store(world, at, &row, field.field).ok()?;
+        saved.insert(field.clone(), (packed.clone(), replaced));
     }
     Some(saved)
 }
@@ -879,14 +897,9 @@ pub(super) fn restore_controls(
     policy: &BrowserPolicy,
     world: &mut World,
 ) -> Option<()> {
-    for (field, (_, default)) in saved {
+    for (field, (_, replaced)) in saved {
         let key = client::session_key(policy.instance, field.relation, policy.partition);
-        let fields = &mut world.rows.get_mut(&key)?.fields;
-        if let Some(value) = default {
-            fields.insert(field.field, value);
-        } else {
-            fields.remove(&field.field);
-        }
+        replaced.restore(world, &key)?;
     }
     Some(())
 }
@@ -1067,6 +1080,8 @@ impl Execution<'_> {
             &fields,
             &installed.plan,
             &current.policy,
+            &current.session,
+            &current.complete,
             &mut current.world,
             &mut current.labels,
         )?;
@@ -1479,6 +1494,8 @@ impl Subscription {
                 &mount.controls,
                 plan,
                 &projection.policy,
+                &projection.session,
+                &projection.complete,
                 &mut projection.world,
                 &mut projection.labels,
             )?
@@ -1709,7 +1726,8 @@ impl Subscription {
                     if let Some(editor) = verified.text_editor(template_id, hole_id)
                         && let Some(field) = policy.inputs.get(&editor.input)
                         && field.field == editor.field
-                        && let Some((control, Some(default))) = saved.get(field)
+                        && let Some((control, replaced)) = saved.get(field)
+                        && let Some(default) = &replaced.value
                     {
                         crate::exec_core::restore_editor(output, hole.field, control, default);
                     }
@@ -2776,7 +2794,17 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Per
                     &Default::default(),
                 )
                 .unwrap();
-                apply_controls(&controls, &plan, &policy, &mut world, &mut labels).unwrap();
+                let complete = Default::default();
+                apply_controls(
+                    &controls,
+                    &plan,
+                    &policy,
+                    &member,
+                    &complete,
+                    &mut world,
+                    &mut labels,
+                )
+                .unwrap();
                 let identity = SpaceIdentity::new(&[7; 32]);
                 let bindings = Default::default();
                 let authority = Default::default();
@@ -4293,24 +4321,17 @@ export const Links=pattern((s:PatternState<State>)=>({
             labels: vec![],
             references: Default::default(),
         };
-        let saved = [
-            (
-                FieldUse {
-                    relation,
-                    field: FieldId(0),
-                },
-                (packed.clone(), Some(prior.clone())),
-            ),
-            (
-                FieldUse {
-                    relation,
-                    field: FieldId(1),
-                },
-                (packed, None),
-            ),
-        ]
-        .into();
-        restore_controls(saved, &policy, &mut world).unwrap();
+        let saved = [(FieldId(0), Some(prior.clone())), (FieldId(1), None)];
+        let saved = saved.into_iter().map(|(field, value)| {
+            let buried = vec![];
+            let replaced = client::Replaced {
+                field,
+                value,
+                buried,
+            };
+            (FieldUse { relation, field }, (packed.clone(), replaced))
+        });
+        restore_controls(saved.collect(), &policy, &mut world).unwrap();
         assert_eq!(world.rows[&key].fields, [(FieldId(0), prior)].into());
     }
 

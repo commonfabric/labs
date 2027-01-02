@@ -278,8 +278,13 @@ async fn exercise(kind: Call) {
     ));
     let receipt = call(&mut sender, parent, 42, child_id).await;
     if kind != Call::Admitted {
+        // The same class as for an event that a person sends to the verb.
+        let expected = match kind {
+            Call::Unproved => ReasonClass::NotFound,
+            _ => ReasonClass::Policy,
+        };
         assert!(
-            matches!(&receipt, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+            matches!(&receipt, Outcome::Refused { reason } if reason.class() == expected),
             "{receipt:?}"
         );
     } else {

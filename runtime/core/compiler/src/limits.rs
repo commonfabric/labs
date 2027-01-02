@@ -10,6 +10,10 @@ pub(crate) const STACK_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_MODULE_BYTES: usize = 64 * 1024;
 
 const MAX_DEPTH: usize = 128;
+
+/// The default work budget and the most that a request can ask for.
+pub(crate) const MAX_WORK: usize = 8 * 1024 * 1024;
+
 const MAX_MODULE_MARKERS: usize = 2048;
 const MAX_CHAIN: usize = MAX_DEPTH * 2;
 
@@ -22,7 +26,7 @@ pub struct Limits {
     /// Lexical nesting, capped at 128 even for trusted callers.
     pub max_nesting_depth: usize,
     /// Charges source bytes, syntax nodes and link work, including the
-    /// size of copied names. Hard ceiling of 8 Mi units.
+    /// size of copied names, capped at the default of 8 Mi units.
     pub work_budget: usize,
 }
 
@@ -32,7 +36,7 @@ impl Default for Limits {
             max_total_bytes: 1024 * 1024,
             max_modules: 256,
             max_nesting_depth: MAX_DEPTH,
-            work_budget: 4 * 1024 * 1024,
+            work_budget: MAX_WORK,
         }
     }
 }
@@ -66,7 +70,7 @@ pub(crate) fn validate(request: &CompileRequest) -> Result<Budget, Diagnostic> {
         ));
     }
     let mut remaining = limits.max_total_bytes.min(4 * 1024 * 1024);
-    let mut budget = Budget(limits.work_budget.min(8 * 1024 * 1024));
+    let mut budget = Budget(limits.work_budget.min(MAX_WORK));
     let has_guest = request
         .modules
         .iter()

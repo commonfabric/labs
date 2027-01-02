@@ -378,14 +378,19 @@ transport carries unchanged.
   count, then the policy record. A nonempty frame identifiers blob is a list of
   u32 subscription and policy record pairs. A split frame carries the full
   dictionary. Each fragment installs only its subscriptions' policy records.
-  Every first message of one session names the same session identifier,
-  whichever space and instance it is for. When any policy carries child slots or
-  durable event targets, the policy records are followed by one child slot table
-  per policy in subscription order. Each table ends with a reserved u32 zero.
-  Only applied sub-patterns have slots in this table. An instance shown by a
-  page has its address in the view and its own subscription. If any child has a
-  durable event target, one more table per policy follows in the same order.
-  Each entry pairs a 32-byte child plan hash with a 32-byte instance ID.
+  Behind the floors, a policy record can carry a list of 32-byte row identities
+  in ascending order, marked by the reserved u32 0xFFFFFFFB. Optional references
+  in the values of the page name these rows, and this reader does not find them
+  (DATA-15). Only a session that understands `removed-rows` gets the list
+  (CONN-5). Every first message of one session names the same session
+  identifier, whichever space and instance it is for. When any policy carries
+  child slots or durable event targets, the policy records are followed by one
+  child slot table per policy in subscription order. Each table ends with a
+  reserved u32 zero. Only applied sub-patterns have slots in this table. An
+  instance shown by a page has its address in the view and its own subscription.
+  If any child has a durable event target, one more table per policy follows in
+  the same order. Each entry pairs a 32-byte child plan hash with a 32-byte
+  instance ID.
 - A first or correlated delta carries the subscribe or window request ID it
   answers. Zero on a delta denotes an unsolicited update. The server checks the
   requested slice and the browser applies the same window to its confirmed query

@@ -14,9 +14,9 @@ use crate::{
         gesture::{TemplatePress, verify_gesture},
         restore,
         routing::{NOBODY, Publication, RuleWriter, press_id},
-        views::InstancePlan,
+        views::{InstancePlan, members_label},
     },
-    exec_core::{ExecSpaceCore, Retry, answers::Kept, columns},
+    exec_core::{ExecSpaceCore, Retry, answers::Kept, columns, joined},
     lifecycle::{now, statement},
     plans::verified::{SpacePlans, declared},
     protocol::{
@@ -35,7 +35,7 @@ use commonfabric_core_exec::{
         page_request,
     },
     roles::{self, SpaceRoles},
-    runtime::{Change, Destination, Run, WritePolicy, apply_rows, setter_field},
+    runtime::{Change, Destination, Run, apply_rows, setter_field},
     space_instance::{
         AdminError, PrincipalId, Role, SpaceInstance, following, needed_role, response_role,
         write_scope,
@@ -67,7 +67,6 @@ use super::{
     compose::{Effects, ProjectionFor, Trail},
     layout,
 };
-use commonfabric_core_exec::runtime::Staged;
 use commonfabric_core_store::schema::outcome::ObservationLabel;
 use deliver::{Delivered, Participant, Runs};
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
@@ -79,17 +78,6 @@ struct Placed {
     at: Option<usize>,
     /// The owner and the position that the row had before the event.
     former: Option<([u8; 32], Option<u64>)>,
-}
-
-/// What an outcome tells of the event's own handler and of a verb that it called.
-/// The caller may know it only if they may know both.
-fn joined(
-    own: Option<ObservationLabel>,
-    called: Option<ObservationLabel>,
-) -> Option<ObservationLabel> {
-    let mut own = own?;
-    own.with_call(&called?);
-    Some(own)
 }
 
 /// The most instances of one press that only its tab names and whose fields the
@@ -467,6 +455,7 @@ impl Live {
                 preview,
                 now() as i64,
                 Some(prefix),
+                None,
             )
         })
         .map_err(|_| ReasonClass::Unavailable)?;
@@ -562,6 +551,7 @@ impl Live {
         let delta = BatchReport {
             durable: report.durable.clone(),
             changed: report.changed.clone(),
+            reshaped: report.reshaped.clone(),
             parts: report.parts.clone(),
             ..Default::default()
         };
@@ -737,6 +727,7 @@ impl Live {
                         true,
                         now() as i64,
                         Some(&prefix),
+                        None,
                     )
                 })?;
             let Ok((overlay, requests, effects)) = prepared else {
@@ -1507,6 +1498,7 @@ impl Live {
                             false,
                             now() as i64,
                             Some(&prefix),
+                            None,
                         )
                     })?
                 } else {
@@ -1914,6 +1906,10 @@ impl Live {
                                     (edits.as_deref(), returned.clone()),
                                     std::mem::take(&mut session),
                                 )?;
+                            }
+                            if let Some((engine, ui)) = self.engine.as_mut().zip(ui) {
+                                let page = (instance, installed.hash);
+                                engine.carry(peer, page, &ui.named.take());
                             }
                         }
                         let outcome = Outcome::Receipt(receipt);
@@ -2747,6 +2743,7 @@ impl ExecSpaceCore {
                         child.ui = Some(Ui {
                             inputs: None,
                             edits: Default::default(),
+                            named: Default::default(),
                             returned: Default::default(),
                         });
                         application = Some(Box::new(applied));
@@ -2970,6 +2967,7 @@ impl Execution<'_> {
                     registry,
                     full,
                     request_time,
+                    None,
                     None,
                 )
             };
@@ -3299,7 +3297,8 @@ impl Execution<'_> {
         Ok((overlay, vec![], effects))
     }
 
-    /// Runs an event and prepares what it stores.
+    /// Runs an event and prepares what it stores. `decided` is what an earlier run of
+    /// the event found that its handlers read.
     #[allow(clippy::too_many_arguments)]
     fn prepare(
         &self,
@@ -3312,6 +3311,7 @@ impl Execution<'_> {
         full: bool,
         request_time: i64,
         prefix: Option<&Prefix>,
+        decided: Option<&commonfabric_core_kernel::FactoredLabel>,
     ) -> Result<Prepared, ReasonClass> {
         let seen = Default::default();
         let prepared = self.prepare_event(
@@ -3324,6 +3324,7 @@ impl Execution<'_> {
             full,
             request_time,
             prefix,
+            decided,
             &seen,
         );
         let class = match prepared {
@@ -3369,6 +3370,7 @@ impl Execution<'_> {
         full: bool,
         request_time: i64,
         prefix: Option<&Prefix>,
+        decided: Option<&commonfabric_core_kernel::FactoredLabel>,
         seen: &std::cell::RefCell<Option<Option<ObservationLabel>>>,
     ) -> Result<Prepared, ReasonClass> {
         let plan = &installed.plan;
@@ -3485,9 +3487,9 @@ impl Execution<'_> {
                 {
                     return None;
                 }
-                // A press resolves its instance handles below. Other events
-                // need the stored rows that refer to those instances.
-                let unresolved = !matches!(input, Input::Verb(..))
+                // A press or call resolves its instance handles below. Other
+                // events need the stored rows that refer to those instances.
+                let unresolved = !matches!(input, Input::Verb(..) | Input::Call(_))
                     && commonfabric_core_exec::instances::contains_instance_handle(plan, ty);
                 super::cursor::handler(plan, handler, rows, unresolved)
             })
@@ -3580,6 +3582,7 @@ impl Execution<'_> {
                     true,
                     request_time,
                     prefix,
+                    decided,
                 );
             }
             if !projection.borrowed.is_empty() || !projection.external_fields.is_empty() {
@@ -3650,6 +3653,7 @@ impl Execution<'_> {
             origins,
             policy,
             session,
+            complete: complete_relations,
             mut world,
             home_inputs,
             external_fields,
@@ -3817,16 +3821,12 @@ impl Execution<'_> {
                     crate::resolve::valid_tab_values(plan, definition, &policy, &world, &values)
                 })
                 .ok_or(ReasonClass::Invalid)?;
-            let fields = values
-                .fields
-                .iter_mut()
-                .map(|((row, field), value)| (row.relation, *field, value));
-            let listed = values.lists.iter_mut().flat_map(|(&relation, rows)| {
-                rows.iter_mut()
-                    .flat_map(move |row| row.fields.iter_mut().map(move |(&f, v)| (relation, f, v)))
-            });
-            for (relation, field, value) in fields.chain(listed) {
-                let ty = plan.relations[&relation].fields[&field].ty.ty;
+            if let Some(ui) = &installed.ui {
+                let named = crate::exec_core::demand::stated_rows(plan, &values);
+                ui.named.replace(named);
+            }
+            for (slot, value) in values.iter_mut() {
+                let ty = plan.relations[&slot.relation].fields[&slot.field].ty.ty;
                 super::inputs::instance_arguments(plan, ty, value, &mut kept, &mut external, true)
                     .ok_or(ReasonClass::Invalid)?;
             }
@@ -4088,6 +4088,33 @@ impl Execution<'_> {
                 }
             }
             supplied = Some(argument);
+        } else if let Input::Call(call) = input {
+            let mut argument =
+                commonfabric_core_exec::across::transfer(call.argument, call.labels, &mut labels)?;
+            external.clone_from(call.external);
+            if commonfabric_core_exec::instances::contains_instance_handle(
+                plan,
+                definition.argument_row_type,
+            ) {
+                let mut frame = crate::exec_core::composition::Frame::directory(
+                    installed.hash,
+                    Id::from_bytes(instance),
+                    session.clone(),
+                    caller.clone(),
+                    world,
+                    positions.space,
+                );
+                self.show_argument(
+                    (self.live.ok_or(ReasonClass::Unavailable)?, call.session),
+                    (installed, handler),
+                    &mut frame,
+                    (&external, false),
+                    &mut argument,
+                    &mut labels,
+                )?;
+                world = frame.world;
+            }
+            supplied = Some(argument);
         }
         let stated = tab_label.clone().unwrap_or_else(|| labels.public());
         if let Some(label) = tab_label {
@@ -4109,7 +4136,8 @@ impl Execution<'_> {
                 }
             }
         }
-        self.admit_calls(plan, handler, &mut world, &mut labels)?;
+        commonfabric_core_exec::runtime::admit_calls(plan, handler, &mut world, &mut labels)
+            .map_err(|_| ReasonClass::Policy)?;
         // Only these events write to a list of another instance so far.
         let lends = installed.branch.is_none()
             && matches!(input, Input::Verb(..) | Input::Call(_) | Input::Response(_));
@@ -4123,6 +4151,36 @@ impl Execution<'_> {
                 &mut world,
                 &mut labels,
             );
+        }
+        // The browser holds no session field of an instance that the
+        // server draws inside a page.
+        let mut drawn_by_server = false;
+        if installed.ui.is_some()
+            && matches!(input, Input::Verb(..))
+            && let (Some(live), Some(peer)) = (self.live, peer)
+            && installed.branch.is_none()
+            && !self.replaying
+            && !live.has_page(peer, instance, installed.hash)
+        {
+            drawn_by_server = true;
+            let fields = self.session_fields(peer, instance, installed.hash);
+            for (slot, field) in fields.unwrap_or_default() {
+                let key = client::session_key(instance, slot.relation, policy.partition);
+                let ty = &plan.relations[&slot.relation].fields[&slot.field].ty;
+                let held = field.restore(plan, ty, &mut labels)?;
+                values.fields.entry((key, slot.field)).or_insert(held);
+            }
+        }
+        let gone = client::settle_tab_values(
+            &world,
+            plan,
+            &mut values,
+            caller.clearance(),
+            &|relation| complete_relations.contains(&relation),
+            &mut labels,
+        )?;
+        if !gone.is_empty() {
+            client::tab_lists::restate_lists(&mut world, &values.lists);
         }
         let query_bindings = BTreeMap::new();
         let authority = BTreeMap::new();
@@ -4265,6 +4323,10 @@ impl Execution<'_> {
         };
         let text_edits = self.edits_since(plan);
         let trigger;
+        let together_label = decided
+            .map(|label| labels.intern(label.clone()))
+            .transpose()
+            .map_err(|_| ReasonClass::Policy)?;
         let mut evaluator = Evaluator::new(
             &verified,
             &world,
@@ -4299,11 +4361,12 @@ impl Execution<'_> {
             evaluator.seek = Some(&seek);
         }
         evaluator.text_edits = Some(&text_edits);
-        let mut drawn_by_server = false;
+        evaluator.together = together_label.as_ref();
         let allocations = Default::default();
         if installed.ui.is_some()
             && let Input::Verb(_, m, ..) = input
         {
+            evaluator.gone = Some(&gone);
             if template.is_none()
                 && m.owning_row.as_deref().is_some_and(|id| {
                     client::tab_lists::has_row(&values.lists, id)
@@ -4312,22 +4375,6 @@ impl Execution<'_> {
                 || !client::tab_lists::may_name(&evaluator, &values.lists, &mut labels)
             {
                 return Err(ReasonClass::NotFound);
-            }
-            // The browser holds no session field of an instance that the
-            // server draws inside a page.
-            if let (Some(live), Some(peer)) = (self.live, peer)
-                && installed.branch.is_none()
-                && !self.replaying
-                && !live.has_page(peer, instance, installed.hash)
-            {
-                drawn_by_server = true;
-                let fields = self.session_fields(peer, instance, installed.hash);
-                for (slot, field) in fields.unwrap_or_default() {
-                    let key = client::session_key(instance, slot.relation, policy.partition);
-                    let ty = &plan.relations[&slot.relation].fields[&slot.field].ty;
-                    let held = field.restore(plan, ty, &mut labels)?;
-                    values.fields.entry((key, slot.field)).or_insert(held);
-                }
             }
             evaluator.session_inputs = Some(&values.fields);
         }
@@ -4420,30 +4467,13 @@ impl Execution<'_> {
                     .ok_or(ReasonClass::Invalid)?;
                 argument
             }
-            Input::Call(call) => {
-                let argument = commonfabric_core_exec::across::transfer(
-                    call.argument,
-                    call.labels,
-                    &mut labels,
-                )?;
+            Input::Call(_) => {
+                let argument = supplied.ok_or(ReasonClass::Invalid)?;
                 client::event_relations(plan, definition.argument_row_type, &argument)
                     .ok_or(ReasonClass::Invalid)?;
-                // What the caller read decided that there is a call. That
-                // the handler ran shows it, even if it reads no argument.
-                let caused = labels
-                    .resolve(&argument.label)
-                    .map_err(|_| ReasonClass::Policy)?
-                    .confidentiality()
-                    .to_vec();
-                if !caused.is_empty() {
-                    trigger = labels
-                        .intern(commonfabric_core_kernel::Label {
-                            confidentiality: caused,
-                            ..Default::default()
-                        })
-                        .map_err(|_| ReasonClass::Policy)?;
-                    evaluator.trigger = Some(&trigger);
-                }
+                trigger = commonfabric_core_exec::runtime::caused_by(&argument.label, &mut labels)
+                    .map_err(|_| ReasonClass::Policy)?;
+                evaluator.trigger = Some(&trigger);
                 argument
             }
             Input::Response(response) => {
@@ -4591,6 +4621,7 @@ impl Execution<'_> {
                 true,
                 request_time,
                 prefix,
+                decided,
             );
         }
         let refuse_foreign_files = |run: &Run,
@@ -4628,7 +4659,14 @@ impl Execution<'_> {
         let from_tab = installed.ui.is_some() && matches!(input, Input::Verb(..));
         let mut tab = columns::Tab::of_event(&values);
         let mut sends = run.changes.iter();
-        if from_tab && sends.any(|entry| matches!(entry.change, Change::SendMember(..))) {
+        let sends = sends.any(|entry| matches!(entry.change, Change::SendMember(..)));
+        let mut together = commonfabric_core_exec::runtime::Together::default();
+        if sends {
+            together
+                .ran(&run, &labels)
+                .map_err(|_| ReasonClass::Policy)?;
+        }
+        if from_tab && sends {
             // A called verb can call back into this instance, in the same tab.
             for ((key, field), value) in &values.fields {
                 if let Some(row) = world.rows.get_mut(key) {
@@ -4720,7 +4758,7 @@ impl Execution<'_> {
                 .record_invocation(observation.clone());
             Ok(prepared)
         };
-        let reload = || {
+        let again = |full, decided: Option<&_>| {
             self.prepare(
                 input,
                 installed,
@@ -4728,9 +4766,10 @@ impl Execution<'_> {
                 handler,
                 event,
                 registry,
-                true,
+                full,
                 request_time,
                 prefix,
+                decided,
             )
         };
         // The event's own handler has run. Each call that a run makes runs its
@@ -4768,13 +4807,16 @@ impl Execution<'_> {
             allocations: &allocations,
             carried: from_tab.then_some((&carried, &stated)),
             revision: positions.space,
+            together: together_label.as_ref(),
             full: full || complete,
         };
         let mut fuel = fuel.saturating_sub(run.fuel_used.max(1));
         let mut required = required;
         let mut pending = std::collections::VecDeque::new();
-        // What the tab can have sent to the handler of a run, by the run's number.
-        let mut call_page = None;
+        // The run that makes each call into another space, by the run's number, with the
+        // label of the call. And whether a run has used data of this space.
+        let mut leaving = Vec::new();
+        let mut used_space = false;
         let mut runs = 0;
         // The participant whose handler ran, and whether the event names it.
         let (mut at, mut handler, mut direct) = (0, handler, true);
@@ -4844,6 +4886,53 @@ impl Execution<'_> {
                             .and_then(|label| labels.join_ids(&label, &entry.label).ok())
                             .ok_or(ReasonClass::Policy)?;
                     disclosed.insert(index, label);
+                }
+            }
+            // Whether the run used data of this space matters for the calls that leave it,
+            // also for those of other runs.
+            let calls_from_here = run
+                .changes
+                .iter()
+                .filter_map(|entry| match &entry.change {
+                    Change::SendMember(target, ..) => Some(target.instance()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if !used_space
+                && !(calls_from_here.is_empty() && pending.is_empty() && leaving.is_empty())
+            {
+                let page = match input {
+                    // What the tab can have sent to the handler.
+                    Input::Verb(peer, ..) if direct || calls::reads_session(plan, &run, &given) => {
+                        let owner = (instance, policy.partition);
+                        let mut page = self.call_page(
+                            peer,
+                            installed,
+                            (instance, handler),
+                            (world, home_inputs),
+                            &carried,
+                            tab.given_now(plan, owner),
+                        )?;
+                        // No page supplied the argument of a called verb. `given`
+                        // has what the caller took from the space.
+                        page.argument &= direct;
+                        Some(page)
+                    }
+                    _ => None,
+                };
+                let named = match calls_from_here.is_empty() {
+                    true => &[None][..],
+                    false => &calls_from_here,
+                };
+                for &called in named {
+                    used_space |= self.used_space(
+                        plan,
+                        page.as_ref(),
+                        &run,
+                        &given,
+                        called,
+                        &effects.external,
+                    )?;
                 }
             }
             for (index, entry) in run.changes.iter().enumerate() {
@@ -5132,29 +5221,9 @@ impl Execution<'_> {
                         return Err(ReasonClass::Unsupported(Unsupported::Linked));
                     }
                     Change::SendMember(..) => {
-                        if let Input::Verb(peer, ..) = input
-                            && call_page.as_ref().is_none_or(|(of, _)| *of != runs)
-                            && (direct || calls::reads_session(plan, &run, &given))
-                        {
-                            let owner = (instance, policy.partition);
-                            let mut page = self.call_page(
-                                peer,
-                                installed,
-                                (instance, handler),
-                                (world, home_inputs),
-                                &carried,
-                                tab.given_now(plan, owner),
-                            )?;
-                            // No page supplied the argument of a called verb. `given`
-                            // has what the caller took from the space.
-                            page.argument &= direct;
-                            call_page = Some((runs, page));
-                        }
-                        let page = call_page.as_ref().filter(|(of, _)| *of == runs);
-                        let (outgoing, stored) = self.outgoing(
+                        let outgoing = self.outgoing(
                             peer,
                             installed,
-                            page.map(|(_, page)| page),
                             &run,
                             entry,
                             &given,
@@ -5164,9 +5233,10 @@ impl Execution<'_> {
                             &mut labels,
                         )?;
                         if let Some(call) = outgoing {
+                            leaving.push((runs, entry.label.clone()));
                             effects.calls.push(call);
                         } else {
-                            pending.push_back((at, entry.clone(), stored));
+                            pending.push_back((at, entry.clone()));
                         }
                     }
                     Change::Send(..) | Change::SendVerb(..) => {
@@ -5307,7 +5377,7 @@ impl Execution<'_> {
                 made.extend(ran);
             }
 
-            let Some((from, entry, stored)) = pending.pop_front() else {
+            let Some((from, entry)) = pending.pop_front() else {
                 break;
             };
             let sent = deliver::Sent {
@@ -5320,7 +5390,7 @@ impl Execution<'_> {
             };
             let called = match self.deliver(&calls, &mut participants, &sent, &mut labels, fuel)? {
                 Delivered::Ran(called) => *called,
-                Delivered::Reload => return reload(),
+                Delivered::Reload => return again(true, decided),
                 Delivered::Refused(refusal, seen) => {
                     let observation = joined(observation, seen);
                     return failed(
@@ -5339,10 +5409,12 @@ impl Execution<'_> {
                 observation = None;
             }
             seen.replace(Some(observation.clone()));
+            together
+                .ran(&called.run, &labels)
+                .map_err(|_| ReasonClass::Policy)?;
             fuel = fuel.saturating_sub(called.run.fuel_used.max(1));
             required = required.max(called.role);
             given = called.given;
-            given.stored |= stored;
             run = called.run;
             (at, handler, direct) = (called.at, called.handler, false);
             runs += 1;
@@ -5353,6 +5425,38 @@ impl Execution<'_> {
                 .tab
                 .record(plan, handler, &mut run, |key| state.contains_key(key));
             apply_rows(&mut part.world, left, &part.policy.partition.to_le_bytes());
+        }
+        if let Some(decided) = together
+            .missing(&mut labels)
+            .map_err(|_| ReasonClass::Policy)?
+        {
+            // The second run gives every handler the label of all of them.
+            if together_label.is_some() {
+                note("A change does not carry what the event's handlers read".into());
+                return Err(ReasonClass::Policy);
+            }
+            return again(full, Some(&decided));
+        }
+        // These show that none of the other handlers failed.
+        if sends && let Some((_, label)) = &mut effects.issue_result {
+            *label = label.join(&together.others(0));
+        }
+        let members = match self.live {
+            Some(live) if used_space && !leaving.is_empty() => Some(members_label(live)),
+            _ => None,
+        };
+        for (call, (number, label)) in effects.calls.iter_mut().zip(leaving) {
+            let known = labels.resolve(&label).map_err(|_| ReasonClass::Policy)?;
+            let others = together.others(number);
+            let others = super::bindings::portable(&others).ok_or(ReasonClass::Policy)?;
+            // A clause of the call's own label can be left out where the call goes back
+            // to the space that it names.
+            let others = others.confidentiality.into_iter();
+            let missing = others.filter(|clause| !known.confidentiality().contains(clause));
+            call.add(&missing.collect::<Vec<_>>());
+            if let Some(members) = &members {
+                call.add(&members.confidentiality);
+            }
         }
         if let Some(ui) = &installed.ui {
             // The page keeps the rows of its lists itself. Only the fields that a
@@ -5597,6 +5701,19 @@ impl Execution<'_> {
                     changed.entry(source.0).or_default().extend(declared);
                 }
             }
+            let mut written = std::collections::BTreeSet::new();
+            let mut created = std::collections::BTreeSet::new();
+            for entry in &part.changes {
+                match &entry.change {
+                    Change::Set(key, field, _) => {
+                        written.insert((key, *field));
+                    }
+                    Change::Create(key, _) => {
+                        created.insert(key);
+                    }
+                    _ => {}
+                }
+            }
             let wished = super::wish_columns(plan, installed.lock.as_deref());
             let fresh = effects
                 .children
@@ -5651,16 +5768,10 @@ impl Execution<'_> {
                 // the types of the plan that ran.
                 let known = &plan.relations[&k.relation];
                 let holder = lender.map_or(&**plan, |lender| &*lender.installed.plan);
-                let created = part
-                    .changes
-                    .iter()
-                    .any(|s| matches!(&s.change, Change::Create(row, _) if *row == k));
-                // An instance that was called before the one that created the row can have
-                // placed the row with less than its creator gave it.
-                let set = |field: FieldId| {
-                    let sets = |s: &Staged| matches!(&s.change, Change::Set(row, f, _) if *row == k && *f == field);
-                    created || part.changes.iter().any(sets)
-                };
+                let created = created.contains(&k);
+                // An instance called before the creator can have placed the
+                // row with less than its creator gave it.
+                let set = |field: FieldId| created || written.contains(&(&k, field));
                 let relation = relation_key(k.relation);
                 let def = &holder.relations[&k.relation];
                 if let Some(at) = state.get(&k) {
@@ -5889,14 +6000,8 @@ impl Execution<'_> {
                     })
                     .map(|field| field.0)
                     .collect();
-                // An instance on an earlier plan leaves the fields as they are
-                // that only a later plan has.
-                let unknown = |id: &u32| !known.fields.contains_key(&FieldId(*id));
-                let mut before = BTreeMap::new();
                 if !changes_lent {
-                    let fields = std::mem::take(&mut stored.fields).into_iter();
-                    (stored.fields, before) = fields.partition(|(id, _)| unknown(id));
-                    stored.field_labels.retain(|id, _| unknown(id));
+                    stored.rewrite(known, created);
                     stored.labels.existence = class(&row.existence)?;
                 }
                 for (&field, v) in &row.fields {
@@ -5917,6 +6022,9 @@ impl Execution<'_> {
                             );
                             return Err(ReasonClass::Unsupported(Unsupported::Linked));
                         }
+                        stored.fields.remove(&field.0);
+                        stored.field_labels.remove(&field.0);
+                        stored.reference_labels.remove(&field.0);
                         continue;
                     }
                     if def.scope == Scope::PerSpace
@@ -5925,20 +6033,11 @@ impl Execution<'_> {
                     {
                         // The shared occurrence stores only the declared default.
                         let def = &def.fields[&field];
-                        let constant = def.default.ok_or(ReasonClass::Policy)?;
-                        let Constant::Value { value, .. } = &holder.constants[constant.0 as usize]
-                        else {
-                            return Err(ReasonClass::Invalid);
-                        };
-                        let default =
-                            commonfabric_core_exec::eval::constant_datum(value, &labels.public());
-                        let default = client::encode_field(holder, def.ty.ty, &default)?;
-                        let written = part.changes.iter().any(|s| {
-                            matches!(&s.change, Change::Set(row, f, _) if *row == k && *f == field)
-                        });
+                        let default = columns::default(holder, def)?;
+                        let written = written.contains(&(&k, field));
                         if written || created {
                             let value = commonfabric_core_store::instances::Labeled {
-                                value: client::encode_field(plan, known.fields[&field].ty.ty, v)?,
+                                value: columns::encode(plan, &known.fields[&field], v)?,
                                 label: class(&v.label)?,
                             };
                             // Everyone reads the default, so a new row that has it
@@ -5999,10 +6098,24 @@ impl Execution<'_> {
                                 }
                             }
                         }
-                        stored.fields.insert(field.0, default);
-                        stored.field_labels.insert(field.0, stored.labels.existence);
+                        let existence = stored.labels.existence;
+                        columns::share(
+                            (field, def),
+                            (&mut stored.fields, &mut stored.field_labels),
+                            &mut stored.reference_labels,
+                            default,
+                            existence,
+                        );
                         continue;
                     }
+                    // A removed row reads as absent (DATA-15). A stored pattern
+                    // reference can also be unavailable. Keep either reference
+                    // until the event writes the field.
+                    if !set(field) && stored.has_stored(field.0, def.fields[&field].ty.optional) {
+                        continue;
+                    }
+                    stored.fields.remove(&field.0);
+                    stored.reference_labels.remove(&field.0);
                     stored.field_labels.insert(field.0, class(&v.label)?);
                     if let Some(original) = originals.get(&(relation, id, field.0)) {
                         stored.fields.insert(field.0, original.clone());
@@ -6018,15 +6131,6 @@ impl Execution<'_> {
                         bindings,
                     }) = &*content.value
                     {
-                        let written = part.changes.iter().any(|entry| {
-                        matches!(&entry.change, Change::Set(row, f, _) if *row == k && *f == field)
-                    });
-                        // An event that writes another field of the row keeps the
-                        // reference, whether or not its pattern can be used.
-                        if !written && let Some(reference) = before.remove(&field.0) {
-                            stored.fields.insert(field.0, reference);
-                            continue;
-                        }
                         let own = (&**installed.plan, Id::from_bytes(instance));
                         let reference = origins
                             .find(*use_id, bindings, own)
@@ -6062,16 +6166,24 @@ impl Execution<'_> {
                             field.0,
                             client::encode_field(plan, known.fields[&field].ty.ty, v)?,
                         );
-                    } else if changes_lent {
-                        // Only a lent row still has its previous values here. The loop
-                        // visits just the fields that this event set on that row.
-                        stored.fields.remove(&field.0);
                     }
                 }
                 if columns_only {
                     continue;
                 }
-                super::label_absent(def, &mut stored, |field| elsewhere.contains(&field.0));
+                super::label_absent(def, &mut stored, |field| {
+                    let column = FieldUse {
+                        relation: k.relation,
+                        field,
+                    };
+                    let own = def.scope == Scope::PerSpace
+                        && holder
+                            .interface
+                            .field_scopes
+                            .get(&column)
+                            .is_some_and(|s| *s != def.scope);
+                    elsewhere.contains(&field.0) || own
+                });
                 let layout = match tables.entry(relation) {
                     std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::btree_map::Entry::Vacant(e)
@@ -6219,7 +6331,7 @@ impl Execution<'_> {
                     .reader
                     .borrow_mut()
                     .read(|snapshot| {
-                        crate::exec_core::columns::fits_personal(
+                        columns::fits_personal(
                             snapshot,
                             holder,
                             (destination, configured, actor),

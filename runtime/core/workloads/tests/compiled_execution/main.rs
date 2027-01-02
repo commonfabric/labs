@@ -929,6 +929,10 @@ struct Snapshot<'a> {
 
 // The test host binds one provider per singleton application site.
 impl QueryBindings for Snapshot<'_> {
+    fn identifies_instances(&self) -> bool {
+        true
+    }
+
     fn input(&self, _: InputId, _: &PlanTable<ParameterId, Datum>) -> Result<QueryOutput, Refusal> {
         Err(Refusal::Missing)
     }

@@ -170,6 +170,12 @@ pub trait QueryBindings {
     fn collection_point(&self, field: &FieldUse, reference: &Datum)
     -> Result<QueryOutput, Refusal>;
 
+    /// Whether this host supplies the identity of an instance that a row creates.
+    /// The query makes the identity itself if not.
+    fn identifies_instances(&self) -> bool {
+        false
+    }
+
     /// Resolves sub-pattern and member projections for the supplied input rows.
     fn project(&self, operator: &Operator, rows: &[OutputRow]) -> Result<QueryOutput, Refusal>;
 }
@@ -188,6 +194,10 @@ pub use commonfabric_core_ir::plan::EventOrigin;
 pub struct Evaluator<'a> {
     /// A firing inherits the entire trigger even if the verb ignores its argument.
     pub trigger: Option<&'a TimedLabel>,
+    /// What the other handlers of the event read, for the check of every change. It
+    /// does not limit what the handler computes ([`crate::runtime::Together`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub together: Option<&'a TimedLabel>,
     /// Receives the label of what a rule's handler used.
     #[cfg(not(target_arch = "wasm32"))]
     pub used: Option<&'a crate::firing::Used>,
@@ -208,6 +218,8 @@ pub struct Evaluator<'a> {
     pub allocations: Option<&'a EventAllocations>,
     /// Authenticated CLIENT-53 inputs for this event only.
     pub session_inputs: Option<&'a PlanTable<(RowKey, FieldId), Datum>>,
+    /// The rows that `session_inputs` names and that this reader does not find.
+    pub gone: Option<&'a crate::client::Gone>,
     /// Only the originating browser applies the session part of a committed event.
     pub(crate) committed_session: bool,
     /// Optional measurements for trusted execution and replay.
@@ -301,6 +313,8 @@ impl<'a> Evaluator<'a> {
             plan,
             trigger: None,
             #[cfg(not(target_arch = "wasm32"))]
+            together: None,
+            #[cfg(not(target_arch = "wasm32"))]
             used: None,
             origin: EventOrigin::default(),
             from_view: false,
@@ -313,6 +327,7 @@ impl<'a> Evaluator<'a> {
             #[cfg(not(target_arch = "wasm32"))]
             allocations: None,
             session_inputs: None,
+            gone: None,
             committed_session: false,
             writer_authority,
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
@@ -361,16 +376,30 @@ impl<'a> Evaluator<'a> {
 
     /// Requires a live row and readable existence for every nested row argument.
     pub fn may_name(&self, value: &Datum, labels: &mut LabelDictionary) -> bool {
+        self.finds(value, None, labels)
+    }
+
+    /// Whether each row that the value names is readable or one of the `gone`.
+    pub(crate) fn finds(
+        &self,
+        value: &Datum,
+        gone: Option<&crate::client::Gone>,
+        labels: &mut LabelDictionary,
+    ) -> bool {
         match &*value.value {
             Value::Reference(
                 crate::Reference::Row(key) | crate::Reference::Field { row: key, .. },
             ) => {
-                self.in_scope(key)
-                    && self.world.rows.get(key).is_some_and(|row| {
-                        labels.can_access_id(self.session.clearance(), &row.existence) == Ok(true)
-                    })
+                gone.is_some_and(|gone| gone.contains_key(key))
+                    || self.in_scope(key)
+                        && self.world.rows.get(key).is_some_and(|row| {
+                            let reader = self.session.clearance();
+                            labels.can_access_id(reader, &row.existence) == Ok(true)
+                        })
             }
-            _ => value.children().all(|value| self.may_name(value, labels)),
+            _ => value
+                .children()
+                .all(|value| self.finds(value, gone, labels)),
         }
     }
 

@@ -573,6 +573,7 @@ pub(super) struct Library<'a> {
     support: crate::runtime::RowTable<Row>,
     pages: Vec<Page>,
     count: Cell<usize>,
+    public: TimedLabel,
 }
 
 impl<'a> Library<'a> {
@@ -659,6 +660,7 @@ impl<'a> Library<'a> {
             bases,
             pages: crate::map_vec(0..256, |_| OnceCell::new()),
             count: Cell::new(0),
+            public: labels.public(),
         })
     }
     fn into_contexts(self) -> Vec<Rc<Context>> {
@@ -865,6 +867,7 @@ impl render::Snapshot for Library<'_> {
                 world.inputs.insert(input, (row, field.field));
             }
         }
+        world.own_created_instances(plan, collection, &self.public);
         let passed = |id: &InputId| inputs.contains_key(id) || world.inputs.contains_key(id);
         let left_out = crate::eval::left_out(plan, *named, passed).map(|id| (id, collection));
         world.left_out = left_out.collect();

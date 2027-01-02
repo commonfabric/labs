@@ -103,6 +103,31 @@ async fn a_verb_answers_alike_in_every_place() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_reference_argument_names_the_same_instance_in_every_place() {
+    let source = r#"
+import {handler,pattern,type PatternState,type InstanceRef,type Default}
+    from "@commonfabric/pattern-language";
+type Page = InstanceRef<{}>;
+type State = {saved?:Page; matches:Default<number,0>};
+const remember = handler<{page:Page},State>(({page},s)=>{
+    if (s.saved===page) s.matches+=1;
+    s.saved=page;
+});
+export const Book = pattern((s:PatternState<State>)=>({
+    remember:remember(s),matches:s.matches
+}));
+"#;
+    let remember = |person| far_call(call(person, "remember", json!({"page":"page"})));
+    let steps = [
+        scalar(Reader, "matches", json!(0)),
+        remember(Writer),
+        remember(Agent),
+        scalar(Reader, "matches", json!(1)),
+    ];
+    places(source, &[("matches", "number")], &steps).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_output_reads_alike_in_every_place() {
     let more = json!({ "notes": [{ "text": "two", "bold": true }, { "text": "three" }] });
     let steps = [
