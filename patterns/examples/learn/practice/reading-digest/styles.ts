@@ -18,6 +18,14 @@ export const deckStyle =
 export const quoteStyle =
   "margin:0;color:var(--cf-theme-color-text-muted);white-space:pre-wrap;overflow-wrap:anywhere";
 
+/** A `cf-button` does not submit a form around it, so the form has its own. */
+export function buttonStyle(main: boolean): string {
+  const look = main
+    ? "background-color:var(--cf-theme-color-primary);color:var(--cf-theme-color-primary-foreground)"
+    : "background-color:transparent;color:var(--cf-theme-color-primary)";
+  return `padding:0.5rem 1rem;border:1px solid var(--cf-theme-color-primary);border-radius:var(--cf-theme-border-radius);font-family:inherit;font-size:0.9375rem;font-weight:600;cursor:pointer;${look}`;
+}
+
 /** The open article takes the whole width of the paper. */
 export function articleStyle(open: boolean): string {
   return "display:flex;flex-direction:column;gap:0.75rem;min-width:0;padding-top:0.75rem;border-top:2px solid var(--cf-theme-color-primary)" +

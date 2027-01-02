@@ -37,6 +37,7 @@ import {
 import { BREAD, UMBRELLAS } from "./samples.ts";
 import {
   articleStyle,
+  buttonStyle,
   deckStyle,
   headlineStyle,
   mutedStyle,
@@ -51,6 +52,9 @@ interface State {
   /** The page whose text this tab shows. */
   open: PerSession<Page | undefined>;
 
+  /** The page that this tab asks about before it throws it away. */
+  leaving: PerSession<Page | undefined>;
+
   // What this tab has entered for the next page.
   title: PerSession<Default<string, "">>;
   text: PerSession<Default<string, "">>;
@@ -60,16 +64,23 @@ interface State {
 }
 
 const add = handler<NewPage, State>((page, s) => {
-  s.pages.push(pageFrom(page));
+  // The second of two quick presses finds the form empty,
+  if (page.text === "" && page.title === "") return;
+  const row = pageFrom(page);
+  // or brings the same page again.
+  if (s.pages.at(-1)?.given === row.given) return;
+  s.pages.push(row);
 });
 
-/** Saves what this tab has entered. */
-const save = handler<{ ask: boolean }, State>(({ ask }, s) => {
-  // The second of two quick presses finds the form empty.
-  if (s.text === "" && s.title === "") return;
-  s.pages.push(
-    pageFrom({ title: s.title, text: s.text, ask }),
-  );
+/**
+ * Empties the form after a press on one of its buttons. This is not a part of
+ * `add`, which runs on the server. Its answer would come so late that it meets
+ * what the person types next. This handler only changes what belongs to the
+ * tab, so it runs in the browser at once.
+ */
+const clearForm = handler<void, State>((_, s) => {
+  // `add` refuses a page without a text, and then the title stays.
+  if (s.text.trim() === "") return;
   s.title = "";
   s.text = "";
   s.long = false;
@@ -135,6 +146,11 @@ const setAddress = handler<{ page: Page; address: string }, State>(
 
 const setRead = handler<{ page: Page; read: boolean }, State>((e) => {
   e.page.read = e.read;
+});
+
+/** Asks first. Without a page it stops asking. */
+const askToThrow = handler<{ page?: Page }, State>(({ page }, s) => {
+  s.leaving = page;
 });
 
 const throwAway = handler<{ page: Page }, State>(({ page }, s) => {
@@ -320,40 +336,50 @@ export default pattern((s: PatternState<State>) => {
               style="display:grid;gap:0.75rem;padding-top:1rem;border-top:1px solid var(--cf-theme-color-text)"
             >
               <h2 style={headlineStyle}>Save a page</h2>
-              <cf-input
-                aria-label="Title"
-                placeholder="Title, or the first line of the text"
-                value={s.title}
-                oncf-input={enterTitle(s)}
-              />
-              <cf-textarea
-                aria-label="Text of the page"
-                placeholder="Copy the text of the page and paste it here"
-                rows={6}
-                value={s.text}
-                oncf-input={enterText(s)}
-              />
-              {s.long && (
-                <p role="status" style={mutedStyle}>
-                  This is too long. Only the first {s.text.length}{" "}
-                  characters are kept.
-                </p>
-              )}
-              <div style={rowStyle}>
-                <cf-button
-                  color="primary"
-                  variant="solid"
-                  onClick={() => save(s)({ ask: true })}
-                >
-                  Save and summarize
-                </cf-button>
-                <cf-button
-                  variant="outline"
-                  onClick={() => save(s)({ ask: false })}
-                >
-                  Only save
-                </cf-button>
-              </div>
+              <form
+                role="form"
+                aria-label="Next page"
+                onSubmit={clearForm(s)}
+                style="display:grid;gap:0.75rem"
+              >
+                <cf-input
+                  aria-label="Title"
+                  placeholder="Title, or the first line of the text"
+                  value={s.title}
+                  oncf-input={enterTitle(s)}
+                />
+                <cf-textarea
+                  aria-label="Text of the page"
+                  placeholder="Copy the text of the page and paste it here"
+                  rows={6}
+                  value={s.text}
+                  oncf-input={enterText(s)}
+                />
+                {s.long && (
+                  <p role="status" style={mutedStyle}>
+                    This is too long. Only the first {s.text.length}{" "}
+                    characters are kept.
+                  </p>
+                )}
+                <div style={rowStyle}>
+                  <button
+                    type="submit"
+                    style={buttonStyle(true)}
+                    onClick={() =>
+                      add(s)({ title: s.title, text: s.text, ask: true })}
+                  >
+                    Save and summarize
+                  </button>
+                  <button
+                    type="submit"
+                    style={buttonStyle(false)}
+                    onClick={() =>
+                      add(s)({ title: s.title, text: s.text, ask: false })}
+                  >
+                    Only save
+                  </button>
+                </div>
+              </form>
               <p style={mutedStyle}>
                 For a summary, the model of this server gets at most the first
                 {" "}
@@ -377,27 +403,50 @@ export default pattern((s: PatternState<State>) => {
                   <span style="flex:1 1 12rem;min-width:0;overflow-wrap:anywhere">
                     {page.title}
                   </span>
-                  {canWrite(myRole()) && (
-                    <div style={rowStyle}>
-                      <cf-button
-                        variant="ghost"
-                        size="sm"
-                        aria-label={`Read “${page.title}” again`}
-                        onClick={() => setRead(s)({ page, read: false })}
-                      >
-                        Read again
-                      </cf-button>
-                      <cf-button
-                        variant="ghost"
-                        color="neutral"
-                        size="sm"
-                        aria-label={`Throw “${page.title}” away`}
-                        onClick={() => throwAway(s)({ page })}
-                      >
-                        Throw away
-                      </cf-button>
-                    </div>
-                  )}
+                  {canWrite(myRole()) && (page === s.leaving
+                    ? (
+                      // "Keep it" stands where the first press was, so that a
+                      // second quick press throws nothing away.
+                      <div style={rowStyle}>
+                        <cf-button
+                          variant="ghost"
+                          size="sm"
+                          aria-label={`Throw “${page.title}” away for good`}
+                          onClick={() => throwAway(s)({ page })}
+                        >
+                          Yes, throw it away
+                        </cf-button>
+                        <cf-button
+                          variant="outline"
+                          size="sm"
+                          aria-label={`Keep “${page.title}”`}
+                          onClick={() => askToThrow(s)({})}
+                        >
+                          Keep it
+                        </cf-button>
+                      </div>
+                    )
+                    : (
+                      <div style={rowStyle}>
+                        <cf-button
+                          variant="ghost"
+                          size="sm"
+                          aria-label={`Read “${page.title}” again`}
+                          onClick={() => setRead(s)({ page, read: false })}
+                        >
+                          Read again
+                        </cf-button>
+                        <cf-button
+                          variant="ghost"
+                          color="neutral"
+                          size="sm"
+                          aria-label={`Throw “${page.title}” away`}
+                          onClick={() => askToThrow(s)({ page })}
+                        >
+                          Throw away
+                        </cf-button>
+                      </div>
+                    ))}
                 </div>
               ))}
             </details>

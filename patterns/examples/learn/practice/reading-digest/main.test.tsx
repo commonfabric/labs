@@ -2,6 +2,7 @@
 
 import {
   button,
+  control,
   field,
   mock,
   test,
@@ -16,6 +17,12 @@ export const summarizes = test("keeps the summary of a page", (t) => {
   const digest = Digest({});
   return [
     mock("model", { ok: " Bread goes stale\n\nbecause of its starch. " }),
+    ada.sends(digest.add, {
+      title: "Bread",
+      text: "Starch forms crystals.",
+      ask: true,
+    }),
+    // The second of two quick presses adds nothing and asks nothing.
     ada.sends(digest.add, {
       title: "Bread",
       text: "Starch forms crystals.",
@@ -53,6 +60,9 @@ export const fillsTheForm = test("saves what the form holds once", (t) => {
     ada.presses(button("Save and summarize")).refused("handler"),
     ada.fills(field("Text of the page"), "Starch forms crystals."),
     ada.presses(button("Save and summarize")),
+    // A browser submits the form with the same press, and that empties it.
+    ada.presses(button("Save and summarize")),
+    ada.presses(control("form", "Next page")),
     ada.presses(button("Save and summarize")),
     ada.sees(digest.pages, [{
       title: "Bread",
@@ -204,6 +214,13 @@ export const reads = test("keeps a page that was read", (t) => {
     ada.presses(button("Read “A” again")),
     ben.presses(button("Done with “A”")),
     ben.presses(button("Throw “A” away")),
+    ben.presses(button("Keep “A”")),
+    ben.lacks(button("Throw “A” away for good")),
+    ben.presses(button("Throw “A” away")),
+    // Ben has not decided yet, and nobody else is asked.
+    ada.lacks(button("Throw “A” away for good")),
+    ada.sees(digest.pages, [{ title: "A" }]),
+    ben.presses(button("Throw “A” away for good")),
     ada.sees(digest.pages, []),
   ];
 });
