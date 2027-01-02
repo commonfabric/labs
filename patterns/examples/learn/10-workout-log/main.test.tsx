@@ -1,6 +1,6 @@
 /** Logs sets for two exercises and checks that each keeps its own record. */
 
-import { button, test } from "@commonfabric/pattern-language/test";
+import { button, field, test } from "@commonfabric/pattern-language/test";
 import WorkoutLog from "./main.tsx";
 
 export const logs = test("a heavier set becomes the record", (t) => {
@@ -29,6 +29,9 @@ export const links = test("a set belongs to one exercise", (t) => {
     ada.presses(button("Show Deadlift")),
     ada.sees(gym.sets, []),
     ada.sees(gym.best, 50),
+    // The weight for the next set is that of the deadlift now.
+    ada.presses(button("Log set")),
+    ada.sees(gym.sets, [{ kg: 50, reps: 5 }]),
     ada.presses(button("Show Squat")),
     ada.sees(gym.best, 42.5),
   ];
@@ -46,3 +49,34 @@ export const removes =
       ada.sends(gym.add, { name: "" }).refused("handler"),
     ];
   });
+
+export const quickPresses = test("two quick presses count twice", (t) => {
+  const ada = t.owner("Ada");
+  const gym = WorkoutLog({});
+  return [
+    // Both presses were made while the page still showed 40.
+    ada.sends(gym.changeKg, { shown: 40, by: 2.5 }),
+    ada.sends(gym.changeKg, { shown: 40, by: 2.5 }),
+    ada.presses(button("Log set")),
+    ada.sees(gym.sets, [{ kg: 45, reps: 5 }]),
+    ada.sends(gym.changeKg, { shown: 45, by: -100 }),
+    ada.presses(button("Log set")),
+    ada.sees(gym.sets, [{ kg: 45, reps: 5 }, { kg: 0, reps: 5 }]),
+  ];
+});
+
+export const exercises = test("renames and removes an exercise", (t) => {
+  const ada = t.owner("Ada");
+  const gym = WorkoutLog({});
+  return [
+    ada.presses(button("Log set")),
+    ada.presses(button("Remove this exercise")).refused("handler"),
+    ada.fills(field("Name of this exercise"), "Front squat"),
+    ada.presses(button("Show Front squat")),
+    ada.sees(gym.sets, [{ kg: 40, reps: 5 }]),
+    ada.presses(button("Remove")),
+    ada.presses(button("Remove this exercise")),
+    ada.lacks(button("Show Front squat")),
+    ada.sees(gym.best, 30),
+  ];
+});
