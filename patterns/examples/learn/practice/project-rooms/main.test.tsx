@@ -78,3 +78,12 @@ export const readsPages = test("a room with a page counts by its page", (t) => {
     ada.presses(button("Kitchen: No jobs yet")),
   ];
 });
+
+export const strange = test("takes only an amount as the budget", (t) => {
+  const ada = t.owner("Ada");
+  const house = ProjectRooms({});
+  return [
+    ada.sends(house.setBudget, { text: "much" }).refused("handler"),
+    ada.sends(house.setBudget, { text: "1e99" }).refused("handler"),
+  ];
+});
