@@ -279,6 +279,7 @@ export default pattern((s: PatternState<State>) => {
                         size="md"
                         variant="ghost"
                         color="danger"
+                        aria-label={`Delete ${moving.name}`}
                         onClick={remove(s)}
                       >
                         Delete {moving.name}
