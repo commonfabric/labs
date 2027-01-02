@@ -2599,6 +2599,27 @@ fn compile_modules(modules: &[(&str, &str)]) -> TestPlan {
     .unwrap()
 }
 
+#[test]
+fn a_tested_pattern_has_evidence_for_the_functions_that_its_policy_names() {
+    let plan = compile_scenario(
+        include_str!("../../../server/tests/fixtures/released-total.tsx"),
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import { Poll } from "./main.tsx";
+export const total = test("total", t => {
+  const ada = t.owner("Ada");
+  const page = Poll({});
+  return [ada.sees(page.total, "two")];
+});"#,
+    );
+    let runner = setup::open(&plan, &plan.tests[0], [1; 32], None).unwrap();
+    let plan = runner.instances[0].plan.verified();
+    let named = plan.interface.transformations.iter();
+    let endorsed = named.filter(|(id, _)| plan.endorsed_operation(**id).is_some());
+    let endorsed: std::collections::BTreeSet<_> =
+        endorsed.map(|(_, op)| op.symbol.clone()).collect();
+    assert_eq!(endorsed, [Text::from("tally")].into());
+}
+
 #[cfg(test)]
 fn check_created_titles(body: &str) {
     use commonfabric_core_reference::plan_exec as reference;

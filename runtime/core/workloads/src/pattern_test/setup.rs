@@ -470,14 +470,12 @@ pub(super) fn open<'a>(
         let mut installed = vec![];
         for (plan, a) in programs.iter().zip(&source.plans) {
             let imports = installed.iter().collect::<Vec<_>>();
-            installed.push(
-                InstalledPlan::install_with_imports(
-                    &a.bytes,
-                    executable_hash(plan).map_err(debug)?,
-                    &imports,
-                )
-                .map_err(debug)?,
-            );
+            let hash = executable_hash(plan).map_err(debug)?;
+            let mut plan =
+                InstalledPlan::install_with_imports(&a.bytes, hash, &imports).map_err(debug)?;
+            // The command has just compiled the plan from its source.
+            plan.endorse_compiled().map_err(debug)?;
+            installed.push(plan);
         }
         instances.push(Instance {
             source,

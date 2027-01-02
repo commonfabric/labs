@@ -135,6 +135,16 @@ modules declare, and a list of diagnostics.
   which has no version until the server has compiled the bundle itself with
   the same result (LIFE-97).
 
+  A plan whose record names any other version is known to come from its
+  source. In a space that holds such a record, the server endorses each
+  function that a policy of the plan names, so that an exchange rule can
+  require `TransformedBy` of it (LANG-27). It does not endorse the function
+  of a handler, whose evidence would also cover what caused the handler to
+  run (CFC §5.3.5). Without such a record the server endorses nothing,
+  because the plan could name a module that its code does not come from.
+  A label that leaves the server does not say which functions made the value,
+  because a browser or another server cannot check it.
+
 ### The lock
 
 Identifiers that have to stay the same while source changes are kept in a

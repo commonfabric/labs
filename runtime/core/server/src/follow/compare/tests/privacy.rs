@@ -25,7 +25,7 @@ export const Notes = pattern<State, Output>((s: PatternState<State>) => ({
 "#;
 
 /// Publishes the first release of a pattern or its next version.
-async fn release(
+pub(super) async fn release(
     host: &mut Host,
     source: &Address,
     text: &str,

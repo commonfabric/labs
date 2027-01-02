@@ -60,7 +60,7 @@ use crate::{
     directory::files::Location,
     exec_core::lookups,
     page_policy,
-    plans::verified::{PlanAsset, SpacePlans, configured, intact},
+    plans::verified::{PlanAsset, SpacePlans, configured, from_source, intact},
     protocol::{ClientMessage, DecodeError, MAX_FRAME_BYTES},
 };
 
@@ -294,8 +294,9 @@ impl PlanAssets {
     fn verify(
         mut assets: Self,
         mut pending: BTreeMap<PlanHash, Pending>,
-        space: Option<&SpacePlans>,
+        space: Option<(&SpacePlans, &Store)>,
     ) -> HostResult<Self> {
+        let (space, store) = space.unzip();
         let refusal = |hash| space.and_then(|plans| plans.refusal(hash));
         while !pending.is_empty() {
             let ready = pending
@@ -334,7 +335,7 @@ impl PlanAssets {
             crate::directory::measurement::record(
                 crate::directory::measurement::Observation::PlanVerification,
             );
-            let installed = match InstalledPlan::install_with_imports(
+            let mut installed = match InstalledPlan::install_with_imports(
                 &encode_executable(&executable)?,
                 ready,
                 &imports,
@@ -348,6 +349,12 @@ impl PlanAssets {
                     _ => return Err(reason.into()),
                 },
             };
+            if installed.lacks_endorsement()
+                && let Some(store) = store
+                && from_source(store, ready)?
+            {
+                installed.endorse_compiled()?;
+            }
             let parts = assets.parts(installed.verified().executable());
             let asset = PlanAsset::new(bytes.into(), installed, parts);
             let asset = match space {
@@ -543,7 +550,8 @@ impl PlanAssets {
                 continue;
             }
             let known = self.entries.get(&hash).cloned();
-            let plan = match known.or_else(|| plans.current(hash, current)) {
+            let known = known.or_else(|| plans.current(hash, current));
+            let plan = match plans.unless_outdone(store, known)? {
                 Some(asset) => Pending::Verified(asset),
                 None => {
                     let bytes = match store.read(|s| s.plan_bytes(hash))? {
@@ -552,7 +560,8 @@ impl PlanAssets {
                             .find(store, hash, plans)?
                             .ok_or("Missing installed plan")?,
                     };
-                    let plan = match plans.verified(hash, &bytes) {
+                    let kept = plans.verified(hash, &bytes);
+                    let plan = match plans.unless_outdone(store, kept)? {
                         Some(asset) => Pending::Verified(asset),
                         None => {
                             let plan = match decode_plan(&bytes) {
@@ -585,7 +594,7 @@ impl PlanAssets {
             }
             pending.insert(hash, plan);
         }
-        Self::verify(next, pending, Some(plans))
+        Self::verify(next, pending, Some((plans, store)))
     }
 
     pub(crate) fn provider(
