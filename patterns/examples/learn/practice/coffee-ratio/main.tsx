@@ -5,7 +5,7 @@
  * Says how much water the coffee in the bag needs, and leads through the pour:
  * what the scale should show, and when.
  *
- * Level 1. Uses what 02, 03 and 05 show.
+ * Practice for level 1. Uses what 02, 03 and 05 show.
  */
 
 import {
@@ -63,30 +63,28 @@ function waterAfter(step: number, coffee: number, ratio: number): number {
   return Math.round(coffee * ratio);
 }
 
-function startOf(step: number): string {
+interface Step {
+  /** Minutes and seconds since the first water. */
+  start: string;
+  task: string;
+}
+
+function stepOf(step: number): Step {
   switch (step) {
     case 1:
-      return "0:00";
+      return { start: "0:00", task: "Wet all the coffee, then let it bubble" };
     case 2:
-      return "0:45";
+      return { start: "0:45", task: "Pour in slow circles" };
     case 3:
-      return "1:15";
+      return { start: "1:15", task: "Pour the rest into the middle" };
     default:
-      return "3:00";
+      return { start: "3:00", task: "Take the filter off and drink" };
   }
 }
 
-function taskOf(step: number): string {
-  switch (step) {
-    case 1:
-      return "Wet all the coffee, then let it bubble";
-    case 2:
-      return "Pour in slow circles";
-    case 3:
-      return "Pour the rest into the middle";
-    default:
-      return "Take the filter off and drink";
-  }
+function strengthOf(ratio: number): string {
+  if (ratio === 15) return "Strong";
+  return ratio === 16 ? "Balanced" : "Light";
 }
 
 /** The pot gets narrower toward the top, and so does the coffee in it. */
@@ -135,29 +133,22 @@ export default pattern((s: PatternState<State>) => {
               aria-label="Strength"
               style="display:flex;gap:0.5rem"
             >
-              <cf-button
-                color={s.ratio === 15 ? "primary" : "neutral"}
-                aria-pressed={s.ratio === 15}
-                onClick={() =>
-                  pick({ ratio: 15 })}
-              >
-                Strong
-              </cf-button>
-              <cf-button
-                color={s.ratio === 16 ? "primary" : "neutral"}
-                aria-pressed={s.ratio === 16}
-                onClick={() => pick({ ratio: 16 })}
-              >
-                Balanced
-              </cf-button>
-              <cf-button
-                color={s.ratio === 17 ? "primary" : "neutral"}
-                aria-pressed={s.ratio === 17}
-                onClick={() => pick({ ratio: 17 })}
-              >
-                Light
-              </cf-button>
+              {[15, 16, 17].map((ratio) => (
+                <cf-button
+                  color={s.ratio === ratio ? "primary" : "neutral"}
+                  aria-label={strengthOf(ratio)}
+                  aria-pressed={s.ratio === ratio}
+                  onClick={() => pick({ ratio })}
+                >
+                  {strengthOf(ratio)}
+                </cf-button>
+              ))}
             </div>
+            <p style="margin:0;font-size:1.25rem;font-weight:600">
+              {water === undefined
+                ? `Type a number from ${LEAST_COFFEE} to ${MOST_COFFEE}.`
+                : `${water} g of water in all`}
+            </p>
             <div style="display:grid;justify-items:center;color:var(--cf-theme-color-primary)">
               <svg viewBox="0 0 160 150" width="200" height="188">
                 <path d="M30 10L130 10L94 66L66 66Z" fill="currentColor" />
@@ -179,8 +170,8 @@ export default pattern((s: PatternState<State>) => {
                 />
               </svg>
               <div style="display:flex;justify-content:space-between;align-items:center;box-sizing:border-box;width:100%;padding:0.75rem 1.25rem;border-radius:0.75rem;background-color:var(--cf-theme-color-primary);color:var(--cf-theme-color-primary-foreground);font-family:var(--cf-theme-mono-font-family)">
-                <span>{startOf(s.step)}</span>
-                <strong role="status" style="font-size:2rem">
+                <span>{stepOf(s.step).start}</span>
+                <strong role="status" style="font-size:2rem;white-space:nowrap">
                   {scale === undefined ? "--- g" : `${scale} g`}
                 </strong>
               </div>
@@ -201,30 +192,23 @@ export default pattern((s: PatternState<State>) => {
               </cf-button>
             )}
           </div>
-          <div style="width:20rem;max-width:100%">
-            <p style="margin:0 0 1rem;font-size:1.25rem;font-weight:600">
-              {water === undefined
-                ? `Type a number from ${LEAST_COFFEE} to ${MOST_COFFEE}.`
-                : `${water} g of water in all`}
-            </p>
-            {coffee !== undefined && (
-              <ol style="margin:0;padding:0">
-                {[1, 2, 3, 4].map((step) => (
-                  <li style={stepStyle(step, s.step)}>
-                    <span style="flex-shrink:0;width:2.75rem">
-                      {startOf(step)}
+          {coffee !== undefined && (
+            <ol style="width:20rem;max-width:100%;margin:0;padding:0">
+              {[1, 2, 3, 4].map((step) => (
+                <li style={stepStyle(step, s.step)}>
+                  <span style="flex-shrink:0;width:2.75rem">
+                    {stepOf(step).start}
+                  </span>
+                  <span style="flex-grow:1">{stepOf(step).task}</span>
+                  {step < LAST_STEP && (
+                    <span style="white-space:nowrap">
+                      {waterAfter(step, coffee, s.ratio)} g
                     </span>
-                    <span style="flex-grow:1">{taskOf(step)}</span>
-                    {step < LAST_STEP && (
-                      <span style="white-space:nowrap">
-                        {waterAfter(step, coffee, s.ratio)} g
-                      </span>
-                    )}
-                  </li>
-                ))}
-              </ol>
-            )}
-          </div>
+                  )}
+                </li>
+              ))}
+            </ol>
+          )}
         </section>
       </cf-theme>
     ),
