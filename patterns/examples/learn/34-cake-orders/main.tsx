@@ -101,11 +101,14 @@ const announce = handler<{ order: Order }, State>(({ order }, s) => {
   s.notices.push({ order });
 });
 
-const collect = handler<{ notice: Notice }, State>(({ notice }, s) => {
-  const order = notice.order;
-  s.notices.remove(notice);
-  s.orders.remove(order);
-});
+const collect = handler<{ notice: Notice }, State>(
+  ({ notice }, s, { issuer }) => {
+    const order = notice.order;
+    if (order.customer !== issuer) throw new Error("This is not your cake.");
+    s.notices.remove(notice);
+    s.orders.remove(order);
+  },
+);
 
 function isReady(order: Order): boolean {
   return order.iced && order.card && order.box;
@@ -176,7 +179,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
     [TITLE]: "Cake orders",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#b0355c", dark: "#f29bb4" } }}>
-        <main style="display:grid;gap:2rem;box-sizing:border-box;width:100%;max-width:60rem;margin:0 auto;padding:1.5rem 1rem 3rem">
+        <div style="display:grid;gap:2rem;box-sizing:border-box;width:100%;max-width:60rem;margin:0 auto;padding:1.5rem 1rem 3rem">
           <header>
             <h1 style="margin:0;font-size:1.75rem">Cake orders</h1>
             <p style="margin:0.25rem 0 0;color:var(--cf-theme-color-text-muted)">
@@ -205,15 +208,15 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                       {flavorName(notice.order.flavor)}, {notice.order.occasion}
                     </div>
                   </div>
-                  <cf-button
-                    color="primary"
-                    variant={notice.order.customer === viewer
-                      ? "solid"
-                      : "outline"}
-                    onClick={() => pickUp({ notice })}
-                  >
-                    Collected
-                  </cf-button>
+                  {notice.order.customer === viewer && (
+                    <cf-button
+                      color="primary"
+                      variant="solid"
+                      onClick={() => pickUp({ notice })}
+                    >
+                      Collected
+                    </cf-button>
+                  )}
                 </div>
               ))}
             </section>
@@ -323,7 +326,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
               ))}
             </ul>
           </section>
-        </main>
+        </div>
       </cf-theme>
     ),
   };

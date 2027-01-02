@@ -19,6 +19,7 @@ export const tells = test("tells once when the last step is done", (t) => {
     ada.presses(button("Card written")),
     ada.sees(shop.notices, [{ order: { occasion: "Picnic" } }]),
     ada.lacks(button("Card written")),
+    ada.lacks(button("Collected")),
     ben.presses(button("Collected")),
     ada.sees(shop.notices, []),
     ada.sees(shop.orders, []),
