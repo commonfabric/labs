@@ -45,15 +45,20 @@ import {
   wrap,
 } from "./styles.ts";
 
-/** The names of some people, or an empty text for none. */
+/** The name of somebody, or an empty text for nobody. */
+function nameIfAny(person: Person | undefined): string {
+  return person === undefined ? "" : nameOf(person);
+}
+
 function namesOf(people: Person[]): string {
   return people.map((p) => nameOf(p)).join(", ");
 }
 
 export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
-  const me = s.people.find((p) => p.principal === viewer);
   const role = myRole();
   const canWrite = role === "owner" || role === "writer";
+  // Somebody who can only read now may have joined before. They get no controls.
+  const joined = canWrite && s.people.some((p) => p.principal === viewer);
 
   // The day changes at midnight in Greenwich, which is in the afternoon in
   // California.
@@ -71,13 +76,13 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
       tool,
       loan,
       left,
-      holder: s.people.filter((p) =>
-        loan !== undefined && p.principal === loan.by
-      ),
+      holder: loan === undefined
+        ? undefined
+        : s.people.find((p) => p.principal === loan.by),
       holding: loan !== undefined && loan.by === viewer,
-      owner: s.people.filter((p) =>
-        ownership !== undefined && p.principal === ownership.by
-      ),
+      owner: ownership === undefined
+        ? undefined
+        : s.people.find((p) => p.principal === ownership.by),
       own: ownership !== undefined && ownership.by === viewer,
       waiting: waiting.flatMap((l) =>
         s.people.filter((p) => p.principal === l.by)
@@ -110,8 +115,8 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
     tools: all.map((t) => ({
       tool: t.tool,
       left: t.left,
-      holder: namesOf(t.holder),
-      owner: namesOf(t.owner),
+      holder: nameIfAny(t.holder),
+      owner: nameIfAny(t.owner),
       waiting: namesOf(t.waiting),
       ahead: t.ahead,
       turn: t.turn,
@@ -184,15 +189,15 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                   </div>
                   <strong style={wrap}>{t.tool.name}</strong>
                   <span style={`${quiet};${wrap}`}>
-                    {t.owner.length === 0
+                    {t.owner === undefined
                       ? "From the shed"
-                      : `Belongs to ${namesOf(t.owner)}`}
+                      : `Belongs to ${nameIfAny(t.owner)}`}
                   </span>
                   <div style={loanText}>
                     <span style={wrap}>
                       {loan !== undefined
                         ? `${
-                          t.holding ? "You have" : `${namesOf(t.holder)} has`
+                          t.holding ? "You have" : `${nameIfAny(t.holder)} has`
                         } it`
                         : !isFree
                         ? "Back in the shed"
@@ -213,11 +218,11 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                     {t.turn !== "" && <span style={wrap}>{t.turn}</span>}
                     {atHome && (
                       <span style={wrap}>
-                        Goes home to {namesOf(t.owner)} after that
+                        Goes home to {nameIfAny(t.owner)} after that
                       </span>
                     )}
                   </div>
-                  {me !== undefined && (
+                  {joined && (
                     <div style={buttons}>
                       <div>
                         {isFree && !t.own && (
@@ -278,7 +283,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
             })}
           </section>
 
-          {me !== undefined && (
+          {joined && (
             <section aria-label="Your tools" style={column}>
               <h2 style={heading}>Your tools</h2>
               {all.filter((t) => t.own).map((t) => (
@@ -348,7 +353,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
               <details>
                 <summary>Is something in the shed yours?</summary>
                 <div style="display:flex;flex-wrap:wrap;gap:0.5rem;padding:0.75rem 0">
-                  {all.filter((t) => t.owner.length === 0).map((t) => (
+                  {all.filter((t) => t.owner === undefined).map((t) => (
                     <button
                       type="button"
                       aria-label={`Mine: ${t.tool.name}`}
