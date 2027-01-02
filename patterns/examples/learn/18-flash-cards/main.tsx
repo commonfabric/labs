@@ -4,10 +4,9 @@
 /**
  * Asks for the words of a language and brings each card back at the right time.
  *
- * New here: a tagged union for the progress of a card, `PerUser`, a `Map` and a
- * `Set`, which find something in a long list at once, and keys: the space bar
- * turns the card, and 1, 2 and 3 answer. `schedule.ts` decides when a card comes
- * back.
+ * New here: `PerUser`, a `Map` and a `Set`, which find something in a long list
+ * at once, and keys: the space bar turns the card, and 1, 2 and 3 answer.
+ * `schedule.ts` decides when a card comes back.
  */
 
 import {
@@ -58,9 +57,12 @@ const turn = handler<{ card: Card }, State>(({ card }, s) => {
 
 const answer = handler<{ card: Card; answer: Answer }, State>((e, s, ctx) => {
   const { card } = e;
-  // The second of two quick presses finds the card answered.
-  if (s.turned !== card) return;
   const review = s.reviews.find((one) => one.card === card);
+  if (s.turned !== card) {
+    // The second of two quick presses finds the card answered a moment ago.
+    if (review !== undefined && review.progress.due > ctx.time) return;
+    throw new Error("Turn the card first.");
+  }
   const progress = after(review?.progress, e.answer, ctx.time);
   if (review === undefined) {
     s.reviews.push({ card, progress });
@@ -135,6 +137,7 @@ export default pattern((s: PatternState<State>, { time }) => {
       status: status(progressOf.get(one), now),
     })),
     addCard: addCard(s),
+    turn: turn(s),
     answer: answer(s),
     [TITLE]: "Flash cards",
     [UI]: (

@@ -126,6 +126,40 @@ export const learnsAlone = test("keeps the progress of each person", (t) => {
   ];
 });
 
+export const turnsFirst = test("takes an answer to a turned card", (t) => {
+  const ada = t.owner("Ada");
+  const deck = FlashCards({ cards: [{ front: "il pane", back: "the bread" }] });
+  return [
+    ada.sends(
+      deck.answer,
+      ({ read }) => ({ card: read(deck.cards)[0].card, answer: "good" }),
+    ).refused("handler"),
+    ada.sends(deck.turn, ({ read }) => ({ card: read(deck.cards)[0].card })),
+    ada.sends(
+      deck.answer,
+      ({ read }) => ({ card: read(deck.cards)[0].card, answer: "good" }),
+    ),
+    ada.sees(deck.cards, [{ status: "in 1 day" }]),
+  ];
+});
+
+export const dueFirst = test("asks a due card before a new one", (t) => {
+  const ada = t.owner("Ada");
+  const deck = FlashCards({
+    cards: [{ front: "il sale", back: "the salt" }, {
+      front: "il pane",
+      back: "the bread",
+    }],
+  });
+  return [
+    ada.sends(deck.turn, ({ read }) => ({ card: read(deck.cards)[1].card })),
+    ada.presses(button("Again")),
+    ada.sees(deck.asks, "il sale"),
+    wait({ minutes: 2 }),
+    ada.sees(deck.asks, "il pane"),
+  ];
+});
+
 export const waitsForAnswer = test("keeps a turned card on the page", (t) => {
   const ada = t.owner("Ada");
   const deck = FlashCards({

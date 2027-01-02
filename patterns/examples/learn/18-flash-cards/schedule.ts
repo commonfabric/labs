@@ -4,8 +4,8 @@
  */
 
 /**
- * How well a card is known. `kind` tells the two forms apart, and only a known
- * card has `days`. A card that nobody has answered yet has no progress.
+ * How well a card is known, as a tagged union like `Reading` in 15. A card that
+ * nobody has answered yet has no progress.
  */
 export type Progress =
   | { kind: "learning"; due: number }
