@@ -9,7 +9,7 @@ reason: "Findings about the language and the runtime at commit 831a237e45, from 
 
 This report sums up the notes in [`notes/`](notes/). They were written while
 forty numbered examples and 28 practice patterns were built, checked and used in
-a browser, and while ten readers who did not know the language each wrote one
+a browser, and while fifteen readers who did not know the language each wrote one
 pattern. It is for the person who decides what to repair first.
 
 ## In two minutes
@@ -41,8 +41,9 @@ and of the people who use a pattern.
 - **The compiler refuses common forms, and its message does not name the
   cause.** A list inside a list, a list that the page computes, and starting
   rows beside `once` are the main ones (findings 3, 5, 9 and 11). The compiler
-  stops at the first error, so each one costs a run. New readers needed between
-  4 and 23 runs for one pattern, and nine of ten named the list inside a list.
+  stops at the first error, so each one costs a run. New readers without
+  the examples had 9 to 21 runs that did not compile for one pattern, and nine of
+  the first ten named the list inside a list.
 - **A page closes as a whole.** One value that a page may not show removes the
   whole page, and so does too much work for its rows. Nobody can then repair it
   from the page. 12 patterns had trouble with a value that only some people may

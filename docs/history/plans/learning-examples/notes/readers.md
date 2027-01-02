@@ -7,7 +7,7 @@ reason: "Notes that an author or a tester took while the learning examples were 
 
 # How new readers got on with the material
 
-Ten agents that had not seen the pattern language each wrote one pattern on
+Fifteen agents that had not seen the pattern language each wrote one pattern on
 January 2, 2027, with tests, and recorded every run of `cf test`. Some could read
 the learning examples and the rest of the documentation. The others had the
 documentation and all patterns outside `patterns/examples/learn/`. No run used a
@@ -37,15 +37,36 @@ were added, and the index was extended.
 | d1 | Band book | with the additions | 8 | 3, all in tests |
 | d2 | Band book | without the examples | 17 | 14 |
 
+The third round used two new tasks and the finished examples, after the last
+review.
+
+| Reader | Pattern | Material | Runs | Did not compile |
+| --- | --- | --- | ---: | ---: |
+| e1 | Our cat | with the examples | 15 | 2 |
+| e3 | Our cat | with the examples, a smaller model | 5 | 3 |
+| e2 | Our cat | without them | 17 | 13 |
+| f1 | Choir | with the examples | 11 | 3 |
+| f2 | Choir | without them | 29 | 21 |
+
+The tests of e1 passed at the third run. It then used eight runs to try its page
+with the entries of two years. Over all rounds, the six readers without the
+examples had 9 to 21 runs that did not compile, 15.5 on average. The six with
+`REFUSALS.md`, `day-plan` and `moving-boxes` had 1 to 8, on average 3.3.
+
+All three readers of "Our cat" wrote the same hole, and no test or message showed
+it: one `remove` handler took several optional entries and checked the author of
+only the first. An event with two entries removed somebody else's. Each found it
+by reading their own code again.
+
 One or two readers for each case are few, and b3 and b4 differ by a factor of
-three. All readers were the same kind of agent. People may fail in other places.
+three. All readers but e3 were the same kind of agent. People may fail in other places.
 Some readers of the first round also saw single lines of these notes in the output of a
 search over `docs/`.
 
 What the readers asked for most:
 
 1. An explanation of a list inside a list, by the text of the message. Nine of the
-   ten records mention it, and the messages (`cannot capture`, `expected a list
+   first ten records mention it, and the messages (`cannot capture`, `expected a list
    pipeline`, `unsupported list source`) do not name the case or the solution, a
    part.
 2. All errors in one run. The compiler stops at the first one, so each further

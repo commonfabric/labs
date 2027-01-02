@@ -248,7 +248,7 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Executed plans and work orders
 
-- [Examples that teach the pattern language in order](plans/learning-examples/) ([plan](plans/learning-examples/README.md), [findings](plans/learning-examples/FINDINGS.md)) — 2027-01-02; the plan for forty numbered examples and 28 practice patterns in `patterns/examples/learn/`, twenty ranked findings about the language, the runtime and `cf test` with small sources and causes, a test with ten new readers, and the notes of everybody who built or checked an example.
+- [Examples that teach the pattern language in order](plans/learning-examples/) ([plan](plans/learning-examples/README.md), [findings](plans/learning-examples/FINDINGS.md)) — 2027-01-02; the plan for forty numbered examples and 28 practice patterns in `patterns/examples/learn/`, twenty ranked findings about the language, the runtime and `cf test` with small sources and causes, a test with fifteen new readers, and the notes of everybody who built or checked an example.
 - [One session process for host applications](plans/cf-session-host-client.md) — 2026-12-23; executed plan that extended `cf session` with recovery, relayed review and the remaining row operations, then moved the CFS daemon onto it and deleted `cfs-row-client`.
 - [Shared analysis of checked pattern bodies](plans/checked-flow-analysis.md) — 2026-12-20, source witnesses, emitted observations and verifier demand across 116 entries.
 - [Compiled row runtime implementation plan](plans/compiled-row-runtime/) ([overview](plans/compiled-row-runtime/README.md)) — Milestones, work packages, measurements and cutover criteria for the Rust engine and its clients.
