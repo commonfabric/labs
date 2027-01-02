@@ -80,15 +80,16 @@ export default pattern((s: PatternState<State>) => {
           </header>
           <div style={dayStyle}>
             {s.headings.map(({ part }) => {
-              // The headings are stored rows, because the compiler then works
-              // out what stands under them once. A list that is written out in
-              // the source, such as `parts`, is enough if its entries are short,
-              // such as one button each.
-              //
               // The tasks are a list inside the list of headings. An inner list
               // cannot use `part`, not even in `filter((t) => t.part === part)`.
-              // So the three lists are made above, and this chooses one. In a
-              // row, `task.part` says which part it is.
+              // So the three lists are made above, and this chooses one. A
+              // fourth heading needs a name in `Part`, a row in `headings`, a
+              // list above and a choice here.
+              //
+              // The headings are stored, so the compiler takes what is under
+              // them once. It would repeat it for each entry of a list that is
+              // written in the source, such as `parts`. That is fine for a
+              // button or two.
               const tasks = part === "Morning"
                 ? morning
                 : part === "Afternoon"
