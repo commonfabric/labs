@@ -19,10 +19,11 @@
  *   also tell from the refusal that it is.
  * - The person on the tag could read the letter with a program as soon as the
  *   cork is in, before the bottle is thrown.
- * - The writer can take a letter back. The page does not offer it after the throw,
- *   but `cf undo` empties the bottle. With `cf bind` the writer can put their own
- *   name on the tag and read the letter again.
- * - An owner can make a letter unreadable for everybody in the same two ways.
+ * - The writer can take a letter back and put another one in its place. The page
+ *   does not offer it after the throw, but `cf call` does it. With `cf bind` the
+ *   writer can put their own name on the tag and read the letter again.
+ * - An owner can make a letter unreadable for everybody with `cf undo` or
+ *   `cf bind`.
  * - An owner can install a version that sends the next letter somewhere else.
  *   Whoever writes here has to trust the owners with what they type.
  * - People choose their own names, so somebody could call themselves Ben.
@@ -176,7 +177,8 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                           The cork is in. Once you throw the bottle, you cannot
                           read the letter here again.
                         </p>
-                        <div style={row}>
+                        {/* At the right, away from the place of "Push the cork in". */}
+                        <div style={`${row};justify-content:flex-end`}>
                           <cf-button
                             color="primary"
                             variant="solid"
