@@ -116,6 +116,7 @@ export default pattern((s: PatternState<State>) => {
 
   return {
     letter: s.letter,
+    askedTone: s.askedTone,
     waiting: answer.pending,
     problem: answer.error,
     suggestion,

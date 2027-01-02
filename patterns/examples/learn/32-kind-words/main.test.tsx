@@ -112,3 +112,14 @@ export const twoPeople =
       ben.sees(page.phrases, ["never", "have to", "ridiculous", "third time"]),
     ];
   });
+
+export const asksInTone = test("asks for the chosen tone", (t) => {
+  const ada = t.owner("Ada");
+  const page = KindWords({});
+  return [
+    ada.presses(button("formal")),
+    ada.sees(page.askedTone, "warm"),
+    ada.presses(button("Suggest a kinder letter")),
+    ada.sees(page.askedTone, "formal"),
+  ];
+});
