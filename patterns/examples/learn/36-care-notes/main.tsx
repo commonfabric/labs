@@ -43,10 +43,11 @@ import { join, nameIn, nameOf } from "../people.ts";
 import {
   addChild,
   keepAtTop,
+  removeAnyNote,
   removeChild,
-  removeFact,
   removeNote,
   removePrivateNote,
+  setCurrent,
   type State,
   tellChildren,
   tellEverybody,
@@ -85,6 +86,8 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   const children = s.people
     .filter((person) => s.children.includes(person.principal))
     .map((person) => nameOf(person));
+  const current = s.facts.filter((fact) => fact.ended === undefined);
+  const earlier = s.facts.filter((fact) => fact.ended !== undefined);
   return {
     people: s.people,
     facts: s.facts,
@@ -114,7 +117,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
             style="padding:1rem 1.25rem;border-radius:1rem;background-color:var(--cf-theme-color-accent-soft)"
           >
             <ul style="display:flex;flex-wrap:wrap;gap:0.875rem 1.5rem;margin:0;padding:0">
-              {s.facts.map((fact) => (
+              {current.map((fact) => (
                 <li style="display:block;flex:1 1 15rem">
                   <p style="margin:0;font-weight:600">{fact.text}</p>
                   <div style={LINE}>
@@ -124,7 +127,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                         size="sm"
                         variant="ghost"
                         aria-label={`Out of date: ${fact.text}`}
-                        onClick={() => removeFact(s)({ fact })}
+                        onClick={() => setCurrent(s)({ fact, current: false })}
                       >
                         Out of date
                       </cf-button>
@@ -133,6 +136,32 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                 </li>
               ))}
             </ul>
+            {earlier.length > 0 && (
+              <details style="padding-top:0.875rem">
+                <summary style="font-size:0.875rem">
+                  Earlier ({earlier.length})
+                </summary>
+                <ul style={LIST}>
+                  {earlier.map((fact) => (
+                    <li style={LINE}>
+                      <span style="font-size:0.875rem;overflow-wrap:anywhere">
+                        {fact.text} Until {dayWords(fact.ended ?? 0, utcDay)}.
+                      </span>
+                      {me !== undefined && (
+                        <cf-button
+                          size="sm"
+                          variant="ghost"
+                          aria-label={`Use again: ${fact.text}`}
+                          onClick={() => setCurrent(s)({ fact, current: true })}
+                        >
+                          Use again
+                        </cf-button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
           </section>
 
           {!canWrite && (
@@ -210,6 +239,15 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                             size="sm"
                             variant="ghost"
                             onClick={() => removeNote(s)({ note })}
+                          >
+                            Remove
+                          </cf-button>
+                        )}
+                        {isOwner && note.by !== viewer && (
+                          <cf-button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => removeAnyNote(s)({ note })}
                           >
                             Remove
                           </cf-button>

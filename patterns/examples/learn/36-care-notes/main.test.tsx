@@ -100,9 +100,10 @@ export const limits = test("only an owner changes the group", (t) => {
   ];
 });
 
-export const removes = test("only its writer removes a note", (t) => {
+export const removes = test("its writer or an owner removes a note", (t) => {
   const ada = t.owner("Ada");
   const ben = t.writer("Ben");
+  const cleo = t.writer("Cleo");
   const page = CareNotes({ children: [ada] });
   return [
     ada.sends(page.join, { name: "Ada" }),
@@ -112,9 +113,12 @@ export const removes = test("only its writer removes a note", (t) => {
     ada.lacks(button("Remove")),
     ben.presses(button("Remove")),
     ada.sees(control("note", "Private note").count, 0),
-    ben.sends(page.tellEverybody, { message: "Public" }),
-    ada.lacks(button("Remove")),
+    ben.sends(page.tellEverybody, { message: "First" }),
+    cleo.lacks(button("Remove")),
     ben.presses(button("Remove")),
+    ada.sees(page.notes, []),
+    ben.sends(page.tellEverybody, { message: "Second" }),
+    ada.presses(button("Remove")),
     ada.sees(page.notes, []),
   ];
 });
@@ -139,7 +143,28 @@ export const top = test("a note can move to the top", (t) => {
     ada.presses(button("Keep at the top")),
     ada.sees(page.facts, [{ text: "New glasses on Friday.", source: "Ada" }]),
     ada.sees(page.notes, []),
-    ada.presses(button("Out of date: New glasses on Friday.")),
-    ada.sees(page.facts, []),
+  ];
+});
+
+export const facts = test("an outdated fact can come back", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const page = CareNotes({
+    children: [],
+    facts: [{ text: "Allergic to penicillin.", source: "Hospital letter" }],
+  });
+  return [
+    ada.sends(page.join, { name: "Ada" }),
+    ben.sends(page.join, { name: "Ben" }),
+    ada.lacks(button("Use again: Allergic to penicillin.")),
+    ada.presses(button("Out of date: Allergic to penicillin.")),
+    ben.lacks(button("Out of date: Allergic to penicillin.")),
+    ben.presses(button("Use again: Allergic to penicillin.")),
+    ada.lacks(button("Use again: Allergic to penicillin.")),
+    ada.sees(page.facts, [{
+      text: "Allergic to penicillin.",
+      source: "Hospital letter",
+    }]),
+    ada.sees(button("Out of date: Allergic to penicillin.").count, 1),
   ];
 });

@@ -38,6 +38,9 @@ type Readers = readonly [
 export interface Fact {
   text: string;
   source: string;
+
+  /** The day on which somebody marked it as out of date. */
+  ended?: number;
 }
 
 /** A note for everybody. */
@@ -107,14 +110,21 @@ export const tellEverybody = handler<{ message: string }, State>(
   },
 );
 
+/** Moves a note. Its text stays on the page, so everybody may do this. */
 export const keepAtTop = handler<{ note: Note }, State>(({ note }, s) => {
   s.facts.push({ text: note.text, source: note.name });
   s.notes.remove(note);
 });
 
-export const removeFact = handler<{ fact: Fact }, State>(({ fact }, s) => {
-  s.facts.remove(fact);
-});
+/**
+ * One press must not lose an allergy. A fact is never removed. It moves to the
+ * earlier facts on the page and can come back from there.
+ */
+export const setCurrent = handler<{ fact: Fact; current: boolean }, State>(
+  ({ fact, current }, _, { time }) => {
+    fact.ended = current ? undefined : today(time);
+  },
+);
 
 /** The text has the same readers on its way to the list as in the list. */
 export const tellChildren = handler<
@@ -142,6 +152,16 @@ export const removeNote = handler<{ note: Note }, State>(
   },
 );
 
+/**
+ * `RequiresOwner` refuses the event from anybody but an owner of the space. An
+ * owner can remove the public notes of others, and not their private ones.
+ */
+export const removeAnyNote = handler<RequiresOwner<{ note: Note }>, State>(
+  ({ note }, s) => {
+    s.notes.remove(note);
+  },
+);
+
 export const removePrivateNote = handler<{ note: PrivateNote }, State>(
   ({ note }, s, { issuer }) => {
     if (note.by !== issuer) throw new Error("Only its writer removes a note.");
@@ -149,7 +169,6 @@ export const removePrivateNote = handler<{ note: PrivateNote }, State>(
   },
 );
 
-/** `RequiresOwner` refuses the event from anybody but an owner of the space. */
 export const addChild = handler<RequiresOwner<{ person: Person }>, State>(
   ({ person }, s) => {
     if (s.children.includes(person.principal)) return;
