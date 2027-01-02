@@ -11,7 +11,8 @@ pub enum Translation {
     /// rows. The reader gets a reference to the row.
     Row(StoredRow),
     Optional(Box<Self>),
-    // The provider omits the column itself when the value is absent.
+    // The reader allows a missing value, which the type of the provider does not
+    // state: the provider omits the column itself, or always has a value.
     OptionalColumn(Box<Self>),
     Array(Box<Self>),
     // The keys are copied. Only the values can hold fields to select.
@@ -514,14 +515,14 @@ impl PlanSchema<'_> {
                     || f.name.former.contains(&names[target as usize])
             });
             let field = fields.next()?;
-            if fields.next().is_some() || field.ty.optional && !required.optional {
+            if fields.next().is_some() {
                 return None;
             }
             columns.push(MemberColumn {
                 source: field.field.0,
                 target,
                 optional: required.optional,
-                value: types.translate(required.ty, field.ty.ty, 1)?,
+                value: types.field(required, &field.ty, 1)?,
             });
         }
         Some(MemberResult {
@@ -603,24 +604,11 @@ impl<'a> Match<'a> {
                 return None;
             };
             let supplied = output.fields.values().find(|f| f.field.0 == source)?;
-            if supplied.ty.optional && !required.ty.optional {
-                return None;
-            }
-            // A cut list gives an optional field as a column with an optional value.
-            let ours = &self.target.types[required.ty.ty.0 as usize];
-            let from = match self.source.types[supplied.ty.ty.0 as usize] {
-                TypeDef::Optional { value }
-                    if required.ty.optional && !matches!(ours, TypeDef::Optional { .. }) =>
-                {
-                    value
-                }
-                _ => supplied.ty.ty,
-            };
             columns.push(MemberColumn {
                 source,
                 target: target.0,
                 optional: required.ty.optional,
-                value: self.translate(required.ty.ty, from, 1)?,
+                value: self.field(&required.ty, &supplied.ty, 1)?,
             });
         }
         Some(StoredRow { relation, columns })
@@ -649,6 +637,26 @@ impl<'a> Match<'a> {
         Some(Translation::Copy)
     }
 
+    /// Translates one field of a record. A field that is left out reads like one
+    /// that holds `undefined`, so `tag?: string` and `tag: string | undefined`
+    /// can stand for each other.
+    fn field(&mut self, to: &FieldType, from: &FieldType, depth: usize) -> Option<Translation> {
+        let inner = |plan: &PlanSchema<'_>, ty: TypeId| match plan.types[ty.0 as usize] {
+            TypeDef::Optional { value } => Some(value),
+            _ => None,
+        };
+        let supplied = match (inner(self.target, to.ty), inner(self.source, from.ty)) {
+            (None, Some(value)) if to.optional => value,
+            (Some(value), None) => {
+                let inner = self.translate(value, from.ty, depth + 1)?;
+                return Some(Translation::OptionalColumn(Box::new(inner)));
+            }
+            (None, _) if from.optional && !to.optional => return None,
+            _ => from.ty,
+        };
+        self.translate(to.ty, supplied, depth)
+    }
+
     fn translate(&mut self, to: TypeId, from: TypeId, depth: usize) -> Option<Translation> {
         if depth >= 32 {
             return None;
@@ -675,15 +683,11 @@ impl<'a> Match<'a> {
                         .iter()
                         .position(|name| name == &target_names[dest as usize])?
                         as u32;
-                    let supplied = &provided[&index];
-                    if supplied.optional && !field.optional {
-                        return None;
-                    }
                     columns.push(MemberColumn {
                         source: index,
                         target: dest,
                         optional: field.optional,
-                        value: self.translate(field.ty, supplied.ty, depth + 1)?,
+                        value: self.field(field, &provided[&index], depth + 1)?,
                     });
                 }
                 Some(Translation::Record(columns))

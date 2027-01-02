@@ -242,7 +242,7 @@ async fn t_label_42_an_address_in_a_call_does_not_open() {
     server.stop().await;
 }
 
-/// A branch adds no class to the space. The address keeps its mark there only
+/// An address typed on a branch keeps its mark there only
 /// if somebody typed one outside the branch before. A call adds the class of
 /// the same text without the mark.
 #[tokio::test]

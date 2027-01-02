@@ -303,8 +303,9 @@ server has read (CLIENT-136). A reply to an event shows that the server has read
 all events sent before it. Later events wait. With `recoverEvents`, the
 transport keeps a journal and applies the limit itself, so the host hands it
 every event at once. When the page closes, `RowSession` sends more of the
-waiting events first. `boot/browser.ts` sends the events it saved before a
-reload without this limit.
+waiting events first. `boot/browser.ts` stores each event before it sends it.
+Later messages wait with the event, so the order stays the same. It sends the
+events it saved before a reload without this limit.
 
 Queued deliveries and deferred frames share a default byte budget of two
 maximum-size CRAB frames. They also share a limit of 256 messages. Editor
