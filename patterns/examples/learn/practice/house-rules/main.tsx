@@ -12,19 +12,21 @@
  * works the result out again after each change:
  * - Somebody who moves in is asked too. Until they say yes, no rule counts.
  * - The yes of somebody who moves out is no longer needed.
- * - New words need a new yes from everybody.
+ * - New words need a new yes from everybody. If the old words come back, so does
+ *   each yes that was given to them and not taken back.
  *
  * What is protected: a yes needs the press of that person on a button that showed
- * the words. `cf call` and an agent that works for somebody cannot say yes for
+ * the words. `cf call` and an agent that works for somebody cannot give it for
  * them. If the words change before the press arrives, nothing is stored.
  *
  * What is not protected:
- * - Who is asked. People put themselves on the list, and somebody who can open
- *   the page and has not moved in is not asked. An owner can take a person off
- *   the list, and then a rule can count without them.
- * - A program that works for somebody can take their yes back.
- * - An owner can install a version that counts in another way, or one that brings
- *   back a yes that was taken back.
+ * - Who is asked. People put themselves on the list, under any name that they
+ *   type, and somebody who can open the page and has not moved in is not asked. An
+ *   owner can take a person off the list, and then a rule can count without them.
+ * - A program that works for somebody can take their yes back. With `cf undo` it
+ *   can also bring back a yes that they gave and took back, and an owner can too.
+ * - An owner can install a version that counts in another way, or one in which
+ *   their own press says yes for everybody.
  * - Everybody can read whose yes is missing.
  */
 
@@ -62,6 +64,7 @@ import {
   page,
   quiet,
   row,
+  said,
   slip,
   slipText,
   stack,
@@ -180,10 +183,22 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     {rule.wordedBy !== undefined && (
                       <p style={quiet}>Words by {rule.wordedBy}</p>
                     )}
-                    {before !== "" && (
-                      <p style={quiet}>
-                        You said yes to other words: “{before}”
-                      </p>
+                    {(mine || before !== "") && (
+                      <div style={row}>
+                        <span style={said}>
+                          {mine
+                            ? "You said yes."
+                            : `You said yes to other words: “${before}”`}
+                        </span>
+                        <cf-button
+                          size="sm"
+                          variant="ghost"
+                          aria-label={`Take back my yes: ${rule.text}`}
+                          onClick={() => takeBack(s)({ rule })}
+                        >
+                          Take it back
+                        </cf-button>
+                      </div>
                     )}
                     {me !== undefined && !mine && (
                       <div>
@@ -198,19 +213,6 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                           onClick={() => sayYes(s)({ rule })}
                         >
                           <span style={wrap}>Yes to “{rule.text}”</span>
-                        </cf-button>
-                      </div>
-                    )}
-                    {mine && (
-                      <div style={row}>
-                        <span>You said yes.</span>
-                        <cf-button
-                          size="sm"
-                          variant="ghost"
-                          aria-label={`Take back my yes: ${rule.text}`}
-                          onClick={() => takeBack(s)({ rule })}
-                        >
-                          Take it back
                         </cf-button>
                       </div>
                     )}
@@ -265,7 +267,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                 <summary style={quiet}>Set aside ({aside.length})</summary>
                 {aside.map((rule) => (
                   <div style={row}>
-                    <span style="flex:1 1 12rem;min-width:0;overflow-wrap:anywhere">
+                    <span style={said}>
                       {rule.text}
                     </span>
                     {me !== undefined && (

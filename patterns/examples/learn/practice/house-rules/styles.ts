@@ -4,6 +4,8 @@ export const page =
   "display:grid;gap:2rem;box-sizing:border-box;width:100%;max-width:46rem;margin:0 auto;padding:1.5rem 1rem 3rem";
 export const stack = "display:grid;gap:0.75rem;min-width:0";
 export const row = "display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem";
+/** Text beside a button. It takes a line of its own if there is little room. */
+export const said = "flex:1 1 12rem;min-width:0;overflow-wrap:anywhere";
 export const heading = "margin:0;font-size:1.125rem;font-weight:650";
 export const quiet =
   "margin:0;font-size:0.875rem;color:var(--cf-theme-color-text-muted);overflow-wrap:anywhere";

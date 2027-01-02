@@ -32,8 +32,8 @@ export interface Yes {
 
   /**
    * The words that the person read. Only `sayYes` writes them, and only with the
-   * record of a press on a button that showed them. So nobody can say yes for
-   * somebody else, and no program can do it for the person it works for.
+   * record of a press on a button that showed them. So nobody can write a yes for
+   * somebody else, and a program cannot write one for the person it works for.
    */
   words: TrustedActionWrite<string, typeof sayYes, "SayYes", "HouseRules">;
 

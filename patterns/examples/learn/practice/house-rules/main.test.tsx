@@ -110,6 +110,19 @@ export const words = test("new words need a new yes", (t) => {
       message: "Quiet after eleven.",
     })),
     ada.sees(page.rules, [{ counts: false, missing: "Ben" }]),
+    // Ada can also take back a yes to words that are not there now.
+    ben.sends(page.reword, ({ read }) => ({
+      rule: read(page.rules)[0].rule,
+      was: "Quiet after eleven.",
+      message: "Quiet after ten.",
+    })),
+    ada.presses(button("Take back my yes: Quiet after ten.")),
+    ben.sends(page.reword, ({ read }) => ({
+      rule: read(page.rules)[0].rule,
+      was: "Quiet after ten.",
+      message: "Quiet after eleven.",
+    })),
+    ada.sees(page.rules, [{ counts: false, missing: "Ada, Ben" }]),
   ];
 });
 
