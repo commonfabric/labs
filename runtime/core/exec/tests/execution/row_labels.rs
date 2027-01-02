@@ -86,7 +86,11 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
     }
 
     pub fn relation(&self) -> RelationId {
-        RelationId(self.lock.relations.active["entry#Work.tasks"])
+        self.collection("tasks")
+    }
+
+    pub(super) fn collection(&self, name: &str) -> RelationId {
+        RelationId(self.lock.relations.active[format!("entry#Work.{name}").as_str()])
     }
 
     /// The query of the list. A request in the list has views of its own.
@@ -333,6 +337,11 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
 
     /// As `view`, with what the evaluation cost.
     pub(super) fn measured_view(&mut self) -> (Outcome<QueryOutput>, EvalCounters) {
+        self.view_within(1_000_000)
+    }
+
+    /// Reads the view with this much fuel.
+    pub(super) fn view_within(&mut self, fuel: u64) -> (Outcome<QueryOutput>, EvalCounters) {
         let mut counts = EvalCounters::default();
         let verified = verify_plan(&self.plan).unwrap();
         let alice = session(&self.labels, "alice", 1);
@@ -350,7 +359,7 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
             &bindings,
             &authority,
         )
-        .available_query(query, &[], &mut self.labels, 1_000_000, &mut counts);
+        .available_query(query, &[], &mut self.labels, fuel, &mut counts);
         (output, counts)
     }
 

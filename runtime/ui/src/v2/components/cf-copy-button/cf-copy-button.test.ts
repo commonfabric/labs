@@ -82,8 +82,18 @@ function click(element: CFCopyButton): Promise<CopyOutcome> {
       { once: true },
     );
   }
-  inner(element).click();
+  press(element);
   return outcome.promise;
+}
+
+/**
+ * Clicks as a person's tap does, which the browser marks `isTrusted`. The test
+ * document cannot make such an event, so the mark is set on the event itself.
+ */
+function press(element: CFCopyButton) {
+  const event = new MouseEvent("click", { bubbles: true, composed: true });
+  Object.defineProperty(event, "isTrusted", { value: true });
+  inner(element).dispatchEvent(event);
 }
 
 /** The `cf-button` the component renders. */
@@ -224,18 +234,22 @@ describe("CFCopyButton", () => {
       expect(inner(element).getAttribute("title")).toBe("Copy to clipboard");
     });
 
-    it("writes nothing, and dispatches nothing, when disabled or given no text", async () => {
+    it("writes nothing, and dispatches nothing, when disabled, given no text, or clicked by a script", async () => {
       const clipboard = installClipboard();
       const events: Event[] = [];
       const time = new FakeTime();
       try {
         for (
-          const settings of [{ text: "Hello", disabled: true }, { text: "" }]
+          const [settings, click] of [
+            [{ text: "Hello", disabled: true }, press],
+            [{ text: "" }, press],
+            [{ text: "Hello" }, (e: CFCopyButton) => inner(e).click()],
+          ] as const
         ) {
           const element = await button(settings);
           element.addEventListener("cf-copy-success", (e) => events.push(e));
           element.addEventListener("cf-copy-error", (e) => events.push(e));
-          inner(element).click();
+          click(element);
         }
         // An event would follow the clipboard write the handler awaits.
         await time.runMicrotasks();

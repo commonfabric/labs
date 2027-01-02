@@ -1,3 +1,4 @@
+import { takeActivation } from "@commonfabric/ui-handles";
 import { css, html } from "lit";
 import { BaseElement } from "../../core/base-element.ts";
 
@@ -151,7 +152,8 @@ export class CFCopyButton extends BaseElement {
     e.preventDefault();
     e.stopPropagation();
 
-    if (this.disabled || !this.text) return;
+    // Only the person's own press copies, not a click that a script makes.
+    if (!takeActivation(e) || this.disabled || !this.text) return;
 
     // The plain text the events report.
     const plainText = typeof this.text === "string"
