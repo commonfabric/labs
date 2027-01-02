@@ -1980,6 +1980,13 @@ impl<'a> Lower<'a, '_> {
             {
                 self.library_call(f, c, false)
             }
+            Expression::CallExpression(c) if matches!(self.graph.operation(&f.file,c)?, Ty::Author(n) if n=="createSpace") =>
+            {
+                if f.pure {
+                    return Err(f.fail("createSpace needs a handler"));
+                }
+                self.instantiate(f, c, None)
+            }
             Expression::CallExpression(c) => {
                 if matches!(self.graph.operation(&f.file, c)?, Ty::Function(..))
                     && let Some(member) = c.callee.as_member_expression()

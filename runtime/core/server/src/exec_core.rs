@@ -425,7 +425,7 @@ pub(crate) fn space_audience(
     })
 }
 
-fn private(name: &str) -> Label {
+pub(crate) fn private(name: &str) -> Label {
     Label {
         confidentiality: vec![vec![Atom::User(name.into())]],
         ..Default::default()

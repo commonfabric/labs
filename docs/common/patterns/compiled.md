@@ -227,8 +227,9 @@ If a handler starts with a partial load and calls a verb on an instance in
 another space, the server runs the handler again with all lists loaded. Even
 a row the handler skips can affect which labels the call carries.
 
-Declare an empty stored collection as `Default<Row[], []>`. An entry pattern can
-start a shared collection with public literals such as
+Declare an empty stored collection as `Default<Row[], []>`. An entry pattern or
+the root passed to `createSpace` can start a shared collection with literals
+such as
 `Default<Row[], [{ flavor: "plum" }]>`. Use plain scalar fields without
 policies, scope overrides or field defaults. Passing rows at creation replaces
 the starting rows. Passing `[]` starts empty. In a handler, append an inline
@@ -2796,6 +2797,14 @@ same template. Put `data-ui-action="Reserve"` and `onClick={commit(state)}`
 on the button. Use `discloses={[state.savedDate, state.savedItems]}` when
 the date and item list are the two strings under review. Show each disclosed
 value in the same template.
+
+To create a private space in a handler, call `createSpace(Room)` with a
+named pattern that needs no arguments. The result is an `InstanceRef` to
+the root. You can store it in a row and call its verbs in the same handler.
+For example, `const room = createSpace(Room)` can be followed by
+`room.invite({ name: "Ben" })` if the room exports that verb. The call
+waits for the root. The caller owns the space. Recording an invitation
+does not itself give Ben access.
 
 To show a membership change, put `<cf-access value={act}/>` inside the
 button and list the same value in `discloses={[act]}`. For example, use
