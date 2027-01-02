@@ -25,6 +25,10 @@ fn a_committed_reply_says_that_a_value_is_not_kept() {
     // One extension with the tag 4 and no content.
     let (head, notice) = bytes.split_at(bytes.len() - 9);
     assert_eq!(notice, [1, 0, 0, 0, 4, 0, 0, 0, 0]);
+    let Disposition::Committed { positions, .. } = &mut receipt.disposition else {
+        unreachable!()
+    };
+    positions.space = TOLD_POSITION;
     let decoded = Response::decode(None, &bytes);
     assert_eq!(decoded, Some(Response::Settled(receipt.clone())));
     let twice = [head, &[2, 0, 0, 0], &notice[4..], &notice[4..]].concat();

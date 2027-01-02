@@ -739,6 +739,15 @@ impl Host {
         Ok(outcome)
     }
 
+    /// The position of the space, which each commit there advances by one.
+    async fn position(&self) -> HostResult<u64> {
+        let shared = &self.directory.shared;
+        let mut turn = shared.turn(self.home).await?;
+        turn.slot.wake(shared, self.home)?;
+        let mut reader = turn.slot.live.as_ref().unwrap().core.store().reader()?;
+        Ok(reader.read(|s| Ok(s.image_positions()?.space_position))?)
+    }
+
     /// Returns the view that gives an output.
     fn output(&self, name: &str) -> ViewId {
         let plan = self.plan.verified();
@@ -959,11 +968,13 @@ fn deferred(message: &ServerMessage) -> u32 {
     }
 }
 
-/// The space position at which an event committed.
-fn committed(outcome: Outcome) -> u64 {
+/// Checks that an event committed.
+fn committed(outcome: Outcome) {
     match outcome {
         Outcome::Receipt(receipt) => match receipt.disposition {
-            Disposition::Committed { positions, .. } => positions.space,
+            Disposition::Committed { positions, .. } => {
+                assert_eq!(positions.space, crate::protocol::Positions::TOLD)
+            }
             other => panic!("the event did not commit: {other:?}"),
         },
         other => panic!("the event did not commit: {other:?}"),
@@ -1029,7 +1040,8 @@ async fn t_store_34_a_large_event_waits_for_the_log_without_the_turn() -> HostRe
     let after = host.send(&importer, host.sign("after", 2));
     let small = host.settle(&mut other, host.sign("small", 3));
     let small = tokio::time::timeout(Duration::from_secs(10), small).await;
-    let position = committed(small.expect("a small event waited for the log")?);
+    committed(small.expect("a small event waited for the log")?);
+    let position = host.position().await?;
     assert!(!import.is_finished() && !after.is_finished());
     assert!(importer.is_silent());
 
@@ -1074,8 +1086,9 @@ async fn t_store_34_a_large_event_waits_for_the_log_without_the_turn() -> HostRe
     for id in [1, 2] {
         let (settled, outcome) = importer.outcome().await;
         assert_eq!(settled, [id; 32]);
-        assert_eq!(committed(outcome), position + u64::from(id));
+        committed(outcome);
     }
+    assert_eq!(host.position().await?, position + 2);
     import.await??;
     after.await??;
     let turn = host.directory.shared.turn(host.home).await?;
@@ -1124,7 +1137,8 @@ async fn t_store_36_a_large_event_waits_for_a_long_read_without_the_turn() -> Ho
 
     let import = host.send(&importer, host.sign(&"a".repeat(40_000), 1));
     let after = host.send(&importer, host.sign("after", 2));
-    let position = committed(host.settle(&mut other, host.sign("small", 3)).await?);
+    committed(host.settle(&mut other, host.sign("small", 3)).await?);
+    let position = host.position().await?;
     assert!(!import.is_finished() && !after.is_finished());
     assert!(importer.is_silent());
 
@@ -1139,8 +1153,9 @@ async fn t_store_36_a_large_event_waits_for_a_long_read_without_the_turn() -> Ho
     for id in [1, 2] {
         let (settled, outcome) = importer.outcome().await;
         assert_eq!(settled, [id; 32]);
-        assert_eq!(committed(outcome), position + u64::from(id));
+        committed(outcome);
     }
+    assert_eq!(host.position().await?, position + 2);
     import.await??;
     after.await??;
     Ok(())
@@ -1183,7 +1198,8 @@ async fn an_event_busy_at_admission_keeps_its_place_behind_one_that_waits_for_a_
     let import = host.send(&importer, host.sign(&"a".repeat(40_000), 1));
     // The small event of another session commits, so the import waits outside
     // the queue by now.
-    let position = committed(host.settle(&mut other, host.sign("small", 9)).await?);
+    committed(host.settle(&mut other, host.sign("small", 9)).await?);
+    let position = host.position().await?;
     assert!(!import.is_finished());
 
     let second = host.sign("second", 2);
@@ -1218,8 +1234,9 @@ async fn an_event_busy_at_admission_keeps_its_place_behind_one_that_waits_for_a_
     for id in [1, 2, 3] {
         let (settled, outcome) = importer.outcome().await;
         assert_eq!(settled, [id; 32]);
-        assert_eq!(committed(outcome), position + u64::from(id));
+        committed(outcome);
     }
+    assert_eq!(host.position().await?, position + 3);
     import.await??;
     for sent in again {
         sent.await??;
@@ -1279,16 +1296,18 @@ async fn an_arriving_image_commits_the_event_once_and_updates_live_views() -> Ho
     waiting.await??;
     let (id, outcome) = writer.outcome().await;
     assert_eq!(id, [1; 32]);
-    let position = committed(outcome);
+    committed(outcome);
+    let position = host.position().await?;
     assert_eq!(viewer.texts().await, ["Ada"]);
 
     // The same event ID returns the first receipt.
     let repeated = host
         .settle(&mut writer, host.remote("addProfile", 1))
         .await?;
-    assert_eq!(committed(repeated), position);
-    let next = host.settle(&mut writer, host.sign("next", 2)).await?;
-    assert_eq!(committed(next), position + 1);
+    committed(repeated);
+    assert_eq!(host.position().await?, position);
+    committed(host.settle(&mut writer, host.sign("next", 2)).await?);
+    assert_eq!(host.position().await?, position + 1);
 
     host.peers.answer(ready(profile("Grace", 2)));
     assert_eq!(viewer.texts().await, ["Grace"]);
@@ -1310,15 +1329,14 @@ async fn an_event_past_those_that_wait_keeps_its_place() -> HostResult<()> {
     let ninth = host.settle(&mut writer, host.sign("late", 9)).await?;
     assert!(matches!(ninth, Outcome::Busy { .. }), "{ninth:?}");
 
+    let before = host.position().await?;
     host.peers.answer(ready(profile("Ada", 1)));
-    let mut last = 0;
     for id in 1..=8 {
         let (settled, outcome) = writer.outcome().await;
         assert_eq!(settled, [id; 32]);
-        let position = committed(outcome);
-        assert!(position > last);
-        last = position;
+        committed(outcome);
     }
+    assert_eq!(host.position().await?, before + 8);
     for sent in waiting {
         sent.await??;
     }
@@ -1350,14 +1368,16 @@ async fn a_smaller_event_does_not_pass_one_that_has_no_room() -> HostResult<()> 
     host.peers.answer(ready(profile("Ada", 1)));
     let (settled, outcome) = writer.outcome().await;
     assert_eq!(settled, [1; 32]);
-    let position = committed(outcome);
+    committed(outcome);
+    let position = host.position().await?;
     first.await??;
     for (id, text) in &texts {
         // An event is answered in its turn, and counts against the queue until
         // the end of that turn.
         drop(host.directory.shared.turn(host.home).await?);
         let outcome = host.settle(&mut writer, host.sign(text, *id)).await?;
-        assert_eq!(committed(outcome), position + u64::from(*id) - 1);
+        committed(outcome);
+        assert_eq!(host.position().await?, position + u64::from(*id) - 1);
     }
     Ok(())
 }
@@ -1385,11 +1405,13 @@ async fn an_event_that_depends_on_one_that_has_no_room_is_not_refused() -> HostR
     host.peers.answer(ready(profile("Ada", 1)));
     let (settled, outcome) = writer.outcome().await;
     assert_eq!(settled, [1; 32]);
-    let position = committed(outcome);
+    committed(outcome);
+    let position = host.position().await?;
     first.await??;
     drop(host.directory.shared.turn(host.home).await?);
     let outcome = host.settle(&mut writer, large).await?;
-    assert_eq!(committed(outcome), position + 1);
+    committed(outcome);
+    assert_eq!(host.position().await?, position + 1);
     Ok(())
 }
 
@@ -1645,7 +1667,8 @@ async fn events_of_one_session_keep_their_order_behind_a_waiting_event() -> Host
     host.requests.recv().await.unwrap();
     let local = host.send(&first, host.sign("second", 2));
 
-    let other = committed(host.settle(&mut second, host.sign("third", 3)).await?);
+    committed(host.settle(&mut second, host.sign("third", 3)).await?);
+    let other = host.position().await?;
     assert!(!local.is_finished());
     assert!(first.is_silent());
 
@@ -1653,9 +1676,12 @@ async fn events_of_one_session_keep_their_order_behind_a_waiting_event() -> Host
     remote.await??;
     local.await??;
     let (id, outcome) = first.outcome().await;
-    assert_eq!((id, committed(outcome)), (vec![1; 32], other + 1));
+    assert_eq!(id, [1; 32]);
+    committed(outcome);
     let (id, outcome) = first.outcome().await;
-    assert_eq!((id, committed(outcome)), (vec![2; 32], other + 2));
+    assert_eq!(id, [2; 32]);
+    committed(outcome);
+    assert_eq!(host.position().await?, other + 2);
     Ok(())
 }
 
@@ -1778,7 +1804,8 @@ async fn an_unreachable_host_makes_an_event_unavailable_at_once() -> HostResult<
 async fn a_handler_that_reads_a_remote_value_commits_nothing() -> HostResult<()> {
     let host = Host::new(ready(profile("Ada", 1))).await?;
     let (mut client, mut viewer) = (host.connect(), host.connect());
-    let before = committed(host.settle(&mut client, host.sign("before", 1)).await?);
+    committed(host.settle(&mut client, host.sign("before", 1)).await?);
+    let before = host.position().await?;
     for _ in 0..2 {
         // The second attempt shows that the first left the event ID unspent.
         let outcome = host.settle(&mut client, host.remote("greet", 2)).await?;
@@ -1791,7 +1818,8 @@ async fn a_handler_that_reads_a_remote_value_commits_nothing() -> HostResult<()>
     let stored = host
         .settle(&mut client, host.remote("addProfile", 3))
         .await?;
-    assert_eq!(committed(stored), before + 1);
+    committed(stored);
+    assert_eq!(host.position().await?, before + 1);
     Ok(())
 }
 
@@ -1814,9 +1842,11 @@ async fn a_forwarded_call_that_reads_a_remote_value_can_be_sent_again() -> HostR
     // Without the row, the called handler reads no remote value. The same event
     // now runs and commits, so its refusal was not recorded.
     let removal = host.remote("removeProfile", 3);
-    let before = committed(host.settle(&mut client, removal).await?);
+    committed(host.settle(&mut client, removal).await?);
+    let before = host.position().await?;
     let outcome = host.settle(&mut client, relay()).await?;
-    assert_eq!(committed(outcome), before + 1);
+    committed(outcome);
+    assert_eq!(host.position().await?, before + 1);
     Ok(())
 }
 
@@ -2071,8 +2101,10 @@ async fn home_adds_a_profile_on_another_server_when_the_event_is_sent_again() ->
     assert_eq!(rejected(outcome), ReasonClass::Unavailable);
 
     host.peers.answer(named_profile(None, 1));
-    let position = committed(host.settle(&mut owner, add.clone()).await?);
-    assert_eq!(committed(host.settle(&mut owner, add).await?), position);
+    committed(host.settle(&mut owner, add.clone()).await?);
+    let position = host.position().await?;
+    committed(host.settle(&mut owner, add).await?);
+    assert_eq!(host.position().await?, position);
     Ok(())
 }
 

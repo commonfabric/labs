@@ -956,7 +956,7 @@ async fn t_space_6_revocation_ends_only_affected_demand_and_regrant_reuses_the_s
     )
     .await;
     subscribe(&mut owner, target, 3).await;
-    subscribe(&mut third, target, 2).await;
+    subscribe(&mut third, target, 3).await;
     for (i, subject) in [person(2), Subject::Everyone].into_iter().enumerate() {
         let n = 2 + i as u8 * 3;
         commit(
@@ -1229,6 +1229,11 @@ async fn t_space_10_only_the_requested_space_is_disclosed() {
     server.stop().await;
 }
 
+fn position(root: &Path, target: Space) -> u64 {
+    let data = sharded_path(&root.join("directory/data"), target.0);
+    installed::position(&data.join("space.sqlite"))
+}
+
 fn grant() -> SpaceVerb<'static> {
     SpaceVerb::Grant(person(3), Role::Reader)
 }
@@ -1293,15 +1298,14 @@ async fn t_space_12_only_the_authenticated_signing_device_can_confirm_a_review()
         ));
     }
     let changes = subscribe(&mut owner, target, 4).await;
-    assert_eq!(changes.positions.space, 2);
+    assert_eq!(position(dir.path(), target), 1);
     assert!(changes.rows.windows(5).any(|w| w == [7, 2, 0, 0, 0]));
     server.stop().await;
     let server = Server::start(dir.path(), 99).await;
     let mut s = server.connect(1).await;
-    assert_eq!(
-        subscribe(&mut s, target, 4).await.positions,
-        changes.positions
-    );
+    let reopened = subscribe(&mut s, target, 4).await;
+    assert_eq!(position(dir.path(), target), 1);
+    assert_eq!(reopened.positions, changes.positions);
     let m = grants.pop().unwrap();
     let query = OutcomeQuery {
         request_id: 7,
@@ -1448,7 +1452,7 @@ async fn reject_mismatched_evidence(surface: ReviewSurface) {
             Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence
         ));
     }
-    assert_eq!(subscribe(&mut owner, target, 4).await.positions.space, 2);
+    assert_eq!(position(dir.path(), target), 1);
     server.stop().await;
 }
 
@@ -1710,8 +1714,8 @@ async fn t_space_12_restart_recovers_a_reviewed_grant_before_receipt_publication
         panic!()
     };
     assert!(matches!(receipt.disposition, Disposition::Committed { .. }));
-    let changes = subscribe(&mut owner, target, 4).await;
-    assert_eq!(changes.positions.space, 2);
+    subscribe(&mut owner, target, 4).await;
+    assert_eq!(position(dir.path(), target), 1);
     let retry = invoke(&mut owner, m).await;
     assert!(retry.deltas.is_empty());
     assert_eq!(retry.replies[0].kind, Outcome::Receipt(Box::new(receipt)));

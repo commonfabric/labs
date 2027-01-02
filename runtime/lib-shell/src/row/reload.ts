@@ -14,7 +14,6 @@ import {
   type EventOutcome,
   type FirstMessage,
   type FrameMessage,
-  type Positions,
 } from "@commonfabric/client/protocol";
 
 import { RowDisconnected } from "../../../client/src/driver/connection.ts";
@@ -31,7 +30,6 @@ import {
   type DefaultRoots,
   directoryEndpoint,
   directorySocket,
-  discontinuity,
   sessionSocket,
 } from "../../../client/src/host/transport.ts";
 
@@ -245,7 +243,7 @@ export interface RecoveryPeer {
   subscribeFresh(space?: string): Promise<void>;
 
   /** Discards derived state and outstanding deliveries for the old history. */
-  discard(space: string, reason: "generation" | "regression"): void;
+  discard(space: string): void;
 
   /** Checks journaled invocations before releasing retries. */
   queryOutcome?: Parameters<PendingEventsStore["recover"]>[1];
@@ -297,10 +295,7 @@ export class RowSession {
   #answers?: Parameters<Recovered>[];
 
   readonly #generations = new Map<string, bigint>();
-  readonly #rows = new Map<
-    string,
-    Map<number, { baseline: Bytes; positions: Positions }>
-  >();
+  readonly #rows = new Map<string, Map<number, Bytes>>();
   /** The socket of the last new session that a view moved to. */
   #opened?: WebSocket;
   #wake?: () => void;
@@ -684,7 +679,7 @@ export class RowSession {
 
   /** Returns the baseline held for one subscription in this generation. */
   baseline(space: string, subId: number) {
-    return this.#rows.get(space)?.get(subId)?.baseline.slice();
+    return this.#rows.get(space)?.get(subId)?.slice();
   }
 
   /** A replacement view can have its own clock, including a private branch. */
@@ -707,17 +702,10 @@ export class RowSession {
     }
     const previous = this.#generations.get(space);
     this.#generations.set(space, generation);
-    const updates = message.kind === "first" ? [message] : message.deltas;
     const held = this.#rows.get(space);
-    const changed = previous !== undefined && previous !== generation;
-    if (
-      changed ||
-      updates.some(({ subId, positions }) =>
-        discontinuity(held?.get(subId)?.positions, positions)
-      )
-    ) {
+    if (previous !== undefined && previous !== generation) {
       this.#rows.delete(space);
-      this.#peer.discard(space, changed ? "generation" : "regression");
+      this.#peer.discard(space);
       await this.#peer.subscribeFresh(space);
       await this.reconnected();
       return false;
@@ -725,15 +713,8 @@ export class RowSession {
     if (message.kind === "first") {
       let rows = this.#rows.get(space);
       if (!rows) this.#rows.set(space, rows = new Map());
-      rows.set(message.subId, {
-        baseline: message.rows.slice(),
-        positions: { ...message.positions },
-      });
+      rows.set(message.subId, message.rows.slice());
     } else {
-      for (const { subId, positions } of updates) {
-        const image = held?.get(subId);
-        if (image) image.positions = { ...positions };
-      }
       for (const refusal of message.refusals ?? []) held?.delete(refusal.subId);
       for (const outcome of message.outcomes) await this.settle(outcome);
     }

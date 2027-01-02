@@ -7639,7 +7639,7 @@ fn a_delivery_that_is_replaced_before_the_commit_bounds_the_press() -> HostResul
                     path: [1u32.to_le_bytes(), 4u32.to_le_bytes()].concat(),
                     instance_handle: instance.to_vec(),
                     row_handle: instance.to_vec(),
-                    rendered_positions: 7u64.to_le_bytes().to_vec(),
+                    rendered_positions: Positions::TOLD.to_le_bytes().to_vec(),
                     render_seq: 5,
                     snapshot_digest: [0; 32],
                     discloses_digest: [0; 32],

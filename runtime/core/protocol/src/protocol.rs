@@ -534,7 +534,7 @@ pub struct FirstMessage {
     pub changes: Option<Vec<u8>>,
 }
 
-/// A window response or a subscription's advance to new confirmed positions.
+/// A window response or a change to a subscription's rows or tab values.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubscriptionDelta {
     pub sub_id: u32,
@@ -1514,7 +1514,10 @@ impl Outcome {
             Self::Rejected { reason } => return call::Response::Rejected { reason },
             Self::Busy { retry_after_ms } => return call::Response::Busy { retry_after_ms },
             Self::Committed { allocations } => Disposition::Committed {
-                positions: call::Positions::default(),
+                positions: call::Positions {
+                    space: call::TOLD_POSITION,
+                    user: None,
+                },
                 result: Shown::Value(call::Value::Bytes(allocations)),
                 minted: vec![],
             },
@@ -1547,6 +1550,12 @@ impl FrameMessage {
                 let mut response = reply.kind.response();
                 if let call::Response::Settled(receipt) = &mut response {
                     receipt.event = Some(reply.client_event_id.clone());
+                    if let Disposition::Committed { positions, .. } = &mut receipt.disposition {
+                        *positions = call::Positions {
+                            space: call::TOLD_POSITION,
+                            user: None,
+                        };
+                    }
                 }
                 reply.kind = Outcome::from_response(response)?;
                 Some(reply)

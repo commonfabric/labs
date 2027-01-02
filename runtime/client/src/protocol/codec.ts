@@ -278,36 +278,38 @@ export function encodeMessage(message: RowMessage): Bytes {
       writer.u64(positive(message.seq));
       writer.u32(message.subId);
       writer.u32(positive(message.requestId));
-      if (message.reason === "refused" && message.code === "not-found") {
-        writer.u8(message.subId === 0 ? 2 : 3);
+      if (message.reason === "busy") {
+        writer.u8(1);
+        writer.u32(message.retryAfterMs);
         break;
       }
-      if (message.reason === "refused" && message.code === "unavailable") {
-        writer.u8(5);
-        break;
-      }
-      if (message.reason === "refused" && message.code === "unknown") {
-        writer.u8(255);
-        break;
-      }
-      if (
-        message.reason === "refused" &&
-        (message.code === "not-supported" || message.code === "no-view")
-      ) {
-        writer.u8(message.code === "not-supported" ? 6 : 7);
-        break;
-      }
-      if (message.reason === "refused" && message.code === "budget") {
-        writer.u8(4);
-        writer.u8(limits.indexOf(message.bound.limit));
-        writer.u64(message.bound.value);
-        break;
-      }
-      if (message.reason !== "busy" && message.reason !== "refused") {
+      if (message.reason !== "refused") {
         throw new TypeError("Invalid refusal reason");
       }
-      writer.bool(message.reason === "busy");
-      if (message.reason === "busy") writer.u32(message.retryAfterMs);
+      switch (message.code) {
+        case "not-found":
+          writer.u8(message.subId === 0 ? 2 : 3);
+          break;
+        case "budget":
+          writer.u8(4);
+          writer.u8(limits.indexOf(message.bound.limit));
+          writer.u64(message.bound.value);
+          break;
+        case "unavailable":
+          writer.u8(5);
+          break;
+        case "not-supported":
+          writer.u8(6);
+          break;
+        case "no-view":
+          writer.u8(7);
+          break;
+        case "unknown":
+          writer.u8(255);
+          break;
+        default:
+          writer.u8(0);
+      }
       break;
     case "stream":
       writer.messageKind(7);
@@ -490,50 +492,12 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
     let sessionValues: Bytes | undefined;
     let provenance: Bytes | undefined;
     const route = reader.endMessage((tag, value) => {
-      if (message.kind === "subscribe" && tag === 6) {
-        branch = readBranch(value, branch);
-      }
-      if (message.kind === "subscribe" && tag === 11) {
-        if (
-          page || message.view !== 0 || value[0] > 1 ||
-          value.length !== 5 ||
-          value[1] !== 0x5b || value[2] !== 0x55 || value[3] !== 0x49 ||
-          value[4] !== 0x5d
-        ) {
-          throw new TypeError("Invalid page subscription");
+      if (tag === 2) {
+        if (generation !== undefined || value.length !== 8) {
+          throw new TypeError("Invalid generation");
         }
-        page = value[0] === 0 ? "public" : "private";
-      }
-      if (message.kind === "subscribe" && tag === 9) {
-        if (rows || value.length !== 1 || value[0] !== 1) {
-          throw new TypeError("Invalid row projection flag");
-        }
-        rows = true;
+        generation = new FrameReader(value, "payload").u64();
         return;
-      }
-      if (message.kind === "subscribe" && tag === 10) {
-        if (sessionValues || !value.length) {
-          throw new TypeError("Invalid session values");
-        }
-        sessionValues = value;
-        return;
-      }
-      if (message.kind === "subscribe" && tag === statementTag) {
-        provenance = readStatement(value, provenance);
-        return;
-      }
-      if (message.kind === "subscribe" && (tag === 3 || tag === 4)) {
-        const field = new FrameReader(value, "payload");
-        if (tag === 3) {
-          if (once !== undefined) throw new TypeError("Duplicate once flag");
-          once = field.bool();
-        } else {
-          if (projection !== undefined) {
-            throw new TypeError("Duplicate projection");
-          }
-          projection = distinct(field.list(() => field.u32()));
-        }
-        return field.end();
       }
       if (message.kind === "frame" && tag === 5) {
         if (
@@ -551,19 +515,54 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
         distinct([...message.deltas, ...refusals].map((d) => d.subId));
         return;
       }
-      if (tag !== 2) return;
-      if (generation !== undefined || value.length !== 8) {
-        throw new TypeError("Invalid generation");
+      if (message.kind !== "subscribe") return;
+      if (tag === 6) {
+        branch = readBranch(value, branch);
+      } else if (tag === 11) {
+        if (
+          page || message.view !== 0 || value[0] > 1 ||
+          value.length !== 5 ||
+          value[1] !== 0x5b || value[2] !== 0x55 || value[3] !== 0x49 ||
+          value[4] !== 0x5d
+        ) {
+          throw new TypeError("Invalid page subscription");
+        }
+        page = value[0] === 0 ? "public" : "private";
+      } else if (tag === 9) {
+        if (rows || value.length !== 1 || value[0] !== 1) {
+          throw new TypeError("Invalid row projection flag");
+        }
+        rows = true;
+      } else if (tag === 10) {
+        if (sessionValues || !value.length) {
+          throw new TypeError("Invalid session values");
+        }
+        sessionValues = value;
+      } else if (tag === statementTag) {
+        provenance = readStatement(value, provenance);
+      } else if (tag === 3 || tag === 4) {
+        const field = new FrameReader(value, "payload");
+        if (tag === 3) {
+          if (once !== undefined) throw new TypeError("Duplicate once flag");
+          once = field.bool();
+        } else {
+          if (projection !== undefined) {
+            throw new TypeError("Duplicate projection");
+          }
+          projection = distinct(field.list(() => field.u32()));
+        }
+        field.end();
       }
-      generation = new FrameReader(value, "payload").u64();
     });
+    if (provenance && !sessionValues) {
+      throw new TypeError("Provenance without session values");
+    }
+    if (
+      generation !== undefined && message.kind !== "frame" && !message.positions
+    ) {
+      throw new TypeError("Missing generation positions");
+    }
     if (message.kind === "subscribe") {
-      if (provenance && !sessionValues) {
-        throw new TypeError("Provenance without session values");
-      }
-      if (generation !== undefined && !message.positions) {
-        throw new TypeError("Missing generation positions");
-      }
       return {
         ...message,
         ...route,
@@ -596,9 +595,6 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
             positions: { ...d.positions, generation },
           })),
         };
-      }
-      if (!message.positions) {
-        throw new TypeError("Missing generation positions");
       }
       return {
         ...message,
@@ -663,8 +659,8 @@ export function decodeServerMessage(
   if (message.kind !== "unknown" && !("seq" in message)) {
     throw new TypeError("Expected a server message");
   }
-  // A live replacement advances positions without completing a request.
-  // The host forwards the original First bytes to the core for installation.
+  // A live replacement changes the rows without completing a request.
+  // The host forwards the original `first` bytes to the core for installation.
   if (
     message.kind === "first" && baselineMode.get(bytes) === "live"
   ) {
@@ -793,74 +789,41 @@ function readMessage(
       return { kind: "frame", seq, ...tables, deltas, outcomes };
     }
     case 6: {
-      const seq = positive(read.u64());
-      const subId = read.u32();
-      const requestId = positive(read.u32());
+      const refusal = {
+        kind: "refusal",
+        seq: positive(read.u64()),
+        subId: read.u32(),
+        requestId: positive(read.u32()),
+        reason: "refused",
+      } as const;
       const reason = read.u8();
-      if ((reason === 2 && subId === 0) || (reason === 3 && subId !== 0)) {
-        return {
-          kind: "refusal",
-          seq,
-          subId,
-          requestId,
-          reason: "refused",
-          code: "not-found",
-        };
-      }
-      if (reason === 4) {
-        // A later bound has no name in this client.
-        const limit = limits[read.u8()];
-        const value = read.u64();
-        return limit === undefined
-          ? { kind: "refusal", seq, subId, requestId, reason: "refused" }
-          : {
-            kind: "refusal",
-            seq,
-            subId,
-            requestId,
-            reason: "refused",
-            code: "budget",
-            bound: { limit, value },
-          };
-      }
-      if (reason === 5 || reason === 6 || reason === 7) {
-        return {
-          kind: "refusal",
-          seq,
-          subId,
-          requestId,
-          reason: "refused",
-          code: reason === 5
-            ? "unavailable"
-            : reason === 6
-            ? "not-supported"
-            : "no-view",
-        };
-      }
-      // Each of these belongs to the other kind of request.
-      if (reason === 2 || reason === 3) {
-        throw new TypeError("Invalid refusal reason");
-      }
-      if (reason > 1) {
-        return {
-          kind: "refusal",
-          seq,
-          subId,
-          requestId,
-          reason: "refused",
-          code: "unknown",
-        };
-      }
-      return reason === 1
-        ? {
-          kind: "refusal",
-          seq,
-          subId,
-          requestId,
-          reason: "busy",
-          retryAfterMs: read.u32(),
+      switch (reason) {
+        case 0:
+          return refusal;
+        case 1:
+          return { ...refusal, reason: "busy", retryAfterMs: read.u32() };
+        case 2:
+        case 3:
+          if (reason !== (refusal.subId === 0 ? 2 : 3)) {
+            throw new TypeError("Invalid refusal reason");
+          }
+          return { ...refusal, code: "not-found" };
+        case 4: {
+          // A later bound has no name in this client.
+          const limit = limits[read.u8()];
+          const value = read.u64();
+          return limit === undefined
+            ? refusal
+            : { ...refusal, code: "budget", bound: { limit, value } };
         }
-        : { kind: "refusal", seq, subId, requestId, reason: "refused" };
+        case 5:
+          return { ...refusal, code: "unavailable" };
+        case 6:
+          return { ...refusal, code: "not-supported" };
+        case 7:
+          return { ...refusal, code: "no-view" };
+      }
+      return { ...refusal, code: "unknown" };
     }
     case 7:
       return {

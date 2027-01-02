@@ -1292,8 +1292,9 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   write, a statement, a rule's write, and a migration, and each passes the
   same admission.
 - **T-LABEL-25. Sequences.** In paired worlds that differ only in
-  confidential writes, every position, row version, and order key that a
-  less-cleared viewer can read is identical.
+  confidential writes, a less-cleared viewer receives the same messages
+  with the same bytes, apart from random identifiers and the time. This
+  includes the kind of answer after connecting again.
 - **T-LABEL-26. The gate.** A kernel function with no correspondence claim,
   a call to the kernel from a crate outside the governed set, and a citation
   of a section the snapshot lacks each fail
@@ -1687,6 +1688,25 @@ proposed.
   bit about a private value. A limit on the depth of the types would tell
   nothing. The verifier admits types of up to 48 levels today, and whether a
   value can be deeper than its type is not examined.
+
+- **Counters of policies and grants.** The policy table that a client gets
+  with a view names how many policies and how many grants, revocations and
+  used claims the space has recorded (LABEL-5). Where a handler records one of
+  them depending on a value that the client may not read, the number tells the
+  client so, against LABEL-81. An open client refuses a smaller number, so the
+  server cannot simply send 0.
+- **Numbers of label classes and of rows in a list.** The space numbers its
+  label classes in the order in which it first stores them, and the rows of an
+  owner in a list in the order in which they are added. A client gets both
+  numbers. A gap can show that there is a class or a row which the client may
+  not see. CLIENT-20 wants class numbers that are local to the session.
+- **The source of a plan with no instance.** LABEL-96 lets a session read
+  a plan's source when it may receive the plan. A plan that was saved and
+  has no instance is sent to no session.
+  [LIFE-72](13-lifecycle-and-migration.md#administration) proposes that
+  an owner may fetch it, and the row above asks for the ruling. Whether
+  the principal that saved the plan may also fetch it, where that
+  principal is no longer an owner, is not proposed.
 - **Which kinds of atom are kept as they are.** LABEL-62 names exchange
   units. Whether other kinds belong in the kernel's table, and how often
   two labels of one class then get two identifiers in the pattern corpus,

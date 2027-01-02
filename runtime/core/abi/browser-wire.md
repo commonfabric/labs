@@ -142,7 +142,7 @@ canonical envelopes.
   first, this list has no other version of the pattern that the view shows, and
   the host sends it when it continues that view. If the core canceled events, a
   list of their identifiers follows the hashes. A gap or repeat fails the call.
-  The host advances confirmed positions, settles events, and stops retries for
+  The host records the generation, settles events, and stops retries for
   canceled events on this acknowledgment, before the next paint.
 - Before delivering views from a new authenticated session to a retained core,
   the host calls `deliver` with a local reconnect control. Its CRAB header is
@@ -157,9 +157,9 @@ canonical envelopes.
   values can be sent. The second blob is the
   [provenance](#where-the-values-of-an-event-are-from) of these values, for
   tagged field 12 of the same `subscribe`. The host omits field 12 when the
-  first blob is empty. Each subscription must resume through a catch-up or a
-  fresh baseline before a live resync can reuse its confirmed request. The first
-  accepted baseline names the new session.
+  first blob is empty. Each subscription must get a new baseline before a live
+  resync can reuse its confirmed request. The first accepted baseline names the
+  new session.
 - The host says whether the server of a connection offers `called-values` and
   `unanswered-events` (CLIENT-53) with a local control of kind `0x48`. Its body
   is one byte and an empty list of optional fields. The byte is 0 for neither

@@ -172,7 +172,9 @@ async fn a_followed_release_deleting_a_private_field_keeps_it_private_on_an_olde
         .call(&edit, json!({}), [21; 32], &mut |_| Ok(false))
         .await
         .unwrap();
-    let position = committed(added)["position"].as_u64().unwrap();
+    assert!(committed(added).get("position").is_none());
+    let head = host.shared.heads.get(follower).unwrap();
+    let position = head.root.positions().batch;
     let mut own = fork(&host, root, 1, &space, position).await;
     let mut peer = fork(&host, root, 2, &space, position).await;
     assert_eq!(

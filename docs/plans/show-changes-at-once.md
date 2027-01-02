@@ -171,16 +171,16 @@ server has to do these things:
 
 The server keeps its projection for checking the next change. It considers
 holds for views that a predicted handler changes, including counts and lists
-outside the control's template. Unrelated lists keep their windows and
-delta resume. Pages with checked addresses, reviewed controls, projected parts or
-editors stay with the server for now. A tab keeps sending its selections for a collection even when
+outside the control's template. Unrelated lists keep their windows.
+Pages with checked addresses, reviewed controls, projected parts or editors
+stay with the server for now. A tab keeps sending its selections for a
+collection even when
 its complete rows replace a window. Where the browser cannot identify
 all the controls needed for a later change of hold, the page keeps its
 finished windows.
 
-A reconnect tells the server the position of the page. That position
-cannot tell it whether an earlier frame replaced rows with a window.
-Where the choice can vary, the server sends a fresh first message.
+On reconnect, the server sends a fresh first message for each subscription.
+It chooses rows or a window from the current view and selection.
 
 For an instance added to a directory, the server can reuse the list it
 confirmed for that reader when the owner, generation and revision are

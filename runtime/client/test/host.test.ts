@@ -239,6 +239,15 @@ function event(
   };
 }
 
+function removeRow(row: number): Bytes {
+  const writer = new FrameWriter("payload");
+  writer.u32(1);
+  writer.u8(1);
+  writer.u32(1);
+  writer.bytes(new Uint8Array(32).fill(row));
+  return writer.finish();
+}
+
 function frame(
   seq: bigint,
   outcomes: readonly EventOutcome[] = [],
@@ -2612,7 +2621,7 @@ describe("host", () => {
         {
           subId: 1,
           positions: { space: 11n, user: 1n },
-          delta: Uint8Array.of(50),
+          delta: removeRow(50),
         },
       ]));
       f.transport.receive(frame(3n));
@@ -3411,7 +3420,7 @@ describe("host", () => {
       const freshA = {
         subId: 1,
         positions: { space: 13n },
-        delta: Uint8Array.of(1),
+        delta: removeRow(1),
       };
       f.onDeliver((message) => {
         if (
@@ -3595,7 +3604,7 @@ describe("host", () => {
       const replacement = first(f.transport.subscriptions().at(-1)!);
       expect(replacement.subId).toBe(2);
       const update = frame(2n, [], [
-        { subId: 2, positions: { space: 11n }, delta: Uint8Array.of(1) },
+        { subId: 2, positions: { space: 11n }, delta: removeRow(1) },
       ]);
       f.transport.receive(replacement);
       f.transport.receive(update);
@@ -3624,12 +3633,12 @@ describe("host", () => {
       const sharedWrites = {
         subId: 1,
         positions: { space: 11n },
-        delta: Uint8Array.of(1),
+        delta: removeRow(1),
       };
       const otherWrites = {
         subId: 3,
         positions: { space: 12n },
-        delta: Uint8Array.of(2),
+        delta: removeRow(2),
       };
       const sharedOutcome = committed("shared space event");
       const otherOutcome = committed("other space event");
@@ -3794,10 +3803,10 @@ describe("host", () => {
       f.transport.receive(first(recoverA!, 5n));
 
       const earlier = frame(6n, [], [
-        { subId: 1, positions: { space: 11n }, delta: Uint8Array.of(1) },
+        { subId: 1, positions: { space: 11n }, delta: removeRow(1) },
       ]);
       const commit = frame(7n, [committed("pending")], [
-        { subId: 1, positions: { space: 12n }, delta: Uint8Array.of(2) },
+        { subId: 1, positions: { space: 12n }, delta: removeRow(2) },
       ]);
       const inFlight = Promise.withResolvers<Bytes>();
       f.onDeliver((message) =>

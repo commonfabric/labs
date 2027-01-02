@@ -872,11 +872,16 @@ const act =",
             };
             let deltas = answer.deltas.into_iter().map(|delta| unnamed(delta.delta));
             let deltas: Vec<Vec<u8>> = deltas.collect();
-            // The table has a count, the number of the page, two revisions and the
-            // time in seconds, which can pass between two presses.
             let mut dictionaries = answer.dictionaries;
-            dictionaries.identifiers[24..32].fill(0);
-            dictionaries.identifiers = unnamed(dictionaries.identifiers);
+            if deltas.is_empty() {
+                // An acknowledgment alone carries no page policy (VIEW-50).
+                assert!(dictionaries.identifiers.is_empty());
+            } else {
+                // After the count, page number and two revisions comes the
+                // clock in seconds, which can advance between presses.
+                dictionaries.identifiers[24..32].fill(0);
+                dictionaries.identifiers = unnamed(dictionaries.identifiers);
+            }
             answers.push((settled.outcome, dictionaries, deltas));
         }
         // Every press raises the revisions of the rows that it writes. No other

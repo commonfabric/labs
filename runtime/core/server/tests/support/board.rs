@@ -499,7 +499,8 @@ pub fn check_window(input: &mut commonfabric_core_protocol::wire::Reader<'_>) ->
     for _ in 0..50 {
         let _relation = input.u32().unwrap();
         assert!(ids.insert(input.fixed::<32>().unwrap()));
-        assert!(input.u64().unwrap() > 0);
+        // The version of a row is a position, and a client is told none.
+        assert_eq!(input.u64().unwrap(), 0);
         assert_eq!(input.u32().unwrap(), 0);
         assert_eq!(input.byte().unwrap(), 1);
         assert!(occurrences.insert(input.u64().unwrap()));

@@ -499,7 +499,8 @@ fn t_tool_4_a_changing_list_is_read_in_pages_with_each_row_once() {
     assert!(sources.iter().all(|source| {
         source["kind"] == "query"
             && source["address"] == json!(address)
-            && source["position"].is_u64()
+            && source.get("position").is_none()
+            && source.get("user_position").is_none()
             && source["label"].is_object()
             && source["whole"] == false
     }));

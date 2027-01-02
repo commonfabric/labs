@@ -8,6 +8,10 @@ mod fixture;
 #[allow(dead_code)]
 #[path = "support/press.rs"]
 mod press;
+
+#[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
 #[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
@@ -898,7 +902,7 @@ async fn instantiate_with(
     id.as_slice().try_into().unwrap()
 }
 
-async fn fork_at(owner: &mut Socket, target: Space, position: u64) -> u64 {
+async fn fork_at(owner: &mut Socket, target: Space, batch: u64) -> u64 {
     use commonfabric_core_abi::space::arguments;
     let one = |value| arguments(&[(1, call::Value::Bytes(value))].into()).unwrap();
     let fork = invoke(
@@ -907,7 +911,7 @@ async fn fork_at(owner: &mut Socket, target: Space, position: u64) -> u64 {
             target,
             51,
             SpaceVerbId::Branch,
-            one(position.to_le_bytes().to_vec()),
+            one(batch.to_le_bytes().to_vec()),
             None,
         ),
     )
@@ -1489,7 +1493,7 @@ export default pattern((s: PatternState<State>)=>({
     let t = now();
     preview(&mut browser, &mut first, t, 1, "First").await;
     let survivor = preview(&mut browser, &mut second, t, 2, "Survivor").await;
-    assert!(survivor.positions.space > 0);
+    assert_eq!(survivor.positions.space, Positions::TOLD);
     // The earliest deadline belongs to the writer whose step is now visible.
     let args = arguments(&[(0, call::Value::text(&"Cover".into()))].into()).unwrap();
     let step = first.edit(&key(1), t + 2, [1; 16], 1, 3, args).unwrap();
@@ -1651,11 +1655,10 @@ async fn missing_branch_and_application_outcomes_leave_the_preview_deadline_live
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, target) = setup(&server).await;
     let (instance, handler, view, hash) = install_setter(&mut owner, target).await;
-    let position = subscribe(&mut server.connect(1).await, target, 9)
-        .await
-        .positions
-        .space;
-    let branch = fork_at(&mut owner, target, position).await;
+    let data = dir.path().join("directory/data");
+    let path = commonfabric_core_server::directory::sharded_path(&data, target.0);
+    let batch = installed::batch(&path.join("space.sqlite"));
+    let branch = fork_at(&mut owner, target, batch).await;
     let draft = ClientMessage::Event(EventMessage {
         space: target.0.to_vec(),
         instance: instance.to_vec(),
@@ -2629,7 +2632,7 @@ async fn press_template_in(dir: &Path, press: Press) -> Result<FrameMessage, wir
                 let Outcome::Receipt(receipt) = &reply.replies[0].kind else {
                     panic!("{reply:?}")
                 };
-                let Disposition::Committed { positions, .. } = &receipt.disposition else {
+                let Disposition::Committed { .. } = &receipt.disposition else {
                     panic!("{reply:?}")
                 };
                 let shown = loop {
@@ -2637,8 +2640,7 @@ async fn press_template_in(dir: &Path, press: Press) -> Result<FrameMessage, wir
                         FrameMessage::decode_batch(&receive(&mut page.socket).await).unwrap();
                     let mut deltas = frame.deltas.iter();
                     if let Some(delta) = deltas.find(|delta| {
-                        delta.sub_id == page.first.sub_id
-                            && delta.positions.space >= positions.space
+                        delta.sub_id == page.first.sub_id && delta.request_id.is_none()
                     }) {
                         break (frame.seq, delta.positions);
                     }

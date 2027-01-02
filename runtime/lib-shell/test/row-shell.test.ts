@@ -296,8 +296,8 @@ function run(
       order.push("fresh " + (space ?? "all"));
       return Promise.resolve();
     },
-    discard(space, reason) {
-      order.push(reason + " " + space);
+    discard(space) {
+      order.push("discard " + space);
     },
     send(bytes) {
       const event = decodeClientMessage(bytes);
@@ -3036,18 +3036,6 @@ describe("Compiled-row shell", () => {
       .toEqual(["e1", "e2", "e3"]);
   });
 
-  it("reports a position regression and resubscribes without the stale image", async () => {
-    const { original, order } = run(disk());
-    await original.receive("aa", first(1n));
-    const moved = await original.receive("aa", {
-      ...first(1n),
-      positions: { generation: 1n, space: 1n },
-    });
-    expect(moved).toBe(false);
-    expect(order).toEqual(["regression aa", "fresh aa"]);
-    expect(original.baseline("aa", 1)).toBeUndefined();
-  });
-
   it("settles an action only after the frame has one generation", async () => {
     const { original, events } = run(disk());
     try {
@@ -3082,7 +3070,7 @@ describe("Compiled-row shell", () => {
     }
   });
 
-  it("follows the positions of a frame and drops refused and released baselines", async () => {
+  it("drops refused and released baselines", async () => {
     const { original, order } = run(disk());
     for (const subId of [1, 2, 3]) {
       await original.receive("aa", first(1n, subId));
@@ -3099,14 +3087,14 @@ describe("Compiled-row shell", () => {
     original.releaseBaseline("aa", 3);
     expect([1, 2, 3].map((subId) => original.baseline("aa", subId)))
       .toEqual([Uint8Array.of(77), undefined, undefined]);
-    // The next image starts below the frame's position, so it is a regression.
+    // The next image starts below the frame's position, but belongs to the same generation.
     expect(
       await original.receive("aa", {
         ...first(1n),
         positions: { ...moved, space: 8n },
       }),
-    ).toBe(false);
-    expect(order).toEqual(["regression aa", "fresh aa"]);
+    ).toBe(true);
+    expect(order).toEqual([]);
   });
 
   for (const kind of ["first", "frame"]) {
@@ -3137,7 +3125,7 @@ describe("Compiled-row shell", () => {
         expect(original.baseline("aa", 2)).toBeUndefined();
         expect(original.baseline("bb", 1)).toEqual(Uint8Array.of(77));
         expect(order.slice(-5)).toEqual([
-          "generation aa",
+          "discard aa",
           "fresh aa",
           "e1",
           "e2",

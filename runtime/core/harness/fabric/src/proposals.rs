@@ -211,8 +211,6 @@ mod tests {
         };
         let delivery = TypedDelivery {
             delta: false,
-            position: 1,
-            user_position: None,
             generation: None,
             changes: BTreeMap::from([(
                 (1, 0),

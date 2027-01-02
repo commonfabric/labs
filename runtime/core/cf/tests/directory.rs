@@ -423,6 +423,7 @@ fn install_home(mode: &str) {
     }
     let entry = entry.to_str().unwrap();
     let saved = s.ok(&["save", home, entry, "--first"]);
+    let position = newest_position(&s, home);
     assert_eq!(saved["lineage"], lineage);
     assert_eq!(
         saved["lock"],
@@ -459,7 +460,7 @@ fn install_home(mode: &str) {
     // Replaying an upgrade needs the old NoteCard and its replacement.
     if mode == "in-process" {
         write_home_update(s.dir.path());
-        let branch = s.ok(&["branch", home, &saved["receipt"]["position"].to_string()]);
+        let branch = s.ok(&["branch", home, &position]);
         let id = branch["branch"].to_string();
         let next = s.ok(&[
             "save",
@@ -524,7 +525,8 @@ export const App=pattern((s:PatternState<State>)=>({run:run(s)}));"#;
     let saved = s.ok(&["save", space, "mixed.tsx", "--first"]);
     assert_eq!(saved["status"], "committed");
     assert_eq!(saved["revision"], 1);
-    assert!(saved["receipt"]["position"].is_number());
+    assert!(saved["receipt"].is_object());
+    assert!(saved["receipt"].get("position").is_none());
     fs::write(s.dir.path().join("lock"), saved["lock"].as_str().unwrap()).unwrap();
     let checked = s.ok(&[
         "check",
@@ -551,7 +553,7 @@ export const App=pattern((s:PatternState<State>)=>({run:run(s)}));"#;
     let replay = s.ok(&["replay", saved["client_event_id"].as_str().unwrap()]);
     assert_eq!(replay["revision"], 1);
     assert_eq!(replay["plan_hash"], saved["plan_hash"]);
-    assert_eq!(replay["receipt"]["position"], saved["receipt"]["position"]);
+    assert_eq!(replay["receipt"], saved["receipt"]);
     assert_eq!(replay["diagnostics"], json!([]));
 }
 
@@ -1311,6 +1313,7 @@ fn signed_directory_lifecycle() {
         1
     );
     let instance = s.ok(&["instantiate", space, lineage]);
+    let position = newest_position(&s, space);
     let app = instance["instance"].as_str().unwrap();
     let installed = instance["client_event_id"].as_str().unwrap();
     assert_eq!(s.ok(&["outcome", installed])["instance"], app);
@@ -1382,8 +1385,9 @@ fn signed_directory_lifecycle() {
     assert!(record.get("args").is_none());
     assert!(record.get("request").is_none());
     s.run(2, &["outcome", id], 2);
-    assert_eq!(s.ok(&["outcome", id])["position"], reply["position"]);
-    assert_eq!(s.ok(&["replay", id])["position"], reply["position"]);
+    assert!(reply["minted"].is_array());
+    assert_eq!(s.ok(&["outcome", id])["minted"], reply["minted"]);
+    assert_eq!(s.ok(&["replay", id])["minted"], reply["minted"]);
     assert_ne!(first["projection"], s.ok(&["read", &view])["projection"]);
     assert_eq!(s.ok(&["source", space, hash]), source);
     s.ok(&["undo", space, id]);
@@ -1512,7 +1516,7 @@ fn signed_directory_lifecycle() {
     assert!(!revoked());
     s.ok(&["delegation", "revoke", home, &did(2)]);
     assert!(revoked());
-    let branch = s.ok(&["branch", space, &instance["position"].to_string()]);
+    let branch = s.ok(&["branch", space, &position]);
     let number = branch["branch"].to_string();
     s.ok(&["branches", space]);
     s.ok(&[
@@ -1538,9 +1542,9 @@ fn signed_directory_lifecycle() {
         "lock",
     ]);
     s.ok(&["discard", space, &number]);
-    let second = s.ok(&["branch", space, &instance["position"].to_string()]);
+    let second = s.ok(&["branch", space, &position]);
     s.ok(&["merge", space, &second["branch"].to_string()]);
-    s.ok(&["recover", space, &instance["position"].to_string()]);
+    s.ok(&["recover", space, &position]);
     fs::write(
         dir.join("main.tsx"),
         format!("{MAIN}\n// Additional documentation.\n"),
@@ -1700,6 +1704,15 @@ fn append_item(server: &Server, instance: &str, title: &str) {
         &format!("{instance}/add"),
         &json!({name:title}).to_string(),
     ]);
+}
+
+/// The newest position in the space's history, which only an owner may list.
+fn newest_position(s: &Server, space: &str) -> String {
+    let listed = s.ok(&["history", space]);
+    assert_eq!(listed["more"], false);
+    let edits = listed["edits"].as_array().unwrap().iter();
+    let positions = edits.filter_map(|e| e["fields"]["1"].as_i64());
+    positions.max().unwrap().to_string()
 }
 
 fn field(reply: &Value, index: &str) -> Value {
@@ -1904,7 +1917,7 @@ fn t_follow_3_8_11_12_mirror_and_owner_apply() {
         origin.run(2, &["releases", &source, lineage], 11),
         origin.run(2, &["releases", &source, &"00".repeat(32)], 11)
     );
-    let started = s.ok(&[
+    s.ok(&[
         "follow",
         space,
         lineage,
@@ -1917,6 +1930,7 @@ fn t_follow_3_8_11_12_mirror_and_owner_apply() {
         "--hold-ms",
         "0",
     ]);
+    let position = newest_position(&s, space);
     assert_eq!(
         s.run(1, &["wake-followers", &source, lineage], 15)["states"],
         json!({"staged":1})
@@ -1929,7 +1943,7 @@ fn t_follow_3_8_11_12_mirror_and_owner_apply() {
         s.ok(&["read", &format!("{space}/~space/lineages")])["rows"],
         json!([])
     );
-    let branch = s.ok(&["branch", space, &started["position"].to_string()]);
+    let branch = s.ok(&["branch", space, &position]);
     let id = branch["branch"].to_string();
     s.ok(&["apply", space, lineage, "1", "--branch", &id]);
     assert_eq!(
@@ -5497,7 +5511,8 @@ fn topics_checks_final_indexed_values_and_the_original_poster() {
     let joined = file(&"a".repeat(32750), "b");
     assert_eq!(joined["status"], "committed", "{joined}");
     let outcome = s.ok(&["outcome", joined["client_event_id"].as_str().unwrap()]);
-    assert_eq!(outcome["position"], joined["position"]);
+    assert_eq!(outcome["status"], "committed");
+    assert_eq!(outcome["minted"], joined["minted"]);
     let author = "և".repeat(11000);
     let folded = invoke(
         "file",
@@ -6449,7 +6464,8 @@ fn retained_binding_refuses_a_followed_release_on_a_branch() {
         "0",
     ]);
     s.ok(&["apply", space, lineage, "1"]);
-    let app = s.ok(&["instantiate", space, lineage]);
+    s.ok(&["instantiate", space, lineage]);
+    let position = newest_position(&s, space);
     fs::write(
         s.dir.path().join("reader.ts"),
         r#"
@@ -6561,7 +6577,7 @@ export const Reader=pattern((s:PatternState<{list:InstanceRef<List>}>)=>({size:s
         s.run(1, &["wake-followers", &local(source), lineage], 15)["states"],
         json!({"staged":1})
     );
-    let unbound = s.ok(&["branch", &space, &app["position"].to_string()]);
+    let unbound = s.ok(&["branch", &space, &position]);
     s.ok(&[
         "apply",
         &space,

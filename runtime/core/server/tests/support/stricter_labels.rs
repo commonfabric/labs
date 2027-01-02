@@ -284,8 +284,9 @@ impl Shelf {
     /// Forks a branch. Only this person can open its pages.
     async fn fork(&self, person: u8, n: u8) -> u64 {
         let mut socket = self.server.connect(person).await;
-        let position = subscribe(&mut socket, self.space, 9).await.positions;
-        let base = one(position.space.to_le_bytes());
+        let data = self.dir.path().join("directory/data");
+        let database = sharded_path(&data, self.space.0).join("space.sqlite");
+        let base = one(installed::batch(&database).to_le_bytes());
         let fork = event(self.space, n, SpaceVerbId::Branch, base, None);
         let frame = invoke(&mut socket, fork).await;
         let Value::Bytes(id) = result(&frame) else {

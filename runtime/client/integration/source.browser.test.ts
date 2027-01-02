@@ -295,7 +295,7 @@ describe("source", { ignore: unitOnly }, () => {
             kind: "committed",
             requestId: expect.any(Number),
             generation: 0n,
-            positions: { space: 2n },
+            positions: { space: BigInt(Number.MAX_SAFE_INTEGER) },
             minted: [],
             result: {
               kind: "value",

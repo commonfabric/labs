@@ -12,6 +12,7 @@ import { didFromDigest, spaceDigest } from "@commonfabric/lib-shell/row";
 import {
   type Bytes,
   decodeControl,
+  decodeMessage,
   decodeServerMessage,
   decodeSettled,
   decodeTextEdit,
@@ -21,6 +22,7 @@ import {
   type EndSession,
   FrameReader,
   FrameWriter,
+  type Positions,
   spaceArguments,
   spaceVerbs,
   textHandler,
@@ -198,7 +200,12 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
               await counter(1).waitFor();
 
               expect(firsts).toHaveLength(1);
-              expect(firsts[0]).toMatchObject({ principal, space, instance });
+              expect(firsts[0]).toEqual({
+                principal,
+                space,
+                instance,
+                position: BigInt(Number.MAX_SAFE_INTEGER),
+              });
               const tab = await page.evaluate(() => history.state.cfTab);
               expect(tab).toBeTruthy();
               for (const count of [1, 2, 3]) {
@@ -207,15 +214,7 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
               }
               await page.reload();
               await counter(4).waitFor();
-              expect(firsts).toEqual([
-                firsts[0],
-                {
-                  principal,
-                  space,
-                  instance,
-                  position: firsts[0].position + 3n,
-                },
-              ]);
+              expect(firsts).toEqual([firsts[0], firsts[0]]);
               expect(await page.evaluate(() => history.state.cfTab)).toBe(tab);
               expect(await storage()).toEqual(saved);
               expect(prompts).toBe(1);
@@ -696,6 +695,15 @@ async function recordPage(page: Page) {
   });
   return () =>
     page.evaluate(() => Reflect.get(globalThis, "shown") as string[]);
+}
+
+/** Waits for the page's pending actions and the drawing of their results. */
+function viewSettled(page: Page) {
+  return page.evaluate(() =>
+    (globalThis as typeof globalThis & {
+      commonfabric: { viewSettled(): Promise<void> };
+    }).commonfabric.viewSettled()
+  );
 }
 
 /** The time between each connection and the one before it, in milliseconds. */
@@ -1189,11 +1197,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
       });
       await page.reload();
       await add.waitFor();
-      await page.evaluate(() =>
-        (globalThis as typeof globalThis & {
-          commonfabric: { viewSettled(): Promise<void> };
-        }).commonfabric.viewSettled()
-      );
+      await viewSettled(page);
       await page.route("**/.well-known/cf-server", async (route) => {
         await found.promise;
         await route.continue();
@@ -1394,19 +1398,13 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         await page.getByRole("button", { name: "Add item" }).click();
       };
       const item = (title: string) => page.locator(`p:text-is("${title}")`);
-      const settled = () =>
-        page.evaluate(() =>
-          (globalThis as typeof globalThis & {
-            commonfabric: { viewSettled(): Promise<void> };
-          }).commonfabric.viewSettled()
-        );
       const message = page.getByText(
         "The action may or may not have been saved.",
       );
 
       await input.pressSequentially("Milk");
       await page.locator('span:text-is("Milk")').waitFor();
-      await settled();
+      await viewSettled(page);
       // The next action that the page sends to the pattern is the press.
       const instance = new URL(page.url()).pathname.split("cfrow1:")[1];
       const before = actions.length;
@@ -1423,7 +1421,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
       await isPress.promise;
       await message.waitFor();
       await item("Milk").waitFor();
-      await settled();
+      await viewSettled(page);
       // The page took back what it had predicted, so the draft is there again.
       expect(await input.inputValue()).toBe("Milk");
       await add("Bread");
@@ -1436,7 +1434,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
       await sockets[0].close();
       await add("Eggs");
       await item("Eggs").waitFor();
-      await settled();
+      await viewSettled(page);
       expect(opened).toHaveLength(2);
       expect(asked).toBe(1);
       expect(await page.locator("section > p").allTextContents())
@@ -1540,11 +1538,7 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         if (again) {
           await input.fill("Milk");
           await page.locator('span:text-is("Milk")').waitFor();
-          await page.evaluate(() =>
-            (globalThis as typeof globalThis & {
-              commonfabric: { viewSettled(): Promise<void> };
-            }).commonfabric.viewSettled()
-          );
+          await viewSettled(page);
           // This action or its answer is lost.
           instance = new URL(page.url()).pathname.split("cfrow1:")[1];
           losing = true;
@@ -2329,11 +2323,7 @@ export default pattern((s:PatternState<Open>)=>({
         await interruption.waitFor();
         again.resolve();
         await interruption.waitFor({ state: "detached" });
-        await page.evaluate(() =>
-          (globalThis as typeof globalThis & {
-            commonfabric: { viewSettled(): Promise<void> };
-          }).commonfabric.viewSettled()
-        );
+        await viewSettled(page);
         expect(await kept.textContent()).toBe("Bread");
         expect(await draft.inputValue()).toBe("Bread");
         await save.click();
@@ -2585,11 +2575,7 @@ export default pattern((s:PatternState<Open>)=>({
         };
         const text = async (at: Page) => {
           await shows(at);
-          await at.evaluate(() =>
-            (globalThis as typeof globalThis & {
-              commonfabric: { viewSettled(): Promise<void> };
-            }).commonfabric.viewSettled()
-          );
+          await viewSettled(at);
           return await at.locator("section:has(> i)").innerText();
         };
         const matchesFresh = async (...contents: string[]) => {
@@ -2654,6 +2640,58 @@ export default pattern((s:PatternState<Open>)=>({
         await press(page, "Reverse");
         await matchesFresh("Card 8 holds 2", "Card 9 holds 1");
         expect(errors).toEqual([]);
+      },
+    );
+  });
+
+  it("keeps unsent text when a server that hides its positions takes over", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page) => {
+        const draft = page.locator("cf-input input");
+        await draft.waitFor();
+        let earlier: WebSocketRoute | undefined;
+        let counted = 0;
+        await page.routeWebSocket(/\/ws$/, (route) => {
+          const server = route.connectToServer();
+          if (earlier) return;
+          earlier = route;
+          // The earlier server counts the writes of the space.
+          server.onMessage((data) => {
+            const message = decodeMessage(browserFrame(data as Buffer));
+            const count = <T extends { positions: Positions }>(update: T) => {
+              counted++;
+              const { user, generation } = update.positions;
+              const positions = {
+                space: 7n,
+                user: user === undefined ? user : 7n,
+                generation,
+              };
+              return { ...update, positions };
+            };
+            if (message.kind === "first") {
+              route.send(Buffer.from(encodeMessage(count(message))));
+            } else if (message.kind === "frame") {
+              const deltas = message.deltas.map(count);
+              route.send(Buffer.from(encodeMessage({ ...message, deltas })));
+            } else route.send(data);
+          });
+        });
+        await page.reload();
+        await draft.pressSequentially("Milk");
+        await page.locator('span:text-is("Milk")').waitFor();
+        expect(counted).toBeGreaterThan(0);
+        const interruption = page.getByText("Connection interrupted.");
+        await earlier!.close();
+        await interruption.waitFor();
+        // These keys go to the field only while it keeps the focus.
+        await page.keyboard.type(" and br");
+        await interruption.waitFor({ state: "detached" });
+        await page.keyboard.type("ead");
+        await page.locator('span:text-is("Milk and bread")').waitFor();
+        expect(await draft.inputValue()).toBe("Milk and bread");
+        await page.getByRole("button", { name: "Save draft" }).click();
+        await page.locator('p:text-is("Milk and bread")').waitFor();
       },
     );
   });

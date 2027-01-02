@@ -5,9 +5,6 @@
 //! and which branch a handler takes. Each message to the second person's page must
 //! be the same on both servers (LABEL-35, LABEL-41).
 //!
-//! The comparison leaves out the space's position. It counts every commit, also
-//! one that the reader may not know of, which LABEL-81 forbids.
-//!
 //! A handler that needs every row of a list may tell a reader that one is withheld,
 //! and nothing more (LABEL-85). So the second person presses such a handler only
 //! where both servers withhold a row.
@@ -511,18 +508,11 @@ fn copy(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-/// Removes the identifier of the session, the server's clock in seconds and the
-/// position of the space.
+/// Removes the identifier of the session and the server's clock in seconds.
 fn plain(message: &ServerMessage) -> ServerMessage {
     let mut message = message.clone();
     if let ServerMessage::First(first) = &mut message {
         first.dictionaries.identifiers[4..36].fill(0);
-        first.positions.space = 0;
-    }
-    if let ServerMessage::Frame(frame) = &mut message {
-        for delta in &mut frame.deltas {
-            delta.positions.space = 0;
-        }
     }
     if let ServerMessage::First(FirstMessage { dictionaries, .. })
     | ServerMessage::Frame(FrameMessage { dictionaries, .. }) = &mut message
