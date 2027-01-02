@@ -1,0 +1,86 @@
+/**
+ * The clock of a test starts on November 14, 2023, and only `wait` moves it.
+ *
+ * A test submits a form by its role and its label, and not by its button.
+ */
+
+import {
+  button,
+  control,
+  field,
+  test,
+  wait,
+} from "@commonfabric/pattern-language/test";
+import Birthdays from "./main.tsx";
+
+export const sorts = test("puts the next birthday first", (t) => {
+  const ada = t.owner("Ada");
+  const page = Birthdays({
+    people: [
+      { name: "Noor", month: 1, day: 23, year: 1994 },
+      { name: "Ines", month: 11, day: 13, year: 1988 },
+      { name: "Priya", month: 11, day: 15 },
+    ],
+  });
+  return [
+    ada.sees(page.board, [
+      { name: "Priya", countdown: "tomorrow", event: "has a birthday" },
+      { name: "Noor", countdown: "in 70 days", event: "turns 30" },
+      // Yesterday was her birthday, so the next one is in a leap year.
+      { name: "Ines", countdown: "in 365 days", event: "turns 36" },
+    ]),
+    wait({ days: 1 }),
+    ada.sees(page.board, [
+      { name: "Priya", countdown: "today" },
+      { name: "Noor", countdown: "in 69 days" },
+      { name: "Ines", countdown: "in 364 days" },
+    ]),
+    wait({ days: 1 }),
+    ada.sees(page.board, [
+      { name: "Noor", countdown: "in 68 days" },
+      { name: "Ines", countdown: "in 363 days" },
+      { name: "Priya", countdown: "in 365 days" },
+    ]),
+  ];
+});
+
+export const leapDay = test("celebrates February 29 every year", (t) => {
+  const ada = t.owner("Ada");
+  const page = Birthdays({
+    people: [{ name: "Jonas", month: 2, day: 29, year: 2016 }],
+  });
+  return [
+    ada.sees(page.board, [
+      { date: "Thursday, February 29", event: "turns 8" },
+    ]),
+    wait({ days: 108 }),
+    ada.sees(page.board, [
+      { date: "Friday, February 28", event: "turns 9" },
+    ]),
+  ];
+});
+
+export const adds = test("adds a birthday and removes it again", (t) => {
+  const ada = t.owner("Ada");
+  const page = Birthdays({ people: [] });
+  return [
+    ada.fills(field("Name"), "Lea"),
+    ada.presses(control("form", "Add a birthday")).refused("handler"),
+    ada.fills(field("Day of birth"), "2020-03-31"),
+    ada.presses(control("form", "Add a birthday")),
+    ada.sees(page.board, [{ name: "Lea", event: "turns 4" }]),
+    ada.presses(button("Remove Lea")),
+    ada.sees(page.board, []),
+  ];
+});
+
+export const future = test("refuses a day that is still to come", (t) => {
+  const ada = t.owner("Ada");
+  const page = Birthdays({ people: [] });
+  return [
+    ada.fills(field("Name"), "Lea"),
+    ada.fills(field("Day of birth"), "2023-11-15"),
+    ada.presses(control("form", "Add a birthday")).refused("handler"),
+    ada.sees(page.board, []),
+  ];
+});
