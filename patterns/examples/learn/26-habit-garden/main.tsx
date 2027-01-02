@@ -101,26 +101,13 @@ function namesIn(waterings: Watering[], people: Person[]): string {
 }
 
 /** A plant that somebody has watered before droops after three dry days. */
-function isThirsty(watered: number[], today: number): boolean {
-  let last = -1;
-  for (const day of watered) last = Math.max(last, day);
-  return last >= 0 && today - last >= 3;
+function isThirsty(last: number | undefined, today: number): boolean {
+  return last !== undefined && today - last >= 3;
 }
 
 /** The line under the title, such as "2 of 4 in bloom, 1 thirsty". */
-function summarize(
-  habits: Habit[],
-  waterings: Watering[],
-  today: number,
-): string {
-  let blooming = 0;
-  let thirsty = 0;
-  for (const habit of habits) {
-    const kept = waterings.filter((one) => one.habit === habit);
-    if (habit.earlier + kept.length >= BLOOM) blooming++;
-    if (isThirsty(kept.map((one) => one.day), today)) thirsty++;
-  }
-  const line = `${blooming} of ${habits.length} in bloom`;
+function summarize(all: number, blooming: number, thirsty: number): string {
+  const line = `${blooming} of ${all} in bloom`;
   return thirsty === 0 ? line : `${line}, ${thirsty} thirsty`;
 }
 
@@ -151,7 +138,23 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   const take = takeSeeds(s);
   const plant = sow(s);
   const kinds: Kind[] = ["sunflower", "tulip", "cosmos"];
-  const summary = summarize(s.habits, s.waterings, utcDay);
+
+  // After two years a garden has thousands of waterings. One loop over them is
+  // enough for all plants. To look for the waterings of each plant on its own
+  // would be so much work that the page is refused one day.
+  const times = new Map<Habit, number>();
+  const last = new Map<Habit, number>();
+  for (const { habit, day } of s.waterings) {
+    times.set(habit, (times.get(habit) ?? habit.earlier) + 1);
+    last.set(habit, day);
+  }
+  const wateredToday = s.waterings.filter((one) => one.day === utcDay);
+  const summary = summarize(
+    s.habits.length,
+    s.habits.filter((h) => (times.get(h) ?? h.earlier) >= BLOOM).length,
+    s.habits.filter((h) => isThirsty(last.get(h), utcDay)).length,
+  );
+
   return {
     habits: s.habits,
     summary,
@@ -178,16 +181,15 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
           )}
           <ul style="margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));row-gap:2rem">
             {s.habits.map((habit) => {
-              const all = s.waterings.filter((one) =>
+              const today = wateredToday.filter((one) =>
                 one.habit === habit
               );
-              const today = all.filter((one) => one.day === utcDay);
               return (
                 <li style="display:block">
                   <Plant
                     habit={habit}
-                    times={habit.earlier + all.length}
-                    thirsty={isThirsty(all.map((one) => one.day), utcDay)}
+                    times={times.get(habit) ?? habit.earlier}
+                    thirsty={isThirsty(last.get(habit), utcDay)}
                     watered={today.some((one) => one.by === viewer)}
                     canWater={canTend}
                     water={waterPlant}
