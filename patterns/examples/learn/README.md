@@ -100,6 +100,7 @@ another part of life. Write your own version first and then compare.
 | 8     | [house-rules](practice/house-rules/main.tsx)                 | A flat share proposes rules, and a rule needs everybody's yes                            |
 | 8     | [message-in-a-bottle](practice/message-in-a-bottle/main.tsx) | Letters that only the person they are for can read                                       |
 | 8     | [flat-hunt](practice/flat-hunt/main.tsx)                     | Friends look for a flat, and the ratings of each one open when everybody has rated       |
+| 8     | [choir](practice/choir/main.tsx)                             | A plan for rehearsals, and notes on the songs that only their writer can read            |
 
 ## Find an example by what you need
 
@@ -132,6 +133,7 @@ A name without a number is a practice pattern.
 | Keep answers closed until everybody has answered     | `quiz-night`, and `flat-hunt` for one secret in each row |
 | Count a yes only for the words that a person saw     | `house-rules`                                            |
 | Keep something from some of the people on a page     | 24, 36                                                   |
+| Keep a private note of each person on a shared row   | `choir`                                                  |
 | See who is here now                                  | 25                                                       |
 | Use a pattern inside another one                     | 26, 27, 29                                               |
 | Show instances of patterns that you do not know      | 28, 29                                                   |
