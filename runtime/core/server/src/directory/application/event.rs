@@ -1657,8 +1657,18 @@ impl Live {
                     (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => {
                         (self.core.into_store()?, rejected(ReasonClass::ENDED), false)
                     }
-                    (Ok((overlay, _, _)), Some((view, image))) => {
+                    (Ok((overlay, _, effects)), Some((view, image))) => {
                         let id = view.branch_id;
+                        // Branch rows use the space's class numbers, including
+                        // for uploads and the visibility of a new index entry.
+                        if !effects.staged_labels.is_empty() {
+                            let (mut store, resume) = self.core.pause_rows()?;
+                            record_classes(&mut store, &effects.staged_labels)?;
+                            if let Some(engine) = &mut self.engine {
+                                engine.paused().replace_labels(LabelStore::open(&store)?);
+                            }
+                            self.core = resume(store)?;
+                        }
                         // Contextual rows move into the branch log below. Session
                         // edits have already been removed from the overlay.
                         let writes_rows =
@@ -4732,14 +4742,14 @@ impl Execution<'_> {
             if let Some(id) = classes.find_class(shape) {
                 return Ok(id);
             }
-            if installed.branch.is_some() {
+            if installed.branch.is_some()
+                && let Some(unmarked) = shape.without_direct_event()
+            {
                 // SPEC-PENDING https://github.com/commonfabric/specs/pull/172
-                // A branch adds no class. If the space has none for a text with the
-                // mark that a person entered it, the branch stores the text
-                // without the mark, and an address in it does not open there.
-                return shape
-                    .without_direct_event()
-                    .and_then(|shape| classes.find_class(&shape))
+                // A branch can use an existing mark that a person entered the
+                // text, but it cannot register a new one.
+                return classes
+                    .find_class(&unmarked)
                     .ok_or(ReasonClass::Unsupported(Unsupported::Branch));
             }
             let mut staged = staged_labels.borrow_mut();
