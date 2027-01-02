@@ -40,8 +40,20 @@ import {
   timelineOf,
 } from "./trip.ts";
 
+/** What `undo` needs to know about a leg. */
+type Removed = {
+  kind: Kind;
+  from: string;
+  leaves: number;
+  to: string;
+  lands: number;
+};
+
 interface State {
   legs: Default<Leg[], SpringTrip>;
+
+  /** The leg that was removed last. */
+  last?: Removed;
 
   /** Whether the timeline also shows the clock at home. */
   showHome: PerUser<Default<boolean, false>>;
@@ -106,10 +118,25 @@ const add = handler<{ from: string }, State>(({ from }, s) => {
   s.to = "";
   s.departs = "";
   s.arrives = "";
+  // An older leg that came back now could be one more than 12.
+  s.last = undefined;
 });
 
+/**
+ * The next leg moves up when one goes, so the second of two quick presses can
+ * remove that one too. `undo` brings it back.
+ */
 const remove = handler<{ leg: Leg }, State>(({ leg }, s) => {
+  const { kind, from, leaves, to, lands } = leg;
+  s.last = { kind, from, leaves, to, lands };
   s.legs.remove(leg);
+});
+
+const undo = handler<void, State>((_, s) => {
+  if (s.last === undefined) return;
+  const { kind, from, leaves, to, lands } = s.last;
+  s.legs.push({ kind, from, leaves, to, lands });
+  s.last = undefined;
 });
 
 const STOP =
@@ -119,6 +146,9 @@ const TIME = "font-size:1.25rem;text-align:right";
 
 const FIELD =
   "box-sizing:border-box;width:100%;height:2.75rem;padding:0.5rem;border:1px solid var(--cf-theme-color-border);border-radius:0.5rem;background-color:var(--cf-theme-color-background);color:var(--cf-theme-color-text);font-size:1rem;font-family:var(--cf-theme-font-family)";
+
+const SUBMIT =
+  "padding:0.5rem 1rem;border:none;border-radius:var(--cf-theme-border-radius);font-weight:600;background-color:var(--cf-theme-color-accent);color:var(--cf-theme-color-accent-foreground)";
 
 export default pattern((s: PatternState<State>) => {
   const cities = [
@@ -164,7 +194,7 @@ export default pattern((s: PatternState<State>) => {
     [TITLE]: "Itinerary",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#3550a8", dark: "#a5b8f8" } }}>
-        <main style="display:grid;gap:1.5rem;box-sizing:border-box;width:100%;max-width:44rem;margin:0 auto;padding:1.5rem 1rem 3rem">
+        <div style="display:grid;gap:1.5rem;box-sizing:border-box;width:100%;max-width:44rem;margin:0 auto;padding:1.5rem 1rem 3rem">
           <header>
             <h1 style="margin:0;font-size:1.5rem">
               {legs.length === 0 ? "Plan a trip" : daysOf(timeline)}
@@ -290,8 +320,20 @@ export default pattern((s: PatternState<State>) => {
               );
             })}
           </section>
-          <section
+          {s.last !== undefined && (
+            <div
+              role="status"
+              style="display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem"
+            >
+              <cf-button variant="outline" onClick={undo(s)}>Undo</cf-button>
+              <span>{s.last.from} to {s.last.to} is removed.</span>
+            </div>
+          )}
+          <form
+            role="form"
             aria-label="Next leg"
+            onSubmit={() =>
+              add(s)({ from: s.from || end })}
             style="display:grid;gap:1rem;padding:1.25rem;border:1px solid var(--cf-theme-color-border);border-radius:0.75rem"
           >
             <h2 style="margin:0;font-size:1.0625rem">Where to next?</h2>
@@ -308,6 +350,7 @@ export default pattern((s: PatternState<State>) => {
                   {cities.map((city) => <option value={city}>{city}</option>)}
                 </select>
               </label>
+              {/* This field sends a day and a time as "2027-03-11T21:00". */}
               <label>
                 Departs, by the clock there
                 <input
@@ -357,17 +400,10 @@ export default pattern((s: PatternState<State>) => {
               </label>
             </div>
             <div>
-              <cf-button
-                color="primary"
-                variant="solid"
-                onClick={() =>
-                  add(s)({ from: s.from || end })}
-              >
-                Add to the trip
-              </cf-button>
+              <button type="submit" style={SUBMIT}>Add to the trip</button>
             </div>
-          </section>
-        </main>
+          </form>
+        </div>
       </cf-theme>
     ),
   };

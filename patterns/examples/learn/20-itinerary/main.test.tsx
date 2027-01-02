@@ -70,7 +70,7 @@ export const drawsOverTheDateLine = test("draws over the Pacific", (t) => {
     ada.fills(field("Arrives"), "2027-02-01T14:00"),
     // A date field sends this while somebody types over a day.
     ada.fills(field("Arrives"), ""),
-    ada.presses(button("Add to the trip")),
+    ada.presses(control("form", "Next leg")),
     ada.sees(trip.lines, "M-171.8 13.8Q-178.5 28.0 -185.2 36.8"),
   ];
 });
@@ -111,7 +111,7 @@ export const clocksChange = test("reports a change of the clocks", (t) => {
     // This time does not exist, because the clocks go from 2 to 3.
     ada.fills(field("Departs"), "2027-03-28T02:30"),
     ada.fills(field("Arrives"), "2027-03-28T04:00"),
-    ada.presses(button("Add to the trip")),
+    ada.presses(control("form", "Next leg")),
     ada.sees(trip.timeline, [
       { minutes: 240, notes: "" },
       {
@@ -138,11 +138,11 @@ export const hourTwice = test("takes the first of two equal times", (t) => {
     ada.fills(control("combobox", "To"), "Paris"),
     ada.fills(field("Departs"), "2027-10-31T01:00"),
     ada.fills(field("Arrives"), "2027-10-31T02:30"),
-    ada.presses(button("Add to the trip")),
+    ada.presses(control("form", "Next leg")),
     ada.fills(control("combobox", "To"), "Zurich"),
     ada.fills(field("Departs"), "2027-10-31T02:50"),
     ada.fills(field("Arrives"), "2027-10-31T03:10"),
-    ada.presses(button("Add to the trip")),
+    ada.presses(control("form", "Next leg")),
     ada.sees(trip.timeline, [
       { arrives: "02:30", minutes: 90 },
       {
@@ -193,17 +193,17 @@ export const addsALeg = test("adds a leg and finds a gap", (t) => {
   const ada = t.owner("Ada");
   const trip = Itinerary({});
   return [
-    ada.presses(button("Add to the trip")).refused("handler"),
+    ada.presses(control("form", "Next leg")).refused("handler"),
     ada.fills(control("combobox", "To"), "Singapore"),
     ada.fills(field("Departs"), "2027-03-20T17:00"),
     // Tokyo is an hour ahead of Singapore, so this is the moment of departure.
     ada.fills(field("Arrives"), "2027-03-20T16:00"),
-    ada.presses(button("Add to the trip")).refused("handler"),
+    ada.presses(control("form", "Next leg")).refused("handler"),
     // A wrong year.
     ada.fills(field("Arrives"), "2028-03-20T23:20"),
-    ada.presses(button("Add to the trip")).refused("handler"),
+    ada.presses(control("form", "Next leg")).refused("handler"),
     ada.fills(field("Arrives"), "2027-03-20T23:20"),
-    ada.presses(button("Add to the trip")),
+    ada.presses(control("form", "Next leg")),
     ada.sees(trip.timeline, [
       {},
       {},
@@ -214,6 +214,17 @@ export const addsALeg = test("adds a leg and finds a gap", (t) => {
 
     // Without the train, the trip has a hole.
     ada.presses(button("Remove San Francisco to Portland")),
+    ada.sees(trip.timeline, [
+      {},
+      {},
+      { before: "There is no way planned from San Francisco to Portland." },
+      {},
+    ]),
+
+    // A second quick press takes the next leg, and this one comes back.
+    ada.presses(button("Remove Portland to Tokyo")),
+    ada.presses(button("Undo")),
+    ada.lacks(button("Undo")),
     ada.sees(trip.timeline, [
       {},
       {},
@@ -233,7 +244,7 @@ export const startsEmpty = test("plans a trip from nothing", (t) => {
     ada.fills(control("combobox", "By"), "Train"),
     ada.fills(field("Departs"), "2027-05-01T08:00"),
     ada.fills(field("Arrives"), "2027-05-02T09:30"),
-    ada.presses(button("Add to the trip")),
+    ada.presses(control("form", "Next leg")),
     ada.sees(trip.timeline, [{ departsOn: "Sat, May 1", minutes: 1470 }]),
   ];
 });
@@ -333,6 +344,6 @@ export const showsAFullTrip = test("shows twelve legs and no more", (t) => {
     ada.fills(control("combobox", "To"), "Paris"),
     ada.fills(field("Departs"), "2027-05-01T08:00"),
     ada.fills(field("Arrives"), "2027-05-02T09:30"),
-    ada.presses(button("Add to the trip")).refused("handler"),
+    ada.presses(control("form", "Next leg")).refused("handler"),
   ];
 });
