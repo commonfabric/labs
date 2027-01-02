@@ -1,0 +1,288 @@
+/** @jsxImportSource @commonfabric/pattern-language */
+/** @jsxImportSourceTypes @commonfabric/pattern-language */
+
+/**
+ * An album that several people fill. A moment has the photos of everybody who
+ * was there, and each person tells it in their own words.
+ *
+ * New here: files. A control lets a person choose photos, the space stores
+ * them, and a row keeps a reference that an image or a download shows.
+ */
+
+import {
+  pattern,
+  type PatternState,
+  TITLE,
+  UI,
+} from "@commonfabric/pattern-language";
+
+import { join, nameIn, nameOf } from "../people.ts";
+import {
+  addMoment,
+  addPhotos,
+  close,
+  look,
+  type Moment,
+  type Photo,
+  removeMoment,
+  removePhoto,
+  type State,
+  type Story,
+  tell,
+  turn,
+  typeStory,
+} from "./album.ts";
+import { Drawing } from "./scene.tsx";
+
+const QUIET = "margin:0;color:var(--cf-theme-color-text-muted)";
+const ROW = "display:flex;flex-wrap:wrap;gap:0.6rem;align-items:center";
+const GRID =
+  "display:grid;gap:1.25rem;grid-template-columns:repeat(auto-fill,minmax(15rem,1fr))";
+const PHOTOS =
+  "display:grid;gap:1.25rem;align-items:start;grid-template-columns:repeat(auto-fill,minmax(17rem,1fr))";
+const PRINT =
+  "display:grid;gap:0.6rem;width:100%;padding:0.7rem 0.7rem 0.9rem;text-align:left;color:inherit;border:1px solid var(--cf-theme-color-border);border-radius:4px;background-color:var(--cf-theme-color-surface);box-shadow:0 2px 8px rgba(0,0,0,0.12)";
+
+function counted(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+/** The first photo of a moment, or a drawing, and who has told about it. */
+const Cover = pattern(
+  (s: PatternState<{ moment: Moment; photos: Photo[]; stories: Story[] }>) => {
+    const photo = s.photos.find((p) => p.moment === s.moment);
+    return {
+      [UI]: (
+        <div style="display:grid;gap:0.6rem">
+          <div style="display:flex;aspect-ratio:4/3;overflow:hidden">
+            {photo === undefined ? <Drawing scene={s.moment.scene} /> : (
+              <img
+                src={photo.file}
+                alt=""
+                style="width:100%;height:100%;object-fit:cover"
+              />
+            )}
+          </div>
+          <strong>{s.moment.title}</strong>
+          <div style="display:flex;justify-content:space-between;min-height:1.5rem">
+            <span style={QUIET}>{s.moment.when ?? ""}</span>
+            <div style="display:flex;gap:0.25rem">
+              {s.stories.filter((t) => t.moment === s.moment).map((t) => (
+                <cf-avatar size="sm" name={nameOf(t.by)} />
+              ))}
+            </div>
+          </div>
+        </div>
+      ),
+    };
+  },
+);
+
+export default pattern((s: PatternState<State>, { viewer }) => {
+  const own = nameIn(s.profile, viewer);
+  const me = s.people.find((p) => p.principal === viewer);
+  // Looked up again, so that the page closes a moment that somebody removed.
+  const open = s.moments.find((m) => m === s.open);
+  const photos = s.photos.filter((p) => p.moment === s.open);
+  const told = s.stories.filter((t) => t.moment === s.open);
+  const mine = told.find((t) => t.by.principal === viewer);
+  const writing = mine === undefined || s.draft !== undefined;
+  const text = s.draft ?? "";
+
+  const show = look(s);
+  const go = turn(s);
+  const keep = tell(s);
+  const dropPhoto = removePhoto(s);
+  const dropMoment = removeMoment(s);
+
+  return {
+    name: s.name,
+    moments: s.moments,
+    photos: s.photos,
+    stories: s.stories,
+    join: join(s),
+    addMoment: addMoment(s),
+    addPhotos: addPhotos(s),
+    removePhoto: dropPhoto,
+    [TITLE]: s.name,
+    [UI]: (
+      <cf-theme theme={{ accentColor: { light: "#2f6673", dark: "#8ecbd8" } }}>
+        <main style="display:grid;gap:1.25rem;box-sizing:border-box;width:100%;max-width:62rem;margin:0 auto;padding:1.25rem 1rem 3rem">
+          <header style="display:flex;flex-wrap:wrap;gap:0.75rem;align-items:center;justify-content:space-between">
+            <div>
+              <h1 style="margin:0;font-size:1.6rem">{s.name}</h1>
+              <p style={QUIET}>
+                {counted(s.photos.length, "photo", "photos")},{" "}
+                {counted(s.stories.length, "story", "stories")}
+              </p>
+            </div>
+            {me === undefined && own !== "" && (
+              <cf-button
+                variant="outline"
+                onClick={() => join(s)({})}
+              >
+                Join as {own}
+              </cf-button>
+            )}
+            {me === undefined && own === "" && (
+              <cf-input
+                aria-label="Your name"
+                placeholder="Your name, then Enter"
+                oncf-submit={(e) => join(s)({ name: e.value })}
+              />
+            )}
+          </header>
+
+          {open === undefined && (
+            <section aria-label="Moments" style={GRID}>
+              {s.moments.map((moment) => (
+                <button
+                  type="button"
+                  aria-label={`Open ${moment.title}`}
+                  onClick={() => show({ moment })}
+                  style={`cursor:pointer;${PRINT}`}
+                >
+                  <Cover
+                    moment={moment}
+                    photos={s.photos}
+                    stories={s.stories}
+                  />
+                </button>
+              ))}
+            </section>
+          )}
+          {open === undefined && me !== undefined && (
+            <cf-message-input
+              aria-label="New moment"
+              placeholder="What else happened?"
+              buttonText="Add a moment"
+              oncf-send={(e) => addMoment(s)({ title: e.message })}
+            />
+          )}
+
+          {open !== undefined && (
+            <section aria-label={open.title} style="display:grid;gap:1.25rem">
+              <div style={ROW}>
+                <cf-button variant="ghost" onClick={close(s)}>
+                  All moments
+                </cf-button>
+                <cf-button
+                  variant="ghost"
+                  onClick={() =>
+                    go({ by: -1 })}
+                >
+                  Previous
+                </cf-button>
+                <cf-button
+                  variant="ghost"
+                  onClick={() =>
+                    go({ by: 1 })}
+                >
+                  Next
+                </cf-button>
+              </div>
+              <div>
+                <h2 style="margin:0;font-size:1.35rem">{open.title}</h2>
+                <p style={QUIET}>{open.when ?? ""}</p>
+              </div>
+
+              {photos.length === 0 && (
+                <div style="display:flex;max-width:34rem;aspect-ratio:4/3;overflow:hidden;border-radius:4px">
+                  <Drawing scene={open.scene} />
+                </div>
+              )}
+              <div style={PHOTOS}>
+                {photos.map((photo) => (
+                  <article style={PRINT}>
+                    {/* `src` takes the reference, and never an address. */}
+                    <img
+                      src={photo.file}
+                      alt={`${photo.moment.title}, photo by ${
+                        nameOf(photo.by)
+                      }`}
+                      style="width:100%;height:auto"
+                    />
+                    <div style={ROW}>
+                      <cf-avatar size="sm" name={nameOf(photo.by)} />
+                      <span style="flex:1">{nameOf(photo.by)}</span>
+                      {/* With `src`, the same control offers a download. */}
+                      <cf-file src={photo.file} name={photo.name} />
+                      {photo.by.principal === viewer && (
+                        <cf-button
+                          size="sm"
+                          variant="ghost"
+                          aria-label={`Remove ${photo.name}`}
+                          onClick={() => dropPhoto({ photo })}
+                        >
+                          Remove
+                        </cf-button>
+                      )}
+                    </div>
+                  </article>
+                ))}
+              </div>
+              {me !== undefined && (
+                <div style="display:grid;gap:0.4rem">
+                  <h3 style="margin:0;font-size:1rem">Add your photos</h3>
+                  <cf-file oncf-files={addPhotos(s)} />
+                </div>
+              )}
+
+              {told.map((t) => (
+                <article style="display:flex;gap:0.75rem;align-items:flex-start">
+                  <cf-avatar name={nameOf(t.by)} />
+                  <div style="display:grid;gap:0.15rem">
+                    <strong>{nameOf(t.by)} remembers</strong>
+                    <p style="margin:0;white-space:pre-wrap">{t.text}</p>
+                  </div>
+                  {t.by.principal === viewer && !writing && (
+                    <cf-button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => typeStory(s)({ value: t.text })}
+                    >
+                      Change
+                    </cf-button>
+                  )}
+                </article>
+              ))}
+              {me !== undefined && writing && (
+                <div style="display:grid;gap:0.6rem;max-width:34rem">
+                  <cf-textarea
+                    aria-label="Your story"
+                    placeholder="What do you remember?"
+                    rows={3}
+                    value={text}
+                    oncf-input={(e) => typeStory(s)({ value: e.value })}
+                  />
+                  <div>
+                    <cf-button
+                      color="primary"
+                      variant="solid"
+                      onClick={() => keep({ moment: open, text })}
+                    >
+                      Save your story
+                    </cf-button>
+                  </div>
+                </div>
+              )}
+              {me !== undefined && photos.length === 0 && told.length === 0 && (
+                <div>
+                  <cf-button
+                    variant="ghost"
+                    onClick={() => dropMoment({ moment: open })}
+                  >
+                    Remove this moment
+                  </cf-button>
+                </div>
+              )}
+              {me === undefined && (
+                <p style={QUIET}>Join the album to add to it.</p>
+              )}
+            </section>
+          )}
+        </main>
+      </cf-theme>
+    ),
+  };
+});
