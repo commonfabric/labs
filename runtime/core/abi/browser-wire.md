@@ -89,6 +89,11 @@ and the statement as a byte string whose head takes its shortest form, under the
 empty ML-DSA context. The statement is `cf-row/open-v2`, a zero byte, the
 challenge's nonce, the deployment's identity and the authority.
 
+Open tag 18 holds how many firings of rules lead from an act of a person to the
+request that a harness run works on, as a four-byte little-endian u32 that is
+not zero (VIEW-70). A client that works on no such request omits it. The
+signature does not cover it.
+
 Tag 13 carries the connection-local session number as a four-byte little-endian
 u32. The first session uses no tag. A further welcome assigns a nonzero number.
 Each session message repeats its number, including renewals, closings and
@@ -373,12 +378,16 @@ transport carries unchanged.
   count, then the policy record. A nonempty frame identifiers blob is a list of
   u32 subscription and policy record pairs. A split frame carries the full
   dictionary. Each fragment installs only its subscriptions' policy records.
-  Every first message of one session names the same session identifier,
-  whichever space and instance it is for. When a policy carries child slots or
-  member bindings, their tables follow the policy records in subscription order.
-  If any child has a durable event target, one more table per policy follows in
-  the same order. Each entry pairs a 32-byte child plan hash with a 32-byte
-  instance ID.
+  Behind the floors, a policy record can carry a list of 32-byte row identities
+  in ascending order, marked by the reserved u32 0xFFFFFFFB. Optional references
+  in the values of the page name these rows, and this reader does not find them
+  (DATA-15). Only a session that understands `removed-rows` gets the list
+  (CONN-5). Every first message of one session names the same session
+  identifier, whichever space and instance it is for. When a policy carries
+  child slots or member bindings, their tables follow the policy records in
+  subscription order. If any child has a durable event target, one more table
+  per policy follows in the same order. Each entry pairs a 32-byte child plan
+  hash with a 32-byte instance ID.
 - A first or correlated delta carries the subscribe or window request ID it
   answers. Zero on a delta denotes an unsolicited update. The server checks the
   requested slice and the browser applies the same window to its confirmed query

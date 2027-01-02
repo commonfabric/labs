@@ -271,6 +271,7 @@ impl Execution<'_> {
         plan: &ExecutablePlan,
         sites: &PlanKeys<SubPlanUseId>,
         world: &mut World,
+        labels: &mut LabelDictionary,
         event: &QueuedEvent,
     ) -> Result<(), ReasonClass> {
         let mut roots = BTreeMap::new();
@@ -292,6 +293,19 @@ impl Execution<'_> {
         if !roots.is_empty() {
             let fresh = self.fresh.clone();
             let owner = event.principal;
+            // Only the first owner receives the new space. The root
+            // keeps the creation label. A write of the reference still
+            // has to fit the destination where the handler stores it.
+            let ceiling = labels
+                .intern(crate::exec_core::private(&did(&owner)))
+                .map_err(|_| ReasonClass::Policy)?;
+            for &site in roots.keys() {
+                world
+                    .destinations
+                    .get_mut(&Destination::Instance(site))
+                    .ok_or(ReasonClass::Invalid)?
+                    .ceiling = ceiling.clone();
+            }
             let time = event.admitted_at_ms;
             world.new_space = Some(std::rc::Rc::new(move |site, root| {
                 fresh.allocate(root, owner, *roots.get(&site)?, time)

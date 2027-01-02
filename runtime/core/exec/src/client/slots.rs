@@ -302,6 +302,29 @@ impl Trees {
         })
     }
 
+    /// Keeps what an earlier page showed in its parts, without the data behind it.
+    /// A gesture on that page uses the data that the part has now.
+    pub(super) fn painted(mut self) -> Self {
+        for tree in self.trees.values_mut() {
+            tree.windows
+                .iter_mut()
+                .for_each(projected::Windows::painted);
+            for context in &mut tree.active {
+                *context = Rc::new(Context {
+                    view: context.view,
+                    key: context.key.clone(),
+                    hash: context.hash,
+                    instance: context.instance.clone(),
+                    world: Default::default(),
+                    visible: None,
+                    arrays: Default::default(),
+                    verbs: context.verbs.clone(),
+                });
+            }
+        }
+        self
+    }
+
     pub fn remove(&mut self, id: u32) {
         self.trees.remove(&id);
     }

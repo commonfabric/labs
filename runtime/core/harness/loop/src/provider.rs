@@ -63,6 +63,9 @@ pub struct Opening<'a> {
     pub workspace: &'a str,
     /// The run that started the session, for a child (AGENT-39).
     pub parent: Option<&'a ParentRef>,
+    /// How many firings of rules lead from an act of a person to the session's
+    /// request (VIEW-70), or zero for a session that has none.
+    pub hops: u32,
 }
 
 /// The files of a session, as a tool call may use them (AGENT-48).

@@ -4,8 +4,10 @@ import { readBrowserDevice } from "./row-device.fixture.ts";
 import { expect } from "@std/expect";
 import { existsSync } from "@std/fs/exists";
 import { dirname, join } from "@std/path";
+// deno-lint-ignore no-external-import -- Deno's own SQLite needs no download.
+import { DatabaseSync } from "node:sqlite";
 
-import { didFromDigest } from "@commonfabric/lib-shell/row";
+import { didFromDigest, spaceDigest } from "@commonfabric/lib-shell/row";
 
 import {
   type Bytes,
@@ -42,11 +44,13 @@ import {
   browserFrame,
   commitGesture,
 } from "../../client/scripts/browser-transfers.ts";
-import { spaceDatabase } from "../../client/scripts/space-path.ts";
+import { spaceDatabase, spacePath } from "../../client/scripts/space-path.ts";
 import {
   decodeDelegation,
   didFromPublicKey,
+  encodeRevocation,
   SigningKey,
+  signRevocation,
 } from "../../client/src/identity/mod.ts";
 import { decodeSigned } from "../../client/src/trusted/interaction.ts";
 import { rowLocation } from "../src/row/mod.ts";
@@ -225,6 +229,18 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
     }, ["--disable-updater-scheduler"]);
   });
 });
+
+/** The server that a page uses, for a test that acts beside the page. */
+interface ServerOfPage {
+  url: string;
+  identity: string;
+
+  /** The directory that holds the server's files. */
+  root: string;
+
+  /** The key of the person who signed in. */
+  owner: SigningKey;
+}
 
 /** Refuses chosen sessions of a page, and counts what the others do. */
 function refuseSessions(page: Page) {
@@ -458,6 +474,7 @@ async function exerciseInstance(
     update: (edit: (text: string) => string) => Promise<void>,
     call: (verb: string) => Promise<void>,
     disconnects: () => number,
+    server: ServerOfPage,
   ) => Promise<{ redrawn: number } | void>,
   standalone = false,
   imports: readonly string[] = [],
@@ -502,25 +519,32 @@ async function exerciseInstance(
         page.on("console", (message) => {
           if (message.text().includes("was drawn again")) redrawn++;
         });
-        const expected = await visit(page, file, update, async (verb) => {
-          const driver = await RowDriver.connectDirectory(
-            deployment.url,
-            owner.key,
-            deployment.identity,
-            space,
-          );
-          try {
-            const target = await driver.describe(instance);
-            const { id } = target.exports.find((e) => e.name === verb)!;
-            const outcome = await driver.call(id, spaceArguments(new Map()), {
-              instance,
-              planHash: target.planHash,
-            });
-            expect(outcome.kind).toBe("committed");
-          } finally {
-            await driver.close();
-          }
-        }, () => disconnects);
+        const expected = await visit(
+          page,
+          file,
+          update,
+          async (verb) => {
+            const driver = await RowDriver.connectDirectory(
+              deployment.url,
+              owner.key,
+              deployment.identity,
+              space,
+            );
+            try {
+              const target = await driver.describe(instance);
+              const { id } = target.exports.find((e) => e.name === verb)!;
+              const outcome = await driver.call(id, spaceArguments(new Map()), {
+                instance,
+                planHash: target.planHash,
+              });
+              expect(outcome.kind).toBe("committed");
+            } finally {
+              await driver.close();
+            }
+          },
+          () => disconnects,
+          { ...deployment, root: dirname(assets), owner: owner.key },
+        );
         expect({ redrawn }).toEqual(expected ?? { redrawn: 0 });
         expect(closed).toEqual([]);
         if (await page.locator("cf-code-editor").count()) {
@@ -2130,6 +2154,82 @@ export default pattern((s:PatternState<Open>)=>({
       await press("Page");
       await shown("closed 2", "closed 1");
     });
+  });
+  it("keeps the person signed in while their Home is closed", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (
+        page,
+        _key,
+        _update,
+        _call,
+        _disconnects,
+        { url, identity, root, owner },
+      ) => {
+        const save = page.getByRole("button", { name: "Save draft" });
+        const draft = page.locator("cf-input input");
+        await save.waitFor();
+
+        const home = spaceDigest(owner.did);
+        const connect = () =>
+          RowDriver.connectDirectory(url, owner, identity, home);
+        let driver = await connect();
+        const instance = await driver.spaceInstance();
+        const revoke = () => {
+          const statement = signRevocation(
+            owner,
+            owner.did,
+            crypto.getRandomValues(new Uint8Array(16)),
+          );
+          return driver.event(
+            spaceVerbs.revokeDelegation,
+            spaceArguments(
+              new Map([[1, {
+                kind: "bytes",
+                value: encodeRevocation(statement),
+              }]]),
+            ),
+            undefined,
+            { instance },
+          );
+        };
+        // Home creates the journal tables on the first write. The page
+        // can open before sign-in has recorded the device's delegation.
+        expect((await driver.invoke(revoke())).kind).toBe("committed");
+        const revocation = revoke();
+        // The server can neither finish this write nor open the Home again. It
+        // can still read which delegations are revoked.
+        const journal = spacePath(root, "restore", home) + ".entries";
+        using entries = new DatabaseSync(journal);
+        // Sign-in can still be writing the Home. Wait for the journal's write
+        // lock and install both triggers before the server can write again.
+        entries.exec("PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE");
+        for (const table of ["statements", "bounds"]) {
+          entries.exec(
+            `CREATE TRIGGER full_${table} BEFORE INSERT ON ${table}
+             BEGIN SELECT RAISE(ABORT,'No space left'); END;`,
+          );
+        }
+        entries.exec("COMMIT");
+        // This write closes the Home and ends the connection, unless the page
+        // has written to the Home before it.
+        const ended = { kind: "ended" } as const;
+        const first = await driver.invoke(revocation).catch(() => ended);
+        expect(["ended", "busy"]).toContain(first.kind);
+        await driver.close();
+        driver = await connect();
+        expect((await driver.invoke(revocation)).kind).toBe("busy");
+        await driver.close();
+
+        await page.reload();
+        await draft.pressSequentially("Milk");
+        await page.locator('span:text-is("Milk")').waitFor();
+        await save.click();
+        await page.locator('p:text-is("Milk")').waitFor();
+        expect(await page.getByText("Session ended").count()).toBe(0);
+      },
+      true,
+    );
   });
   it("commits a present or absent optional session draft", async () => {
     await exerciseInstance(

@@ -1448,6 +1448,9 @@ pub(super) struct RuleWriter {
     /// the session, whose limits nobody knows once the session has ended.
     pub session: Option<SpaceId>,
     pub proof: Option<commonfabric_core_store::space::Provenance>,
+    /// Distance from the person's act to the request this session serves (VIEW-70).
+    #[serde(default)]
+    pub hops: u32,
     /// The presses that began the chain of the change, by their `press_id`.
     /// The rule queue stores them in a column of their own.
     #[serde(skip)]
@@ -1474,12 +1477,19 @@ pub(super) fn press_id(space: SpaceId, ingress: u64) -> String {
 }
 
 impl RuleWriter {
+    /// The bytes that are stored. They name the fields, because a release that
+    /// does not know one of them skips it then, and refuses a longer list.
+    pub(super) fn encode(&self) -> HostResult<Vec<u8>> {
+        Ok(rmp_serde::to_vec_named(self)?)
+    }
+
     pub(super) fn new(actor: PrincipalId, peer: Option<&Peer>) -> Self {
         let limits = peer.and_then(|peer| peer.verified.limits());
         Self {
             actor,
             session: limits.map(|limits| limits.name),
             proof: peer.and_then(Peer::provenance),
+            hops: peer.map_or(0, |p| p.verified.hops),
             presses: vec![],
             limits: limits.cloned(),
         }
@@ -1508,6 +1518,7 @@ impl RuleWriter {
             actor,
             session: Some(Self::ENDED),
             proof: None,
+            hops: 0,
             presses: vec![],
             limits: None,
         }
@@ -3189,6 +3200,11 @@ impl Shared {
             }
         };
         if let Some(wait) = slot.fenced_for_ms() {
+            if let Request::View(ClientMessage::Event(event), _) = &request
+                && extensions.branch.is_none()
+            {
+                self.hold_revocation(peer, id, event)?;
+            }
             // An event that failed may have committed, and only the reopened
             // space can tell. Its client repeats the event until then.
             peer.defer_for(&request, wait);
@@ -3230,12 +3246,7 @@ impl Shared {
         };
         let revoke = matches!(&request,Request::View(ClientMessage::Event(m),_) if m.handler==SpaceVerbId::RevokeDelegation as u32 && slot.live.as_ref().is_some_and(|l|m.instance==l.instance));
         // Order cross-space uses with the commit and publication of a revocation.
-        let _exclusive = revoke.then(|| {
-            let _turn = self.withdrawal.lock().expect("withdrawal order");
-            let mut epoch = self.authority.write().expect("revocation turn");
-            *epoch += 1;
-            epoch
-        });
+        let _exclusive = revoke.then(|| self.begin_withdrawal());
         let mut authority = (!revoke
             && (!peer.verified.chain().is_empty() || peer.verified.has_read_grant()))
         .then(|| self.authority.read().expect("authority turn"));
@@ -3522,24 +3533,21 @@ impl Shared {
         }
         let mut retry = BTreeSet::new();
         let mut waits = vec![];
-        live.notes
-            .foreign
-            .get_mut()
-            .retain(|&(peer, source, instance, ..), entry| {
-                let handle = commonfabric_core_store::instances::ExternalInstance {
-                    space: source,
-                    instance,
-                }
-                .handle();
-                let retained = live.subscribers.get(&peer).is_some_and(|sub| {
+        let reads = live.creator_reads();
+        let foreign = live.notes.foreign.get_mut();
+        foreign.retain(|&(peer, handle, ..), entry| {
+            let retained = reads.contains(&(peer, handle)) && entry.answers()
+                || live.subscribers.get(&peer).is_some_and(|sub| {
                     sub.demands.values().any(|d| {
                         d.application
                             .as_ref()
                             .is_some_and(|r| r.dependencies.contains(handle.as_bytes()))
                     })
                 });
-                retained && entry.current(self.heads.get(source).as_ref())
-            });
+            retained
+                && entry.current(self.heads.get(entry.space).as_ref())
+                && self.admit_local(entry.space).is_ok()
+        });
         let mut watchers = self.watchers.lock().unwrap();
         for source in std::mem::take(&mut live.application.watching) {
             if let Some(entries) = watchers.get_mut(&source) {
@@ -3754,7 +3762,7 @@ impl Shared {
                 let chains = self.chains.lock().unwrap();
                 let depth = chains.get(&home).map_or(0, |chain| chain.last);
                 drop(chains);
-                let chain = (&cause.writer, depth);
+                let chain = (&cause.writer, depth.max(cause.writer.hops));
                 self.catalog.queue_chain(home, cut, chain, &targets)?;
                 pending = self.catalog.pending_rules(Some(RuleCut {
                     source: home,
@@ -6411,6 +6419,8 @@ impl Shared {
                 }
                 let previous = live.position;
                 let membership_position = live.core.membership_position();
+                let recording = (verb == SpaceVerbId::RevokeDelegation)
+                    .then(|| self.revocations_read.recording(id));
                 let (mut result, guard) =
                     match live.settle(peer, m, branch, &compiled, verb, presented) {
                         Ok(result) => result,
@@ -6448,6 +6458,9 @@ impl Shared {
                         slot.fence(&*error);
                         return Err(error);
                     }
+                }
+                if let Some(recording) = recording {
+                    recording.done();
                 }
                 if committed
                     && live.position > previous
@@ -7961,6 +7974,7 @@ fn install_pre_select_refused_hook(
 
 #[cfg(test)]
 pub(super) mod tests {
+    mod creator;
     mod readers;
 
     use super::*;
@@ -8117,6 +8131,14 @@ pub(super) mod tests {
         case: AuthorityCase,
         seed: u8,
     ) -> (crate::lifecycle::Lease, Arc<Peer>, DeliveryQueue) {
+        connect_run(host, (case, seed), 0)
+    }
+
+    fn connect_run(
+        host: &Deployment,
+        (case, seed): (AuthorityCase, u8),
+        hops: u32,
+    ) -> (crate::lifecycle::Lease, Arc<Peer>, DeliveryQueue) {
         use commonfabric_core_identity::{Covered, Delegation, Kind, Scope};
         let delegated = matches!(
             case,
@@ -8259,7 +8281,8 @@ pub(super) mod tests {
                 &mut Default::default(),
             )
             .unwrap();
-        let verified = lease.verified().unwrap();
+        let mut verified = lease.verified().unwrap();
+        verified.hops = hops;
         let (peer, rx) = Peer::channel(
             (
                 lease.public_id,
@@ -15128,11 +15151,16 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
                 for (sub, number) in [(2, Some(view)), (3, None)] {
                     work(turn);
                     open_view(shared, turn, owner, inbox, page.instance, number, sub)?;
-                    let rows = work(turn).rows_read;
+                    let read = work(turn);
                     let live = turn.slot.live.as_ref().unwrap();
                     assert!(live.subscribers[&owner.id].demands.contains_key(&sub));
-                    // Choosing the view for a part shares the routing lookup.
-                    assert!((1..=4).contains(&rows), "view {number:?} read {rows} rows");
+                    // Pinning an unchanged read mark executes SQLite instructions
+                    // but returns no row. Choosing the view shares the lookup.
+                    assert!(
+                        (1..=180).contains(&read.read_steps),
+                        "view {number:?}: {read:?}"
+                    );
+                    assert!(read.rows_read <= 1, "view {number:?}: {read:?}");
                     close_view(shared, turn, owner, inbox, sub)?;
                 }
                 Ok(())
@@ -19003,6 +19031,40 @@ export const Form=pattern((s:PatternState<State>)=>({
     }
 
     #[tokio::test]
+    async fn an_older_server_reads_a_stored_writer_with_a_count() -> HostResult<()> {
+        use commonfabric_core_store::space::Provenance;
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Older {
+            actor: PrincipalId,
+            session: Option<SpaceId>,
+            proof: Option<Provenance>,
+        }
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect_run(&host, (AuthorityCase::DelegateWriter, 2), 5);
+        let mut writer = RuleWriter::new(peer.session.principal, Some(&peer));
+        assert_eq!(writer.hops, 5);
+        assert!(writer.session.is_some() && writer.proof.is_some());
+
+        let older: Older = rmp_serde::from_slice(&writer.encode()?)?;
+        assert!(older.actor == writer.actor);
+        assert!(older.session == writer.session);
+        assert!(older.proof == writer.proof);
+
+        let newer: RuleWriter = rmp_serde::from_slice(&rmp_serde::to_vec(&older)?)?;
+        assert_eq!(newer.hops, 0);
+        writer.hops = 0;
+        assert!(newer == writer);
+        Ok(())
+    }
+
+    /// Every session of a person has the same authority, whatever count the
+    /// request has that it works on.
+    #[tokio::test]
+    async fn any_session_of_a_person_sends_their_held_event() -> HostResult<()> {
+        check_local_retry(LocalRetry::OtherCount, Call::Agent).await
+    }
+
+    #[tokio::test]
     async fn reopening_restores_local_retry_deadlines_and_pins() -> HostResult<()> {
         check_local_retry(LocalRetry::Restart, Call::Once).await?;
         check_local_retry(LocalRetry::Restart, Call::Agent).await
@@ -19206,6 +19268,217 @@ export const Tasks=pattern((s:PatternState<State>)=>({
         assert_eq!(runs[1].len(), 2, "{runs:?}");
         assert!(runs[1].contains(&refused), "{runs:?}");
         assert!(runs[1].contains(&pending), "{runs:?}");
+        Ok(())
+    }
+
+    const AGENTS: &str = r#"
+import {pattern,handler,agent,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const addMany=handler<void,State>((_,s)=>{for(let n=0;n<40;n++) s.tasks.push({text:`${n}`});});
+export const Tasks=pattern((s:PatternState<State>)=>({
+ add:add(s),
+ addMany:addMany(s),
+ tasks:s.tasks.map(task=>{
+  const run=agent<string>({prompt:task.text});
+  return {pending:run.pending,error:run.error};
+ }),
+}));"#;
+
+    /// What the calls of a space read, with the length of the chain to each.
+    type Calls = Vec<(i64, commonfabric_core_store::schema::Value)>;
+
+    struct AgentSpace {
+        host: Deployment,
+        person: Arc<Peer>,
+        space: RuleSpace,
+        directory: super::super::Directory,
+        _session: (crate::lifecycle::Lease, DeliveryQueue),
+        _files: tempfile::TempDir,
+    }
+
+    impl AgentSpace {
+        async fn new() -> HostResult<Self> {
+            use commonfabric_core_ir::plan::ExecutablePlan;
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (lease, person, output) = connect(&host);
+            let compiled = compile_rules(AGENTS);
+            let edit = |plan: &mut ExecutablePlan| {
+                plan.rules.values_mut().next().unwrap().budget.effects = 100;
+            };
+            let files = tempfile::tempdir()?;
+            let policy = super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            };
+            use commonfabric_core_exec::outbox::Recipient;
+            let registry = Arc::new(crate::connectors::Registry::with_agent_recipient(Some(
+                Recipient::Service,
+            )));
+            let directory = super::super::Directory::with_effects(files.path(), policy, registry)?;
+            let space = RuleSpace::install_compiled(&directory, &person, 3, compiled, edit).await?;
+            let mut turn = directory.shared.turn(space.id).await.unwrap();
+            turn.slot.wake(&directory.shared, space.id)?;
+            drop(turn);
+            Ok(Self {
+                host,
+                person,
+                space,
+                directory,
+                _session: (lease, output),
+                _files: files,
+            })
+        }
+
+        /// The person calls `verb` as event `n`, or an agent does in the session
+        /// that the person's harness opens for its request. Returns the calls
+        /// that this event started.
+        async fn submit(&self, n: u8, agent: Option<u32>, verb: &str) -> HostResult<Calls> {
+            let before = self.calls().await?;
+            let run =
+                agent.map(|hops| connect_run(&self.host, (AuthorityCase::DelegateWriter, 2), hops));
+            let peer = run.as_ref().map_or(&self.person, |(_, peer, _)| peer);
+            let shared = &self.directory.shared;
+            let mut turn = shared.turn(self.space.id).await.unwrap();
+            self.space.submit(shared, &mut turn, n, peer, verb)?;
+            drop(turn);
+            let mut calls = self.calls().await?;
+            calls.retain(|id, _| !before.contains_key(id));
+            Ok(calls.into_values().collect())
+        }
+
+        async fn calls(
+            &self,
+        ) -> HostResult<BTreeMap<[u8; 32], (i64, commonfabric_core_store::schema::Value)>> {
+            use commonfabric_core_store::schema::Value;
+            let turn = self.directory.shared.turn(self.space.id).await.unwrap();
+            let rule = self.space.plan.rules.keys().next().unwrap();
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let rows = store.read(|s| s.scan_relation(self.space.key(rule.0)))?;
+            let calls = rows.into_iter().map(|row| {
+                let Value::Int(depth) = row.fields[&4] else {
+                    panic!("{row:?}")
+                };
+                (row.id, (depth, row.fields[&11].clone()))
+            });
+            Ok(calls.collect())
+        }
+    }
+
+    fn started(depth: u32) -> (i64, commonfabric_core_store::schema::Value) {
+        use commonfabric_core_store::schema::Value;
+        (
+            i64::from(depth),
+            Value::Record([(1, Value::Bool(true))].into()),
+        )
+    }
+
+    fn chain_ended() -> (i64, commonfabric_core_store::schema::Value) {
+        use commonfabric_core_exec::firing::{CHAIN_ENDED, HOP_LIMIT};
+        (
+            i64::from(HOP_LIMIT) + 1,
+            failed_agent(CHAIN_ENDED, AgentFailure::Limit),
+        )
+    }
+
+    /// Each agent adds a task, which starts the next agent. The chain ends when
+    /// each session states the count of its request (VIEW-70). In sessions that
+    /// state nothing, each act counts as one of the person.
+    #[tokio::test]
+    async fn agents_that_start_each_other_stop() -> HostResult<()> {
+        use commonfabric_core_exec::firing::HOP_LIMIT;
+        for states in [false, true] {
+            let agents = AgentSpace::new().await?;
+            assert_eq!(agents.submit(0, None, "add").await?, [started(1)]);
+            for n in 1..=40 {
+                let hops = u32::from(n).min(HOP_LIMIT);
+                let run = agents.submit(n, Some(if states { hops } else { 0 }), "add");
+                let expected = match states {
+                    false => started(1),
+                    true if hops < HOP_LIMIT => started(hops + 1),
+                    true => chain_ended(),
+                };
+                assert_eq!(run.await?, [expected], "run {n}, {states}");
+            }
+            // An act of a person starts the count again, in the same instance.
+            assert_eq!(agents.submit(41, None, "add").await?, [started(1)]);
+            assert_eq!(agents.submit(42, Some(1), "add").await?, [started(2)]);
+        }
+        Ok(())
+    }
+
+    /// An agent that adds many tasks is one step in the chain of each.
+    #[tokio::test]
+    async fn an_agent_can_start_many_others() -> HostResult<()> {
+        let agents = AgentSpace::new().await?;
+        let calls = agents.submit(1, Some(5), "addMany").await?;
+        assert_eq!(calls, vec![started(6); 40]);
+        Ok(())
+    }
+
+    /// Two agents of a person are at work at the same time.
+    #[tokio::test]
+    async fn each_agent_has_a_count_of_its_own() -> HostResult<()> {
+        let agents = AgentSpace::new().await?;
+        let session = |hops| connect_run(&agents.host, (AuthorityCase::DelegateWriter, 2), hops);
+        let (first, second) = (session(5), session(20));
+        let shared = &agents.directory.shared;
+        for (n, (_, peer, _)) in (1..).zip([&first, &second, &first]) {
+            let mut turn = shared.turn(agents.space.id).await.unwrap();
+            agents.space.submit(shared, &mut turn, n, peer, "add")?;
+        }
+        let mut calls: Vec<_> = agents.calls().await?.into_values().collect();
+        calls.sort_by_key(|(depth, _)| *depth);
+        assert_eq!(calls, [started(6), started(6), started(21)]);
+        Ok(())
+    }
+
+    /// The events of `once` go on from the count of the agent as well.
+    #[tokio::test]
+    async fn an_event_after_an_act_of_an_agent_counts_from_its_request() -> HostResult<()> {
+        use commonfabric_core_exec::firing::HOP_LIMIT;
+        use commonfabric_core_store::schema::Value;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, person, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const repeat=handler<{text:string},State>(({text},s)=>{s.tasks.push({text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const repeatTask=repeat(s);
+ return {add:add(s),repeatTask,tasks:s.tasks.map(task=>({pending:once(repeatTask,{text:task.text}).pending}))};
+});"#;
+        let space = RuleSpace::install(&directory, &person, code, |plan| {
+            plan.rules.values_mut().next().unwrap().budget.effects = 100;
+        })
+        .await?;
+        let session = (AuthorityCase::DelegateWriter, 2);
+        let (_run, agent, _reads) = connect_run(&host, session, HOP_LIMIT - 2);
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        space.submit(shared, &mut turn, 1, &agent, "add")?;
+        let rule = space.plan.rules.keys().next().unwrap();
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        let rows = store.read(|s| s.scan_relation(space.key(rule.0)))?;
+        let mut depths: Vec<_> = rows
+            .iter()
+            .map(|row| match row.fields[&4] {
+                Value::Int(depth) => depth,
+                _ => panic!("{row:?}"),
+            })
+            .collect();
+        depths.sort_unstable();
+        // Two events ran. The one after them is refused and recorded.
+        let limit = i64::from(HOP_LIMIT);
+        assert_eq!(depths, [limit - 1, limit, limit + 1]);
         Ok(())
     }
 
@@ -21054,7 +21327,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// the chains reach the limit only over many retries.
     #[tokio::test]
     async fn held_events_count_toward_the_hop_limit() -> HostResult<()> {
-        use commonfabric_core_exec::firing::HOP_LIMIT;
+        use commonfabric_core_exec::firing::{CHAIN_ENDED, HOP_LIMIT};
         use commonfabric_core_store::schema::Value;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, peer, _out) = connect(&host);
@@ -21110,8 +21383,13 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         });
         let expected = (0..sent).map(|n| Value::Int(i64::from(n / 3 + 1)));
         assert_eq!(depths, expected.collect::<Vec<_>>());
-        let refused =
-            Value::Record([(0, Value::text(&"budget".into())), (1, Value::Bool(false))].into());
+        let refused = Value::Record(
+            [
+                (0, Value::text(&CHAIN_ENDED.into())),
+                (1, Value::Bool(false)),
+            ]
+            .into(),
+        );
         let refused = rows.iter().filter(|row| row.fields[&11] == refused);
         assert_eq!(refused.count(), 3);
         Ok(())
@@ -21238,6 +21516,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
         OlderHeld,
         OlderEnded,
         Live,
+        OtherCount,
         Restart,
         Busy,
         Legacy,
@@ -21478,7 +21757,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
         }
 
         /// Makes the same call, and returns why the event was refused.
-        fn refusal(
+        pub(in crate::directory) fn refusal(
             &self,
             shared: &Shared,
             turn: &mut Turn,
@@ -24633,6 +24912,26 @@ export const Note=pattern((s:PatternState<{title:Default<string,"Hello">}>)=>({t
         Ok((directory, [first, second]))
     }
 
+    #[tokio::test]
+    async fn rules_of_two_spaces_count_from_the_request_of_an_agent() -> HostResult<()> {
+        use commonfabric_core_exec::firing::HOP_LIMIT;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let (directory, [first, second]) = install_mutual(dir.path(), &peer).await?;
+        let shared = &directory.shared;
+        let session = (AuthorityCase::DelegateWriter, 2);
+        let (_run, agent, _reads) = connect_run(&host, session, HOP_LIMIT - 2);
+        let mut turn = shared.turn(first.id).await.unwrap();
+        first.act(shared, &mut turn, (3, &agent), "add", None)?;
+        drop(turn);
+        rules_have_run(shared).await?;
+        // Two events run. The one after them is refused and recorded.
+        let sent = first.sent(dir.path())? + second.sent(dir.path())?;
+        assert_eq!(sent, 3);
+        Ok(())
+    }
+
     /// Each event in one space makes the next one in the other space due, so the
     /// chain ends only at the limit on its length (VIEW-70).
     #[tokio::test]
@@ -24752,6 +25051,7 @@ export const Reader=pattern((s:PatternState<State>)=>{
             actor: person(peer),
             session: Some([9; 32]),
             proof: None,
+            hops: 0,
             presses: vec![],
             limits: None,
         };
@@ -28235,7 +28535,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             }
             return Ok(());
         }
-        submit(&mut turn, 2, &first, "x")?;
+        let (_run, run, _out_run) = connect_run(&host, (AuthorityCase::Direct, 2), 5);
+        let other_count = matches!(case, LocalRetry::OtherCount);
+        submit(&mut turn, 2, if other_count { &run } else { &first }, "x")?;
         if matches!(case, LocalRetry::Revoke | LocalRetry::ExhaustFuel) {
             let live = turn.slot.live.as_ref().unwrap();
             let (&ingress, &at) = live.application.issue_deadlines.first_key_value().unwrap();

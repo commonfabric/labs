@@ -225,7 +225,7 @@ pub fn language() -> Table {
         ("htmlToMarkdown", "function", &[0][..]),
         ("principalOf", "function", &[0][..]),
         ("onInsert", "function", &[0][..]),
-        ("createSpace", "function", &[2][..]),
+        ("createSpace", "function", &[1][..]),
         ("space", "function", &[0][..]),
         ("members", "function", &[0][..]),
         ("myRole", "function", &[0][..]),

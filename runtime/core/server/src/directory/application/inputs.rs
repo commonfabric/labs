@@ -2332,7 +2332,7 @@ pub(super) fn store_handles(
 }
 
 /// Visits each reference in a value, at any depth, until one has no answer.
-fn each_reference(
+pub(super) fn each_reference(
     value: &mut commonfabric_core_exec::Datum,
     visit: &mut dyn FnMut(&mut commonfabric_core_exec::Datum) -> Option<()>,
 ) -> Option<()> {

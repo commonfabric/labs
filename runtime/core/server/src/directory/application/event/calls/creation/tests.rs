@@ -109,6 +109,91 @@ async fn create_space_on_a_branch_leaves_no_call() -> HostResult<()> {
     })
 }
 
+// SPACE-4. A private decision may make a private space. The same
+// decision may not announce that space in a shared row.
+#[tokio::test]
+async fn create_space_keeps_the_label_of_a_private_decision() -> HostResult<()> {
+    use crate::{
+        directory::{
+            CreationPolicy, Directory,
+            routing::tests::{RuleSpace, connect},
+        },
+        lifecycle::Deployment,
+    };
+    use commonfabric_core_store::calls;
+    let source = r#"
+import { createSpace, handler, pattern, type Confidential, type CurrentPrincipal, type Default, type InstanceRef, type PatternState, type PerUser, UI } from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T, readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]>;
+type RoomState = { seats: Default<number, 0> };
+export const Room = pattern((s: PatternState<RoomState>) => ({ seats: s.seats, [UI]: <p>{s.seats}</p> }));
+type RoomRef = InstanceRef<{ seats: number }>;
+type List = { secret: PerUser<Private<Default<boolean, true>>>; rooms: Default<{ room: RoomRef }[], []> };
+const add = handler<void, List>((_, s) => {
+  if (s.secret) {
+    const room: RoomRef = createSpace(Room);
+  }
+});
+const announce = handler<void, List>((_, s) => {
+  if (s.secret) {
+    const room: RoomRef = createSpace(Room);
+    s.rooms.push({ room });
+  }
+});
+export default pattern((s: PatternState<List>) => ({
+  add: add(s), announce: announce(s), [UI]: <button onClick={add(s)}>New room</button>
+}));"#;
+    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+    let (_lease, peer, _output) = connect(&host);
+    let dir = tempfile::tempdir()?;
+    let directory = Directory::open(
+        dir.path(),
+        CreationPolicy {
+            default: Some(2),
+            ..Default::default()
+        },
+    )?;
+    let list = RuleSpace::install(&directory, &peer, source, |_| {}).await?;
+    let shared = &directory.shared;
+    let mut turn = shared.turn(list.id).await.unwrap();
+    turn.slot.wake(shared, list.id)?;
+    let refused = list.refusal(shared, &mut turn, (11, &peer), "announce", None)?;
+    assert_eq!(refused, Some(ReasonClass::Policy));
+    assert!(
+        turn.slot
+            .live
+            .as_ref()
+            .unwrap()
+            .core
+            .store()
+            .read(calls::routes)?
+            .is_empty()
+    );
+    turn.slot.update(|live| {
+        let effects = live.application.effects.clone();
+        let (live, outcome, _) = live.application_event(
+            &peer,
+            &list.message(12, "add", None),
+            &shared.policy,
+            &effects,
+            None,
+        )?;
+        // The event has no local writes. Its outcome waits for the call.
+        assert!(outcome.is_none());
+        Ok(live)
+    })?;
+    let live = turn.slot.live.as_ref().unwrap();
+    let routes = live.core.store().read(calls::routes)?;
+    assert_eq!(routes.len(), 1);
+    let (space, actor) = routes[0];
+    let delivery = live.next_call(&space, actor)?.unwrap();
+    assert!(delivery.call.creation.is_some());
+    assert_eq!(
+        delivery.call.label.confidentiality,
+        crate::exec_core::private(&did(&actor.0)).confidentiality
+    );
+    Ok(())
+}
+
 // SPACE-4, SPACE-7. Between restarts a single-thread runtime holds
 // scheduled deliveries until explicitly driven. Drop it with the directory.
 #[test]

@@ -761,9 +761,9 @@ fn t_run_8_a_record_that_names_another_schema_is_refused() {
     );
 
     // A later revision is kept as its writer stated it.
-    snapshot["schema"] = json!({ "name": "Snapshot", "revision": 10 });
+    snapshot["schema"] = json!({ "name": "Snapshot", "revision": 11 });
     let later: Snapshot = serde_json::from_str(&snapshot.to_string()).unwrap();
-    assert_eq!(later.schema.revision, 10);
+    assert_eq!(later.schema.revision, 11);
 }
 
 #[test]

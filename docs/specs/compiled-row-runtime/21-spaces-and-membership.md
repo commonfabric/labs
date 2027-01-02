@@ -64,7 +64,10 @@ the retrieval of [Invocation and outcomes](20-invocation-and-outcomes.md).
   `createSpace(root)` with a linked pattern that needs no arguments. The
   runtime signs a genesis with a fresh key, discards the key and returns a
   reference to the root. The event's principal is the only first owner.
-  Creation gives nobody else access and needs no reviewed press.
+  Creation gives nobody else access and needs no reviewed press. Its
+  write ceiling admits a decision private to the first owner. The root
+  and the reference carry the label of the decision. Storing the
+  reference requires the usual check at the destination of the write.
 
   In the commit of the handler's writes the signed `create` is the first
   outgoing call to that space. Delivery installs the root's executable

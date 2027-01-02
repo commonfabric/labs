@@ -243,7 +243,7 @@ pub(super) fn agent_request(
     };
     // A test does not record which press began a chain, so no text is a command.
     let presses = &[];
-    let bytes = agent_bytes(payload, labels, space, presses, ceiling.is_none())
+    let bytes = agent_bytes(payload, labels, space, presses, 0, ceiling.is_none())
         .ok_or(ReasonClass::Invalid)?;
     let Some(policy) = ceiling else {
         return Ok((bytes, payload.label.clone()));

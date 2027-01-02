@@ -1905,9 +1905,33 @@ unambiguously, so use distinct interfaces for separate collections.
   `interface Note { lesson: Lesson; body: string }`, append
   `s.notes.push({ lesson, body })` and read
   `s.notes.filter((n) => n.lesson === lesson)`. The same comparison works for
-  `PerUser` and `Confidential` collections.
+  `PerUser` and `Confidential` collections. On readable `PerSpace` lists, the server
+  can use a lookup for comparisons with `===` on text, principals, references
+  and flags, including conditions joined with `&&` or `||`. It tests every
+  row if it cannot prove that skipping rows preserves the result, labels and
+  fuel. A filter followed by `.length`, and calls to `.find` or `.some` on the
+  list itself, still test the whole list.
   [Budget Tracker](../../../patterns/apps/budget-tracker/confidential.tsx) links
   each user's notes to shared expenses and marks the description confidential.
+- **Removed rows.** A stored reference stays when its row is removed. Make the
+  field optional if people can remove the row, as in `lesson?: Lesson`. It is
+  then `undefined`, so `note.lesson?.title ?? "No lesson"` works in a view and in
+  a handler that runs on the server. Through a required field, a view shows
+  nothing in that one place. If the `filter` or the sort of a list reads through
+  it, the whole list is unavailable. In a view or a handler,
+  `isUnavailable(note.lesson.title)` is `true`. A handler that needs the title
+  is refused. It can still compare the reference, replace it, or remove the row
+  that holds it.
+  - The optional field is `undefined` only for people who can know that the row
+    was there. If a role or the signed-in person decides who sees the rows of
+    that list, a shared reference stays, and reading through it shows nothing.
+  - In a view that the browser evaluates, the fallback needs a session with
+    [`removed-rows`](../../specs/compiled-row-runtime/17-connection-and-compatibility.md).
+    A browser without that feature, or a session routed through another server,
+    still shows the reference as present.
+  - When a handler copies a reference between `PerSession` fields in the
+    browser, the server learns of that copy from the next event that carries
+    it. Until then the tab can still show the reference as present.
 
 Omit `Default` inside `Presence<T>` when publishing should require an explicit
 action. With `Default`, the session automatically publishes the default value
@@ -2477,6 +2501,14 @@ who can read the instance and makes a change can see a due call fail with
 `creator-lost-access`. That key keeps the error. Other keys can run once
 the creator has access again.
 
+The events that calls send can make other calls due, and an agent can change
+data that starts the next agent. A chain of calls ends after 32 steps. The next
+call is not sent, and its `error` says that the count starts again when a person
+acts. Show `error` where the person sees the call, so that they learn why the
+work stopped. An agent that adds many rows is one step in the chain of each row.
+A run and its children keep the count when they act and when the run returns
+its result. A model or service response starts a new count.
+
 An order can be private to some members, so that the creator may not read it.
 Write the callback so that this does not stop the other rows:
 
@@ -3010,6 +3042,18 @@ your view's space can call the board from an ordinary handler. Writes in the
 view still need their own permissions. The board's space checks access as for a
 call made there. If it refuses, the person sees the kind of refusal. The text of an error
 thrown by the board stays in its space, so check what you can in your own view.
+
+You can pass an `InstanceRef` or a `Vector<"numbers">` to a verb, also
+inside a record or an array. For example, `board.pin({ page, point })`
+can save a page and its coordinates. The reference names the same page
+when the board passes it back. Anyone opening it still needs access to
+that page. You cannot pass a row or field reference to a verb in another
+space.
+
+The board's writes also carry the limits of what decided the call. For
+example, a handler can check a private draft before it calls a second
+handler that sends the board a page. The board's writes must respect the
+draft's readers even if the second handler never reads the draft.
 
 Data keeps its label when a call takes it to the board. If the handler uses
 data saved beside your view, in the argument or in a condition, that data goes
