@@ -16,7 +16,8 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import { join, nameIn, nameOf } from "../people.ts";
+import { Join } from "../join.tsx";
+import { join, nameOf } from "../people.ts";
 import {
   addMoment,
   addPhotos,
@@ -79,7 +80,6 @@ const Cover = pattern(
 );
 
 export default pattern((s: PatternState<State>, { viewer }) => {
-  const own = nameIn(s.profile, viewer);
   const me = s.people.find((p) => p.principal === viewer);
   // Looked up again, so that the page closes a moment that somebody removed.
   const open = s.moments.find((m) => m === s.open);
@@ -117,22 +117,14 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                 {counted(s.stories.length, "story", "stories")}
               </p>
             </div>
-            {me === undefined && own !== "" && (
-              <cf-button
-                variant="outline"
-                onClick={() => join(s)({})}
-              >
-                Join as {own}
-              </cf-button>
-            )}
-            {me === undefined && own === "" && (
-              <cf-input
-                aria-label="Your name"
-                placeholder="Your name, then Enter"
-                oncf-submit={(e) => join(s)({ name: e.value })}
-              />
-            )}
           </header>
+
+          <Join
+            why="Join to add photos and stories. The others see your name beside them."
+            people={s.people}
+            profile={s.profile}
+            join={join(s)}
+          />
 
           {open === undefined && (
             <section aria-label="Moments" style={GRID}>
@@ -193,36 +185,41 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                 </div>
               )}
               <div style={PHOTOS}>
-                {photos.map((photo) => (
-                  <article style={PRINT}>
-                    {/* `src` takes the reference, and never an address. */}
-                    <img
-                      src={photo.file}
-                      alt={`${photo.moment.title}, photo by ${
-                        nameOf(photo.by)
-                      }`}
-                      style="width:100%;height:auto"
-                    />
-                    <div style={ROW}>
-                      <cf-avatar size="sm" name={nameOf(photo.by)} />
-                      <span>{nameOf(photo.by)}</span>
-                    </div>
-                    <div style={ROW}>
-                      {/* With `src`, the same control offers a download. */}
-                      <cf-file src={photo.file} name={photo.name} />
-                      {photo.by.principal === viewer && (
-                        <cf-button
-                          size="sm"
-                          variant="ghost"
-                          aria-label={`Remove ${photo.name}`}
-                          onClick={() => dropPhoto({ photo })}
-                        >
-                          Remove
-                        </cf-button>
-                      )}
-                    </div>
-                  </article>
-                ))}
+                {photos.map((photo) => {
+                  // A button takes only a label that everybody here may read.
+                  // So the label comes before the names, which can be private.
+                  const label = `Remove ${photo.name}`;
+                  return (
+                    <article style={PRINT}>
+                      {/* `src` takes the reference, and never an address. */}
+                      <img
+                        src={photo.file}
+                        alt={`${photo.moment.title}, photo by ${
+                          nameOf(photo.by)
+                        }`}
+                        style="width:100%;height:auto"
+                      />
+                      <div style={ROW}>
+                        <cf-avatar size="sm" name={nameOf(photo.by)} />
+                        <span>{nameOf(photo.by)}</span>
+                      </div>
+                      <div style={ROW}>
+                        {/* With `src`, the same control offers a download. */}
+                        <cf-file src={photo.file} name={photo.name} />
+                        {photo.by.principal === viewer && (
+                          <cf-button
+                            size="sm"
+                            variant="ghost"
+                            aria-label={label}
+                            onClick={() => dropPhoto({ photo })}
+                          >
+                            Remove
+                          </cf-button>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
               </div>
               {me !== undefined && (
                 <div style="display:grid;gap:0.4rem">
@@ -256,7 +253,8 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     placeholder="What do you remember?"
                     rows={3}
                     value={text}
-                    oncf-input={(e) => typeStory(s)({ value: e.value })}
+                    oncf-input={(e) =>
+                      typeStory(s)({ value: e.value })}
                   />
                   <div>
                     <cf-button
