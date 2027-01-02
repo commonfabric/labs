@@ -1505,6 +1505,25 @@ against a server that others use.
     the handler from a page of their own can send another name. The handler
     stores it beside the true account, but the page shows only the name. Read.
 
+### Seen once, and not explained
+
+In `wish-list`, text that was read from the browser of the person who wishes had
+the line "Cleo and Ada can see who gives what. Ben cannot." The page computes it
+on the server, for guests only. Either the server sent a guest's view to the
+wrong session, or the text came from another browser window. Neither could be
+shown:
+
+- One agent read the source of the server, the client and `agent-browser`, and
+  found no way for it to happen.
+- Another one opened the page again with the same version of the pattern: about
+  15,200 times with a program that reads the first answer, and about 1,500 times
+  in a browser. No answer had a guest's text. Of these, only nine repeated the
+  exact state of that moment.
+
+The recording of the moment was not kept. Whoever sees such a thing again should
+save the frames of the browser's WebSocket
+([wish-list](notes/wish-list.md)).
+
 ### What a pattern can give away without an error
 
 - **That something private has changed.** Each answer of `cf read` has the

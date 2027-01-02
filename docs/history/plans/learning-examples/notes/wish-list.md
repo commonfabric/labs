@@ -114,3 +114,9 @@ a few words only, so I do not know whether promises were in it. Nothing that I f
 explains it. I opened Ben's page about 100 more times, 60 of them in this same order while
 promises arrived, and repeated the whole sequence on three new pages. It did not come back.
 The server refused `promises` to Ben each time that I asked.
+
+Later on the same day, two more agents looked for it. About 15,200 openings with a program
+and about 1,500 in Chrome, some of them under heavy load, gave no answer with a guest's
+text, and the 21,200 frames of Ben's browsers did not have it. Nine of the openings repeated
+the exact state: both pages open before, the profile made private and public again, and 480
+promises arriving. So a fault that needs this state is not excluded.
