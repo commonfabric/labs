@@ -4,6 +4,7 @@
 /**
  * What to take on a trip, grouped by the bag it goes into. Each bag fills up as
  * its things are packed, and the page shows the contents of one bag at a time.
+ * To see the contents of all groups at once, read ../practice/day-plan.
  *
  * New here: one list of rows divided into groups, progress for each group, a
  * change to all rows at once, and a text for a group without rows.

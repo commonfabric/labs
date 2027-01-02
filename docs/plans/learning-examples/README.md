@@ -127,6 +127,7 @@ to compare with after an own attempt.
 | 2 | `lent-things` | What was lent to whom, and since when |
 | 2 | `quote-jar` | Sentences worth keeping, one of them each time |
 | 2 | `home-inventory` | What is in which room, and where the receipt is |
+| 2 | `day-plan` | Tasks for the morning, the afternoon and the evening, with all rows under their headings |
 | 3 | `savings-goal` | Save for something, and see when it is reached |
 | 3 | `moon-calendar` | The moon tonight and the next full moon |
 | 3 | `garden-year` | When to sow, plant and harvest |
@@ -141,6 +142,7 @@ to compare with after an own attempt.
 | 5 | `quiz-night` | Answers stay closed until everybody has answered |
 | 6 | `seating-plan` | Tables for a party, each one a part of its own |
 | 6 | `project-rooms` | A renovation with a page for each room |
+| 6 | `moving-boxes` | What is in which box of a move, with rows inside rows |
 | 7 | `bedtime-story` | A story with the child's own hero, told in turns with a model |
 | 7 | `reading-digest` | Pages to read later, each with a short summary |
 | 8 | `house-rules` | A flat share proposes rules, and a rule needs everybody's yes |
