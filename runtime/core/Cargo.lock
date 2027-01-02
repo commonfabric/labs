@@ -505,6 +505,7 @@ dependencies = [
  "commonfabric-core-oplib",
  "commonfabric-core-reference",
  "commonfabric-core-store",
+ "commonfabric-core-testgen",
  "commonfabric-core-verify",
  "rusqlite",
  "serde_json",

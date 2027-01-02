@@ -15076,6 +15076,27 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
 }
 
 #[test]
+fn a_text_of_sixty_lists_fits_the_default_work_budget() {
+    let source = r#"import {pattern, type PatternState} from '@commonfabric/pattern-language';
+type Row = { n: number; title: string };
+type State = { rows: Row[] };
+function report(rows: readonly Row[]): string {
+  let text = "";
+  LISTS
+  return text;
+}
+export default pattern((s: PatternState<State>) => ({ text: report(s.rows) }));"#;
+    let lists = (0..60)
+        .map(|i| {
+            format!(
+                "text += rows.filter(r => r.n > {i}).map(r => `${{r.title}} ${{r.n}}`).join(\", \");\n"
+            )
+        })
+        .collect::<String>();
+    accepted(&request(&source.replace("LISTS", &lists)));
+}
+
+#[test]
 fn large_branch_fanout_exhausts_the_default_work_budget() {
     let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
 type State = { count: number };
