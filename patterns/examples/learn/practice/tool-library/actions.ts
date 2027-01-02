@@ -50,10 +50,14 @@ export const borrow = handler<{ tool: Tool }, State>(
   },
 );
 
-/** Ends a loan. The owner can do it too, when the tool is in their hands. */
+/**
+ * Ends a loan, or a place in the line. The owner of the tool can end a loan too,
+ * when the tool is in their hands, but not the place of somebody who waits.
+ */
 export const bringBack = handler<{ loan: Loan }, State>(
   ({ loan }, s, { issuer }) => {
-    if (loan.by !== issuer && !owns(s.owners, loan.tool, issuer)) {
+    const ends = loan.since !== undefined && owns(s.owners, loan.tool, issuer);
+    if (loan.by !== issuer && !ends) {
       throw new Error("Only the borrower or the owner can say this.");
     }
     s.loans.remove(loan);

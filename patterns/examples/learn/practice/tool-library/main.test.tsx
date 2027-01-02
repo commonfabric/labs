@@ -111,6 +111,8 @@ export const home = test("an owner takes a tool home while it is lent", (t) => {
     ada.sees(shed.shown, (names) => names.length === 9),
     ben.presses(button("Borrow: Belt sander")),
     ada.presses(button("Get in line: Belt sander")),
+    cleo.sends(shed.bringBack, ({ read }) => ({ loan: read(shed.loans)[1] }))
+      .refused("handler"),
     ben.sends(
       shed.takeHome,
       ({ read }) => ({ tool: read(shed.tools)[8].tool, home: true }),
