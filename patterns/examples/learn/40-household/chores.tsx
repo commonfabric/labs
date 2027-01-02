@@ -20,16 +20,7 @@ import {
 } from "../21-family-chores/turns.ts";
 import { nameOf, type Person } from "../people.ts";
 import { jobOf } from "./jobs.ts";
-import {
-  card,
-  chip,
-  cross,
-  grow,
-  heading,
-  quiet,
-  row,
-  wrap,
-} from "./styles.ts";
+import { card, chip, grow, heading, quiet, row, wrap } from "./styles.ts";
 
 interface Input {
   chores: Chore[];
@@ -81,15 +72,21 @@ export const Chores = pattern((p: PatternState<Input>, { viewer }) => ({
                   )}
                 </div>
               </div>
+              {/* Closed, so that a double click removes only one chore. */}
               {p.isOwner && (
-                <button
-                  type="button"
-                  aria-label={`Remove ${chore.title}`}
-                  style={cross}
-                  onClick={() => p.remove({ chore })}
-                >
-                  ×
-                </button>
+                <details style="align-self:start;padding-top:0.75rem;text-align:right">
+                  <summary aria-label={`More for ${chore.title}`} style={quiet}>
+                    More
+                  </summary>
+                  <button
+                    type="button"
+                    aria-label={`Remove ${chore.title}`}
+                    style={chip(false)}
+                    onClick={() => p.remove({ chore })}
+                  >
+                    Remove
+                  </button>
+                </details>
               )}
             </div>
           );

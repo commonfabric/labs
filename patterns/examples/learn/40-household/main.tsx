@@ -179,7 +179,7 @@ export default pattern((s: PatternState<State>, { viewer, time }) => {
     [TITLE]: "Home",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#2b5d7d", dark: "#9ccbe8" } }}>
-        <main style="display:grid;grid-template-columns:minmax(0,1fr);gap:1rem;width:100%;max-width:60rem;margin:0 auto;padding:1.25rem 1rem 3rem;box-sizing:border-box">
+        <div style="display:grid;grid-template-columns:minmax(0,1fr);gap:1rem;width:100%;max-width:60rem;margin:0 auto;padding:1.25rem 1rem 3rem;box-sizing:border-box">
           <Front
             today={today}
             hello={greeting(s.zone, now)}
@@ -251,11 +251,15 @@ export default pattern((s: PatternState<State>, { viewer, time }) => {
                             {c.mine ? "Done" : "I did it"}
                           </button>
                         )}
+                        {
+                          /* Left of the place of "Done", so that a double click
+                            does not press both. */
+                        }
                         {!c.due && c.undoable && isMember && (
                           <button
                             type="button"
                             aria-label={`Undo: ${c.chore.title}`}
-                            style={chip(false)}
+                            style={`${chip(false)};margin-right:5rem`}
                             onClick={() => takeBack({ chore: c.chore })}
                           >
                             Undo
@@ -367,7 +371,7 @@ export default pattern((s: PatternState<State>, { viewer, time }) => {
           )}
 
           {canChange && <Clock zone={s.zone} move={moveHome(s)} />}
-        </main>
+        </div>
       </cf-theme>
     ),
   };

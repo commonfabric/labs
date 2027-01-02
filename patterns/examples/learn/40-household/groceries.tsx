@@ -17,6 +17,7 @@ import type { Item } from "../06-grocery-list/list.ts";
 import type { Dinner } from "../14-week-of-meals/dinners.ts";
 import { weekdayOf } from "./calendar.ts";
 import {
+  needsOf,
   nextDay,
   reasons,
   type Recipe,
@@ -97,15 +98,8 @@ export const Groceries = pattern((p: PatternState<Input>) => {
   for (const one of reasons(p.today, p.dinners, p.recipes, p.shopped)) {
     why.set(one.name, one.text);
   }
-  const waiting = p.dinners.filter((dinner) =>
-    dinner.evening !== undefined &&
-    toList(
-        dinner,
-        dayOfDinner(dinner, p.today),
-        p.recipes,
-        p.items,
-        p.shopped,
-      ).length > 0
+  const planned = p.dinners.filter((dinner) =>
+    dinner.evening !== undefined && needsOf(dinner, p.recipes) !== ""
   );
   return {
     [UI]: (
@@ -119,22 +113,30 @@ export const Groceries = pattern((p: PatternState<Input>) => {
             oncf-send={(e) => p.add({ name: e.message })}
           />
         )}
-        {p.canChange && waiting.length > 0 && (
+        {p.canChange && planned.length > 0 && (
           <div style={wrap}>
             <span style={quiet}>Shop for</span>
-            {waiting.map((dinner) => (
-              <button
-                type="button"
-                style={chip(false)}
-                onClick={() =>
-                  p.shopFor({
-                    dinner,
-                    day: dayOfDinner(dinner, p.today),
-                  })}
-              >
-                {dinner.picture} {dinner.name}, {dinner.evening}
-              </button>
-            ))}
+            {planned.map((dinner) => {
+              const day = dayOfDinner(dinner, p.today);
+              const listed = toList(
+                dinner,
+                day,
+                p.recipes,
+                p.items,
+                p.shopped,
+              ).length === 0;
+              // It stays in its place, so a double click meets no other dinner.
+              return (
+                <button
+                  type="button"
+                  disabled={listed}
+                  style={chip(listed)}
+                  onClick={() => p.shopFor({ dinner, day })}
+                >
+                  {dinner.picture} {dinner.name}, {dinner.evening}
+                </button>
+              );
+            })}
           </div>
         )}
         {p.items.length === 0 && <p style={quiet}>There is nothing to get.</p>}

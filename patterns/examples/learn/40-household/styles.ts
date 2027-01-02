@@ -26,7 +26,3 @@ export function action(filled: boolean): string {
     : "background-color:transparent;color:var(--cf-theme-color-primary)";
   return `min-height:2.5rem;padding:0.375rem 0.875rem;border:1px solid var(--cf-theme-color-primary);border-radius:var(--cf-theme-border-radius);font-family:inherit;font-size:1rem;cursor:pointer;${look}`;
 }
-
-/** A small button that removes a row. */
-export const cross =
-  "min-width:2.5rem;min-height:2.5rem;border:0;background-color:transparent;color:var(--cf-theme-color-text-muted);font-size:1.125rem;cursor:pointer";

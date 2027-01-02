@@ -100,6 +100,14 @@ export const Tonight = pattern((p: PatternState<Input>, { viewer }) => {
                         : `${nameOf(chef)} cooks`}
                     </div>
                   </div>
+                  {p.isMember && p.cooking === viewer && (
+                    <cf-button
+                      variant="ghost"
+                      onClick={() => p.cook({ day: p.today, on: false })}
+                    >
+                      I can’t cook
+                    </cf-button>
+                  )}
                 </div>
                 <p style={quiet}>
                   {needs === ""
@@ -110,6 +118,7 @@ export const Tonight = pattern((p: PatternState<Input>, { viewer }) => {
                     ? `Still to buy: ${toGet.join(", ")}`
                     : "Nothing is left to buy for it."}
                 </p>
+                {/* Each button has a place of its own, for quick presses. */}
                 {p.isMember && (
                   <div style={wrap}>
                     {missing.length > 0 && (
@@ -123,22 +132,15 @@ export const Tonight = pattern((p: PatternState<Input>, { viewer }) => {
                       </cf-button>
                     )}
                     {p.cooking === undefined && (
-                      <cf-button
-                        size="lg"
-                        variant="outline"
-                        onClick={() => p.cook({ day: p.today, on: true })}
-                      >
-                        I’ll cook
-                      </cf-button>
-                    )}
-                    {p.cooking === viewer && (
-                      <cf-button
-                        size="lg"
-                        variant="ghost"
-                        onClick={() => p.cook({ day: p.today, on: false })}
-                      >
-                        I can’t cook
-                      </cf-button>
+                      <div style="margin-left:auto">
+                        <cf-button
+                          size="lg"
+                          variant="outline"
+                          onClick={() => p.cook({ day: p.today, on: true })}
+                        >
+                          I’ll cook
+                        </cf-button>
+                      </div>
                     )}
                   </div>
                 )}
