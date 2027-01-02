@@ -32,6 +32,7 @@ import {
   setTempo,
   slide,
   type State,
+  step,
   stopped,
   typeGoal,
   typeMinutes,
@@ -53,8 +54,8 @@ import {
 } from "./practice.ts";
 
 /**
- * The frame gets `tempo` and `beats` and can send `stopped`. It can read
- * nothing else of this page, and it has no network.
+ * The frame gets `tempo`, `beats` and the colors of the theme, and it can send
+ * `stopped`. It can read nothing else of this page, and it has no network.
  */
 const Metronome = guest<MetronomeContract>({
   document: "./index.html",
@@ -120,6 +121,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
 
   const pick = choose(s);
   const set = setTempo(s);
+  const change = step(s);
   const store = save(s);
   const drop = forget(s);
   const add = addPiece(s);
@@ -133,6 +135,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
     join: join(s),
     choose: pick,
     setTempo: set,
+    step: change,
     stopped: stopped(s),
     save: store,
     forget: drop,
@@ -169,7 +172,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                     variant="outline"
                     aria-label="Slower"
                     onClick={() =>
-                      set({ tempo: tempo - 4 })}
+                      change({ from: tempo, by: -4 })}
                   >
                     −4
                   </cf-button>
@@ -187,7 +190,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                     size="lg"
                     variant="outline"
                     aria-label="Faster"
-                    onClick={() => set({ tempo: tempo + 4 })}
+                    onClick={() => change({ from: tempo, by: 4 })}
                   >
                     +4
                   </cf-button>
@@ -319,7 +322,9 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                       Cancel
                     </cf-button>
                     <p style={QUIET}>
-                      Everybody starts at {tempo}, the tempo of the metronome.
+                      Everybody starts at{" "}
+                      {tempo}, the tempo of the metronome, or at the goal if
+                      that is slower.
                     </p>
                   </div>
                 )}

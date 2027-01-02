@@ -25,8 +25,14 @@ export const practices = test("logs a practice for both people", (t) => {
     ada.presses(button("Save practice")),
     ben.sees(room.log, [{ minutes: 2, tempo: 76, note: "Left hand alone" }]),
     ada.sees(room.minutes, ""),
-    // Ben begins where he left off, and not where Ada is.
+    // Ben has not practiced, so the metronome stays at the start for him.
     ben.sees(room.tempo, 72),
+    // A slower practice does not take back what Ada has reached.
+    ada.sends(room.setTempo, { tempo: 60 }),
+    ada.fills(field("Minutes"), "5"),
+    ada.presses(button("Save practice")),
+    ada.presses(button("Minuet in G, Petzold, 76 of 116")),
+    ada.sees(room.tempo, 76),
   ];
 });
 
@@ -50,7 +56,14 @@ export const checks = test("refuses what is no practice", (t) => {
   const ada = t.owner("Ada");
   const room = PracticeRoom({});
   return [
+    // Ada has not joined, so the log could not say who practiced.
+    ada.fills(field("Minutes"), "10"),
+    ada.sends(room.save, ({ read }) => ({
+      piece: read(room.pieces)[0],
+      tempo: 72,
+    })).refused("handler"),
     ada.sends(room.join, { name: "Ada" }),
+    ada.fills(field("Minutes"), "0"),
     ada.sends(room.save, ({ read }) => ({
       piece: read(room.pieces)[0],
       tempo: 72,
@@ -72,5 +85,18 @@ export const newPiece = test("adds a piece at the present tempo", (t) => {
     ada.presses(button("Ode to Joy, Beethoven, 72 of 120")),
     ada.sees(room.beats, 4),
     ada.sees(room.pieces, (pieces) => pieces.length === 4),
+  ];
+});
+
+export const quick = test("counts each of two quick presses", (t) => {
+  const ada = t.owner("Ada");
+  const room = PracticeRoom({});
+  return [
+    // The second press comes before the page shows the result of the first.
+    ada.sends(room.step, { from: 72, by: 4 }),
+    ada.sends(room.step, { from: 72, by: 4 }),
+    ada.sees(room.tempo, 80),
+    ada.sends(room.step, { from: 80, by: -400 }),
+    ada.sees(room.tempo, 30),
   ];
 });

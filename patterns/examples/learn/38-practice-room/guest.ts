@@ -2,8 +2,8 @@
  * Clicks and swings. The sound is why this part is a frame: a native view can
  * play no sound at a time that it chooses. Everything else stays on the page.
  *
- * After a change, build `guest.js` again with
- * `deno bundle --platform browser --minify guest.ts -o guest.js`.
+ * The page loads `guest.js`, which holds this file and its imports. After a
+ * change, build it again with `deno task bundle-iframe-guests`.
  */
 
 import { connect } from "@commonfabric/pattern-language/guest";

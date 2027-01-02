@@ -38,13 +38,28 @@ export const choose = handler<{ piece: Piece }, State>(({ piece }, s) => {
   s.tempo = undefined;
 });
 
+function inRange(tempo: number): number {
+  return Math.max(SLOWEST, Math.min(FASTEST, Math.round(tempo)));
+}
+
 export const setTempo = handler<{ tempo: number }, State>(({ tempo }, s) => {
-  s.tempo = Math.max(SLOWEST, Math.min(FASTEST, Math.round(tempo)));
+  s.tempo = inRange(tempo);
 });
 
 export const slide = handler<{ value: string }, State>(({ value }, s) => {
-  s.tempo = Number(value);
+  s.tempo = inRange(Number(value));
 });
+
+/**
+ * Makes the metronome faster, or slower with a negative `by`. The event holds
+ * the change and not the new tempo, so that two quick presses count as two.
+ * `from` is the tempo on the page, for a tab that has not chosen one yet.
+ */
+export const step = handler<{ from: number; by: number }, State>(
+  ({ from, by }, s) => {
+    s.tempo = inRange((s.tempo ?? from) + by);
+  },
+);
 
 /**
  * Takes the time from the frame. What a frame sends is input like any other, so
