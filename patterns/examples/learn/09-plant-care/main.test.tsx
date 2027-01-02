@@ -10,14 +10,15 @@ export const waters = test("a plant needs water again after its days", (t) => {
   });
   return [
     ada.sees(sill.plants, [{ name: "Ivy", when: "Water today" }]),
+    ada.sees(sill.summary, "Water today: 1 of 1 plants"),
     ada.presses(button("Water Ivy")),
     ada.sees(sill.plants, [{ name: "Ivy", when: "Water in 3 days" }]),
-    ada.sees(sill.summary, "No plant needs water today."),
+    ada.sees(sill.summary, "Water today: 0 of 1 plants"),
     wait({ days: 2 }),
     ada.sees(sill.plants, [{ name: "Ivy", when: "Water tomorrow" }]),
     wait({ days: 3 }),
     ada.sees(sill.plants, [{ name: "Ivy", when: "2 days late" }]),
-    ada.sees(sill.summary, "1 plant needs water today."),
+    ada.sees(sill.summary, "Water today: 1 of 1 plants"),
   ];
 });
 
@@ -32,7 +33,10 @@ export const corrects = test("takes the day from a date field", (t) => {
     ada.fills(field("Days between waterings"), "10"),
     ada.sees(sill.plants, [{ name: "Ivy", when: "Water in 10 days" }]),
     ada.fills(field("Last watered"), "2000-01-31"),
-    ada.sees(sill.summary, "1 plant needs water today."),
+    ada.sees(sill.summary, "Water today: 1 of 1 plants"),
+    ada.presses(button("Remove this plant")),
+    ada.sees(sill.plants, []),
+    ada.lacks(field("Last watered")),
   ];
 });
 

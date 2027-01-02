@@ -61,12 +61,6 @@ function whenText(days: number): string {
   return `Water in ${days} days`;
 }
 
-function summary(dry: number): string {
-  if (dry === 0) return "No plant needs water today.";
-  if (dry === 1) return "1 plant needs water today.";
-  return `${dry} plants need water today.`;
-}
-
 const water = handler<{ plant: Plant }, State>(({ plant }, _, ctx) => {
   plant.watered = dayOf(ctx.time);
 });
@@ -97,8 +91,9 @@ const setWatered = handler<{ plant: Plant; date: string }, State>(
 
 const setEvery = handler<{ plant: Plant; days: string }, State>((e) => {
   const days = Number(e.days);
-  if (!Number.isInteger(days) || days < 1) {
-    throw new Error("Enter a number of days, such as 7.");
+  // Without an upper limit, the next date could be too far away to exist.
+  if (!Number.isInteger(days) || days < 1 || days > 365) {
+    throw new Error("Enter a number of days from 1 to 365.");
   }
   e.plant.everyDays = days;
 });
@@ -122,6 +117,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
   // can be a few hours before or after midnight where the plants are.
   const today = dateOf(utcDay);
   const dry = s.plants.filter((plant) => daysLeft(plant, today) <= 0);
+  const summary = `Water today: ${dry.length} of ${s.plants.length} plants`;
   const places = [-1, -0.55, -0.2, 0.2, 0.55, 1];
   const plant = s.selected;
   return {
@@ -129,7 +125,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
       name: plant.name,
       when: whenText(daysLeft(plant, today)),
     })),
-    summary: summary(dry.length),
+    summary,
     add: add(s),
     [TITLE]: "Plant care",
     [UI]: (
@@ -141,7 +137,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
               role="status"
               style="margin:0.25rem 0 0;color:var(--cf-theme-color-text-muted)"
             >
-              {summary(dry.length)}
+              {summary}
             </p>
           </header>
           <section
@@ -195,50 +191,47 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
               );
             })}
           </section>
-          {plant === undefined
-            ? (
-              <cf-message-input
-                aria-label="Name of a new plant"
-                placeholder="Add a plant by its name"
-                buttonText="Add"
-                oncf-send={(e) => add(s)({ name: e.message })}
-              />
-            )
-            : (
-              <section
-                aria-label="Selected plant"
-                style="display:flex;flex-wrap:wrap;align-items:flex-end;gap:1rem;padding:1.25rem;border:1px solid var(--cf-theme-color-border);border-radius:12px;background-color:var(--cf-theme-color-surface)"
+          {plant !== undefined && (
+            <section
+              aria-label="Selected plant"
+              style="display:flex;flex-wrap:wrap;align-items:flex-end;gap:1rem;padding:1.25rem;border:1px solid var(--cf-theme-color-border);border-radius:12px;background-color:var(--cf-theme-color-surface)"
+            >
+              <h2 style="flex:1 0 100%;margin:0;font-size:1.125rem">
+                {plant.name}
+              </h2>
+              <label style={labelStyle}>
+                Last watered
+                <input
+                  aria-label="Last watered"
+                  type="date"
+                  value={dateText(plant.watered)}
+                  onChange={(e) => setWatered(s)({ plant, date: e.value })}
+                />
+              </label>
+              <label style={labelStyle}>
+                Days between waterings
+                <input
+                  aria-label="Days between waterings"
+                  type="number"
+                  value={String(plant.everyDays)}
+                  onChange={(e) => setEvery(s)({ plant, days: e.value })}
+                />
+              </label>
+              <cf-button onClick={close(s)}>Done</cf-button>
+              <cf-button
+                variant="ghost"
+                onClick={() => remove(s)({ plant })}
               >
-                <h2 style="flex:1 0 100%;margin:0;font-size:1.125rem">
-                  {plant.name}
-                </h2>
-                <label style={labelStyle}>
-                  Last watered
-                  <input
-                    aria-label="Last watered"
-                    type="date"
-                    value={dateText(plant.watered)}
-                    onChange={(e) => setWatered(s)({ plant, date: e.value })}
-                  />
-                </label>
-                <label style={labelStyle}>
-                  Days between waterings
-                  <input
-                    aria-label="Days between waterings"
-                    type="number"
-                    value={String(plant.everyDays)}
-                    onChange={(e) => setEvery(s)({ plant, days: e.value })}
-                  />
-                </label>
-                <cf-button onClick={close(s)}>Done</cf-button>
-                <cf-button
-                  variant="ghost"
-                  onClick={() => remove(s)({ plant })}
-                >
-                  Remove this plant
-                </cf-button>
-              </section>
-            )}
+                Remove this plant
+              </cf-button>
+            </section>
+          )}
+          <cf-message-input
+            aria-label="Name of a new plant"
+            placeholder="Add a plant by its name"
+            buttonText="Add"
+            oncf-send={(e) => add(s)({ name: e.message })}
+          />
         </main>
       </cf-theme>
     ),
