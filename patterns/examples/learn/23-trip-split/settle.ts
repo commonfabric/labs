@@ -89,6 +89,9 @@ export function balances(books: Books): Balance[] {
  * The transfers that settle everything. Whoever owes the most pays whoever gets
  * the most, as much as both balances allow. Each step brings at least one
  * person to zero, so a group of n people needs at most n - 1 transfers.
+ *
+ * It sorts again for each step. That is enough for a trip: `cf test` opens this
+ * page with 70 people, and a server allows sixteen times the work.
  */
 export function settle(all: Balance[]): Debt[] {
   let open = all;

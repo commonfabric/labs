@@ -73,8 +73,9 @@ export const undo = handler<{ chore: Chore }, State>(
 );
 
 /**
- * Anybody in the family can say that somebody is away or back, because a person
- * who has left may not open this page again.
+ * Every writer can say that somebody is away or back, because a person who has
+ * left may not open this page again. Nobody has to join for this: it stores no
+ * name of the sender, and a parent may look after the list and take no turns.
  */
 export const setAway = handler<{ person: Person; away: boolean }, State>(
   ({ person, away }, s) => {
