@@ -135,7 +135,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
     [TITLE]: "Plant care",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#3b7a45", dark: "#8fd19a" } }}>
-        <main style="display:grid;gap:1.5rem;box-sizing:border-box;width:100%;max-width:58rem;margin:0 auto;padding:1.5rem 1rem">
+        <div style="display:grid;gap:1.5rem;box-sizing:border-box;width:100%;max-width:58rem;margin:0 auto;padding:1.5rem 1rem">
           <header>
             <h1 style="margin:0;font-size:1.5rem">Plant care</h1>
             <p
@@ -237,7 +237,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
             buttonText="Add"
             oncf-send={(e) => add(s)({ name: e.message })}
           />
-        </main>
+        </div>
       </cf-theme>
     ),
   };
