@@ -34,7 +34,11 @@ echo "http://127.0.0.1:8090/$(printf %s "$app" | jq -sRr @uri)"
 Add `--bindings '{"children":[]}'` to `cf instantiate` for 36.
 
 After that, change something in `main.tsx` and see what happens, and then write
-a pattern of your own. `practice/` has more patterns to compare yours with.
+a pattern of your own.
+
+A list of rows inside another list cannot use the row around it. Most first
+patterns meet this. Choose among lists made above the view, as `day-plan` in
+`practice/` does, or make a part, as `moving-boxes` does.
 
 ## The examples in order
 
@@ -49,38 +53,79 @@ a pattern of your own. `practice/` has more patterns to compare yours with.
 | 7: services, models and agents              | [31 what-to-wear](31-what-to-wear/main.tsx), [32 kind-words](32-kind-words/main.tsx), [33 receipt-reader](33-receipt-reader/main.tsx), [34 cake-orders](34-cake-orders/main.tsx), [35 trip-scout](35-trip-scout/main.tsx)             |
 | 8: privacy, approval and whole applications | [36 care-notes](36-care-notes/main.tsx), [37 pocket-money](37-pocket-money/main.tsx), [38 practice-room](38-practice-room/main.tsx), [39 photo-memories](39-photo-memories/main.tsx), [40 household](40-household/main.tsx)           |
 
+## Practice
+
+These patterns introduce nothing new. Each uses the ideas up to its level in
+another part of life. Write your own version first and then compare.
+
+| Level | Pattern                                                      | What it does                                                                             |
+| ----- | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
+| 1     | [row-counter](practice/row-counter/main.tsx)                 | Keep count of rows and repeats while knitting                                            |
+| 1     | [coffee-ratio](practice/coffee-ratio/main.tsx)               | Water for the coffee that is left, and the steps of a pour                               |
+| 1     | [score-pad](practice/score-pad/main.tsx)                     | Keep score for two sides at a table game                                                 |
+| 2     | [lent-things](practice/lent-things/main.tsx)                 | What was lent to whom, and since when                                                    |
+| 2     | [quote-jar](practice/quote-jar/main.tsx)                     | Sentences worth keeping, one of them each time                                           |
+| 2     | [home-inventory](practice/home-inventory/main.tsx)           | What is in which room, and where the receipt is                                          |
+| 2     | [day-plan](practice/day-plan/main.tsx)                       | Tasks for the morning, the afternoon and the evening, with all rows under their headings |
+| 3     | [savings-goal](practice/savings-goal/main.tsx)               | Save for something, and see when it is reached                                           |
+| 3     | [moon-calendar](practice/moon-calendar/main.tsx)             | The moon tonight and the next full moon                                                  |
+| 3     | [garden-year](practice/garden-year/main.tsx)                 | When to sow, plant and harvest                                                           |
+| 3     | [car-care](practice/car-care/main.tsx)                       | What the car or bicycle needs next, by date or distance                                  |
+| 4     | [chord-sheet](practice/chord-sheet/main.tsx)                 | A song with chords that moves to another key                                             |
+| 4     | [phrase-book](practice/phrase-book/main.tsx)                 | Phrases for a trip, by situation, with search                                            |
+| 4     | [family-tree](practice/family-tree/main.tsx)                 | Who belongs to whom, drawn from a list                                                   |
+| 4     | [word-of-the-day](practice/word-of-the-day/main.tsx)         | A word puzzle with six tries                                                             |
+| 5     | [pixel-canvas](practice/pixel-canvas/main.tsx)               | Draw one small picture together                                                          |
+| 5     | [potluck](practice/potluck/main.tsx)                         | Who brings what, and what is still missing                                               |
+| 5     | [tool-library](practice/tool-library/main.tsx)               | Neighbors lend each other tools                                                          |
+| 5     | [quiz-night](practice/quiz-night/main.tsx)                   | Answers stay closed until everybody has answered                                         |
+| 6     | [seating-plan](practice/seating-plan/main.tsx)               | Tables for a party, each one a part of its own                                           |
+| 6     | [project-rooms](practice/project-rooms/main.tsx)             | A renovation with a page for each room                                                   |
+| 6     | [moving-boxes](practice/moving-boxes/main.tsx)               | What is in which box of a move, with rows inside rows                                    |
+| 7     | [bedtime-story](practice/bedtime-story/main.tsx)             | A story with the child's own hero, told in turns with a model                            |
+| 7     | [reading-digest](practice/reading-digest/main.tsx)           | Pages to read later, each with a short summary                                           |
+| 8     | [house-rules](practice/house-rules/main.tsx)                 | A flat share proposes rules, and a rule needs everybody's yes                            |
+| 8     | [message-in-a-bottle](practice/message-in-a-bottle/main.tsx) | Letters that only the person they are for can read                                       |
+
 ## Find an example by what you need
 
-| To                                                   | See            |
-| ---------------------------------------------------- | -------------- |
-| Store a value and change it with a button            | 01, 02         |
-| Keep a value for one tab, or one for each person     | 03, 18         |
-| Read a number, a price or a date that somebody types | 03, 15, 20     |
-| Refuse an action and say why                         | 05, 15         |
-| Add, change, remove and group rows                   | 06, 07, 08     |
-| Link rows to each other                              | 10, 23         |
-| Filter, sort or search                               | 08, 17         |
-| Work with days and clocks                            | 09, 11, 13, 20 |
-| Draw a picture or a chart from data                  | 01, 10, 12, 20 |
-| Undo a removal                                       | 13             |
-| Drag and drop                                        | 14             |
-| Show Markdown, or edit one text together             | 16, 17         |
-| Import a file that another program wrote             | 19             |
-| Show people by their own names                       | 21             |
-| Give each person one vote                            | 22             |
-| Keep something from some of the people on a page     | 24, 36         |
-| See who is here now                                  | 25             |
-| Use a pattern inside another one                     | 26, 27, 29     |
-| Show instances of patterns that you do not know      | 28, 29         |
-| Read the data of another instance                    | 30             |
-| Ask a web service                                    | 31             |
-| Use a language model, and check its answer           | 32, 33         |
-| Do something once when a row meets a condition       | 34             |
-| Let an agent work on the page                        | 35             |
-| Ask an owner for approval                            | 37             |
-| Embed a web page of your own, or play sound          | 38             |
-| Store pictures and files                             | 39             |
-| Make one application out of several patterns         | 40             |
+A name without a number is a practice pattern.
+
+| To                                                   | See                |
+| ---------------------------------------------------- | ------------------ |
+| Store a value and change it with a button            | 01, 02             |
+| Keep a value for one tab, or one for each person     | 03, 18             |
+| Read a number, a price or a date that somebody types | 03, 15, 20         |
+| Refuse an action and say why                         | 05, 15             |
+| Add, change, remove and group rows                   | 06, 07, 08         |
+| Show all groups with their rows at once              | `day-plan`         |
+| Show rows inside rows that people add                | `moving-boxes`, 26 |
+| Link rows to each other                              | 10, 23             |
+| Filter, sort or search                               | 08, 17             |
+| Work with days and clocks                            | 09, 11, 13, 20     |
+| Draw a picture or a chart from data                  | 01, 10, 12, 20     |
+| Undo a removal                                       | 13                 |
+| Drag and drop                                        | 14                 |
+| Show Markdown, or edit one text together             | 16, 17             |
+| Import a file that another program wrote             | 19                 |
+| Show people by their own names                       | 21                 |
+| Give each person one vote                            | 22                 |
+| Let only one of two people take the last one         | `potluck`          |
+| Keep answers closed until everybody has answered     | `quiz-night`       |
+| Count a yes only for the words that a person saw     | `house-rules`      |
+| Keep something from some of the people on a page     | 24, 36             |
+| See who is here now                                  | 25                 |
+| Use a pattern inside another one                     | 26, 27, 29         |
+| Show instances of patterns that you do not know      | 28, 29             |
+| Read the data of another instance                    | 30                 |
+| Ask a web service                                    | 31                 |
+| Use a language model, and check its answer           | 32, 33             |
+| Do something once when a row meets a condition       | 34                 |
+| Let an agent work on the page                        | 35                 |
+| Ask an owner for approval                            | 37                 |
+| Embed a web page of your own, or play sound          | 38                 |
+| Store pictures and files                             | 39                 |
+| Make one application out of several patterns         | 40                 |
 
 `people.ts` holds what most examples from level 5 on share: joining a page, and
 showing a person's name and picture. `testing/profile.tsx` stands in for a
