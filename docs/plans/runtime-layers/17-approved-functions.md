@@ -15,7 +15,8 @@ evidence for it (statement 3 of the guide).
   could see it without a release.
 - Decided by the owner: no setting lists approved functions. The label of the
   votes names the policy, and the policy names the function. For now the runtime
-  vouches for every function that it compiled.
+  vouches for every function that a policy names in a plan that it compiled,
+  other than those of handlers.
 - Decided by the owner: the first version does not hide what somebody learns by
   comparing two totals ([Later](#later)).
 - CFC §5.3.5: the evidence covers everything that the function read, its
@@ -236,7 +237,7 @@ nobody has read call the function. +450 −20. Depends on 2.
 
 ## Check first
 
-This plan comes from reading the code. Nothing in it was run.
+The changes above come from reading the code. Nothing in them was run.
 
 1. Whether the core in the browser computes such a total itself. It has neither
    the votes nor the evidence, so it has to wait for the server.
