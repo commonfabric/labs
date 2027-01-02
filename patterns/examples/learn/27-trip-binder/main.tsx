@@ -24,7 +24,7 @@ import {
 import { DayPage } from "./day-page.tsx";
 
 /** What the binder reads of a page. The page can offer more than that. */
-type PageRef = InstanceRef<{ place: string; left: number }>;
+type PageRef = InstanceRef<{ left: number }>;
 
 interface Day {
   place: string;
@@ -38,7 +38,7 @@ interface Page {
 }
 
 interface State {
-  trip: Default<string, "Four days in Lisbon">;
+  trip: Default<string, "A few days in Lisbon">;
   days: Default<Day[], [
     { place: "Alfama"; idea: "Tram 28 up to the castle" },
     { place: "Belém"; idea: "Custard tarts before the queue" },
@@ -61,9 +61,8 @@ const turnTo = handler<{ day: Day }, State>(({ day }, s) => {
  */
 const startPage = handler<{ day: Day }, State>(({ day }, s) => {
   if (!s.days.includes(day)) throw new Error("This day is gone.");
-  if (s.pages.some((one) => one.day === day)) {
-    throw new Error("This page exists already.");
-  }
+  // Two people may press at once. The second then finds the page of the first.
+  if (s.pages.some((one) => one.day === day)) return;
   const page: PageRef = DayPage({
     place: day.place,
     plans: [{ time: "", text: day.idea }],
@@ -92,8 +91,7 @@ const takeOut = handler<{ day: Day }, State>(({ day }, s) => {
 });
 
 function tabNote(left: number | undefined): string {
-  if (left === undefined) return "not started";
-  return left === 0 ? "free" : `${left} to do`;
+  return left === undefined ? "not started" : `${left} to do`;
 }
 
 /** The chosen tab has the color of the sheet, so that the two join. */
@@ -115,9 +113,11 @@ export default pattern((s: PatternState<State>) => {
   const page = s.pages.find((one) => one.day === shown)?.page;
   return {
     days: s.days.map((day) => ({
+      day,
       place: day.place,
       left: s.pages.find((one) => one.day === day)?.page.left,
     })),
+    pages: s.pages,
     startPage: start,
     addDay: add,
     [TITLE]: s.trip,

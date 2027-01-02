@@ -34,7 +34,7 @@ interface DayState {
 /** Takes the time off the front of a line such as "9:30 Tram 28". */
 function readPlan(line: string): { time: string; text: string } {
   const text = line.trim();
-  const found = text.match(/^(\d\d?):(\d\d)\s+(.+)$/);
+  const found = text.match(/^([01]?\d|2[0-3]):([0-5]\d)\s+(.+)$/);
   if (found === null) return { time: "", text };
   return { time: `${found[1].padStart(2, "0")}:${found[2]}`, text: found[3] };
 }
@@ -45,9 +45,12 @@ const add = handler<{ line: string }, DayState>(({ line }, s) => {
   s.plans.push({ time, text });
 });
 
-const check = handler<{ plan: Plan }, DayState>(({ plan }, s) => {
-  if (s.plans.includes(plan)) plan.done = !plan.done;
-});
+/** The event says what `done` becomes, so two people who tick at once agree. */
+const check = handler<{ plan: Plan; done: boolean }, DayState>(
+  ({ plan, done }) => {
+    plan.done = done;
+  },
+);
 
 const drop = handler<{ plan: Plan }, DayState>(({ plan }, s) => {
   s.plans.remove(plan);
@@ -69,10 +72,10 @@ export const DayPage = pattern((s: PatternState<DayState>) => {
     a.time < b.time ? -1 : a.time > b.time ? 1 : 0
   );
   return {
-    // The binder reads these two for its tabs.
+    // Other patterns can read these. The binder shows `left` on its tabs.
     place: s.place,
     left: s.plans.filter((plan) => !plan.done).length,
-    plans: s.plans,
+    plans: inOrder,
     add: addPlan,
     check: checkPlan,
     [TITLE]: s.place,
@@ -88,10 +91,11 @@ export const DayPage = pattern((s: PatternState<DayState>) => {
           {inOrder.map((plan) => (
             <div style="display:flex;align-items:center;gap:0.75rem;min-height:2.75rem;border-bottom:1px solid var(--cf-theme-color-border)">
               <cf-checkbox
+                role="checkbox"
                 aria-label={`Done: ${plan.text}`}
                 checked={plan.done}
                 disabled={!canEdit}
-                oncf-change={() => checkPlan({ plan })}
+                onClick={() => checkPlan({ plan, done: !plan.done })}
               />
               {plan.time !== "" && (
                 <span style="color:var(--cf-theme-color-text-muted)">

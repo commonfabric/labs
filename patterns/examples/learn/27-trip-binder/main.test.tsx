@@ -27,6 +27,21 @@ export const startsPages = test("starts the page of a day once", (t) => {
   ];
 });
 
+export const onePage = test("two people start the same page", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const binder = TripBinder({ days: [{ place: "Alfama", idea: "Tram 28" }] });
+  return [
+    ada.sends(binder.startPage, ({ read }) => ({
+      day: read(binder.days)[0].day,
+    })),
+    ben.sends(binder.startPage, ({ read }) => ({
+      day: read(binder.days)[0].day,
+    })),
+    ada.sees(binder.pages, (pages) => pages.length === 1),
+  ];
+});
+
 export const addsDays = test("adds a day with an empty page", (t) => {
   const ada = t.owner("Ada");
   const cleo = t.reader("Cleo");
