@@ -11,6 +11,7 @@ pub(crate) use session::{
 use crate::{
     HostResult,
     auth::{did, parse_did},
+    directory::application::inputs,
     plans::verified::{SpacePlans, declared},
 };
 use commonfabric_core_abi::resolve::{ExportKind, Kind, Resolved};
@@ -352,10 +353,7 @@ impl PathReader<'_> {
         bindings: &BTreeMap<InputId, Binding>,
         (class, staged): (LabelClassId, &[FactoredLabel]),
     ) -> HostResult<Option<(Label, bool)>> {
-        use crate::{
-            directory::application::{input_columns, inputs},
-            exec_core::install::installed_lock,
-        };
+        use crate::{directory::application::input_columns, exec_core::install::installed_lock};
         // Use the same lock for the protected column and the lists that name its
         // readers. A save and a release can have different locks for one plan.
         let installed;
@@ -374,7 +372,7 @@ impl PathReader<'_> {
             };
             let columns = input_columns(plan, lock, bindings);
             let column = columns.as_ref().and_then(|columns| columns.get(&input));
-            let Some(policies) = inputs::policies(plan, column) else {
+            let Some(policies) = inputs::reader_rules(plan, column) else {
                 return Ok(None);
             };
             (policies, Some(lock))
@@ -570,24 +568,8 @@ impl Resolver<'_> {
                 }
             }
             (Target::Row(key, row, _), []) => {
-                // A configured installation stores the writer in owner.
                 // Only a visible instance may be returned as a mount target.
-                let owner = if row.partition == 0 {
-                    store
-                        .read(|s| s.instance(Id::from_bytes(row.owner)))?
-                        .filter(|i| i.lineage == key.lineage)
-                        .map(|i| *i.id.as_bytes())
-                } else if row.owner == self.actor.0 {
-                    None
-                } else {
-                    self.user_instance(store, *key, row.owner)?
-                };
-                let instance = match owner {
-                    Some(id) => Some(id),
-                    None => crate::exec_core::install::configured(store, key.lineage)?
-                        .map(|i| *i.id.as_bytes()),
-                };
-                match instance {
+                match self.holder(store, *key, row)? {
                     Some(instance) if self.active_owner(store, instance)? => {
                         (Kind::OwnedRow { instance }, vec![])
                     }
@@ -601,7 +583,13 @@ impl Resolver<'_> {
                     return Ok(None);
                 };
                 for field in &path {
-                    if !self.readable(store, *key, row, &declarations.plan, Some(*field))? {
+                    if !self.readable(
+                        store,
+                        *key,
+                        row,
+                        (*hash, &declarations.plan),
+                        Some(*field),
+                    )? {
                         return Ok(None);
                     }
                 }
@@ -650,12 +638,49 @@ impl Resolver<'_> {
         )
     }
 
-    fn readable(
+    /// The instance that has a row. A configured installation stores the writer as the
+    /// owner.
+    fn holder(&self, store: &Store, key: RelationKey, row: &Row) -> HostResult<Option<Identifier>> {
+        let owner = if row.partition == 0 {
+            store
+                .read(|s| s.instance(Id::from_bytes(row.owner)))?
+                .filter(|i| i.lineage == key.lineage)
+                .map(|i| *i.id.as_bytes())
+        } else if row.owner == self.actor.0 {
+            None
+        } else {
+            self.user_instance(store, key, row.owner)?
+        };
+        Ok(match owner {
+            Some(id) => Some(id),
+            None => {
+                crate::exec_core::install::configured(store, key.lineage)?.map(|i| *i.id.as_bytes())
+            }
+        })
+    }
+
+    /// The relation of a row, with the instance that has it if the plan has roles.
+    pub(crate) fn place(
         &self,
         store: &Store,
         key: RelationKey,
         row: &Row,
         plan: &ExecutablePlan,
+    ) -> HostResult<(RelationKey, Option<Id>)> {
+        let holder = if inputs::uses_roles(plan) {
+            self.holder(store, key, row)?
+        } else {
+            None
+        };
+        Ok((key, holder.map(Id::from_bytes)))
+    }
+
+    fn readable(
+        &self,
+        store: &Store,
+        key: RelationKey,
+        row: &Row,
+        plan: (PlanHash, &ExecutablePlan),
         field: Option<FieldId>,
     ) -> HostResult<bool> {
         let Some(role) = self.access(store) else {
@@ -667,9 +692,10 @@ impl Resolver<'_> {
             authority: self.verified,
         };
         let mut labels = LabelStore::open(store)?;
+        let place = self.place(store, key, row, plan.1)?;
         Ok(store.read(|snapshot| {
             Ok(access
-                .effective(snapshot, &mut labels, key, row, plan, field)
+                .effective(snapshot, &mut labels, place, row, plan, field)
                 .is_some())
         })?)
     }
@@ -780,7 +806,7 @@ impl Resolver<'_> {
         };
         if !visible
             || executable_hash(&plan)? != hash
-            || !self.readable(store, key, &row, &plan, None)?
+            || !self.readable(store, key, &row, (hash, &plan), None)?
         {
             return Ok(None);
         }

@@ -890,6 +890,232 @@ async fn a_borrowed_list_is_for_the_people_of_both_instances() {
     server.stop().await;
 }
 
+/// Whether a person who has the address of each row gets a note from one of them.
+async fn by_address(server: &Server, who: u8, app: Space, space: Space, rows: &[[u8; 32]]) -> bool {
+    let mut reader = server.connect(who).await;
+    // A session can read only a row whose identifier it got.
+    let found = lookup_address(&mut reader, written(server, space)).await;
+    assert!(matches!(found, Resolved::Found { .. }), "{found:?}");
+    let mut gets = false;
+    for &row in rows {
+        let found = lookup_address(&mut reader, written(server, (app.0, row))).await;
+        let mut parameters = 1u32.to_le_bytes().to_vec();
+        parameters.push(5);
+        parameters.extend(32u32.to_le_bytes());
+        parameters.extend(row);
+        let view = commonfabric_core_server::describe::ROW;
+        let reply = read_bytes(&mut reader, space, view, parameters, None).await;
+        let held = holds(&reply, FIRST);
+        assert!(!held || matches!(found, Resolved::Found { .. }));
+        gets |= held;
+    }
+    gets
+}
+
+fn written(server: &Server, of: Space) -> String {
+    let Value::Text(address) = address(server, of) else {
+        unreachable!()
+    };
+    String::from_utf8(address.to_vec()).unwrap()
+}
+
+/// LABEL-80. Somebody can send the address of a row to a person who does not see the
+/// row on the page. The address gives that person nothing. Everybody else reads the
+/// row with its address too.
+#[tokio::test]
+async fn the_address_of_a_row_is_for_the_readers_of_the_row() {
+    let team = r#"readonly [UserRole<"bakers">]"#;
+    let person = format!(
+        "readonly [{{ type: \"https://commonfabric.org/cfc/atom/User\"; subject: \"{}\" }}]",
+        did(&id(ANA))
+    );
+    for (readers, before, after) in [
+        (team, [true, true, false], [true, false, false]),
+        (&person, [true, false, false], [true, false, false]),
+    ] {
+        for notes in [
+            format!("Confidential<{{text: string}}[], {readers}>"),
+            format!("MaxConfidentiality<{{text: string}}[], {readers}>"),
+            format!("{{text: Confidential<string, {readers}>}}[]"),
+        ] {
+            let list = r#"Confidential<{text: string}[], readonly [UserRole<"bakers">]>"#;
+            let source = CARDS.replace(list, &notes).replace(
+                "type Confidential",
+                "type Confidential, type MaxConfidentiality",
+            );
+            assert!(source.contains(&notes));
+            let dir = tempfile::tempdir().unwrap();
+            let server = Server::start(dir.path(), 99).await;
+            let (mut ana, space) = setup(&server).await;
+            admit(&mut ana, space).await;
+            let page = pattern(&mut ana, space, &source, 20).await;
+            let relation = page.relations.active["entry#Page.notes"];
+            let field = page.fields[&relation].active["text"];
+            let note = Value::Record([(field, text(FIRST))].into());
+            let given = [
+                ("bakers", people(&[ANA, BEN])),
+                ("notes", Value::Array(vec![Some(note)])),
+            ];
+            let app = instance(&mut ana, space, &page, 21, &given).await;
+            let rows = rows_of(dir.path(), app.0);
+            for (expected, left) in [(before, false), (after, true)] {
+                if left {
+                    invoke_unit(&mut ana, app, "alone", 22).await;
+                }
+                for (who, reads) in [ANA, BEN, CARL].into_iter().zip(expected) {
+                    let first = open(&server, who, app, &page).await.encode().unwrap();
+                    assert_eq!(holds(&first, FIRST), reads, "{notes}: the page for {who}");
+                    let found = by_address(&server, who, app, space, &rows).await;
+                    assert_eq!(found, reads, "{notes}: the address for {who}");
+                }
+            }
+            server.stop().await;
+        }
+    }
+}
+
+/// A note in a list that each person has for themselves. Only the bakers may read one.
+#[tokio::test]
+async fn the_address_of_a_personal_row_is_for_its_person_while_the_page_shows_it() {
+    for limit in ["Confidential", "MaxConfidentiality"] {
+        let notes = r#"notes: Confidential<{text: string}[], readonly [UserRole<"bakers">]>;"#;
+        let own = format!(
+            r#"notes: PerUser<{limit}<Default<{{text: string}}[], []>, readonly [UserRole<"bakers">]>>;"#
+        );
+        let source = CARDS
+            .replace(notes, &own)
+            .replace("type Confidential", "type Confidential, type Default, type MaxConfidentiality, type PerUser")
+            .replace("const join =", r#"const note = handler<void, State>((_, s) => { s.notes.push({text: "the first note"}); });
+const join ="#)
+            .replace("join: join(s),", "note: note(s), join: join(s),");
+        assert!(source.contains(&own) && source.contains("note: note(s)"));
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (mut ana, space) = setup(&server).await;
+        admit(&mut ana, space).await;
+        let page = pattern(&mut ana, space, &source, 20).await;
+        let given = [("bakers", people(&[ANA, BEN]))];
+        let app = instance(&mut ana, space, &page, 21, &given).await;
+        let mut ben = server.connect(BEN).await;
+        invoke_unit(&mut ben, app, "note", 22).await;
+        let bens = rows_of(dir.path(), app.0);
+        for (left, expected) in [(false, true), (true, false)] {
+            if left {
+                invoke_unit(&mut ana, app, "alone", 23).await;
+            }
+            for who in [ANA, BEN] {
+                let reads = expected && who == BEN;
+                let first = open(&server, who, app, &page).await.encode().unwrap();
+                assert_eq!(holds(&first, FIRST), reads, "{limit}: the page for {who}");
+                let found = by_address(&server, who, app, space, &bens).await;
+                assert_eq!(found, reads, "{limit}: the address for {who}");
+            }
+        }
+        server.stop().await;
+    }
+}
+
+/// An instance can take the people of a role from a field of another instance. They
+/// have the role until the row with that field expires.
+#[tokio::test]
+async fn the_address_of_a_row_ends_with_the_role_that_reads_it() {
+    use commonfabric_core_ir::{identity::Id, plan::InputId};
+    use commonfabric_core_store::instances::{Binding, Link, Source};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), 99).await;
+    let (mut ana, space) = setup(&server).await;
+    admit(&mut ana, space).await;
+    let page = pattern(&mut ana, space, CARDS, 20).await;
+    let given = |bakers, notes| [("bakers", people(bakers)), ("notes", Value::Array(notes))];
+    let lender = instance(&mut ana, space, &page, 21, &given(&[BEN], vec![])).await;
+    // A field has a row once a handler assigns it.
+    invoke_unit(&mut ana, lender, "join", 22).await;
+    let relation = page.relations.active["entry#Page.notes"];
+    let note = Value::Record([(page.fields[&relation].active["text"], text(FIRST))].into());
+    let given = given(&[CARL], vec![Some(note)]);
+    let app = instance(&mut ana, space, &page, 23, &given).await;
+    let rows = rows_of(dir.path(), app.0);
+    server.stop().await;
+
+    let (relation, field) = (page.fields.iter())
+        .find_map(|(&relation, fields)| Some((relation, *fields.active.get("bakers")?)))
+        .unwrap();
+    let expires = |at: Option<i64>| {
+        let db = rusqlite::Connection::open(database(dir.path(), space.0)).unwrap();
+        let mut rows = vec![];
+        for table in tables_in(&db) {
+            let select = format!("SELECT id FROM {table} WHERE owner = ?");
+            let row = db.query_row(&select, [lender.1], |row| row.get::<_, [u8; 32]>(0));
+            rows.extend(row);
+            let update = format!("UPDATE {table} SET expiry = ? WHERE owner = ?");
+            db.execute(&update, rusqlite::params![at, lender.1])
+                .unwrap();
+        }
+        let [row] = rows[..] else {
+            panic!("The lender has one row, not {}", rows.len())
+        };
+        row
+    };
+    let bakers = Binding {
+        source: Source::Reference(Link {
+            instance: lender.1,
+            relation,
+            row: expires(None),
+            field,
+            label: 0,
+            supplier: 0,
+            writable: false,
+        }),
+        fields: Default::default(),
+        allow_skip: false,
+    };
+    let input = InputId(page.exports.active["input:entry#Page.bakers"]);
+    let mut store = Store::open(database(dir.path(), space.0)).unwrap();
+    store
+        .write(|w| w.rebind(Id::from_bytes(app.1), input, &bakers))
+        .unwrap();
+    drop(store);
+
+    for (end, lasts) in [(None, true), (Some(1_000), true), (Some(-1_000), false)] {
+        expires(end.map(|seconds| now() as i64 / 1_000 + seconds));
+        server = Server::start(dir.path(), 99).await;
+        for who in [ANA, BEN, CARL] {
+            let reads = lasts && who != CARL;
+            let first = open(&server, who, app, &page).await.encode().unwrap();
+            assert_eq!(holds(&first, FIRST), reads, "{end:?}: the page for {who}");
+            let found = by_address(&server, who, app, space, &rows).await;
+            assert_eq!(found, reads, "{end:?}: the address for {who}");
+        }
+        server.stop().await;
+    }
+}
+
+/// The tables that hold rows of patterns.
+fn tables_in(db: &rusqlite::Connection) -> Vec<String> {
+    let tables = "SELECT m.name FROM sqlite_schema m WHERE m.type='table'
+        AND EXISTS (SELECT 1 FROM pragma_table_info(m.name) WHERE name='owner')
+        AND EXISTS (SELECT 1 FROM pragma_table_info(m.name) WHERE name='expiry')";
+    let mut tables = db.prepare(tables).unwrap();
+    let tables = tables.query_map([], |row| row.get(0)).unwrap();
+    tables.map(Result::unwrap).collect()
+}
+
+/// The identifiers of all rows in the lists of a space.
+fn rows_of(dir: &std::path::Path, space: [u8; 32]) -> Vec<[u8; 32]> {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let db = rusqlite::Connection::open_with_flags(database(dir, space), flags).unwrap();
+    let mut rows = vec![];
+    for table in tables_in(&db) {
+        let mut select = db.prepare(&format!("SELECT id FROM {table}")).unwrap();
+        let ids = select
+            .query_map([], |row| row.get::<_, [u8; 32]>(0))
+            .unwrap();
+        rows.extend(ids.map(Result::unwrap));
+    }
+    rows
+}
+
 /// Another pattern has a list and a handler with the same names, and knows the
 /// bakery.
 const OTHER: &str = r#"

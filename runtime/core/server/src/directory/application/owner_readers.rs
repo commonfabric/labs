@@ -118,14 +118,10 @@ impl Search {
 /// does not hold a rule that it names.
 fn declared(plan: &ExecutablePlan, relation: RelationId, part: Part) -> Option<Vec<PolicyDef>> {
     let def = plan.relations.get(&relation)?;
-    let row = &def.policies;
-    let floor = part.and_then(|field| def.fields.get(&field)?.floor);
-    let fields = part.and(row.declared_floor);
+    let field = part.and_then(|field| def.fields.get(&field));
+    let content = part.and(def.policies.declared_floor);
     let mut rules: Vec<PolicyDef> = vec![];
-    for id in [row.existence, row.write_ceiling, fields, floor]
-        .into_iter()
-        .flatten()
-    {
+    for id in def.reader_rules(field).chain(content) {
         let rule = plan.policies.get(&id)?;
         if !rules.contains(rule) {
             rules.push(rule.clone());
@@ -198,30 +194,17 @@ impl OwnerReaders {
         if !sources.is_empty() {
             let bindings = snapshot.bindings(owner.id)?;
             let mut read = |source, plan: &ExecutablePlan| -> Result<_> {
-                let lenders = inputs::lenders(plan, &bindings);
-                for lender in &lenders {
-                    depends(*lender.as_bytes());
-                }
-                let lock = plan_lock_in(snapshot, source)?;
-                let lock = inputs::role_lock(plan, lock.as_deref());
-                let present = inputs::Present::stored(
-                    snapshot,
-                    plan,
-                    lock.as_ref(),
-                    owner.id,
-                    &bindings,
-                    &lenders,
-                )?;
                 let policies = plan.policies.values().collect::<Vec<_>>();
-                inputs::policy_roles(
+                let roles = inputs::instance_roles(
                     snapshot,
                     labels,
+                    (owner.id, &bindings),
+                    (source, plan),
                     &policies,
-                    &bindings,
-                    &present,
                     version,
                     &mut depends,
-                )
+                )?;
+                Ok(roles.0)
             };
             let live = if let Some(current) = current.as_deref().filter(|p| inputs::uses_roles(p)) {
                 read(owner.plan, current)?

@@ -248,9 +248,10 @@ impl Resolver<'_> {
                         == u32::from_le_bytes(self.actor.0[..4].try_into().ok()?).max(1) => {}
             _ => return None,
         }
+        let place = self.place(store, key, &row, &plan).ok()?;
         let mut read = |field| {
             store
-                .read(|s| Ok(access.effective(s, &mut labels, key, &row, &plan, field)))
+                .read(|s| Ok(access.effective(s, &mut labels, place, &row, (hash, &plan), field)))
                 .ok()
                 .flatten()
         };

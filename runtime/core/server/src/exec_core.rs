@@ -131,7 +131,7 @@ pub(crate) use world::loaders;
 use crate::{
     HostResult,
     auth::did,
-    directory::application::{ProviderExpiry, Trail},
+    directory::application::{ProviderExpiry, Trail, inputs},
     http::PlanAssets,
     plans::verified::{Declared, SpacePlans, declared},
     protocol::{
@@ -6324,15 +6324,16 @@ pub(crate) struct RowAccess<'a> {
 }
 
 impl RowAccess<'_> {
-    /// Returns the observable label for a row or one stored field. Only the
-    /// selected value can supply evidence for its integrity requirement.
+    /// Returns the observable label for a row or one stored field, as a page of the
+    /// instance that has the row gives it. Only the selected value can supply evidence
+    /// for its integrity requirement.
     pub(crate) fn effective(
         &self,
         snapshot: &binding::Snapshot<'_>,
         labels: &mut LabelStore,
-        key: RelationKey,
+        (key, instance): (RelationKey, Option<Id>),
         row: &Row,
-        plan: &ExecutablePlan,
+        (hash, plan): (PlanHash, &ExecutablePlan),
         field: Option<FieldId>,
     ) -> Option<Label> {
         use commonfabric_core_exec::space_instance::{RowViewer, sender_may_read_row};
@@ -6359,11 +6360,10 @@ impl RowAccess<'_> {
             })
         };
         let mut floor = vec![];
-        let mut policies = [
-            relation.policies.existence,
-            relation.policies.declared_floor,
-            None,
-        ];
+        let column = match field {
+            Some(id) => Some(relation.fields.get(&id)?),
+            None => None,
+        };
         for position in [
             LabelPosition::RowExistence,
             LabelPosition::RowDeclared,
@@ -6375,9 +6375,7 @@ impl RowAccess<'_> {
             }
             label.confidentiality.extend(component.confidentiality);
         }
-        if let Some(id) = field {
-            let column = relation.fields.get(&id)?;
-            policies[2] = column.floor;
+        if let Some((id, column)) = field.zip(column) {
             let value = stored(if row.field_labels.contains_key(&id.0) {
                 LabelPosition::Field(id.0)
             } else {
@@ -6397,12 +6395,24 @@ impl RowAccess<'_> {
                 }
             }
         }
-        for id in policies.into_iter().flatten() {
-            label.confidentiality.extend(
-                confidentiality(plan.policies.get(&id)?, &name)
-                    .ok()?
-                    .confidentiality,
-            );
+        // Somebody who may read no field of a list cannot look up its rows either.
+        let content = relation
+            .policies
+            .declared_floor
+            .filter(|_| column.is_none());
+        let rules = relation.reader_rules(column).chain(content);
+        let rules = rules.map(|id| plan.policies.get(&id));
+        let rules = rules.collect::<Option<Vec<_>>>()?;
+        let (roles, end) = Self::roles(snapshot, labels, instance, (hash, plan), &rules)?;
+        // Who has a role can hold only for a time.
+        if let Some(end) = end {
+            let end = u64::try_from(end).ok()?;
+            label.confidentiality.push(vec![Atom::Expires(end)]);
+        }
+        let roles = inputs::people(roles);
+        for rule in rules {
+            let readers = audience(rule, &name, &roles).ok()?;
+            label.confidentiality.extend(readers.confidentiality);
         }
         let limit = self.authority.and_then(|a| a.limit_as(self.actor));
         let clearance = Clearance::new(&principal, &floor, labels.position(), limit.as_ref());
@@ -6413,6 +6423,42 @@ impl RowAccess<'_> {
         };
         let role = self.authority.map_or(self.role, |a| self.role.min(a.cap()));
         sender_may_read_row(role, viewer, &shape).then_some(label)
+    }
+
+    /// The people of the roles that these rules name in the instance, and the last
+    /// second for which they have them.
+    fn roles(
+        snapshot: &binding::Snapshot<'_>,
+        labels: &mut LabelStore,
+        instance: Option<Id>,
+        (hash, plan): (PlanHash, &ExecutablePlan),
+        rules: &[&PolicyDef],
+    ) -> Option<(inputs::Roles, Option<i64>)> {
+        use commonfabric_core_exec::space_instance::following::executable_bytes;
+
+        if !rules.iter().any(|rule| inputs::names_role(rule)) {
+            return Some(Default::default());
+        }
+        let instance = snapshot.instance(instance?).ok()??;
+        // Only the plan that an instance runs says who has its roles now.
+        if instance.plan != hash {
+            return None;
+        }
+        let bindings = snapshot.bindings(instance.id).ok()?;
+        let plan_of = |hash| {
+            let bytes = executable_bytes(snapshot, hash)?;
+            Ok(bytes.and_then(|bytes| declared(hash, &bytes)))
+        };
+        let roles = inputs::instance_roles(
+            snapshot,
+            labels,
+            (instance.id, &bindings),
+            (hash, plan),
+            rules,
+            plan_of,
+            |_| {},
+        );
+        roles.ok()
     }
 }
 
@@ -6549,7 +6595,7 @@ fn check_delivery(
             {
                 return Ok(false);
             }
-            let Some((_, plan)) = row_plan(snapshot, key, &row, plans)? else {
+            let Some((hash, plan)) = row_plan(snapshot, key, &row, plans)? else {
                 return Ok(false);
             };
             let Some(viewer_role) = role(actor, roles) else {
@@ -6560,8 +6606,20 @@ fn check_delivery(
                 role: viewer_role,
                 authority,
             };
+            // A shared row names its instance as the owner. A person's own row and a
+            // row of a configured installation belong to the event's instance.
+            let owner = Id::from_bytes(row.owner);
+            let owned = row.partition == 0 && snapshot.instance(owner)?.is_some();
+            let place = if owned { owner } else { instance };
             return Ok(access
-                .effective(snapshot, &mut labels, key, &row, &plan, None)
+                .effective(
+                    snapshot,
+                    &mut labels,
+                    (key, Some(place)),
+                    &row,
+                    (hash, &plan),
+                    None,
+                )
                 .is_some_and(|label| {
                     observe(&label.confidentiality);
                     if let Some(expiry) = row.expiry {

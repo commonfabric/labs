@@ -1204,6 +1204,7 @@ impl Destinations {
         {
             return None;
         }
+        let place = (key, Some(configured.id));
         let mut owners = BTreeSet::new();
         let mut addresses = Addresses::default();
         live.reader
@@ -1261,7 +1262,7 @@ impl Destinations {
                         owners.insert(row.owner);
                     }
                     if access
-                        .effective(s, &mut labels, key, row, plan, None)
+                        .effective(s, &mut labels, place, row, (installed.hash, plan), None)
                         .is_some()
                         && let Ok(address) = Address::new(
                             peer.authority.clone(),

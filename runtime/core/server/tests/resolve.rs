@@ -938,6 +938,7 @@ fn direct_describe_and_resolve_check_every_row_and_field_component() {
         "relation_floor",
         "field_floor",
         "integrity",
+        "write_ceiling",
     ] {
         let (mut store, _) = setup_with(&dir.path().join(component), |plan| {
             let policy = PolicyId(42);
@@ -964,6 +965,7 @@ fn direct_describe_and_resolve_check_every_row_and_field_component() {
                 "existence" => relation.policies.existence = Some(policy),
                 "relation_floor" => relation.policies.declared_floor = Some(policy),
                 "field_floor" => field.floor = Some(policy),
+                "write_ceiling" => relation.policies.write_ceiling = Some(policy),
                 "integrity" => {
                     field.ty.requires_integrity = Some(policy);
                     let TypeDef::Row { fields } = &mut plan.types[fixture::ROW.0 as usize] else {
@@ -1014,7 +1016,7 @@ fn direct_describe_and_resolve_check_every_row_and_field_component() {
         );
         let row_visible = !matches!(
             component,
-            "declared" | "link" | "existence" | "relation_floor"
+            "declared" | "link" | "existence" | "relation_floor" | "write_ceiling"
         );
         for (address, allowed) in [(&title, component == "public"), (&bare, row_visible)] {
             let result = actor.resolve(&store, address);
