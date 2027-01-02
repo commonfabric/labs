@@ -2,6 +2,7 @@
 
 import {
   button,
+  control,
   field,
   mock,
   test,
@@ -88,6 +89,26 @@ export const compares = test("compares the lines with the total", (t) => {
     ada.sees(page.book, []),
   ];
 });
+
+export const marksFractions =
+  test("shows no amount that is a fraction", (t) => {
+    const ada = t.owner("Ada");
+    const page = Receipts({ book: [] });
+    return [
+      mock("model", {
+        ok:
+          '{"shop":"Corner Market","day":"2026-12-31","lines":[{"item":"Milk","cents":3.18,"category":"food"}],"totalCents":318}',
+      }),
+      ada.presses(button("Read the receipt")),
+      ada.sees(page.waiting, true),
+      wait(1),
+      ada.sees(
+        control("pre", "", page).textContent,
+        "Corner Market\n2026-12-31\n\nMilk             food          ?\n\nPrinted total               3.18",
+      ),
+      ada.presses(button("Write into the book")).refused("handler"),
+    ];
+  });
 
 export const reportsFailure =
   test("keeps the text when the model fails", (t) => {

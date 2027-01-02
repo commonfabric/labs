@@ -73,8 +73,12 @@ export function instructions(): string {
     "printed total in totalCents, and do not correct it.";
 }
 
-/** Writes 1234 as "12.34". */
+/**
+ * Writes 1234 as "12.34". A model can answer 3.18 although it was asked for
+ * whole cents. That shows as "?", and nobody can save it.
+ */
 export function money(cents: number): string {
+  if (!Number.isSafeInteger(cents)) return "?";
   const digits = String(Math.abs(cents)).padStart(3, "0");
   return `${cents < 0 ? "-" : ""}${digits.slice(0, -2)}.${digits.slice(-2)}`;
 }
