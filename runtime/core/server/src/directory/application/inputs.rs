@@ -1710,33 +1710,6 @@ fn collection_input(
     Ok(found)
 }
 
-/// The lists that an instance with these bindings reads from another one. It reads the
-/// bindings only where the plan has an input for a list.
-pub(super) fn lent_lists(
-    plan: &ExecutablePlan,
-    bindings: impl FnOnce() -> commonfabric_core_store::binding::Result<BTreeMap<InputId, Binding>>,
-) -> Vec<RelationId> {
-    let list = |slot: &InputDef| {
-        let ty = &plan.types[slot.ty.0 as usize];
-        matches!(
-            ty,
-            TypeDef::Reference {
-                kind: RefKind::Collection { .. }
-            }
-        )
-    };
-    if !plan.inputs.values().any(list) {
-        return Vec::new();
-    }
-    let Ok(bindings) = bindings() else {
-        return Vec::new();
-    };
-    let relations = plan.relations.keys().copied();
-    relations
-        .filter(|&relation| !matches!(collection_input(plan, relation, &bindings), Ok(None)))
-        .collect()
-}
-
 /// A clause about readers that names a role: the people who have the role, and the other
 /// alternatives.
 type RoleClause = (BTreeSet<String>, Vec<PolicyAtom>);

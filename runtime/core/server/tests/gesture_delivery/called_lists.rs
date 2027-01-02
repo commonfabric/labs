@@ -360,19 +360,16 @@ async fn an_earlier_server_gets_a_press_that_named_another_with_its_values() {
     }
 }
 
-/// What the first press left does not fit into the second one. The verb that reads
-/// it is refused, as it is for a text that the page has itself.
+/// The second press starts from the long text that the first one left.
 #[tokio::test]
-async fn a_press_cannot_take_along_more_than_an_event_holds() {
+async fn a_press_takes_along_a_text_that_is_longer_than_64_kib() {
     let take = "s.sent = s.sent + s.mark.length; s.mark = \"x\".repeat(70000);";
     let mut app = page(take, "item.take();").await;
     let first = app.submit(0, click("Note"));
     let second = app.submit(0, click("Note"));
     committed(&app.settle(first).await);
-    let answer = app.settle(second).await;
-    assert!(answer.restated.is_some());
-    unavailable(&answer.outcome);
-    assert_eq!(shown(&app, 0)[0][0], "4");
+    committed(&app.settle(second).await);
+    assert_eq!(shown(&app, 0)[0][0], "70004");
     app.shutdown().await;
 }
 

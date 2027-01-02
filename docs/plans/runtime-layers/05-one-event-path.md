@@ -20,38 +20,36 @@ statements 3, 8 and 12 and check 3 of the guide.
 Paths are in `runtime/core/server/src/` unless they start with `runtime/`.
 
 **On the server.** `serve_with_permit` (`directory/routing.rs`) takes the
-space's turn, and `invocation` (`directory/engine.rs`) chooses. *The queue* runs
-`Live::engine_turn`, `queue/worker.rs`, `SpaceCore::batch`,
-`BrowserBindings::evaluate` (`exec_core.rs`), and `Transaction::deliver`
-(`exec_core/dispatch.rs`) for calls. *The directory* runs
-`Live::invoke_application`, `Execution::run`, `prepare` and `commit_batch` in
-`directory/application/event.rs`. The choice depends on who sends the event,
-what the handler does, whether any rule of the plan acts as its writer, whether
-the server has peers, how the page is delivered, what came with the press, and
-whether the plan belongs to the system. So adding a rule to a pattern changes
-what its buttons can do.
+space's turn, and every event runs in `Live::invoke_application`,
+`Execution::run`, `prepare` and `commit_batch` in
+`directory/application/event.rs`. `invocation` (`directory/engine.rs`) says
+whether an event names a handler of a page or an exported verb. Nothing sends an
+event to the older implementation any more: `Live::engine_turn`,
+`queue/worker.rs`, `SpaceCore::batch`, `BrowserBindings::evaluate`
+(`exec_core.rs`) and `Transaction::deliver` (`exec_core/dispatch.rs`). Only its
+own tests call it.
 
 **In `cf test`.** `Runner::execute`
-(`runtime/core/workloads/src/pattern_test/execution.rs`) is a third
+(`runtime/core/workloads/src/pattern_test/execution.rs`) is another
 implementation, with its own copies of `owner`, the role rule, the inputs, the
 rules and the commit.
 
-| What an event needs | Queue | Directory | `cf test` |
-| --- | --- | --- | --- |
-| Stored write by a writer, `PerSpace` or `PerUser` | yes | yes | yes |
-| `PerUser` or `PerSession` write by a reader | no | exported verb with `AdmitsSender` | handler with `AdmitsSender` |
-| An agent, a sender, a restricted session | no | exported verbs | senders only |
-| Evidence, effects, new instances | no | yes | yes |
-| Paired edits, branches, a system verb | no | yes | no |
-| Calls to instances of the space, also with writes and from a called handler | yes | yes, except from a response. On a branch the instance must already exist. On the main line the event can also create it | "unsupported" |
-| A called handler that uses a `PerSession` value | yes | yes | "unsupported" |
-| An instance on another server, a call into another space | no | yes | no |
-| An event of a rule (`once`, `agent`), as creator or as the person | no | yes, needs a writer | yes, needs a writer |
-| A row made by an unsettled event (`dependencies`) | yes | a press on a page outside a branch, excluding control refreshes | not needed |
-| Edits of collaborative text (`EDIT`) | yes | yes | own code |
-| A handler whose result opens an instance (`opened_handlers`) | no | yes | no code for it |
-| A refresh of a control (`is_refresh`) | its pages | every mounted page | no |
-| An event formed under an earlier plan (`upgraded_plan`, which finds each argument by its name where both plans state names) | yes | yes | no |
+| What an event needs | Server | `cf test` |
+| --- | --- | --- |
+| Stored write by a writer, `PerSpace` or `PerUser` | yes | yes |
+| `PerUser` or `PerSession` write by a reader | exported verb with `AdmitsSender` | handler with `AdmitsSender` |
+| An agent, a sender, a restricted session | exported verbs | senders only |
+| Evidence, effects, new instances | yes | yes |
+| Paired edits, branches, a system verb | yes | no |
+| Calls to instances of the space, also with writes and from a called handler | yes, except from a response. On a branch the instance must already exist. On the main line the event can also create it | "unsupported" |
+| A called handler that uses a `PerSession` value | yes | "unsupported" |
+| An instance on another server, a call into another space | yes | no |
+| An event of a rule (`once`, `agent`), as creator or as the person | yes, needs a writer | yes, needs a writer |
+| A row made by an unsettled event (`dependencies`) | a press on a page outside a branch, excluding control refreshes | not needed |
+| Edits of collaborative text (`EDIT`) | yes | own code |
+| A handler whose result opens an instance (`opened_handlers`) | yes | no code for it |
+| A refresh of a control (`is_refresh`) | every mounted page | no |
+| An event formed under an earlier plan (`upgraded_plan`, which finds each argument by its name where both plans state names) | yes | no |
 
 **Roles.** `page_role` asks for `writer` before it runs a handler that is not an
 exported verb, unless the handler only calls verbs and writes `PerSession` rows
@@ -104,21 +102,17 @@ enum RowOwner { Instance, Author }
 
 ## Changes
 
-Tests are in `runtime/core/server/tests/`. Sizes are estimates. Pages keep the
-present choice until 7, so each change leaves `main` working. 1 needs nothing.
-7 needs 2 and the [cost target](#cost). 11 comes directly after 7 if its trial
-succeeds. 8 and 9 follow in order. 10 comes at the end, because no person notices
-it. Open pull requests that come first: labs#10959 before 2, labs#11056 before 8.
+Tests are in `runtime/core/server/tests/`. Sizes are estimates. 1 and 7
+need nothing. 11 comes directly after 7 if its trial succeeds. 8 and 9 follow in
+order. 10 comes at the end, because no person notices it. An open pull request
+comes first: labs#11056 before 8.
 
 **1. A role belongs to a write.** (+650/-250) `describe::verb_role` returns
 `Option<Role>`, the declared role. `authorize_mount` and `verb_access` ask for
 that role, or for `reader`; an event in a branch still needs the owner. Remove
-`page_role` and `only_calls`; the test of labs#11113 stays green. The queue
-commits only the events of writers. So `invocation` (`directory/engine.rs`)
-sends an event to the directory whenever the session's role is below `writer`;
-today it does so only if `page_role` is below `writer` too. In `prepare`, the
-loop over the changed rows calls `needed_role` after its present check that a
-`PerUser` row belongs to the person: nothing for `PerSession`, a reader for
+`page_role` and `only_calls`; the test of labs#11113 stays green. In `prepare`,
+the loop over the changed rows calls `needed_role` after its present check that
+a `PerUser` row belongs to the person: nothing for `PerSession`, a reader for
 `PerUser`, a writer for `PerSpace` and for a new instance. The result replaces
 `required` in `check_sender_commit`. `replay`, `receive_call` and the test
 runner call the same function. A write counts even if the value stays the same,
@@ -175,29 +169,14 @@ values or declare a role, and stay.
 Remove `AdmitsSender` from the handlers of `m1-tracker`, and from `hide` and
 `unhide` in `loom`.
 
-**2. Compare the implementations.** (+500) A test-only setting forces the
-directory. `event_paths.rs` sends one case for each row of the first table
-through both, and compares rows, receipt and frames. 4 repairs what fails.
-
-**7. Remove the queue's implementation.** (+200/-2,700 with tests) All page
-events go to the directory. Delete `invocation`, `calls_references`,
-`BrowserBindings::evaluate`, `Transaction::deliver`, `event_preparer`, the event
-part of `queue.rs` and `queue/worker.rs`, and the setting of 2. The writer's
-position gets one owner: delete `take_newer_epoch` (in
-`runtime/core/store/src/sequencer/mod.rs`), `take_ingress`
-(`directory/engine.rs`, `queue/worker.rs`), `return_ingress`
+**7. Remove the queue's implementation.** (+200/-2,700 with tests) Delete
+`BrowserBindings::evaluate`, `Transaction::deliver`, `event_preparer`, and the
+event part of `queue.rs` and `queue/worker.rs`. The writer's position gets one
+owner: delete `take_newer_epoch` (in `runtime/core/store/src/sequencer/mod.rs`),
+`take_ingress` (`directory/engine.rs`, `queue/worker.rs`), `return_ingress`
 (`directory/application/mod.rs`) and `refresh_admission` (`queue/worker.rs`).
 Remove the compiler's error for `htmlToMarkdown` with a `PerSession` value
-(`lower/function.rs`). Stop sending the rows of `reader_rows`
-(`exec_core/seed.rs`) and `Demand::support` (`exec_core/demand.rs`) for the
-browser's handlers. Both also give a page its first rows, the rows after a
-reconnect and the rows that a changed row refers to. Delete each of them when no
-page needs its rows for that any more. Such a row tells its reader whether a
-private field has a value: the page opens while the row lacks the field, and is
-refused once it has one. If a page still needs one of these rows, the field
-counts as withheld in both cases.
-*A person notices:* a page behaves the same after its
-author adds a rule or an effect.
+(`lower/function.rs`).
 
 **8. One function for the inputs of events and pages.** (+800/-1,200) `resolve`
 starts as `project_with` and `compose_projection`. Move handlers, rules, calls,
@@ -247,27 +226,20 @@ another instance.
 
 ## Cost
 
-- Both paths hold the space's turn for the whole event. The directory opens
-  the label dictionary once for an ordinary press. It checks the dictionary
+- An event holds the space's turn until it commits. The directory opens the
+  label dictionary once for an ordinary press. It checks the dictionary
   against the projection's snapshot and the committed head. A change to the
   classes, policies or grants requires a fresh dictionary.
 - The directory keeps decoded storage rows for one instance. It drops changed
   rows at each commit and drops the set on a gap, a restore, a write outside
   the log or a change of plan. Each press selects its rows again and evaluates
   the labels for its own reader.
-- Before 7, compare the median and 95th percentile of the time
-  (`CF_WORK_LOG`) and the processor time of a press, with 100 and 10,000 rows,
-  1 and 20 open pages. Record SQLite rows read, read steps and rows decoded.
-  The rows decoded must not grow with the list. 7 waits until both times are
-  within 10% of the queue's.
 - 11 records the time of `cf test patterns/` before and after. If the tests get
   slower, the pull request says which part of the server's path costs it, because
   each press on a page pays the same.
 
 ## Risks
 
-- The comparison finds only the cases it has. Before 7, run every integration
-  test of a page with the setting of 2.
 - A handler runs before its role is known. It reads as the person who pressed,
   and the refusal carries the label of what decided the write.
 - `Author` keeps a second way to find rows. No fourth function may read it.

@@ -692,7 +692,7 @@ async fn t_conn_5_and_6_restart_replays_a_receipt_and_rejects_a_foreign_generati
     let ServerMessage::Frame(replay) = socket::receive(&mut s).await else {
         panic!()
     };
-    assert_eq!(replay.outcomes[0].client_event_id, [42]);
+    assert_eq!(replay.outcomes[0].client_event_id, socket::event_id(&[42]));
     assert!(replay.deltas.is_empty());
     server.shutdown().await;
 }
@@ -904,7 +904,7 @@ async fn a_socket_can_request_smaller_deliveries_without_compressing_the_handsha
     };
     assert_eq!(frame.seq, 2);
     assert_eq!(frame.deltas[0].sub_id, 1);
-    assert_eq!(frame.outcomes[0].client_event_id, [42]);
+    assert_eq!(frame.outcomes[0].client_event_id, socket::event_id(&[42]));
     server.shutdown().await;
 }
 
@@ -916,25 +916,27 @@ async fn t_conn_11_overflow_keeps_outcomes_and_replaces_both_windows_in_order() 
     subscribe(&mut s, 2, None).await;
     let request = event(&s, 64 * 1024);
     send(&mut s, request).await;
-    let ServerMessage::Frame(frame) = socket::receive(&mut s).await else {
-        panic!()
-    };
-    assert_eq!(frame.seq, 3);
-    assert!(frame.deltas.is_empty());
-    assert_eq!(frame.outcomes[0].client_event_id, [42]);
+    // The views are replaced one by one, and the outcome comes by itself.
     for id in 1..=2 {
         let ServerMessage::Frame(delta) = socket::receive(&mut s).await else {
             panic!()
         };
         assert_eq!(delta.deltas[0].sub_id, id);
+        assert!(delta.replies.is_empty() && delta.outcomes.is_empty());
         let ServerMessage::First(first) = ServerMessage::decode(&packet(&mut s).await).unwrap()
         else {
             panic!()
         };
-        assert_eq!(first.seq, 3 + 2 * u64::from(id));
+        assert_eq!(first.seq, 2 + 2 * u64::from(id));
         assert_eq!(first.sub_id, id);
         assert_eq!(first.positions.space, 1);
     }
+    let ServerMessage::Frame(frame) = socket::receive(&mut s).await else {
+        panic!()
+    };
+    assert_eq!(frame.seq, 7);
+    assert!(frame.deltas.is_empty());
+    assert_eq!(frame.outcomes[0].client_event_id, socket::event_id(&[42]));
     assert_eq!(server.sessions.active(), 1);
     server.shutdown().await;
 }

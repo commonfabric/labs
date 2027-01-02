@@ -2548,13 +2548,7 @@ impl Execution<'_> {
                     || p.integrity != IntegrityExpr::None
             })
         {
-            Ui {
-                inputs: None,
-                edits: Default::default(),
-                named: Default::default(),
-                returned: Default::default(),
-            }
-            .bind(plan, &mut policy, &store, actor)?;
+            Ui::default().bind(plan, &mut policy, &store, actor)?;
         }
         if !configured || (!bindings.is_empty() && policy.inputs.is_empty()) {
             bind_resolved_inputs(

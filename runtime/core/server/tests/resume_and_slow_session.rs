@@ -205,7 +205,7 @@ impl Server {
             panic!("Missing outcome")
         };
         assert_eq!(frame.outcomes.len(), 1);
-        assert_eq!(frame.outcomes[0].client_event_id, [id]);
+        assert_eq!(frame.outcomes[0].client_event_id, event_id(&[id]));
         let Outcome::Receipt(receipt) = &frame.replies[0].kind else {
             panic!("Missing durable receipt")
         };

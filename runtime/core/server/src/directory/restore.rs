@@ -1100,6 +1100,13 @@ pub(super) fn space_writer(database: &Path) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
+// Erases what `stage_engine_intent` stored, once the rules of other spaces wait in
+// the catalog or nothing was committed.
+pub(super) fn clear_engine_intent(store: &binding::Store) -> HostResult<()> {
+    space_writer(store.path())?.execute("DELETE FROM engine_intent", [])?;
+    Ok(())
+}
+
 // One engine write owns the space turn. Record its starting cut before
 // execution so a crash on either side of the commit is distinguishable.
 pub(super) fn stage_engine_intent(
@@ -1147,7 +1154,7 @@ pub(super) fn transfer_engine_intent(
             position,
         });
     }
-    space_writer(store.path())?.execute("DELETE FROM engine_intent", [])?;
+    clear_engine_intent(store)?;
     Ok(cut)
 }
 

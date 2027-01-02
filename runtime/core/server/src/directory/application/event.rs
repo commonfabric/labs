@@ -92,7 +92,7 @@ mod publication;
 pub(super) use issues::{CallReads, Settled};
 pub(in crate::directory) use issues::{ISSUE_SCANS, RuleKey, RuleRetry};
 pub(super) use lent::Borrowed;
-pub(in crate::directory) use lent::{Lack, writes as writes_lent};
+pub(in crate::directory) use lent::Lack;
 pub(super) use publication::Unpublished;
 
 #[derive(Clone, Copy)]
@@ -619,6 +619,8 @@ impl Live {
         let mut signer_keys = BTreeMap::new();
         let mut signatures = BTreeMap::new();
         let mut overlays = Vec::new();
+        // A panic counts for each event of the group.
+        let mut attempts = Vec::new();
         let mut prefix = Prefix::new();
         let mut bytes = 0usize;
         let time = self.application.sequencing.event_time(self.core.store())?;
@@ -649,6 +651,10 @@ impl Live {
                 break;
             }
             let Ok((_, _, handler, role)) = self.authorize(peer, m, None) else {
+                break;
+            };
+            // An event that interrupted the server runs alone.
+            let Some(attempt) = Attempt::event(&self, actor, m).filter(|a| a.panics() == 0) else {
                 break;
             };
             if peer
@@ -709,6 +715,11 @@ impl Live {
                 random_seed,
                 provenance: None,
             };
+            attempts.push(attempt);
+            #[cfg(test)]
+            if let Some(hook) = &settings.before_event {
+                hook(m);
+            }
             let signed = peer.verified.invocation_proof(m);
             bytes = bytes.saturating_add(submission_len(queued.byte_len(), signed.as_ref()));
             if bytes > BatchLimits::default().max_bytes {
@@ -980,14 +991,6 @@ impl Live {
         {
             return Ok((self, Some(rejected(ReasonClass::Invalid)), None));
         }
-        let limit = commonfabric_core_protocol::MAX_SESSION_VALUES;
-        if message.session_values.len() > limit {
-            let reason = call::Reason::detailed(call::Detail::Limit {
-                limit: call::Limit::EventBytes,
-                value: limit as u64,
-            });
-            return Ok((self, Some(Outcome::Rejected { reason }), None));
-        }
         let stated = match statement::read(&message.statement) {
             Ok(stated) => stated,
             Err(reason) => return Ok((self, Some(Outcome::Rejected { reason }), None)),
@@ -1201,7 +1204,11 @@ impl Live {
             Some(Box::new(labels))
         };
         let event_labels = super::EventLabels::new(retained);
-        let edit = peer.verified.paired(message);
+        let attempt = Attempt::event(&self, actor, message);
+        let faulted = attempt
+            .as_ref()
+            .is_some_and(|a| a.panics() >= Attempt::LIMIT);
+        let edit = peer.verified.paired(message).filter(|_| !faulted);
         // A pair needs consecutive IDs and shares one retry cache until
         // settlement, including when only one ID remains in the block.
         if edit.is_some()
@@ -1391,7 +1398,7 @@ impl Live {
                     _ => Some(Cow::Borrowed(message)),
                 };
                 let signed = peer.verified.invocation_proof(message);
-                let resolved = if editor {
+                let resolved = if editor || faulted {
                     Ok(message.clone())
                 } else if let Some(resolved) = resolved_pair {
                     Ok(resolved)
@@ -1483,8 +1490,13 @@ impl Live {
                     && message.evidence.is_none()
                     && settings.requires_review(installed.hash, &installed.plan, handler);
                 execution.event_labels = branch.is_none().then_some(&event_labels);
-                let prepared = if missing_evidence || branch.is_some() && message.evidence.is_some()
-                {
+                #[cfg(test)]
+                if !faulted && let Some(hook) = &settings.before_event {
+                    hook(message);
+                }
+                let prepared = if faulted {
+                    Err(ReasonClass::Handler)
+                } else if missing_evidence || branch.is_some() && message.evidence.is_some() {
                     Err(ReasonClass::Evidence)
                 } else if paired.is_some() {
                     binding::Reader::with_snapshot(&self.reader, time as u64 / 1000, || {
@@ -1530,6 +1542,16 @@ impl Live {
                 // A busy source or conflicting source cuts require a fresh
                 // evaluation. Leave the event ID available for retry.
                 let mut prepared = match prepared {
+                    _ if faulted => Ok((
+                        EventOverlay::new(invocation(
+                            self.generation,
+                            message,
+                            Disposition::Fault,
+                            false,
+                        )),
+                        vec![],
+                        Effects::default(),
+                    )),
                     _ if !self.notes.busy_sources.borrow().is_empty()
                         || self.notes.awaits_image() =>
                     {
@@ -1629,6 +1651,10 @@ impl Live {
                 }
                 if let Ok((_, _, effects)) = &prepared {
                     others.extend(effects.others().map(|(id, _)| *id));
+                }
+                #[cfg(test)]
+                if let (Ok((overlay, ..)), Some(guard)) = (&mut prepared, settings.guard_event) {
+                    guard(overlay);
                 }
                 let mut resume_rows = None;
                 let creates_child = prepared
@@ -1968,6 +1994,9 @@ impl Live {
                 outcome
             }
         };
+        if let Some(attempt) = attempt {
+            attempt.finish();
+        }
         let mut ended = Vec::new();
         let membership = self.core.membership_position() > previous_members || self.core.deleted();
         if membership {
@@ -2498,22 +2527,32 @@ impl Live {
             || !peer.verified.unrestricted()
             || peer.session.acts_for
             || message.plan != Some(installed.hash.0)
-            || !self.has_presentation(peer, branch.unwrap_or(0), instance, &installed)
         {
             return None;
         }
-        installed.ui = Some(Ui::load(
-            self.core.store(),
-            &installed.plan,
-            installed.hash,
-            instance,
-        )?);
+        let refresh = crate::exec_core::is_refresh(message);
+        let unseen = !self.has_presentation(peer, branch.unwrap_or(0), instance, &installed);
+        // Only a page has values to refresh. An edit names an editor that the
+        // session's page shows, which [`Self::prepare_edit`] checks.
+        if unseen && (branch.is_some() || refresh) {
+            return None;
+        }
+        let ui = Ui::load(self.core.store(), &installed.plan, installed.hash, instance)?;
+        installed.ui = Some(Ui { unseen, ..ui });
         let handler = HandlerId(message.handler);
         if message.handler == EDIT && branch.is_none() {
             return Some((instance, installed, handler, Role::Reader));
         }
-        if !crate::exec_core::is_refresh(message) && !installed.plan.handlers.get(&handler)?.bound {
-            return None;
+        if !refresh {
+            let definition = installed.plan.handlers.get(&handler)?;
+            // Whoever may call a verb may name the handler that it exports.
+            match definition.exported_verb {
+                _ if definition.bound => {}
+                Some(verb) => {
+                    self.verb_access(peer, verb.0, &installed.plan).ok()?;
+                }
+                None => return None,
+            }
         }
         let required = if branch.is_some() {
             Role::Owner
@@ -2724,11 +2763,9 @@ impl ExecSpaceCore {
         let mut application = None;
         let target = match invocation {
             Invocation::Action => {
-                // A stale click on an active mount needs a new view before
-                // the browser can choose a handler in the current plan.
-                if message.plan.is_some_and(|hash| hash != installed.hash.0)
-                    && live.has_presentation(peer, 0, instance, &installed)
-                {
+                // A press of an earlier plan needs a new view before the
+                // browser can choose a handler in the current plan.
+                if message.plan.is_some_and(|hash| hash != installed.hash.0) {
                     if !peer.engine || !peer.verified.unrestricted() || peer.session.acts_for {
                         None
                     } else if let Some(applied) = live.applied_action(peer, message, None) {
@@ -2740,12 +2777,7 @@ impl ExecSpaceCore {
                         child.hash = applied.plan.verified().hash();
                         child.plan = applied.plan.clone();
                         child.lock = None;
-                        child.ui = Some(Ui {
-                            inputs: None,
-                            edits: Default::default(),
-                            named: Default::default(),
-                            returned: Default::default(),
-                        });
+                        child.ui = Some(Ui::default());
                         application = Some(Box::new(applied));
                         Some((instance, child, handler, required))
                     } else {
@@ -3282,7 +3314,7 @@ impl Execution<'_> {
             })
             .map_err(|_| ReasonClass::Unavailable)?;
         if let Some(bound) = missing {
-            let row = default_singleton(
+            let mut row = default_singleton(
                 plan,
                 &policy,
                 relation,
@@ -3292,6 +3324,65 @@ impl Execution<'_> {
                 &bound,
             )
             .map_err(|_| ReasonClass::Policy)?;
+            let staged = std::cell::RefCell::new(vec![]);
+            let stage = |shape: &commonfabric_core_kernel::FactoredLabel| {
+                if let Some(id) = classes.find_class(shape) {
+                    return Ok(id);
+                }
+                let mut staged = staged.borrow_mut();
+                let index = staged.iter().position(|label| label == shape);
+                let index = index.unwrap_or_else(|| {
+                    staged.push(shape.clone());
+                    staged.len() - 1
+                });
+                classes.next_class(index).map_err(|_| ReasonClass::Policy)
+            };
+            let class = |label| stage(labels.resolve(label).map_err(|_| ReasonClass::Policy)?);
+            // The row keeps the labels that the page shows its values with.
+            let shown = world.rows.get(&address.0).ok_or(ReasonClass::NotFound)?;
+            let def = &plan.relations[&relation];
+            row.labels.existence = class(&shown.existence)?;
+            for (&id, value) in &shown.fields {
+                let column = FieldUse {
+                    relation,
+                    field: id,
+                };
+                if external_fields.contains(&column) {
+                    row.fields.remove(&id.0);
+                }
+                let scope = plan.interface.field_scopes.get(&column);
+                let label = match scope.is_some_and(|scope| *scope != def.scope) {
+                    true => row.labels.existence,
+                    false => class(&value.label)?,
+                };
+                row.field_labels.insert(id.0, label);
+            }
+            super::label_absent(def, &mut row, |id| shown.fields.contains_key(&id));
+            let layout = layout::Layout::load(
+                &mut self.reader.borrow_mut(),
+                Some(&self.application.plans),
+                field.relation,
+                (plan, installed.hash),
+            )?;
+            let lock = |version| {
+                let lock = self.reader.borrow_mut().read(|s| s.source_lock(version));
+                lock.ok().flatten()
+            };
+            let table = layout.fit(def, &mut row, lock, &self.application.unmatched)?;
+            let first = classes.next_class(0).map_err(|_| ReasonClass::Policy)?;
+            for &index in &layout.indexes {
+                let label = {
+                    let staged = staged.borrow();
+                    let shape = |id: u32| {
+                        let new = || staged.get(id.checked_sub(first)? as usize);
+                        classes.class_shape(id).or_else(new)
+                    };
+                    row.index_label(table, index, shape)
+                };
+                let label = label.ok_or(ReasonClass::Policy)?;
+                row.visibility.insert(index, stage(&label)?);
+            }
+            effects.staged_labels = staged.into_inner();
             overlay.upserts.push((field.relation, row));
         }
         Ok((overlay, vec![], effects))
@@ -4347,7 +4438,8 @@ impl Execution<'_> {
             };
             // Replay restores the page from the branch's session captures.
             // The same handler can also be called through its exported verb.
-            evaluator.from_view = installed.ui.is_some();
+            // An event of a session without a page carries no mark of one.
+            evaluator.from_view = installed.ui.as_ref().is_some_and(|ui| !ui.unseen);
             delegate
         } else {
             None
@@ -6609,32 +6701,45 @@ impl Response {
     }
 }
 
-/// One try to take in an answer. A panic closes the space, which finds the same
-/// answer first when it reopens.
+/// One try to run an event or to take in an answer. A panic closes the space,
+/// which finds the same answer first when it reopens. The session of an event
+/// sends it again.
 struct Attempt {
     directory: std::sync::Arc<crate::directory::create::Shared>,
-    request: [u8; 32],
+    /// The request that was answered, or a digest of the event's retry key.
+    key: [u8; 32],
 }
 
 impl Attempt {
-    /// After so many panics an error takes the place of the answer. If the
-    /// error makes the server panic too, only that is stored, and neither the
-    /// handler nor a rule runs.
+    /// After so many panics an event is refused and its handler does not run
+    /// again. An error takes the place of an answer. If the error makes the
+    /// server panic too, only that is stored, and neither the handler nor a rule
+    /// runs.
     const LIMIT: u32 = 2;
 
-    /// How often the server panicked while it took in the answer.
-    fn panics(&self) -> u32 {
-        let interrupted = self.interrupted();
-        interrupted.get(&self.request).copied().unwrap_or(0)
+    /// A try to run `message` for `actor`.
+    fn event(live: &Live, actor: PrincipalId, message: &EventMessage) -> Option<Self> {
+        let key = Retry::from_message(actor, message)?;
+        let key = [key.principal, key.event, key.target].concat();
+        Some(Self {
+            directory: live.application.directory.upgrade()?,
+            key: commonfabric_core_ir::bundle::content_hash(&key),
+        })
     }
 
-    /// Ends the try once the answer is stored.
+    /// How often the server panicked during an earlier try.
+    fn panics(&self) -> u32 {
+        let interrupted = self.interrupted();
+        interrupted.get(&self.key).copied().unwrap_or(0)
+    }
+
+    /// Ends the try once its result is stored.
     fn finish(self) {
-        self.interrupted().remove(&self.request);
+        self.interrupted().remove(&self.key);
     }
 
     fn interrupted(&self) -> std::sync::MutexGuard<'_, BTreeMap<[u8; 32], u32>> {
-        let interrupted = self.directory.interrupted_answers.lock();
+        let interrupted = self.directory.interrupted.lock();
         interrupted.unwrap_or_else(|poison| poison.into_inner())
     }
 }
@@ -6642,7 +6747,7 @@ impl Attempt {
 impl Drop for Attempt {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            *self.interrupted().entry(self.request).or_default() += 1;
+            *self.interrupted().entry(self.key).or_default() += 1;
         }
     }
 }
@@ -7154,13 +7259,13 @@ impl Live {
             }
             let attempt = Attempt {
                 directory: directory.clone(),
-                request: reply.request.request_id,
+                key: reply.request.request_id,
             };
             let given_up = attempt.panics() >= Attempt::LIMIT;
             let spent = attempt.panics() > Attempt::LIMIT;
             #[cfg(test)]
             if !given_up && let Some(hook) = &settings.before_answer {
-                hook(attempt.request);
+                hook(attempt.key);
             }
             // A fetched value is read by the clock that decides its freshness.
             reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;

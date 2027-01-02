@@ -1,5 +1,4 @@
-//! Compare a press with the same press on a copy of the stopped space.
-//! The page always mounts over the ordinary route. Only the event writer changes.
+//! What each kind of press on a page sends back and leaves in the store.
 
 use super::*;
 use commonfabric_core_abi::collaborative::{
@@ -7,16 +6,9 @@ use commonfabric_core_abi::collaborative::{
 };
 use commonfabric_core_ir::collaborative::Change;
 use commonfabric_core_kernel::{Atom, Label};
-use commonfabric_core_server::directory::CreationPolicy;
 use commonfabric_core_store::{binding::Row, schema::RelationKey};
 use futures_util::StreamExt;
-use std::{
-    path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
+use std::path::Path;
 
 #[derive(Debug, PartialEq)]
 struct ResultOfPress {
@@ -27,18 +19,8 @@ struct ResultOfPress {
 }
 
 impl ResultOfPress {
-    fn read(root: &Path, mut frames: Vec<FrameMessage>) -> Self {
-        // A single browser policy begins with the count, subscription,
-        // policy and grant positions, then the server clock in seconds.
-        for frame in &mut frames {
-            let ids = &mut frame.dictionaries.identifiers;
-            if !ids.is_empty() && !ids.starts_with(&0u32.to_le_bytes()) {
-                assert!(ids.starts_with(&[1u32.to_le_bytes(), 1u32.to_le_bytes()].concat()));
-                assert_ne!(ids[24..32], [0; 8]);
-                ids[24..32].fill(0);
-            }
-        }
-        let rows = stopped::rows(&installed::path(root, 7));
+    fn read(root: &Path, frames: Vec<FrameMessage>) -> Self {
+        let rows = rows(&installed::path(root, 7));
         let observed = vec![];
         Self {
             frames,
@@ -132,11 +114,7 @@ struct Board<'a> {
 }
 
 impl Board<'_> {
-    async fn run(&self, root: &Path, force_directory: Option<Arc<AtomicUsize>>) -> ResultOfPress {
-        let policy = CreationPolicy {
-            force_directory,
-            ..Default::default()
-        };
+    async fn run(&self, root: &Path) -> ResultOfPress {
         let branch = matches!(self.press, Press::Fork).then(|| {
             let store = Store::open(installed::path(root, 7)).unwrap();
             let reserved = commonfabric_core_server::resolve::space_instance(&store).unwrap();
@@ -144,7 +122,7 @@ impl Board<'_> {
             store.park().unwrap();
             (*reserved.as_bytes(), base.to_le_bytes().to_vec())
         });
-        let (addr, stop, task) = installed::serve_with_policy(root, policy).await;
+        let (addr, stop, task) = installed::serve_with_policy(root, Default::default()).await;
         let lock = &self.lock;
         let view = if self.member.is_some() {
             lock.views.active["entry#default.[UI]"]
@@ -294,12 +272,8 @@ fn install_members(root: &Path, source: &str, compiled: &commonfabric_core_compi
     store.park().unwrap();
 }
 
-async fn compare(
-    source: &str,
-    person: u8,
-    press: Press<'_>,
-    redirected: bool,
-) -> [ResultOfPress; 2] {
+/// Presses once in a fresh space, and reads what the press left.
+async fn pressed(source: &str, person: u8, press: Press<'_>) -> ResultOfPress {
     let (dir, hash, lock, member) = if matches!(press, Press::Member) {
         let plan = compile_board(source);
         let dir = tempfile::tempdir().unwrap();
@@ -324,14 +298,6 @@ async fn compare(
             .unwrap();
         store.park().unwrap();
     }
-    // A freshly minted identifier includes the public event time. Put the
-    // same lower bound on it in both copies before either server opens.
-    if matches!(
-        press,
-        Press::Button("make") | Press::Member | Press::Once | Press::Shelf | Press::Dependent
-    ) {
-        advance_clock(dir.path(), hash);
-    }
     let board = Board {
         source,
         hash,
@@ -340,38 +306,22 @@ async fn compare(
         press,
         member,
     };
-    let other = tempfile::tempdir().unwrap();
-    stopped::copy_world(dir.path(), other.path());
-    let count = Arc::new(AtomicUsize::new(0));
-    let runs = async {
-        let ordinary = board.run(dir.path(), None).await;
-        let directory = board.run(other.path(), Some(count.clone())).await;
-        // The dependency case sends the earlier press as well.
-        let earlier = usize::from(matches!(press, Press::Dependent));
-        assert_eq!(
-            count.load(Ordering::Relaxed),
-            usize::from(redirected) + earlier
-        );
-        [ordinary, directory]
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(60), runs)
+    tokio::time::timeout(std::time::Duration::from_secs(60), board.run(dir.path()))
         .await
-        .expect("Both event writers replied")
+        .expect("The server replied")
 }
 
 #[tokio::test]
 async fn a_shared_write_updates_the_page_and_the_store() {
-    let [queue, directory] = compare(NOTES, 2, Press::Button("close"), true).await;
-    queue.commits();
-    assert!(contains(&queue.frames[0].deltas[0].delta, "Closed"));
-    assert_eq!(queue, directory);
+    let result = pressed(NOTES, 2, Press::Button("close")).await;
+    result.commits();
+    assert!(contains(&result.frames[0].deltas[0].delta, "Closed"));
 }
 
 #[tokio::test]
 async fn an_older_button_writes_through_the_installed_plan() {
-    let [queue, directory] = compare(NOTES, 1, Press::Older, true).await;
-    queue.commits();
-    assert_eq!(queue, directory);
+    let result = pressed(NOTES, 1, Press::Older).await;
+    result.commits();
 }
 
 #[tokio::test]
@@ -382,35 +332,30 @@ async fn a_reader_can_change_a_personal_field_but_cannot_change_a_shared_one() {
             "count: Default<number, 0>",
             "count: PerUser<Default<number, 0>>",
         );
-    let [ordinary, directory] = compare(&source, 3, Press::Button("bump"), false).await;
-    ordinary.commits();
-    assert_eq!(ordinary, directory);
-    let [ordinary, directory] = compare(&source, 3, Press::Button("close"), false).await;
-    ordinary.refuses(ReasonClass::Role(Role::Writer));
-    assert_eq!(ordinary, directory);
+    let result = pressed(&source, 3, Press::Button("bump")).await;
+    result.commits();
+    let result = pressed(&source, 3, Press::Button("close")).await;
+    result.refuses(ReasonClass::Role(Role::Writer));
 }
 
 #[tokio::test]
 async fn a_new_instance_and_its_reference_commit_together() {
-    let [ordinary, directory] = compare(NOTES, 1, Press::Button("make"), false).await;
-    ordinary.commits();
-    assert_eq!(ordinary, directory);
+    let result = pressed(NOTES, 1, Press::Button("make")).await;
+    result.commits();
 }
 
 #[tokio::test]
 async fn a_rule_sends_a_second_change_to_the_page() {
-    let [ordinary, directory] = compare(&once_source(), 1, Press::Once, false).await;
-    ordinary.commits();
-    assert_eq!(ordinary.frames.len(), 2);
-    assert_eq!(ordinary, directory);
+    let result = pressed(&once_source(), 1, Press::Once).await;
+    result.commits();
+    assert_eq!(result.frames.len(), 2);
 }
 
 #[tokio::test]
 async fn a_refresh_sends_the_draft_back_to_the_tab() {
-    let [queue, directory] = compare(BOARD, 1, Press::Refresh, true).await;
-    queue.commits();
-    assert!(contains(&queue.frames[0].deltas[0].delta, "Draft"));
-    assert_eq!(queue, directory);
+    let result = pressed(BOARD, 1, Press::Refresh).await;
+    result.commits();
+    assert!(contains(&result.frames[0].deltas[0].delta, "Draft"));
 }
 
 #[tokio::test]
@@ -421,9 +366,8 @@ async fn a_later_press_names_an_earlier_commit() {
             "s.count = s.count + 1;",
             r#"s.marks.push({name: "First"});"#,
         );
-    let [queue, directory] = compare(&source, 1, Press::Dependent, true).await;
-    queue.commits();
-    assert_eq!(queue, directory);
+    let result = pressed(&source, 1, Press::Dependent).await;
+    result.commits();
 }
 
 async fn fork(
@@ -463,9 +407,8 @@ async fn fork(
 
 #[tokio::test]
 async fn a_branch_is_created_by_the_space_verb() {
-    let [ordinary, directory] = compare(NOTES, 1, Press::Fork, false).await;
-    ordinary.commits();
-    assert_eq!(ordinary, directory);
+    let result = pressed(NOTES, 1, Press::Fork).await;
+    result.commits();
 }
 
 async fn edit(page: &mut socket::Socket, event: client::Event, source: &str) -> Vec<FrameMessage> {
@@ -548,9 +491,8 @@ export const Topics = pattern((s: PatternState<Note>)=>({
   body:s.body,[UI]:<div><cf-code-editor $value={s.body}/><button onClick={close(s)}>Close</button></div>
 }));
 "#;
-    let [queue, directory] = compare(source, 1, Press::Edit, true).await;
-    queue.commits();
-    assert_eq!(queue, directory);
+    let result = pressed(source, 1, Press::Edit).await;
+    result.commits();
 }
 
 #[tokio::test]
@@ -566,9 +508,9 @@ async fn a_handler_returns_the_opening_of_the_instance_it_creates() {
     let (plan, _) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
     let make = HandlerId(compiled.updated_lock.handlers.active["entry#make"]);
     assert!(plan.interface.opened_handlers.contains(&make));
-    let [ordinary, directory] = compare(&source, 1, Press::Button("make"), false).await;
-    ordinary.commits();
-    let Outcome::Receipt(receipt) = &ordinary.frames[0].replies[0].kind else {
+    let result = pressed(&source, 1, Press::Button("make")).await;
+    result.commits();
+    let Outcome::Receipt(receipt) = &result.frames[0].replies[0].kind else {
         panic!("Missing receipt")
     };
     use commonfabric_core_server::protocol::{Disposition, Shown};
@@ -584,8 +526,7 @@ async fn a_handler_returns_the_opening_of_the_instance_it_creates() {
         ),
         "{receipt:?}"
     );
-    assert!(contains(&ordinary.frames[0].deltas[0].delta, "New"));
-    assert_eq!(ordinary, directory);
+    assert!(contains(&result.frames[0].deltas[0].delta, "New"));
 }
 
 #[tokio::test]
@@ -604,10 +545,10 @@ export const Topics = pattern((s: PatternState<State>) => ({
     {s.rooms.map(room => <p>{room.title}</p>)}</div>
 }));
 "#;
-    let [ordinary, directory] = compare(source, 1, Press::Button("make"), false).await;
-    ordinary.commits();
+    let result = pressed(source, 1, Press::Button("make")).await;
+    result.commits();
     use commonfabric_core_server::protocol::{Disposition, Shown, call};
-    let Outcome::Receipt(receipt) = &ordinary.frames[0].replies[0].kind else {
+    let Outcome::Receipt(receipt) = &result.frames[0].replies[0].kind else {
         panic!("Missing receipt")
     };
     let Disposition::Committed {
@@ -618,12 +559,11 @@ export const Topics = pattern((s: PatternState<State>) => ({
         panic!("Missing opened room: {receipt:?}")
     };
     assert!(
-        ordinary
+        result
             .rows
             .iter()
             .any(|(_, rows)| rows.iter().any(|row| row.id == *id))
     );
-    assert_eq!(ordinary, directory);
 }
 
 const CARDS: &str = r#"
@@ -660,16 +600,14 @@ export default pattern((s: PatternState<Reader>) => {
 
 #[tokio::test]
 async fn a_button_calls_the_instance_in_a_stored_field() {
-    let [ordinary, directory] = compare(SHELVES, 1, Press::Shelf, false).await;
-    ordinary.commits();
-    assert_eq!(ordinary, directory);
+    let result = pressed(SHELVES, 1, Press::Shelf).await;
+    result.commits();
 }
 
 #[tokio::test]
 async fn a_button_calls_a_member_in_the_space() {
-    let [queue, directory] = compare(CARDS, 1, Press::Member, true).await;
-    queue.commits();
-    assert_eq!(queue, directory);
+    let result = pressed(CARDS, 1, Press::Member).await;
+    result.commits();
 }
 
 #[tokio::test]
@@ -678,9 +616,8 @@ async fn a_button_calls_another_instance_twice() {
         "item.toggle();",
         "item.toggle(); item.toggle(); item.toggle();",
     );
-    let [queue, directory] = compare(&source, 1, Press::Member, true).await;
-    queue.commits();
-    assert_eq!(queue, directory);
+    let result = pressed(&source, 1, Press::Member).await;
+    result.commits();
 }
 
 #[tokio::test]
@@ -692,10 +629,9 @@ async fn a_button_calls_an_instance_and_writes_a_row() {
 });"#,
     );
     assert_ne!(source, CARDS);
-    let [queue, directory] = compare(&source, 1, Press::Member, true).await;
-    queue.commits();
-    assert!(contains(&queue.frames[0].deltas[0].delta, "Sent"));
-    assert_eq!(queue, directory);
+    let result = pressed(&source, 1, Press::Member).await;
+    result.commits();
+    assert!(contains(&result.frames[0].deltas[0].delta, "Sent"));
 }
 
 #[tokio::test]
@@ -706,9 +642,8 @@ async fn a_called_member_uses_a_value_of_its_tab() {
             "interface Pin { on: PerSession<Default<boolean, true>>;",
         )
         .replace("!s.pinned", "s.on");
-    let [queue, directory] = compare(&source, 1, Press::Member, true).await;
-    queue.commits();
-    assert_eq!(queue, directory);
+    let result = pressed(&source, 1, Press::Member).await;
+    result.commits();
 }
 
 /// The browser gets the same rows and fields from both, for each instance that
@@ -736,12 +671,11 @@ async fn called_members_leave_rows_and_fields_in_the_tab() {
             "interface Reader {",
             "interface Reader { mine: PerSession<Default<{text: string}[], []>>;",
         );
-    let [queue, directory] = compare(&source, 1, Press::Member, true).await;
-    queue.commits();
+    let result = pressed(&source, 1, Press::Member).await;
+    result.commits();
     for text in ["none++", "called", "sent"] {
-        assert!(contains(&queue.frames[0].deltas[0].delta, text), "{text}");
+        assert!(contains(&result.frames[0].deltas[0].delta, text), "{text}");
     }
-    assert_eq!(queue, directory);
 }
 
 /// A card whose verb fails if the person's own number is large, and a button that
@@ -786,15 +720,14 @@ async fn a_shared_write_does_not_show_whether_a_private_value_fails_a_call() {
     ] {
         for number in [1, 100] {
             let source = guarded(number, "Default<number, 0>", send);
-            for result in compare(&source, 1, Press::Member, true).await {
-                assert!(
-                    matches!(result.outcome(), Outcome::Refused { .. }),
-                    "{number}: {send}: {:?}",
-                    result.outcome()
-                );
-                if number == 1 {
-                    result.refuses(ReasonClass::Policy);
-                }
+            let result = pressed(&source, 1, Press::Member).await;
+            assert!(
+                matches!(result.outcome(), Outcome::Refused { .. }),
+                "{number}: {send}: {:?}",
+                result.outcome()
+            );
+            if number == 1 {
+                result.refuses(ReasonClass::Policy);
             }
         }
     }
@@ -804,13 +737,10 @@ async fn a_shared_write_does_not_show_whether_a_private_value_fails_a_call() {
 async fn a_personal_write_commits_with_a_call_that_reads_a_private_value() {
     let count = "PerUser<Confidential<Default<number, 0>, Own>>";
     let send = "s.count = s.count + 1; item.toggle();";
-    let [queue, directory] = compare(&guarded(1, count, send), 1, Press::Member, true).await;
-    queue.commits();
-    directory.commits();
-    assert_eq!(queue.rows, directory.rows);
-    for result in compare(&guarded(100, count, send), 1, Press::Member, true).await {
-        assert!(matches!(result.outcome(), Outcome::Refused { .. }));
-    }
+    let result = pressed(&guarded(1, count, send), 1, Press::Member).await;
+    result.commits();
+    let result = pressed(&guarded(100, count, send), 1, Press::Member).await;
+    assert!(matches!(result.outcome(), Outcome::Refused { .. }));
 }
 
 /// What the caller read decides that there is a call, also if the called verb
@@ -827,12 +757,11 @@ async fn a_called_verb_does_not_show_what_its_caller_read() {
             r#"if (s.limit > 10) throw new Error("The limit is too large.");"#,
             "s.pinned = true;",
         );
-        for result in compare(&source, 1, Press::Member, true).await {
-            if number == 1 {
-                result.commits();
-            } else {
-                result.refuses(ReasonClass::Policy);
-            }
+        let result = pressed(&source, 1, Press::Member).await;
+        if number == 1 {
+            result.commits();
+        } else {
+            result.refuses(ReasonClass::Policy);
         }
     }
 }
@@ -842,10 +771,9 @@ async fn a_called_verb_does_not_show_what_its_caller_read() {
 async fn a_receipt_names_what_a_called_verb_read() {
     let count = "PerUser<Confidential<Default<number, 0>, Own>>";
     let public = guarded(1, count, "item.toggle();").replace("s.limit > 10", "s.pinned");
-    for result in compare(&public, 1, Press::Member, true).await {
-        result.commits();
-        assert_eq!(result.observed, [Some(Label::default())]);
-    }
+    let result = pressed(&public, 1, Press::Member).await;
+    result.commits();
+    assert_eq!(result.observed, [Some(Label::default())]);
     let person = Atom::User(socket::key(1).did().to_string());
     for (number, send) in [
         (1, "item.toggle();"),
@@ -853,14 +781,13 @@ async fn a_receipt_names_what_a_called_verb_read() {
         (100, "s.count = s.count + 1; item.toggle();"),
     ] {
         let source = guarded(number, count, send);
-        for result in compare(&source, 1, Press::Member, true).await {
-            let [Some(label)] = &result.observed[..] else {
-                panic!("{number}: {send}: {:?}", result.observed)
-            };
-            assert_eq!(label.confidentiality, [vec![person.clone()]], "{send}");
-            if number == 100 {
-                result.refuses(ReasonClass::Handler);
-            }
+        let result = pressed(&source, 1, Press::Member).await;
+        let [Some(label)] = &result.observed[..] else {
+            panic!("{number}: {send}: {:?}", result.observed)
+        };
+        assert_eq!(label.confidentiality, [vec![person.clone()]], "{send}");
+        if number == 100 {
+            result.refuses(ReasonClass::Handler);
         }
     }
 }
@@ -876,17 +803,14 @@ async fn a_later_call_decides_what_an_event_stores() {
                 "const mark = handler<void, Pin>((_, s) => { s.pinned = true; });\nexport const Note =",
             )
             .replace("toggle: toggle(s),", "toggle: toggle(s), mark: mark(s),");
-        let [queue, directory] = compare(&source, 1, Press::Member, true).await;
-        queue.refuses(class);
-        directory.refuses(class);
-        assert_eq!(queue.rows, directory.rows);
-        let refused = queue;
+        let result = pressed(&source, 1, Press::Member).await;
+        result.refuses(class);
+        let refused = result;
         // Without the private limit, all of it is stored.
         let public = source.replace("s.limit > 10", "1 > 10");
-        let [queue, directory] = compare(&public, 1, Press::Member, true).await;
-        queue.commits();
-        assert_ne!(queue.rows, refused.rows);
-        assert_eq!(queue, directory);
+        let result = pressed(&public, 1, Press::Member).await;
+        result.commits();
+        assert_ne!(result.rows, refused.rows);
     }
 }
 
@@ -895,12 +819,25 @@ async fn a_later_call_decides_what_an_event_stores() {
 async fn a_write_to_the_tab_beside_a_private_call_needs_the_persons_own_field() {
     for send in ["s.count = 1; item.toggle();", "item.toggle(); s.count = 1;"] {
         let own = "PerSession<Confidential<Default<number, 0>, Own>>";
-        for result in compare(&guarded(1, own, send), 1, Press::Member, true).await {
-            result.commits();
-        }
+        let result = pressed(&guarded(1, own, send), 1, Press::Member).await;
+        result.commits();
         let open = "PerSession<Default<number, 0>>";
-        for result in compare(&guarded(1, open, send), 1, Press::Member, true).await {
-            result.refuses(ReasonClass::Policy);
-        }
+        let result = pressed(&guarded(1, open, send), 1, Press::Member).await;
+        result.refuses(ReasonClass::Policy);
     }
+}
+
+/// Every row, including field labels and owners, in relation and identifier order.
+fn rows(path: &Path) -> Vec<(RelationKey, Vec<Row>)> {
+    let store = Store::open(path).unwrap();
+    store
+        .read(|snapshot| {
+            let mut relations = snapshot.relations();
+            relations.sort();
+            relations
+                .into_iter()
+                .map(|key| Ok((key, snapshot.scan_relation(key)?)))
+                .collect()
+        })
+        .unwrap()
 }

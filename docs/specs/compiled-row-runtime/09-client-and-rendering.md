@@ -348,7 +348,9 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
   arrive in one `frame`. The client removes the pending event and applies its
   confirmed writes in one step, so no row is counted twice and none is
   missing between the two. While another space that the page reads is in
-  use, the outcome comes first and the delta follows.
+  use, the outcome comes first and the delta follows. If the writes are too
+  large for one frame, the server replaces the views one by one (SERVER-12)
+  and then sends the outcome.
 - **CLIENT-17.** The client event identifier is the retry key of
   [Store and commit](06-store-and-commit.md#events). Independent cores on
   one session use distinct subscription identifiers in their event
@@ -491,8 +493,8 @@ states what a committed outcome and a refusal carry:
   When a mounted view receives a refusal with a bound for its `subscribe`,
   the client removes what the view showed, says which limit was reached,
   and keeps the subscription. A retry brings the values of the tab and their
-  provenance from that request until the view opens again. For views served
-  through the engine queue, the server keeps the subscription as one of the session's
+  provenance from that request until the view opens again. For a view that a
+  browser shows, the server keeps the subscription as one of the session's
   subscriptions, until the session ends, the client sends `unsubscribe`, the
   session has no free subscription for it, or the person may no longer read
   the space. When a commit changes, adds, or removes a row of the view's own

@@ -144,7 +144,7 @@ In `calls.rs`, land 2.4 before 3.5. In `state.rs`, land 1.4 before 2.5.
 | 3.6 | Remove the page analysis | 3.5 | specs#158 |  |
 | 3.7 | Guest frames | 3.5 |  | In Safari a hostile guest can still look up a host name, until 3.9 |
 | 6.6 | The caller limits the result | 2.2, 3.5 | specs#166 | Removes the rule of labs#11075. Whoever runs a harness changes `profiles.json` |
-| 5.7 | Remove the queue's implementation | [press times within 10%](05-one-event-path.md#cost) |  | Before it, every integration test of a page with the setting of 5.2 |
+| 5.7 | Remove the queue's implementation |  |  |  |
 | 5.11 | `cf test` uses the server | 5.7 and the trial of step 0 |  | It says what a slower `cf test` shows about the server's path |
 | 2.6 | An author can name the readers of another space | 2.4, 2.5 |  |  |
 | 13.11 | A handler leaves rows out too | 13.3 | E | Decide first which label the handler's writes have |

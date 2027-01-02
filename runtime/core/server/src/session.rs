@@ -449,6 +449,14 @@ impl Session {
         self.enqueue(message, &[], None);
     }
 
+    /// Whether changes of this many bytes can go into one frame with the
+    /// outcome of an event. A quarter of the frame stays free for the outcome.
+    pub(crate) fn joins(&self, bytes: usize) -> bool {
+        const MAX: usize = crate::protocol::MAX_FRAME_BYTES / 4 * 3;
+        let output = self.output.lock().expect("session output lock");
+        bytes <= output.max_bytes.min(MAX)
+    }
+
     /// Keeps the checked removals for subscriptions the core has retired.
     pub fn enqueue(
         &self,

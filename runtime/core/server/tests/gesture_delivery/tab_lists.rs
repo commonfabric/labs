@@ -675,31 +675,16 @@ async fn a_private_line_is_not_stored_for_everybody() {
     }
 }
 
-/// The directory takes at most 65,536 bytes in an event.
+/// A list of the tab can be as large as an event of the log. Each line has
+/// 20,000 bytes.
 #[tokio::test]
-async fn a_list_that_is_too_large_for_an_event_changes_nothing() {
+async fn a_handler_reads_a_list_of_the_tab_that_is_longer_than_64_kib() {
     let act = "s.count = s.lines.filter((line) => line.text !== \"\").length;";
-    let [engine, directory] = pages(LIST, act);
-    let app = press(&engine, &["Fill", "Act"]).await;
-    assert_eq!(texts(app.view(1), "p"), ["8", ""]);
-    app.shutdown().await;
-
-    let mut app = Harness::install(compile(&directory), &[1, 2]).await;
-    app.fire(0, click("Fill")).await;
-    let answer = app.fire(0, click("Act")).await;
-    let Some(Outcome::Refused { reason, .. }) = &answer.outcome else {
-        panic!("{:?}", answer.outcome);
-    };
-    assert_eq!(reason.class(), ReasonClass::Budget);
-    assert!(app.view(0).refused);
-    assert_eq!(texts(app.view(1), "p"), ["0", ""]);
-    // Each line has 20,000 bytes.
-    for _ in 0..6 {
-        app.fire(0, click("Drop")).await;
+    for page in pages(LIST, act) {
+        let app = press(&page, &["Fill", "Act"]).await;
+        assert_eq!(texts(app.view(1), "p"), ["8", ""]);
+        app.shutdown().await;
     }
-    committed(&app.fire(0, click("Act")).await);
-    assert_eq!(texts(app.view(1), "p"), ["2", ""]);
-    app.shutdown().await;
 }
 
 /// DATA-15: a line and a field of the tab name a note that another tab removes.

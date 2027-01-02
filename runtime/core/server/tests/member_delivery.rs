@@ -37,7 +37,7 @@ async fn call(socket: &mut Socket, hash: PlanHash, id: u8, handle: Id) -> Outcom
     let public = LabelDictionary::new().public();
     let event = Event {
         subscription: 1,
-        id: vec![id],
+        id: event_id(&[id]),
         space: installed::id(1).to_vec(),
         instance: socket.instance.to_vec(),
         plan: hash,

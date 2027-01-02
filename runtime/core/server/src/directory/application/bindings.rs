@@ -36,6 +36,8 @@ pub(in crate::directory) struct Ui {
     pub(super) named: std::cell::RefCell<BTreeMap<FieldUse, BTreeSet<[u8; 32]>>>,
     /// What the last run leaves in the tab of its event (CLIENT-54).
     pub(super) returned: std::cell::RefCell<Option<client::TabChanges>>,
+    /// The session of the event has no page that shows the instance.
+    pub(super) unseen: bool,
 }
 
 impl Ui {

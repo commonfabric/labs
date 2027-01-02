@@ -17,8 +17,6 @@ mod release_cli;
 #[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
-#[path = "support/stopped.rs"]
-mod stopped;
 
 use commonfabric_core_abi::{
     administration::{Condition, LockEdit, Options},

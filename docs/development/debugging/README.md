@@ -28,7 +28,7 @@ address and first failing command with the report. Omit private keys.
    it only to a viewer who may see all contents of every row the view was given
    ([READ-20](../../specs/compiled-row-runtime/19-interface-and-reads.md)). When
    the page names no limit, test as a viewer who may read all of the view's
-   rows. For a page subscribed through the engine queue, adding, changing,
+   rows. For a page that a browser shows, adding, changing,
    or removing a row the viewer can read completely can trigger a retry
    after a named limit. Once the server requests a retry, the browser waits
    between one second and one minute and asks again even if nothing else

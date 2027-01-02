@@ -65,14 +65,14 @@ fn ignore_invitation_by_secret<'de, D: serde::Deserializer<'de>>(
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreationPolicy {
-    /// In a comparison of event writers, send queue events to the directory
-    /// and count the diversions. A test can check that it exercised both.
-    #[cfg(feature = "measure")]
-    #[serde(skip)]
-    pub force_directory: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// Runs before each try to evaluate an event of a session.
     #[cfg(test)]
     #[serde(skip)]
-    pub(crate) before_invoke: Option<crate::exec_core::BeforeInvoke>,
+    pub(crate) before_event: Option<Arc<dyn Fn(&crate::protocol::EventMessage) + Send + Sync>>,
+    /// Changes what an event would write, before it commits.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) guard_event: Option<fn(&mut commonfabric_core_store::sequencer::EventOverlay)>,
     /// Runs before each try to take in an answer.
     #[cfg(test)]
     #[serde(skip)]
@@ -1149,9 +1149,9 @@ pub(crate) struct Shared {
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
     /// How many deliveries of a space have failed one after the other.
     pub(super) failed_deliveries: Mutex<BTreeMap<SpaceId, u32>>,
-    /// How often the server panicked while it took in the answer to a request.
-    /// A restart of the server forgets it.
-    pub(super) interrupted_answers: Mutex<BTreeMap<[u8; 32], u32>>,
+    /// How often the server panicked during an event or while it took in the
+    /// answer to a request. A restart of the server forgets it.
+    pub(super) interrupted: Mutex<BTreeMap<[u8; 32], u32>>,
     /// The deliveries of calls between spaces that have not finished.
     pub(super) calling: Mutex<BTreeMap<super::calls::Route, super::calls::Progress>>,
     pub(super) view_timers: Mutex<super::clock::Timers>,
@@ -1401,7 +1401,7 @@ impl Directory {
             openers: tokio::sync::Semaphore::new(workers),
             worker_timers: Default::default(),
             failed_deliveries: Default::default(),
-            interrupted_answers: Default::default(),
+            interrupted: Default::default(),
             calling: Default::default(),
             view_timers: Default::default(),
             view_refreshes: Arc::new(tokio::sync::Semaphore::new(workers.div_ceil(2))),

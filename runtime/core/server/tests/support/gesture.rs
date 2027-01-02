@@ -822,6 +822,7 @@ impl Harness {
         let mut signers_for_rows = signers.iter();
         let mut members = vec![];
         let mut first = None;
+        let mut installed = vec![(plan.root.clone(), reader.clone())];
         for (i, link) in plan.links.iter().enumerate() {
             let mut provider = decode_executable(&link.plan_bytes).unwrap();
             if !provider.interface.provides.contains_key(&interface) {
@@ -830,6 +831,7 @@ impl Harness {
             provider.header.lineage = LineageId([i as u8 + 10; 32]);
             let hash = executable_hash(&provider).unwrap();
             first.get_or_insert_with(|| (provider.clone(), hash));
+            installed.push((link.root.clone(), provider.clone()));
             let file = path.join(format!("{i}.plan"));
             fs::write(&file, encode_executable(&provider).unwrap()).unwrap();
             paths.push(file);
@@ -935,9 +937,32 @@ impl Harness {
                 ..Default::default()
             },
         );
+        // The server finds the inputs of an instance by the lock of its plan.
+        let mut store = Store::open(installed::path(path, SPACE)).unwrap();
+        for (root, plan_of_root) in &installed {
+            use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
+            let mut lock = plan.updated_lock.clone();
+            let lineage = plan_of_root.header.lineage.0;
+            lock.lineage = lineage.iter().map(|byte| format!("{byte:02x}")).collect();
+            let files = SourceFiles {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), vec![])].into(),
+                lock: lock.to_json().unwrap().into_bytes(),
+            };
+            let member = SourcePlan {
+                plan: plan_of_root,
+                entry: &files.entry,
+                export: root.split_once('#').unwrap().1,
+                debug: None,
+            };
+            let record = files.record("test").unwrap();
+            store
+                .install_plans_with_source(&[member], &record, Some(&files))
+                .unwrap();
+        }
+        store.park().unwrap();
         if let Some((provider, hash)) = first.filter(|_| copies > 0) {
             use commonfabric_core_exec::space_instance::{PrincipalId, Session, SpaceInstance};
-            use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
             let lineage = provider.header.lineage;
             let principal = PrincipalId(key(signers[0]).did().digest());
             let session = Session {
@@ -945,25 +970,7 @@ impl Harness {
                 session_signing_key: principal.0,
                 acts_for: false,
             };
-            let mut store = Store::open(installed::path(path, SPACE)).unwrap();
-            // The server finds the inputs of an added instance by its lock.
-            let mut lock = plan.updated_lock.clone();
-            lock.lineage = lineage.0.iter().map(|byte| format!("{byte:02x}")).collect();
-            let files = SourceFiles {
-                entry: "main.tsx".into(),
-                modules: [("main.tsx".into(), vec![])].into(),
-                lock: lock.to_json().unwrap().into_bytes(),
-            };
-            let member = SourcePlan {
-                plan: &provider,
-                entry: &files.entry,
-                export: "Note",
-                debug: None,
-            };
-            let record = files.record("test").unwrap();
-            store
-                .install_plans_with_source(&[member], &record, Some(&files))
-                .unwrap();
+            let store = Store::open(installed::path(path, SPACE)).unwrap();
             let mut core = SpaceInstance::open(store, false).unwrap();
             let made = (0..copies)
                 .map(|n| {

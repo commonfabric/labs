@@ -381,7 +381,7 @@ async fn t_conn_14() {
     drop(owner);
     drop(server);
     let other = tempfile::tempdir().unwrap();
-    stopped::copy_world(dir.path(), other.path());
+    copy_world(dir.path(), other.path());
     assert_eq!(
         compare_world(dir.path(), &app, true).await,
         compare_world(other.path(), &app, false).await
@@ -945,9 +945,24 @@ async fn t_ident_14_private_home() {
     drop(owner);
     drop(server);
     let other = tempfile::tempdir().unwrap();
-    stopped::copy_world(dir.path(), other.path());
+    copy_world(dir.path(), other.path());
     assert_eq!(
         private_world(dir.path(), &home, &consumer, "violet").await,
         private_world(other.path(), &home, &consumer, "purple").await
     );
+}
+
+/// A copy keeps the space's private mint, so even newly allocated identifiers
+/// must agree. Each listener owns its own directory and SQLite files.
+fn copy_world(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for item in fs::read_dir(src).unwrap() {
+        let item = item.unwrap();
+        let target = dst.join(item.file_name());
+        if item.path().is_dir() {
+            copy_world(&item.path(), &target)
+        } else {
+            fs::copy(item.path(), target).unwrap();
+        }
+    }
 }

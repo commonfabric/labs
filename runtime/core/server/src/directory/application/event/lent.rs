@@ -25,7 +25,7 @@ pub(super) type Lenders = BTreeMap<RelationId, Result<Lender, ReasonClass>>;
 
 /// Whether a handler can write to one of these lists. A row that it gets as an
 /// argument can be of any of them.
-pub(in crate::directory) fn writes(handler: &HandlerDef, lists: &[RelationId]) -> bool {
+fn writes(handler: &HandlerDef, lists: &[RelationId]) -> bool {
     let effects = &handler.effects;
     let named = |relation: &RelationId| lists.contains(relation);
     !lists.is_empty()
