@@ -74,8 +74,12 @@ const typeName = handler<{ value: string }, State>((e, s) => {
   s.name = e.value;
 });
 
+/**
+ * While somebody corrects the day to 05, the field is empty after the 0. Storing
+ * that would empty the month and the year on the page too.
+ */
 const chooseDate = handler<{ value: string }, State>((e, s) => {
-  s.date = e.value;
+  if (e.value !== "") s.date = e.value;
 });
 
 const keep = handler<void, State>((_, s) => {
