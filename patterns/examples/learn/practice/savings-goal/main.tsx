@@ -193,6 +193,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
     forecast: headline(result),
     pace: explain(result),
     payments: sorted,
+    turn: turnBy,
     [TITLE]: `Savings: ${s.thing}`,
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#0f6e84", dark: "#7fd0e3" } }}>

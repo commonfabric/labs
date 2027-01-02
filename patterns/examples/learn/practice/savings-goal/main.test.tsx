@@ -115,6 +115,11 @@ export const removes = test("removes a payment and takes it back", (t) => {
       { day: 19662, cents: 4000, note: "Birthday" },
       { day: 19675, cents: -3000 },
     ]),
+    // Another withdrawal leaves too little money for the first one.
+    ada.presses(button("Remove −€30.00 of Nov 14, 2023")),
+    ada.fills(field("Amount in euros"), "20"),
+    ada.presses(button("Take out")),
+    ada.presses(button("Undo")).refused("handler"),
   ];
 });
 
@@ -144,6 +149,8 @@ export const many = test("shows many payments in parts", (t) => {
     ada.lacks(button("Remove €1.01 of Sep 1, 2023")),
     ada.lacks(button("Newer")),
     ada.presses(button("Older")),
+    // The second of two quick presses finds nothing older.
+    ada.sends(page.turn, { by: 12 }),
     ada.lacks(button("Older")),
     ada.lacks(button("Remove €1.02 of Sep 2, 2023")),
     ada.presses(button("Remove €1.01 of Sep 1, 2023")),
