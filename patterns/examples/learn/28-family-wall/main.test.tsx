@@ -48,8 +48,7 @@ export const signed = test("shows the name that somebody typed", (t) => {
   return [
     ben.presses(button("🧲 Poem")),
     ada.sees(wall.hungBy, ["Hung by someone"]),
-    ben.fills(field("Your name on the wall"), "Benny"),
-    ben.presses(field("Your name on the wall")),
+    ben.sends(wall.join, { name: "Benny" }),
     ada.sees(wall.hungBy, ["Hung by Benny"]),
   ];
 });
