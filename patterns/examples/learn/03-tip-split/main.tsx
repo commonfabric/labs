@@ -82,7 +82,7 @@ export default pattern((s: PatternState<State>) => {
     [TITLE]: "Split the bill",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#b3322b", dark: "#ff9d92" } }}>
-        <main style="display:grid;gap:1.25rem;box-sizing:border-box;width:100%;max-width:22rem;margin:0 auto;padding:1rem">
+        <div style="display:grid;gap:1.25rem;box-sizing:border-box;width:100%;max-width:22rem;margin:0 auto;padding:1rem">
           <h1 style="margin:0;font-size:1.25rem">Split the bill</h1>
           <label style="display:grid;gap:0.25rem">
             Bill in dollars
@@ -162,7 +162,7 @@ export default pattern((s: PatternState<State>) => {
                 </p>
               </section>
             )}
-        </main>
+        </div>
       </cf-theme>
     ),
   };
