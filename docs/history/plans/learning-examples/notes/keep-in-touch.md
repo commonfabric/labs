@@ -163,14 +163,34 @@ quiz-night, a number for one question was in the field of the next question,
 because the others had gone on. In 39, "Next" emptied the draft, so a story was
 lost without a message.
 
-What helped: store the row with the draft, and use the draft only for that row.
+What helped has two parts. Store the row with the draft, and use the draft only
+for that row. And give each row a field of its own, which names its row:
 
 ```text
 note: PerSession<Default<string, "">>;
 noteFor: PerSession<Row | undefined>;
-const type = handler<{ value: string }, State>(({ value }, s) => { s.note = value; s.noteFor = s.open; });
-const note = s.noteFor === s.open ? s.note : "";
+const type = handler<{ row: Row; value: string }, State>(({ row, value }, s) => { s.note = value; s.noteFor = row; });
+const note = s.noteFor === row ? s.note : "";
+
+{s.rows.filter((one) => one === row).map((one) => (
+  <cf-input value={note} oncf-input={(e) => type(s)({ row: one, value: e.value })} />
+))}
 ```
+
+The first part alone is not enough if somebody else can change the row that the
+page shows. The field then stays, with its text and with the cursor in it, and
+the next key stores the whole text for the new row. This was seen in
+interview-practice, and in quiz-night with the first part alone. In quiz-night,
+the field goes away between two questions, so it took a page that stood still
+for six seconds while both changes arrived, as on a slow phone. Ben had typed
+"123" for the first question, then typed "45", and the page said "You say 12,345
+bones". With both parts, the same steps left the field empty. `cf test` shows
+only the first part.
+
+38 and 39 have the first part alone. Nobody else can change which piece or
+moment a tab shows. If somebody removes the moment in 39, the field goes away,
+also while a person types without a pause, and the next moment had an empty
+field. The unsaved story is then gone with its moment.
 
 The draft then waits for its row. There is only one, so a text for a second row
 takes its place. 38 and 39 say on the page that the first one is not saved yet.
@@ -194,8 +214,9 @@ Kind: defect or missing explanation. Severity: costs time. Checked: in a browser
 
 - quiz-night: `oncf-input={(e) => write(s)({ question, value: e.value })}` was
   refused with "This action is not allowed by the space's policy." The handler
-  stored the question in a `PerSession` field. It was accepted when the handler
-  found the question itself, with `s.current ?? s.questions.at(0)`.
+  stored the question in a `PerSession` field, and the page had
+  `question = s.current ?? s.questions.at(0)`. The same event was accepted with
+  the row `one` from `s.questions.filter((one) => one === question).map(…)`.
 - 38 and 39, with the drafts in a list, `drafts: PerSession<Default<Draft[], []>>`:
   the top of the page in 39 showed one draft, and at the same time a button
   farther down, inside two conditions, had `s.drafts.length === 0`. It stayed
@@ -207,7 +228,7 @@ Kind: defect or missing explanation. Severity: costs time. Checked: in a browser
 
 ```text
 | A text that is not sent yet is stored with another row | One field serves the row that is chosen, and stays when somebody chooses another row or removes this one. Give each row a field of its own: `s.rows.filter((one) => one === row).map((one) => <field/>)`. `[row.id].map(…)` does not help. Example 10. | `keep-in-touch.md` |
-| A stored draft is saved with another row, or is gone after "Next" | The `PerSession` draft does not know its row. Store the row beside it, and use the draft only for that row. Examples 38 and 39. A test shows it. | `keep-in-touch.md` |
+| A stored draft is saved with another row, or is gone after "Next" | The `PerSession` draft does not know its row. Store the row beside it, and use the draft only for that row (38, 39). If somebody else can change the row that the page shows, also give each row a field of its own that sends its row: `s.rows.filter((one) => one === row).map((one) => <field/>)`. Otherwise the next key stores the whole text with the new row. Practice pattern [quiz-night](practice/quiz-night/main.tsx). A test shows only the first part. | `keep-in-touch.md` |
 | What somebody types is replaced while they type | `value` is the stored text, and another person has changed it. Copy the text into a `PerSession` field when the form opens. Practice pattern [house-rules](practice/house-rules/main.tsx). | `keep-in-touch.md` |
 ```
 

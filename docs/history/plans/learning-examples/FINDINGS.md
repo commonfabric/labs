@@ -1142,7 +1142,10 @@ was typing.
 
 `[row.id].map(…)` looks the same and does not help. A stored draft is saved
 together with its row and used for that row only. A form that changes a stored
-text works on a copy, taken when it is opened.
+text works on a copy, taken when it is opened. If somebody else can change the
+row that the page shows, a stored draft needs both, the row beside it and a field
+for each row. With the row alone, the next key stored the whole text for the new
+question in `interview-practice` and `quiz-night`.
 
 **Confirmed** in a browser with real keys, before and after each repair, with
 two people where another person is the cause. `cf test` shows the fault for a
