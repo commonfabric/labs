@@ -109,21 +109,19 @@ export default pattern((s: PatternState<State>) => {
             >
               Row finished
             </cf-button>
-            {s.rows > 0 && (
-              <div style="display:flex;gap:0.5rem">
+            {/* This line stays when empty, so no button moves into it. */}
+            <div style="display:flex;gap:0.5rem;min-height:2.25rem">
+              {s.rows > 0 && (
                 <cf-button color="neutral" onClick={undoRow(s)}>
                   Back one row
                 </cf-button>
+              )}
+              {s.rows > 0 && (
                 <cf-button variant="ghost" onClick={startPiece(s)}>
                   New piece
                 </cf-button>
-              </div>
-            )}
-            {s.rows === 0 && s.setAside > 0 && (
-              <cf-button color="neutral" onClick={bringBack(s)}>
-                Bring the old count back
-              </cf-button>
-            )}
+              )}
+            </div>
             <div style="display:flex;align-items:center;gap:0.75rem">
               <cf-button
                 color="neutral"
@@ -147,6 +145,11 @@ export default pattern((s: PatternState<State>) => {
                 +
               </cf-button>
             </div>
+            {s.rows === 0 && s.setAside > 0 && (
+              <cf-button color="neutral" onClick={bringBack(s)}>
+                Bring the old count back
+              </cf-button>
+            )}
           </div>
           {/* The text above says the same, so a screen reader skips the chart. */}
           <div
