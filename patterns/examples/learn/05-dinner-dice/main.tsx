@@ -108,7 +108,7 @@ export default pattern((s: PatternState<State>) => {
     nextEvening: nextEvening(s),
     [TITLE]: "Dinner dice",
     [UI]: (
-      <cf-theme theme={{ accentColor: { light: "#b23a22", dark: "#ff9d85" } }}>
+      <cf-theme theme={{ accentColor: { light: DIE_COLOR, dark: "#ff9d85" } }}>
         <main style="display:grid;justify-items:center;gap:1rem;padding:2rem 1rem;text-align:center">
           <h1 style="margin:0;font-size:1.25rem">What do we cook tonight?</h1>
           <div
@@ -167,6 +167,7 @@ export default pattern((s: PatternState<State>) => {
             </cf-button>
           )}
           <ol style="margin:0;padding:0;width:100%;max-width:20rem;text-align:left">
+            {/* `map` shows the same element once for each number in the list. */}
             {[1, 2, 3, 4, 5, 6].map((face) => (
               <li style={menuStyle(face === s.face)}>
                 <span style="min-width:0.75rem">{face}</span>
