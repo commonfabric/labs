@@ -87,6 +87,9 @@ A module had `interface Step { day: number; cents: number }` and a function
 `interface` both compile. This is the rule of "A record in the state must have a
 `type` and not an `interface`" in `b11-13.md`, for the arguments of functions.
 
+More exactly, from another run: an `interface` also takes a record literal or a
+`map` that is written inside the call. It refuses the same value from a `const`.
+
 ### A computed list in the body costs a view far more than the same work in its rows
 
 Kind: surprise, documentation. Severity: costs time. Checked: run.
