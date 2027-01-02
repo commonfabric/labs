@@ -79,9 +79,16 @@ CREATE TABLE IF NOT EXISTS revocations(
 CREATE TABLE IF NOT EXISTS space_admin(
     batch INTEGER NOT NULL, actor BLOB NOT NULL, change BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS admin_batch ON space_admin(batch);
+CREATE INDEX IF NOT EXISTS admin_removal ON space_admin(change)
+    WHERE substr(change,1,8)=x'81a652656d6f7665';
 CREATE TABLE IF NOT EXISTS merge_replay(
     branch INTEGER NOT NULL, step INTEGER NOT NULL, outcome BLOB NOT NULL,
     PRIMARY KEY(branch,step)) WITHOUT ROWID;";
+
+/// Finds the record of one removal. Every such record starts with the eight bytes here,
+/// which select the small index of the removals. The journal also has each creation.
+const REMOVAL: &str = "SELECT 1 FROM space_admin
+    WHERE change=? AND substr(change,1,8)=x'81a652656d6f7665' LIMIT 1";
 
 /// Principal and ordered delegation chain supplied by the authenticated host.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -707,7 +714,9 @@ impl Writer<'_> {
                     CREATE TABLE space_admin(batch INTEGER NOT NULL, actor BLOB NOT NULL, change BLOB NOT NULL);
                     INSERT INTO space_admin SELECT * FROM single_admin ORDER BY batch;
                     DROP TABLE single_admin;
-                    CREATE INDEX admin_batch ON space_admin(batch);")?;
+                    CREATE INDEX admin_batch ON space_admin(batch);
+                    CREATE INDEX admin_removal ON space_admin(change)
+                        WHERE substr(change,1,8)=x'81a652656d6f7665';")?;
                 db.execute("INSERT INTO space_admin VALUES(?,?,?)",params![batch,actor.0,bytes])?;
             }
             Ok(())
@@ -726,11 +735,7 @@ impl Snapshot<'_> {
     /// record and its rows.
     pub fn removed_instance(&self, id: Id) -> Result<bool> {
         let removal = AdminChange::Remove(*id.as_bytes()).encode()?;
-        let found = self.db().query(
-            "SELECT 1 FROM space_admin WHERE change=? LIMIT 1",
-            [removal],
-            |_| Ok(()),
-        )?;
+        let found = self.db().query(REMOVAL, [removal], |_| Ok(()))?;
         Ok(!found.is_empty())
     }
 }
@@ -754,5 +759,38 @@ impl Store {
                 ))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The journal grows with each instance and each binding of the space.
+    #[test]
+    fn a_removed_instance_is_found_without_the_rest_of_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space.sqlite")).unwrap();
+        let [kept, gone] = [[200; 32], [7; 32]];
+        store
+            .write(|writer| {
+                for instance in [kept, gone] {
+                    let bound = AdminChange::Bind { instance, input: 1 };
+                    writer.record_admin(1, PrincipalId([1; 32]), bound)?;
+                }
+                writer.record_admin(1, PrincipalId([1; 32]), AdminChange::Forget(kept))?;
+                writer.record_admin(1, PrincipalId([1; 32]), AdminChange::Remove(gone))
+            })
+            .unwrap();
+        let removed = |id| store.read(|snapshot| snapshot.removed_instance(Id::from_bytes(id)));
+        assert!(!removed(kept).unwrap());
+        assert!(removed(gone).unwrap());
+        let steps = store.read(|snapshot| {
+            let explain = format!("EXPLAIN QUERY PLAN {REMOVAL}");
+            let step = |row: &rusqlite::Row<'_>| row.get::<_, String>(3);
+            snapshot.db().query(&explain, [vec![0u8]], step)
+        });
+        let search = "SEARCH space_admin USING COVERING INDEX admin_removal (change=?)";
+        assert_eq!(steps.unwrap(), [search]);
     }
 }
