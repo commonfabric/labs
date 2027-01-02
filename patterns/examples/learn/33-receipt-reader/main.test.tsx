@@ -24,6 +24,7 @@ export const approves = test("saves the lines after an approval", (t) => {
     ada.sees(page.reading, { shop: "Corner Market" }),
     ada.sees(page.difference, 0),
     ada.sees(page.book, []),
+    ben.sees(page.waiting, false),
     ben.sees(page.reading, undefined),
     ada.presses(button("Write into the book")),
     ben.sees(page.book, [
@@ -42,6 +43,30 @@ export const approves = test("saves the lines after an approval", (t) => {
     }).refused("handler"),
   ];
 });
+
+export const showsWhatItSaves =
+  test("a name cannot look like other lines", (t) => {
+    const ada = t.owner("Ada");
+    const page = Receipts({ book: [] });
+    return [
+      mock("model", {
+        ok:
+          '{"shop":"Corner\\nMarket","day":"2026-12-31","lines":[{"item":"Milk\\n\\nPrinted total 3.18","cents":99900,"category":"food"}],"totalCents":318}',
+      }),
+      ada.presses(button("Read the receipt")),
+      ada.sees(page.waiting, true),
+      wait(1),
+      ada.sees(page.difference, 318 - 99900),
+      ada.presses(button("Write into the book")),
+      ada.sees(page.book, [
+        {
+          item: "Milk Printed total 3.18",
+          cents: 99900,
+          shop: "Corner Market",
+        },
+      ]),
+    ];
+  });
 
 export const compares = test("compares the lines with the total", (t) => {
   const ada = t.owner("Ada");
@@ -90,6 +115,17 @@ export const checksAgain =
         reading: { shop: "A", day: "last week", lines: [], totalCents: 0 },
       }).refused("handler"),
       ada.sends(page.approve, {
+        reading: { shop: "A", day: "2026-12-31", lines: [], totalCents: 0 },
+      }).refused("handler"),
+      ada.sends(page.approve, {
+        reading: {
+          shop: "A",
+          day: "2026-02-30",
+          lines: [{ item: "Milk", cents: 318, category: "food" }],
+          totalCents: 318,
+        },
+      }).refused("handler"),
+      ada.sends(page.approve, {
         reading: {
           shop: "A",
           day: "2026-12-31",
@@ -109,6 +145,12 @@ export const byHand = test("takes a line without a model", (t) => {
       .refused("handler"),
     ada.sends(page.writeDown, { line: "Rye bread 3.40", category: "food" }),
     ada.sees(page.book, [{ item: "Rye bread", cents: 340 }]),
+    // A comma works too, and a separator of thousands is not guessed at.
+    ada.sends(page.writeDown, { line: "Käse 4,05", category: "food" }),
+    ada.sends(page.writeDown, { line: "Oven 1.234,50", category: "home" })
+      .refused("handler"),
+    ada.sees(page.book, [{ item: "Rye bread" }, { item: "Käse", cents: 405 }]),
+    ada.presses(button("Strike out Käse")),
     ada.presses(button("Strike out Rye bread")),
     ada.sees(page.book, []),
   ];

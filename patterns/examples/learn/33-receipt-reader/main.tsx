@@ -27,6 +27,7 @@ import {
   explain,
   instructions,
   money,
+  oneLine,
   printed,
   type Purchase,
   type Reading,
@@ -77,16 +78,21 @@ const approve = handler<{ reading: Reading }, State>(({ reading }, s) => {
   if (!/^\d{4}-\d\d-\d\d$/.test(reading.day)) {
     throw new Error("The receipt has no clear date. Add it to the text.");
   }
+  // Fails for a day that no calendar has, such as February 30.
+  const day = Temporal.PlainDate.from(reading.day).toString();
+  if (reading.lines.length === 0) {
+    throw new Error("The model found no lines. Read the receipt again.");
+  }
   for (const line of reading.lines) {
-    if (!Number.isInteger(line.cents)) {
+    if (!Number.isSafeInteger(line.cents)) {
       throw new Error("An amount is not in whole cents. Read it again.");
     }
     s.book.push({
-      item: line.item,
+      item: oneLine(line.item),
       cents: line.cents,
       category: line.category,
-      shop: reading.shop,
-      day: reading.day,
+      shop: oneLine(reading.shop),
+      day,
     });
   }
   s.asked = undefined;
@@ -99,7 +105,7 @@ const choose = handler<{ category: Category }, State>(({ category }, s) => {
 
 const writeDown = handler<{ line: string; category: Category }, State>(
   ({ line, category }, s, { utcDay }) => {
-    const parts = line.trim().match(/^(.+?) +(\d+)[.,](\d\d)$/);
+    const parts = line.trim().match(/^(.+?) +(\d{1,7})[.,](\d\d)$/);
     if (parts === null) {
       throw new Error("Write a name and an amount, such as Bread 3.40.");
     }
@@ -162,7 +168,7 @@ export default pattern((s: PatternState<State>) => {
                 ? (
                   <pre
                     aria-label="Proposal"
-                    style="margin:0;padding:0;overflow-x:auto;background-color:transparent;font-size:0.875rem;line-height:1.7"
+                    style="margin:0;padding:0;white-space:pre-wrap;overflow-wrap:anywhere;background-color:transparent;font-size:0.875rem;line-height:1.7"
                   >
                     {printed(reading)}
                   </pre>
@@ -182,7 +188,9 @@ export default pattern((s: PatternState<State>) => {
               ? (
                 <div style="display:grid;gap:1rem">
                   <p role="status" style="margin:0">
-                    {difference === 0
+                    {reading.lines.length === 0
+                      ? "The model found no lines in this text."
+                      : difference === 0
                       ? "The lines add up to the printed total."
                       : `The lines add up to ${
                         money(sum)
