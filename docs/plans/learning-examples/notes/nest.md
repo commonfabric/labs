@@ -82,7 +82,7 @@ create it in a handler.` It does not say that the whole list may be passed.
 
 A part solves one level. Inside the part, a list inside a list has the same limit
 again, so the riders in the cars of a day need a part for the day and another one
-for the car. That compiles.
+for the car. That compiles, and it works in a browser (`vp9.md`).
 
 ### When to use which form
 
