@@ -525,11 +525,16 @@ impl InstructionCheck<'_, '_, '_> {
                         s.instance_interface(&sub.target, *interface)?;
                     }
                 }
+                require(
+                    sub.mode != SubPlanMode::NewSpace || bindings.is_empty(),
+                    InvalidBinding,
+                )?;
                 self.instance_bindings(bindings, *sub_plan, sub)?;
                 0
             }
             Operation::PatternRef { sub_plan } => {
                 let sub = s.sub_plan(*sub_plan)?;
+                require(sub.mode != SubPlanMode::NewSpace, InvalidBinding)?;
                 require(
                     matches!(sub.target, SubPlanTarget::Plan { .. }),
                     InvalidReferenceOrigin,

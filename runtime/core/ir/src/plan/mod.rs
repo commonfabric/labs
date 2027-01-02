@@ -762,6 +762,7 @@ tagged! {
     SubPlanMode {
         0 => Once,
         1 => PerRow { query: QueryId },
+        2 => NewSpace,
     }
 }
 

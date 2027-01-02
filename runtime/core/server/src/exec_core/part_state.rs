@@ -28,6 +28,7 @@ impl Place {
             existence = labels.join_ids(&existence, label).ok()?;
         }
         let owner = match site.mode {
+            SubPlanMode::NewSpace => return None,
             SubPlanMode::Once => {
                 parent.map_or(Id::from_bytes(instance), |place| place.address.owner)
             }

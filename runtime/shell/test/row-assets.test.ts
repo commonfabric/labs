@@ -819,6 +819,49 @@ it("T-CLIENT-27 discloses and changes access for everyone in Chrome", () =>
     }
   }, true));
 
+it("SPACE-4 New room lists the root and delivers its invitation in one press", () =>
+  withPatterns(async ({ page, install, open }) => {
+    const file = await Deno.makeTempFile({ suffix: ".tsx" });
+    try {
+      await Deno.writeTextFile(
+        file,
+        `
+        import { createSpace, handler, pattern, type Default, type InstanceRef, type PatternState, type Verb, UI } from "@commonfabric/pattern-language";
+        type RoomState = { invitations: Default<{ guest: string }[], []> };
+        const invite = handler<{ name: string }, RoomState>(({ name }, s) => {
+          s.invitations.push({ guest: name });
+        });
+        export const Room = pattern((s: PatternState<RoomState>) => ({
+          invite: invite(s), count: s.invitations.length, [UI]: <p>{s.invitations.length}</p>
+        }));
+        type RoomRef = InstanceRef<{ invite: Verb<{ name: string }>; count: number }>;
+        type List = { rooms: Default<{ room: RoomRef }[], []> };
+        const add = handler<void, List>((_, s) => {
+          const room: RoomRef = createSpace(Room);
+          room.invite({ name: "Ben" });
+          s.rooms.push({ room });
+        });
+        export default pattern((s: PatternState<List>) => ({
+          add: add(s),
+          [UI]: <div>
+            <button onClick={add(s)}>New room</button>
+            {s.rooms.map((entry) => <strong>Invitations {entry.room.count}</strong>)}
+          </div>
+        }));`,
+      );
+      await open(await install(file, "root"));
+      await page.getByRole("button", { name: "New room" }).click();
+      const rooms = page.locator("strong").filter({ hasText: "Invitations 1" });
+      await rooms.waitFor({ timeout: 15000 });
+      expect(await page.getByRole("dialog").count()).toBe(0);
+      await page.reload();
+      await rooms.waitFor({ timeout: 15000 });
+      expect(await rooms.count()).toBe(1);
+    } finally {
+      await Deno.remove(file);
+    }
+  }));
+
 it("T-CLIENT-27 creates a room with everyone and a named principal in Chrome", () =>
   withPatterns(async ({ page, cli, install, open, recipient }) => {
     const file = await Deno.makeTempFile({ suffix: ".tsx" });
@@ -1372,9 +1415,9 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         expect(await ada.getByRole("dialog").count()).toBe(0);
         await settled(ada);
         await ada.locator("cf-space-act button").click();
-        await approve(ada, source, group, '"grants": []');
         const address = ada.locator("main").getByText(/^cf:\/\/.*\/~root$/);
         const room = (await address.innerText({ timeout: 45000 })).trim();
+        expect(await ada.getByRole("dialog").count()).toBe(0);
         expect(room).not.toBe(source);
         expect(room).not.toBe(manager);
         const space = spaceDigest(room.split("/")[3]);
