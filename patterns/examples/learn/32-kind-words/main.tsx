@@ -60,7 +60,12 @@ const chooseTone = handler<{ tone: Tone }, State>(({ tone }, s) => {
   s.tone = tone;
 });
 
-const ask = handler<void, State>((_, s) => {
+/**
+ * Each question costs money. `attempt` is the last one that the page knew, so
+ * the second of two quick presses asks nothing.
+ */
+const ask = handler<{ attempt: number }, State>(({ attempt }, s) => {
+  if (attempt !== s.attempt) return;
   if (s.letter.trim() === "") throw new Error("Write what you want to say.");
   s.asked = s.letter;
   s.askedTone = s.tone;
@@ -117,6 +122,7 @@ export default pattern((s: PatternState<State>) => {
   return {
     letter: s.letter,
     askedTone: s.askedTone,
+    attempt: s.attempt,
     waiting: answer.pending,
     problem: answer.error,
     suggestion,
@@ -126,7 +132,7 @@ export default pattern((s: PatternState<State>) => {
     [TITLE]: "Kind words",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#7a4b8f", dark: "#d3a9e6" } }}>
-        <main style="display:grid;grid-template-columns:repeat(auto-fit, minmax(18rem, 1fr));align-items:start;gap:2rem;width:100%;max-width:76rem;box-sizing:border-box;margin:0 auto;padding:2rem 1rem">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(18rem, 1fr));align-items:start;gap:2rem;width:100%;max-width:76rem;box-sizing:border-box;margin:0 auto;padding:2rem 1rem">
           <section style="display:grid;gap:1rem">
             <h1 style="margin:0;font-size:1.25rem">What I want to say</h1>
             <cf-textarea
@@ -159,7 +165,8 @@ export default pattern((s: PatternState<State>) => {
                 color="primary"
                 variant="solid"
                 disabled={answer.pending}
-                onClick={ask(s)}
+                onClick={() =>
+                  ask(s)({ attempt: s.attempt })}
               >
                 Suggest a kinder letter
               </cf-button>
@@ -212,7 +219,10 @@ export default pattern((s: PatternState<State>) => {
               ? (
                 <div style="display:grid;justify-items:start;gap:1rem">
                   <p role="status" style="margin:0">{explain(answer.error)}</p>
-                  <cf-button variant="outline" onClick={ask(s)}>
+                  <cf-button
+                    variant="outline"
+                    onClick={() => ask(s)({ attempt: s.attempt })}
+                  >
                     Try again
                   </cf-button>
                 </div>
@@ -233,7 +243,10 @@ export default pattern((s: PatternState<State>) => {
                     >
                       Use this letter
                     </cf-button>
-                    <cf-button variant="outline" onClick={ask(s)}>
+                    <cf-button
+                      variant="outline"
+                      onClick={() => ask(s)({ attempt: s.attempt })}
+                    >
                       Write another
                     </cf-button>
                     <cf-button variant="ghost" onClick={dismiss(s)}>
@@ -267,7 +280,7 @@ export default pattern((s: PatternState<State>) => {
               </p>
             )}
           </section>
-        </main>
+        </div>
       </cf-theme>
     ),
   };

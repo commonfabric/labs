@@ -90,7 +90,18 @@ export const advises = test("finds harsh words without a model", (t) => {
     ada.fills(field("Your note"), "Nevertheless, mustard… You MUST\nhave to!"),
     ada.sees(page.phrases, ["have to", "must"]),
     ada.fills(field("Your note"), "  "),
-    ada.sends(page.ask, undefined).refused("handler"),
+    ada.sends(page.ask, { attempt: 0 }).refused("handler"),
+  ];
+});
+
+export const quick = test("asks once for two quick presses", (t) => {
+  const ada = t.owner("Ada");
+  const page = KindWords({});
+  return [
+    // The page still showed the first state when the second press came.
+    ada.sends(page.ask, { attempt: 0 }),
+    ada.sends(page.ask, { attempt: 0 }),
+    ada.sees(page.attempt, 1),
   ];
 });
 
