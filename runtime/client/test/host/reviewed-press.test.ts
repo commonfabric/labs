@@ -267,6 +267,9 @@ async function page(
 
   /** How many pages old the oldest waiting gesture was at each paint. */
   const waited: number[] = [];
+
+  /** How many pages old each gesture was when the core got it. */
+  const overtaken: number[] = [];
   const frames = new Set<() => void>();
 
   /** What the page does 150 ms after a press, as long as it waits. */
@@ -553,7 +556,8 @@ async function page(
       unsubscribe: () => reply({ changes: [] }),
     },
     codec: {
-      encodeGesture({ payload }) {
+      encodeGesture({ payload }, behind = 0) {
+        overtaken.push(behind);
         taken.push(payload?.value ?? payload?.message ?? "press");
         return none;
       },
@@ -692,6 +696,7 @@ async function page(
     refusals,
     made,
     waited,
+    overtaken,
     predictions,
     confirmations,
     dialogs,
@@ -1000,6 +1005,21 @@ describe("a press on a reviewed control", () => {
     await f.settled();
     expect(f.waited).not.toContain(0);
     expect(f.sent).toHaveLength(2);
+    expect(f.refusals).toEqual([]);
+  });
+
+  it("sends the values of the page that has the typed text", async () => {
+    await using f = await page([0]);
+    f.type("Hello");
+    await f.press();
+    expect(f.sent).toHaveLength(1);
+    // The typed text also changes what the button passes to its handler.
+    f.change({ kind: "Baseline" });
+    f.deliver({ 0: "Hello" }, [committed(1)]);
+    f.paint();
+    await f.settled();
+    expect(f.sent).toHaveLength(2);
+    expect(f.overtaken).toEqual([0, 0]);
     expect(f.refusals).toEqual([]);
   });
 

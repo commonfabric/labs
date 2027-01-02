@@ -385,6 +385,23 @@ impl Viewer {
     /// Hands a message to the core with its delivery number, which counts
     /// neither a nonce nor a new session. `mode` is the tag's high nibble.
     fn deliver(&mut self, message: &ServerMessage, mode: u8) {
+        self.receive(message, mode);
+        let oldest = self
+            .queued
+            .iter()
+            .min()
+            .copied()
+            .unwrap_or(self.paint_count);
+        let mut request = timed(b"CRAB\x01".to_vec());
+        request.extend((self.paint_count - oldest).to_le_bytes());
+        let batch = self.core.tick(&request);
+        if let Some(event) = self.paint(b'T', batch) {
+            assert!(self.restated.replace(event).is_none());
+        }
+    }
+
+    /// Hands over a message as `deliver` does, before the next paint.
+    fn receive(&mut self, message: &ServerMessage, mode: u8) {
         self.delivered += 1;
         let mut bytes = message.encode().unwrap();
         self.received.extend(&bytes);
@@ -407,18 +424,6 @@ impl Viewer {
         if matches!(message, ServerMessage::First(_)) {
             let count = u32::from_le_bytes(*count) as usize;
             self.held = hashes.as_chunks::<32>().0[..count].to_vec();
-        }
-        let oldest = self
-            .queued
-            .iter()
-            .min()
-            .copied()
-            .unwrap_or(self.paint_count);
-        let mut request = timed(b"CRAB\x01".to_vec());
-        request.extend((self.paint_count - oldest).to_le_bytes());
-        let batch = self.core.tick(&request);
-        if let Some(event) = self.paint(b'T', batch) {
-            assert!(self.restated.replace(event).is_none());
         }
     }
 
@@ -1338,6 +1343,18 @@ impl Harness {
         while !viewer.view.elements.iter().any(|el| el.text == text) {
             viewer.frame().await;
         }
+    }
+
+    /// Hands the next update to the core of a viewer, which does not paint it yet.
+    #[allow(dead_code)]
+    pub async fn arrives(&mut self, index: usize) {
+        let viewer = &mut self.viewers[index];
+        let message = viewer.message().await;
+        viewer.receive(&message, 0);
+        let ServerMessage::Frame(frame) = message else {
+            panic!("Expected a frame, got {message:?}")
+        };
+        viewer.advance(&frame);
     }
 
     /// Stage a gesture separately to model two users acting on the same baseline.

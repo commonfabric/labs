@@ -206,7 +206,8 @@ that person may read the values that led to the `throw` and the page may show
 them.
 
 A press sends the values that the page showed to the person, also if an update
-or an earlier press has changed them since. A handler that counts adds to the
+or an earlier press has changed them since. What the person had typed before
+the press is always part of these values. A handler that counts adds to the
 stored value itself, as in `s.count += 1`, and does not take the sum from the
 button. Two quick presses then count twice. The browser cancels a reviewed
 press if the control, row or disclosure changes before activation. After

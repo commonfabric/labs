@@ -812,10 +812,11 @@ export async function timeWriters<L extends Load>(
         connection.rtt,
         connection.mbps,
       );
-      await explained(
-        browser,
-        () =>
-          serve(prepared.apps.version, copy, async (local) => {
+      await serve(
+        prepared.apps.version,
+        copy,
+        (local) =>
+          explained(browser, async () => {
             const watch = async (file: string) => {
               const tab = new Tab(await browser.newPage());
               await network(tab.page, net.rtt);

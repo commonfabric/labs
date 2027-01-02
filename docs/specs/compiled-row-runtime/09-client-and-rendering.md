@@ -109,10 +109,12 @@ dedicated worker.
   person made a gesture and before the core takes it, because of an update, a
   new baseline or an earlier gesture. The gesture then uses the values that
   the page showed when the person made it, as long as its element still stands
-  for the same row and view. If the element has gone, for example because the
-  conditional part around it closed, or stands for another row or view, the
-  client refuses the gesture for lack of evidence and tells the person that
-  the page changed. The client keeps the earlier values of an element for as
+  for the same row and view. That includes what follows from everything that the
+  person had typed or chosen before: the control showed it at once, and the
+  rest of the page may not have had it yet. If the element has gone, for example
+  because the conditional part around it closed, or stands for another row or
+  view, the client refuses the gesture for lack of evidence and tells the person
+  that the page changed. The client keeps the earlier values of an element for as
   long as a gesture that was made on them can wait. It forgets them as soon as
   the element stands for another row or view, or the person may no longer read
   a value of the row (CLIENT-21), and then refuses a gesture that needs them.
@@ -121,10 +123,12 @@ dedicated worker.
   grant position alone is no reason to forget them, because most of them take
   nothing from the person. Any other row that leaves the page stays in the
   earlier pages until the client forgets them, and a gesture on it is refused.
-  This holds for a gesture with evidence too. CLIENT-65 says which delivery
-  its evidence names. A gesture that a separate confirmation follows counts as
-  made at the confirmation, and the server refuses it if the control then
-  stands for another action or row than the one that the person reviewed.
+  This holds for a gesture with evidence too, except for the arguments of one
+  that the person made before the server had confirmed what it discloses
+  (CLIENT-67). CLIENT-65 says which delivery its evidence names. A gesture that
+  a separate confirmation follows counts as made at the confirmation, and the
+  server refuses it if the control then stands for another action or row than
+  the one that the person reviewed.
 - **CLIENT-11.** A text field's editing state stays in its component. A handle
   carries the field's value in and out under the component's debounce. A value
   that arrives from the core does not replace text a person is composing. It
