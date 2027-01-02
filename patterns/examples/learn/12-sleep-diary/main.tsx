@@ -5,9 +5,10 @@
  * Keeps a diary of sleep and draws the last thirty nights as one picture.
  * A new diary shows an example month, until somebody saves the first night.
  *
- * New here: loops that go through all rows, averages, and a chart that a
- * function builds from the rows. `chart.ts` has the loops, and `times.ts` reads
- * and writes times of day.
+ * New here: functions with a loop that make something from all rows, such as an
+ * average or the lines of a chart, and `find`, which gives the first row that
+ * passes a test. `chart.ts` has the loops, and `times.ts` reads and writes times
+ * of day.
  */
 
 import {
@@ -67,14 +68,14 @@ const save = handler<Entry, State>((e, s, { utcDay }) => {
   if (e.morning === "" || e.asleep === "" || e.awake === "") {
     throw new Error("Enter the day and both times.");
   }
-  const morning = Temporal.PlainDate.from(e.morning);
+  const date = Temporal.PlainDate.from(e.morning);
   // `utcDay` is the day in UTC. When somebody in Sydney gets up, the day there
   // is often one day ahead of it, so the handler takes that day as well.
-  if (Temporal.PlainDate.compare(morning, dateOf(utcDay + 1)) > 0) {
+  if (Temporal.PlainDate.compare(date, dateOf(utcDay + 1)) > 0) {
     throw new Error("This morning is still to come.");
   }
   // A date field takes "27" as the year 27.
-  if (morning.year < 1900) {
+  if (date.year < 1900) {
     throw new Error("Write all four digits of the year.");
   }
   const awake = minutesOf(e.awake);
@@ -82,14 +83,17 @@ const save = handler<Entry, State>((e, s, { utcDay }) => {
   // Somebody who woke up at 6:45 and fell asleep at 22:45 did so the day before.
   const asleep = time > awake ? time - 1440 : time;
   const hours = (awake - asleep) / 60;
-  // A text that is no time gives `NaN`, and every comparison with it is false.
+  // `minutesOf` can give `NaN`, and every comparison with it is false.
   if (!(hours > 0 && hours <= 18)) {
     throw new Error("Check the times. A night has up to 18 hours here.");
   }
+  // `from` also reads "20270123". Every row has the form "2027-01-23", which the
+  // date field and the comparisons below need.
+  const morning = date.toString();
   // Saving the same morning again corrects it.
-  const night = s.nights.find((row) => row.morning === e.morning);
+  const night = s.nights.find((row) => row.morning === morning);
   if (night === undefined) {
-    s.nights.push({ morning: e.morning, asleep, awake });
+    s.nights.push({ morning, asleep, awake });
   } else {
     night.asleep = asleep;
     night.awake = awake;

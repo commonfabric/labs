@@ -5,9 +5,13 @@ export function dateOf(utcDay: number): Temporal.PlainDate {
   return new Temporal.PlainDate(1970, 1, 1).add({ days: utcDay });
 }
 
-/** Reads a text such as "06:45" as minutes from midnight. */
+/**
+ * Reads a text such as "06:45" as minutes from midnight. A text that is no time
+ * of day, such as "98:00", gives `NaN`, because no clock shows it.
+ */
 export function minutesOf(time: string): number {
-  return Number(time.slice(0, 2)) * 60 + Number(time.slice(3, 5));
+  const minutes = Number(time.slice(0, 2)) * 60 + Number(time.slice(3, 5));
+  return timeOf(minutes) === time ? minutes : NaN;
 }
 
 /** The opposite of `minutesOf`. It gives "22:45" for 1365 and also for -75. */

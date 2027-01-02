@@ -69,7 +69,28 @@ export const refuses = test("refuses a night that cannot be", (t) => {
     ada.presses(button("Save this night")).refused("handler"),
     ada.fills(field("Morning"), "0023-11-14"),
     ada.presses(button("Save this night")).refused("handler"),
+    // The fields send no such texts, but a program can.
+    ada.sends(diary.save, {
+      morning: "2023-11-14",
+      asleep: "98:00",
+      awake: "99:99",
+    }).refused("handler"),
     ada.sees(diary.isExample, true),
+  ];
+});
+
+export const otherForm = test("keeps one night for each morning", (t) => {
+  const ada = t.owner("Ada");
+  const diary = SleepDiary({});
+  return [
+    ada.sends(diary.save, {
+      morning: "20231114",
+      asleep: "23:00",
+      awake: "06:00",
+    }),
+    ada.presses(button("Correct this night")),
+    ada.sees(diary.count, 1),
+    ada.sees(diary.average, "7 h 0 min"),
   ];
 });
 
