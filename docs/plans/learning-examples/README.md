@@ -65,16 +65,16 @@ policy, and have no order. They stay as they are.
 | --- | --- | --- | --- |
 | 16 | `recipe-box` | Cook from a recipe and change the servings | Markdown, taking a text apart, building a text from its parts |
 | 17 | `pocket-journal` | Write a few lines a day and find them again | `searchText`, highlighted results, a collaborative text |
-| 18 | `flash-cards` | Learn vocabulary with spaced repetition | Progress through a tagged union, keys, scheduling |
+| 18 | `flash-cards` | Learn vocabulary with spaced repetition | `PerUser`, progress through a tagged union, keys, scheduling |
 | 19 | `bank-import` | Paste a statement and see where the money went | Reading CSV and JSON, reporting bad lines, a preview before saving |
-| 20 | `itinerary` | A trip across time zones | `Temporal.ZonedDateTime`, a map, a timeline |
+| 20 | `itinerary` | A trip across time zones | `Temporal.ZonedDateTime`, a map drawn as SVG, a timeline |
 
 ### Level 5: several people
 
 | Number | Pattern | Use | New |
 | --- | --- | --- | --- |
 | 21 | `family-chores` | Whose turn it is | Principals, profiles through `Wish`, roles |
-| 22 | `movie-night` | Agree on a film | One vote per person, `PerUser`, a result that changes live |
+| 22 | `movie-night` | Agree on a film | One vote per person, a result that changes live |
 | 23 | `trip-split` | Settle what a group spent | Rows that name people, an algorithm in a module, immediate feedback for a press |
 | 24 | `gift-exchange` | Draw names so that each person sees only their own | `Confidential`, checking what another person receives |
 | 25 | `cooking-together` | See who is at which step of a recipe | `Presence`, several live cursors |
@@ -85,7 +85,7 @@ policy, and have no order. They stay as they are.
 | --- | --- | --- | --- |
 | 26 | `habit-garden` | Habits that grow as plants | A pattern used as an element, inputs and outputs |
 | 27 | `trip-binder` | One page per day of a trip | Creating instances in a handler, showing their views |
-| 28 | `family-wall` | A wall of whatever the family made | `Members`, instances of unknown patterns |
+| 28 | `family-wall` | A wall of whatever the family made | Rows with an `InstanceRef`, instances of unknown patterns |
 | 29 | `widget-tray` | Choose which small tools are on a page | `PatternRef`, `bind` |
 | 30 | `reading-club` | A club that reads from each member's shelf | Reading rows and queries of another instance, `isUnavailable` |
 
@@ -182,7 +182,7 @@ read.
 | 08 to 10 | yes | yes |
 | 11 to 13 | yes | |
 | 14 and 15 | yes | |
-| 16 to 18 | yes | |
+| 16 to 18 | yes | yes |
 | 19 and 20 | yes | |
 | 21 and 22 | yes | |
 | 23 to 25 | | |
