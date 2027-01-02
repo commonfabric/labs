@@ -156,6 +156,7 @@ to compare with after an own attempt.
 | 8 | `house-rules` | A flat share proposes rules, and a rule needs everybody's yes |
 | 8 | `message-in-a-bottle` | Letters that only the person they are for can read |
 | 8 | `flat-hunt` | Friends look for a flat, and the ratings of each one open when everybody has rated it |
+| 8 | `choir` | A choir plans rehearsals, and each singer keeps private notes on the songs. Added after a new reader wrote it |
 
 ## Order of work
 

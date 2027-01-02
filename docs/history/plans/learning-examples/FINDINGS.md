@@ -8,7 +8,7 @@ reason: "Findings about the language and the runtime at commit 831a237e45, from 
 # What the learning examples show about the language and the runtime
 
 This report sums up the notes in [`notes/`](notes/). They were written while
-forty numbered examples and 28 practice patterns were built, checked and used in
+forty numbered examples and 29 practice patterns were built, checked and used in
 a browser, and while fifteen readers who did not know the language each wrote one
 pattern. It is for the person who decides what to repair first.
 
@@ -37,7 +37,9 @@ and of the people who use a pattern.
   21 of the 68 patterns were changed, and a form with several fields still fails
   on a slow page (finding 1). The second press of a double click often reaches
   another button, for example "Remove" of the next row. 45 patterns were changed
-  because of it (finding 4).
+  because of it (finding 4). A draft declared as `compiled.md` recommends,
+  `PerSession<Confidential<…>>`, is often refused when the person saves it
+  ([choir](notes/choir.md)).
 - **The compiler refuses common forms, and its message does not name the
   cause.** A list inside a list, a list that the page computes, and starting
   rows beside `once` are the main ones (findings 3, 5, 9 and 11). The compiler
@@ -1482,7 +1484,7 @@ could link from its start.
 | Work with local arrays and records | Computed differences are rounded before they are compared. No early `return` in a callback, no `Map` as a result, no change of a local record |
 | Create an instance in a handler | The pattern needs a name. The instance stays when its row is removed |
 | Read another instance's rows | `isUnavailable` is for fields, `myRole` for queries. A removed instance looks like a closed one |
-| Choose the lifetime and the readers | Repair the example of a profile |
+| Choose the lifetime and the readers | Repair the example of a profile. That a press which saves a `PerSession<Confidential<…>>` draft, which the section recommends, is refused if the handler also writes a field that is no list ([choir](notes/choir.md)) |
 | Choose the lifetime and the readers | A value for a role belongs in an instance of its own (finding 7) |
 | Show each reader the rows they may read | That a new member of the group of readers blocks the removal of older rows, until the runtime permits it ([w3](notes/w3.md)) |
 | New: Keep a value closed until a condition holds | The list that nobody is shown, as in `flat-hunt`, when a label is better, and `once` for the opening, so that an undo does not close it again ([flat](notes/flat.md)) |
