@@ -558,9 +558,15 @@ pub enum ArraySource {
     Capture(Id, Datum),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type AllocateSpace = dyn Fn(SubPlanUseId, Id) -> Option<Id>;
+
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    /// Maps the event's allocation to a stable handle for a new space's root.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub new_space: Option<Rc<AllocateSpace>>,
     /// On a page, the stored lists delivered in full for handler predictions.
     /// The server reads its own snapshot.
     pub prediction_lists: Option<Rc<PlanKeys<RelationId>>>,
