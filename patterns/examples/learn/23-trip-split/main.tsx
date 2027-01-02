@@ -395,8 +395,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                   <button
                     type="submit"
                     style={submit}
-                    onClick={() =>
-                      added({ title: s.newTitle, amount: s.newAmount })}
+                    onClick={() => added({})}
                   >
                     Add
                   </button>

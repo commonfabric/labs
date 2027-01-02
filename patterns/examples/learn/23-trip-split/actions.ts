@@ -128,13 +128,17 @@ export const editAmount = handler<{ value: string }, State>(({ value }, s) => {
   s.newAmount = value;
 });
 
-/** Adds something that the sender paid. */
-export const add = handler<{ title: string; amount: string }, State>(
+/**
+ * Adds something that the sender paid. The form sends no values, and the handler
+ * takes them from `s`. What the page shows can lack the last letter if somebody
+ * presses right after typing it.
+ */
+export const add = handler<{ title?: string; amount?: string }, State>(
   ({ title, amount }, s, { issuer }) => {
     const me = s.people.find((p) => p.principal === issuer);
     if (me === undefined) throw new Error("Join the trip first.");
-    const name = title.trim();
-    const cents = centsIn(amount);
+    const name = (title ?? s.newTitle).trim();
+    const cents = centsIn(amount ?? s.newAmount);
     if (name === "") throw new Error("What did you pay for?");
     if (name.length > 80) throw new Error("Use a shorter name.");
     // The page computes all balances from this list, and it has to stay small
