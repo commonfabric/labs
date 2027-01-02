@@ -518,22 +518,24 @@ the work of the server but for a row that refers to another row or to an instanc
 which R2.3 and R3.2 change.
 
 **R2.11.** The browser runs a handler that reads a wish or a field of another
-instance if the page has all the values that this run reads. Otherwise the press
-waits. The server also sends what it found for a wish that only the handlers of
-the page read. It does not send a field of an instance for a handler alone: the
-page has such a field if one of its views shows it.
+instance if the page has all the values that this run reads, and the whole of
+each list that it searches. Otherwise the press waits. The server also sends
+what it found for a wish that only the handlers of the page read. It does not
+send a field of an instance for a handler alone: the page has such a field if
+one of its views shows it.
 
 **R2.10.** The page asks for the bytes of a file by the place where it shows the
 file (EFFECT-59). The server cannot find this place in a view that the page
-computed. So the page also names the file, and the server looks for it in the rows,
-the looked-up values and the finished views that it sent to this page. It checks
-this again when it reads the bytes, as it does for a place. A name alone gives no
-access: the server refuses a file that it did not send to the page. A press that
-moves or copies a picture shows it at once. An event that brings a file from the
-device still waits for the server, which checks that the file was uploaded. A guest
-still asks for a file by its place, and the server finishes the view of such a
-guest. Most lists with pictures also read names from Home. This change comes after
-R2.3 for that reason: alone it completes 10 of the 849 controls.
+computed. So the page also names the file, and the server looks for it in the
+rows, the looked-up values and the finished views that it sent to this page.
+When it reads the bytes it also checks that the page would still get the file
+now, as it does for a place. A name alone gives no access: the server refuses a
+file that it did not send to the page. A press that moves or copies a picture
+shows it at once. An event that brings a file from the device still waits for
+the server, which checks that the file was uploaded. A guest still asks for a
+file by its place, and the server finishes the view of such a guest. Most lists
+with pictures also read names from Home. This change comes after R2.3 for that
+reason: alone it completes 10 of the 849 controls.
 
 ### R3. One store in memory
 

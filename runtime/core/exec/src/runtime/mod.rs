@@ -35,6 +35,10 @@ pub(crate) use commonfabric_core_kernel::index::Seen;
 pub(crate) use std::collections::BTreeSet as Seen;
 
 pub mod collaborative;
+#[cfg(not(target_arch = "wasm32"))]
+mod together;
+#[cfg(not(target_arch = "wasm32"))]
+pub use together::{Together, admit_calls, caused_by};
 mod value;
 mod withheld;
 mod world;

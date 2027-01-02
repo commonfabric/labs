@@ -504,9 +504,10 @@ starts with a u32 that no count can have:
 | `0xfffffffe` | The role of the viewer as a byte: 0 sender, 1 reader, 2 writer, 3 owner                                                                                                                   |
 | `0xfffffffd` | The members of the space: a list of 32-byte identifier, role byte, and subject byte. Subject 0 is everybody, 1 has a 32-byte principal, and 2 has the name of a group as text             |
 | `0xfffffffc` | The places whose embedded pattern is not drawn: a list of u32 parent, u32 template, 32-byte row and u32 slot                                                                              |
-| `0xfffffffb` | The views that the page computes: a list of u32                                                                                                                                           |
-| `0xfffffffa` | The addresses of links: a list of UTF-8 blob and list of 32-byte rows or instances. An address that ends in `cfrow1:` lacks the identifier of its row, which the reader adds for each one |
-| `0xfffffff9` | The looked-up values, in a blob                                                                                                                                                           |
+| `0xfffffffb` | The removed rows that the rows of the page refer to: a list of 32-byte rows                                                                                                               |
+| `0xfffffffa` | The views that the page computes: a list of u32                                                                                                                                           |
+| `0xfffffff9` | The addresses of links: a list of UTF-8 blob and list of 32-byte rows or instances. An address that ends in `cfrow1:` lacks the identifier of its row, which the reader adds for each one |
+| `0xfffffff8` | The looked-up values, in a blob                                                                                                                                                           |
 | `0xffffffff` | The windows of instances and patterns that the server draws inside the page, as listed below                                                                                              |
 
 A window is a u32 parent, u32 template, 32-byte row, u32 slot, 32-byte instance,

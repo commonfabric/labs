@@ -67,8 +67,8 @@ views. An instance added to a space begins with finished views for the whole
 page. So does a root with a field private to one person, a computed link, title
 or image, a reviewed control, or a value of another instance.
 `exec_core/holds.rs` then tests which individual views can use rows. A view with
-such an image or control stays finished, and the other views of its page can use
-rows. A view with such a link or title, or with a value of another instance,
+such a control stays finished, and the other views of its page can use rows. A
+view with such a link, title or image, or with a value of another instance,
 stays finished too if the page is of a version that cannot compute it.
 
 143 of the 186 entries have a page. The table counts the reasons for finished
@@ -173,17 +173,17 @@ server has to do these things:
     page is of a version that can use them. Otherwise the view stays finished. A
     view that reads an ordered index keeps its window even if a later
     installation removes the index.
-- **Leave out the finished views** that read only such rows. This includes
-  text fields such as `value={item.title}`. If a component may not have the
-  text, the page leaves the text control or editor blank, by the same rule as
-  the server.
+- **Leave out the finished views** that read only such rows. This includes text
+  fields such as `value={item.title}`. If a component may not have the text, the
+  page leaves the text control blank, by the same rule as the server.
 
-The server keeps its projection for checking the next change. It considers
-holds for views that a predicted handler changes, including counts and lists
-outside the control's template. Unrelated lists keep their windows and
-delta resume. A view with a file, a reviewed control or an editor of shared text stays
-with the server for now. So does a view with an embedded
-pattern if the server draws the parts of the page or the browser opens each of
+The server keeps its projection for checking the next change. It considers holds
+for views that a predicted handler changes, including counts and lists outside
+the control's template. Unrelated lists keep their windows and delta resume. A
+view with a reviewed control or an editor of shared text stays with the server
+for now, and so does a view with a file for a guest or on a page of a version
+that cannot name a file in its request. A view with an embedded pattern stays
+there if the server draws the parts of the page or the browser opens each of
 them by itself. A tab keeps sending its selections for a collection even when
 its complete rows replace a window. Where the browser cannot identify all the
 controls needed for a later change of hold, the views that read these controls

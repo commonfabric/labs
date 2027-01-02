@@ -105,6 +105,28 @@ fn a_policy_about_readers_alone_leaves_a_write_predictable() {
     }
 }
 
+/// Only the server applies the rules of a module policy.
+#[test]
+fn a_module_policy_keeps_a_write_from_being_predictable() {
+    let mut plan = fixture();
+    let effects = &mut plan.handlers.get_mut(&HANDLE).unwrap().effects;
+    effects.creates.insert(RELATION);
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.fields.get_mut(&FIELD).unwrap().floor = Some(POLICY);
+    assert!(admits(&plan));
+    let clauses = &mut plan.policies.get_mut(&POLICY).unwrap().confidentiality;
+    clauses.clauses.insert(PolicyClause {
+        alternatives: [PolicyAtom {
+            kind: atom_kind::MODULE_POLICY,
+            parameters: vec![],
+            guards: Default::default(),
+            evidence: Default::default(),
+        }]
+        .into(),
+    });
+    assert!(!admits(&plan));
+}
+
 /// A field can name several rules. The server checks all of them.
 #[test]
 fn a_rule_beside_another_one_can_ask_for_evidence() {

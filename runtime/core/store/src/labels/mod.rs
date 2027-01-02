@@ -287,6 +287,28 @@ impl LabelPosition {
     }
 }
 
+// Each ID is an integer primary key. A scalar subquery takes the last
+// key in one seek and returns NULL for an empty table.
+const LABEL_HEADS: &str = "SELECT
+    (SELECT id FROM label_atoms ORDER BY id DESC),
+    (SELECT id FROM label_dict ORDER BY id DESC),
+    (SELECT id FROM policies ORDER BY id DESC),
+    (SELECT id FROM grants ORDER BY id DESC)";
+
+fn read_heads(row: &rusqlite::Row<'_>) -> rusqlite::Result<[Option<u64>; 4]> {
+    Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?])
+}
+
+/// Atom and class IDs start at zero. Policy and grant positions start at one.
+fn label_heads(atoms: usize, classes: usize, position: MemoPosition) -> [Option<u64>; 4] {
+    [
+        (atoms as u64).checked_sub(1),
+        (classes as u64).checked_sub(1),
+        Some(position.policy).filter(|&id| id > 0),
+        Some(position.grants).filter(|&id| id > 0),
+    ]
+}
+
 /// The decoded records of the label tables, which only grow. A connection keeps
 /// them, so the next load reads just the records that follow.
 ///
@@ -296,6 +318,7 @@ impl LabelPosition {
 #[derive(Default)]
 pub(crate) struct LabelCache {
     version: Option<(i64, u64)>,
+    writer: Option<binding::WriterMark>,
     identity: Option<DatabaseIdentity>,
     atoms: Vec<StoredAtom>,
     atom_ids: Arc<BTreeMap<StoredAtom, u32>>,
@@ -307,12 +330,14 @@ pub(crate) struct LabelCache {
 }
 
 impl LabelCache {
-    /// Whether the tables still hold every record of this prefix.
-    fn precedes(
-        &self,
+    /// Checks the saved prefix and advances its read mark when the writer
+    /// confirms that a local commit left all four tables unchanged.
+    fn validate(
+        &mut self,
         db: &binding::ReadOnlyDb<'_>,
         identity: DatabaseIdentity,
         version: Option<(i64, u64)>,
+        writer: Option<(&Snapshot<'_>, &Store)>,
     ) -> Result<bool> {
         if self.identity != Some(identity) {
             return Ok(false);
@@ -324,27 +349,24 @@ impl LabelCache {
         {
             return Ok(old == data);
         }
-        let heads: Vec<[u64; 4]> = db.query(
-            "SELECT (SELECT coalesce(max(id)+1,0) FROM label_atoms),
-                    (SELECT coalesce(max(id)+1,0) FROM label_dict),
-                    (SELECT coalesce(max(id),0) FROM policies),
-                    (SELECT coalesce(max(id),0) FROM grants)",
-            [],
-            |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?]),
-        )?;
-        let kept = [
-            self.atoms.len() as u64,
-            self.classes.len() as u64,
-            self.position.policy,
-            self.position.grants,
-        ];
-        // Equal lengths alone cannot validate a replacement in place.
-        if kept == heads[0]
-            && let (Some((old, _)), Some((data, _))) = (self.version, version)
-        {
-            return Ok(old == data);
+        // Even a growing table can have a rewritten class in its prefix.
+        // Only the writer can rule out an external commit after a local one.
+        let changed = matches!((self.version, version),
+            (Some((old, _)), Some((data, _))) if old != data);
+        if changed {
+            let (Some((snapshot, store)), Some(mark)) = (writer, &self.writer) else {
+                return Ok(false);
+            };
+            if !snapshot.writer_unchanged(store, mark)? {
+                return Ok(false);
+            }
         }
-        Ok(kept.iter().zip(&heads[0]).all(|(kept, head)| kept <= head))
+        let heads = db.query(LABEL_HEADS, [], read_heads)?[0];
+        let kept = label_heads(self.atoms.len(), self.classes.len(), self.position);
+        if changed && kept == heads {
+            self.version = version;
+        }
+        Ok(kept.iter().zip(&heads).all(|(kept, head)| kept <= head))
     }
 }
 
@@ -379,7 +401,7 @@ impl LabelStore {
         let writer = store.writer_mark()?;
         let mut rejected = None;
         let mut labels = store
-            .read(|snapshot| binding_result(Self::load(snapshot), &mut rejected))
+            .read(|snapshot| binding_result(Self::load_with_writer(snapshot, store), &mut rejected))
             .map_err(|error| restore_error(error, rejected))?;
         if labels.identity != Some(store.db().identity()?) {
             return Err(Error::Write(
@@ -429,8 +451,15 @@ impl LabelStore {
     }
 
     /// Rebuilds a read-only label state from the same snapshot as its rows.
+    /// A changed SQLite data version requires a full read without the writer.
     pub fn load(snapshot: &Snapshot<'_>) -> Result<Self> {
-        Self::load_cached(&snapshot.db().read_only(), Some(snapshot.db()))
+        Self::load_cached(&snapshot.db().read_only(), Some(snapshot), None)
+    }
+
+    /// Loads the snapshot's committed labels. The writer can distinguish
+    /// its own commits from changes on another SQLite connection.
+    pub fn load_with_writer(snapshot: &Snapshot<'_>, store: &Store) -> Result<Self> {
+        Self::load_cached(&snapshot.db().read_only(), Some(snapshot), Some(store))
     }
 
     pub(crate) fn load_for_writer(store: &Store) -> Result<Self> {
@@ -440,17 +469,25 @@ impl LabelStore {
     }
 
     pub(crate) fn load_db(db: &binding::ReadOnlyDb<'_>) -> Result<Self> {
-        Self::load_cached(db, None)
+        Self::load_cached(db, None, None)
     }
 
-    fn load_cached(db: &binding::ReadOnlyDb<'_>, reader: Option<&Database>) -> Result<Self> {
+    fn load_cached(
+        db: &binding::ReadOnlyDb<'_>,
+        snapshot: Option<&Snapshot<'_>>,
+        store: Option<&Store>,
+    ) -> Result<Self> {
+        let reader = snapshot.map(Snapshot::db);
         let identity = db.identity()?;
         let version = reader.and_then(Database::snapshot_version);
         let cache = reader.map(|db| &db.labels);
         // A load that fails leaves nothing behind.
         let mut kept = cache.map(|cache| cache.take()).unwrap_or_default();
-        if !kept.precedes(db, identity, version)? {
+        if !kept.validate(db, identity, version, snapshot.zip(store))? {
             kept = LabelCache::default();
+        }
+        if let Some(store) = store {
+            kept.writer = store.writer_mark()?;
         }
         let mut labels = Self {
             identity: Some(identity),
@@ -862,18 +899,8 @@ impl LabelStore {
         {
             return Err(Error::Write("label state belongs to a different database"));
         }
-        let heads: Vec<[Option<i64>; 4]> = db.query(
-            "SELECT (SELECT max(id) FROM label_atoms), (SELECT max(id) FROM label_dict),
-                    (SELECT max(id) FROM policies), (SELECT max(id) FROM grants)",
-            [],
-            |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?]),
-        )?;
-        let expected = [
-            self.atoms.len().checked_sub(1).map(|id| id as i64),
-            self.classes.len().checked_sub(1).map(|id| id as i64),
-            Some(self.position.policy as i64).filter(|&id| id > 0),
-            Some(self.position.grants as i64).filter(|&id| id > 0),
-        ];
+        let heads = db.query(LABEL_HEADS, [], read_heads)?;
+        let expected = label_heads(self.atoms.len(), self.classes.len(), self.position);
         if self.identity != Some(identity) || heads.as_slice() != [expected] {
             return Err(Error::Write(
                 "label state is stale; reopen it before writing",

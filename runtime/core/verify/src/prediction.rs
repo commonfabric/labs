@@ -40,14 +40,8 @@ pub fn predictable(
     }
     // The browser knows who may read a value, so it can check a rule about
     // readers. It has no evidence of who wrote a value or how.
-    let readers_only = |id: PolicyId| {
-        plan.policies.get(&id).is_some_and(|rule| {
-            rule.integrity == IntegrityExpr::None
-                && rule.authorship.is_none()
-                && rule.represented_principal.is_none()
-                && rule.authorized_writers.is_none()
-        })
-    };
+    let readers_only =
+        |id: PolicyId| (plan.policies.get(&id)).is_some_and(PolicyDef::session_local);
     // A writable input names its column by row type. Several relations
     // can share the type, so all possible destinations must be ordinary.
     let ordinary = |relation: &RelationDef, field| {

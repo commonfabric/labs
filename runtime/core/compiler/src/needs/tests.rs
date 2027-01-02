@@ -64,7 +64,8 @@ fn a_handler_needs_what_its_list_calls_need() {
 #[test]
 fn a_value_of_another_instance_is_a_member() {
     let of = |shown| needs_of("s.address = \"here\";", shown)[1];
-    assert!(!of("item.title").members);
+    let own = of("item.title");
+    assert!(!own.members && !own.elsewhere, "{own:?}");
     let field = of("item.other?.value ?? 0");
     assert!(field.members && !field.elsewhere, "{field:?}");
 }
