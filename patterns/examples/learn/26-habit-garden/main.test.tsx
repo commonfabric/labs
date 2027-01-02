@@ -1,0 +1,78 @@
+/**
+ * Waters, sows and digs up, alone and as two people. A test does not press
+ * buttons inside `Plant`, so it sends the events that these buttons send.
+ */
+
+import { button, test, wait } from "@commonfabric/pattern-language/test";
+import HabitGarden from "./main.tsx";
+
+export const grows =
+  test("a plant grows for each person who keeps the habit", (t) => {
+    const ada = t.owner("Ada");
+    const ben = t.writer("Ben");
+    const garden = HabitGarden({
+      habits: [{ name: "Floss", kind: "tulip", earlier: 12 }],
+    });
+    return [
+      ada.sees(garden.summary, "0 of 1 in bloom"),
+      ada.sends(
+        garden.water,
+        ({ read }) => ({ habit: read(garden.habits)[0] }),
+      ),
+      ben.sees(garden.summary, "0 of 1 in bloom"),
+      ben.sends(
+        garden.water,
+        ({ read }) => ({ habit: read(garden.habits)[0] }),
+      ),
+      ada.sees(garden.summary, "1 of 1 in bloom"),
+      // A second press on the same day takes only the own water back.
+      ben.sends(
+        garden.water,
+        ({ read }) => ({ habit: read(garden.habits)[0] }),
+      ),
+      ada.sees(garden.summary, "0 of 1 in bloom"),
+    ];
+  });
+
+export const droops = test("a plant is thirsty after three dry days", (t) => {
+  const ada = t.owner("Ada");
+  const garden = HabitGarden({
+    habits: [{ name: "Floss", kind: "tulip", earlier: 0 }],
+  });
+  return [
+    ada.sends(garden.water, ({ read }) => ({ habit: read(garden.habits)[0] })),
+    wait({ days: 2 }),
+    ada.sees(garden.summary, "0 of 1 in bloom"),
+    wait({ days: 1 }),
+    ada.sees(garden.summary, "0 of 1 in bloom, 1 thirsty"),
+    ada.sends(garden.water, ({ read }) => ({ habit: read(garden.habits)[0] })),
+    ada.sees(garden.summary, "0 of 1 in bloom"),
+  ];
+});
+
+export const sowsAndDigsUp = test("sows a habit and digs it up", (t) => {
+  const ada = t.owner("Ada");
+  const garden = HabitGarden({ habits: [] });
+  return [
+    ada.sends(garden.sow, { name: "  ", kind: "tulip" }).refused("handler"),
+    ada.sends(garden.sow, { name: " Floss ", kind: "tulip" }),
+    ada.sees(garden.habits, [{ name: "Floss", kind: "tulip" }]),
+    ada.sends(garden.water, ({ read }) => ({ habit: read(garden.habits)[0] })),
+    ada.lacks(button("Dig up Floss")),
+    ada.presses(button("Tidy the bed")),
+    ada.presses(button("Dig up Floss")),
+    ada.sees(garden.habits, []),
+  ];
+});
+
+export const readersOnlyLook = test("a reader cannot water", (t) => {
+  const ada = t.owner("Ada");
+  const cleo = t.reader("Cleo");
+  const garden = HabitGarden({});
+  return [
+    ada.sees(garden.summary, "2 of 4 in bloom"),
+    cleo.sends(garden.water, ({ read }) => ({ habit: read(garden.habits)[0] }))
+      .refused("role"),
+    cleo.lacks(button("Tidy the bed")),
+  ];
+});
