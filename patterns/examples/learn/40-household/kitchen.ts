@@ -12,6 +12,7 @@ import type {
   Evening,
   State as Dinners,
 } from "../14-week-of-meals/dinners.ts";
+import type { People } from "../people.ts";
 import { weekdayOf } from "./calendar.ts";
 
 /** What to buy for a dinner. Neither of the two examples knows that. */
@@ -41,7 +42,7 @@ export interface Cook {
 }
 
 /** The state of both examples, and what connects them. */
-export interface State extends Dinners, Groceries {
+export interface State extends Dinners, Groceries, People {
   recipes: Default<Recipe[], [
     { dinner: "Lentil soup"; needs: "Red lentils, Carrots, Coconut milk" },
     {
@@ -216,6 +217,9 @@ export const cook = handler<{ day: number; on: boolean }, State>(
     if (!on) {
       if (cooking?.by === issuer) s.cooks.remove(cooking);
       return;
+    }
+    if (!s.people.some((p) => p.principal === issuer)) {
+      throw new Error("Join the family first.");
     }
     if (cooking === undefined) {
       s.cooks.push({ day, by: issuer });

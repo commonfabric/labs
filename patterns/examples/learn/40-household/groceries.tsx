@@ -181,16 +181,21 @@ export const Groceries = pattern((p: PatternState<Input>) => {
                     )}
                   </span>
                 </button>
+                {/* Closed, so that a double click removes only one thing. */}
                 {p.canChange && (
-                  <cf-button
-                    variant="ghost"
-                    color="neutral"
-                    size="lg"
-                    aria-label={`Remove ${item.name}`}
-                    onClick={() => p.remove({ item })}
-                  >
-                    ×
-                  </cf-button>
+                  <details style="align-self:start;padding-top:1rem;text-align:right">
+                    <summary aria-label={`More for ${item.name}`} style={quiet}>
+                      More
+                    </summary>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${item.name}`}
+                      style={chip(false)}
+                      onClick={() => p.remove({ item })}
+                    >
+                      Remove
+                    </button>
+                  </details>
                 )}
               </div>
             );

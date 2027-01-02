@@ -75,12 +75,26 @@ export const finish = handler<{ chore: Chore }, State>(
     }
     if (!s.chores.includes(chore)) throw new Error("That chore is gone.");
     const turns = s.turns.filter((t) => t.chore === chore);
+    const last = latest(turns);
     const today = dayIn(s.zone, time);
-    if (daysLeft(chore, latest(turns), s.zone, today) > 0) {
+    if (daysLeft(chore, last, s.zone, today) > 0) {
+      // The second of two quick presses finds the sender's own turn.
+      if (last?.by === issuer) return;
       throw new Error("Somebody has just done that.");
     }
     const mine = turns.filter((t) => t.by === issuer);
     for (const turn of outdated(mine, today)) s.turns.remove(turn);
     s.turns.push({ chore, by: issuer, at: time });
+  },
+);
+
+/** Does what `undo` of 21 does, until the day of the home ends. */
+export const undo = handler<{ chore: Chore }, State>(
+  ({ chore }, s, { issuer, time }) => {
+    const last = latest(s.turns.filter((t) => t.chore === chore));
+    if (last === undefined) return;
+    if (dayIn(s.zone, last.at) !== dayIn(s.zone, time)) return;
+    if (last.by !== issuer) throw new Error("Somebody else did this one.");
+    s.turns.remove(last);
   },
 );

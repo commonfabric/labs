@@ -96,6 +96,62 @@ export const clock = test("a chore is done until the home's midnight", (t) => {
   ];
 });
 
+export const undoes = test("an undo works until the home's midnight", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const home = Household({});
+  return [
+    ada.sends(home.join, { name: "Ada" }),
+    ben.sends(home.join, { name: "Ben" }),
+    ada.sends(home.moveHome, { zone: "Australia/Sydney" }),
+    ada.presses(button("Done: Feed the cat", home)),
+    // The second of two quick presses does nothing.
+    ada.sends(
+      home.finish,
+      ({ read }) => ({ chore: read(home.chores)[1].chore }),
+    ),
+    // For Ben it is news that somebody was faster.
+    ben.sends(
+      home.finish,
+      ({ read }) => ({ chore: read(home.chores)[1].chore }),
+    ).refused("handler"),
+    ben.sends(
+      home.undo,
+      ({ read }) => ({ chore: read(home.chores)[1].chore }),
+    ).refused("handler"),
+    // A new day has begun in UTC, but not in Sydney.
+    wait({ hours: 2 }),
+    ada.sees(home.chores, including([{ title: "Feed the cat", due: false }])),
+    ada.presses(button("Undo: Feed the cat", home)),
+    ada.sees(home.chores, including([{ title: "Feed the cat", due: true }])),
+    ada.presses(button("Done: Feed the cat", home)),
+    // On the next day in Sydney the turn stays, and it is Ben's turn.
+    wait({ hours: 13 }),
+    ada.sends(
+      home.undo,
+      ({ read }) => ({ chore: read(home.chores)[1].chore }),
+    ),
+    ada.sees(home.chores, including([{ title: "Feed the cat", who: "Ben" }])),
+  ];
+});
+
+export const cooks = test("who cooks has joined, and steps back alone", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const home = Household({});
+  return [
+    ada.sends(home.join, { name: "Ada" }),
+    ben.sends(home.cook, { day: 19675, on: true }).refused("handler"),
+    ben.sends(home.join, { name: "Ben" }),
+    ben.sends(home.cook, { day: 19675, on: true }),
+    // This does nothing, so Ben still cooks.
+    ada.sends(home.cook, { day: 19675, on: false }),
+    ada.sends(home.cook, { day: 19675, on: true }).refused("handler"),
+    ben.sends(home.cook, { day: 19675, on: false }),
+    ada.sends(home.cook, { day: 19675, on: true }),
+  ];
+});
+
 export const undone = test("an undo brings back whose turn it was", (t) => {
   const ada = t.owner("Ada");
   const ben = t.writer("Ben");

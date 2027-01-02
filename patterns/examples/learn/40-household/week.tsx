@@ -140,18 +140,23 @@ const Day = pattern((p: PatternState<DayInput>) => {
                 <span style={`${quiet};display:block`}>every {evening}</span>
               )}
             </span>
+            {/* Closed, so that a double click removes only one entry. */}
             {p.isOpen && (
-              <cf-button
-                variant="ghost"
-                color="neutral"
-                size="md"
-                aria-label={entry.weekday === undefined
-                  ? `Remove ${entry.title}`
-                  : `Remove ${entry.title} from every ${evening}`}
-                onClick={() => p.removeEntry({ entry })}
-              >
-                ×
-              </cf-button>
+              <details style="align-self:start;text-align:right">
+                <summary aria-label={`More for ${entry.title}`} style={quiet}>
+                  More
+                </summary>
+                <button
+                  type="button"
+                  aria-label={entry.weekday === undefined
+                    ? `Remove ${entry.title}`
+                    : `Remove ${entry.title} from every ${evening}`}
+                  style={chip(false)}
+                  onClick={() => p.removeEntry({ entry })}
+                >
+                  Remove
+                </button>
+              </details>
             )}
           </div>
         ))}
