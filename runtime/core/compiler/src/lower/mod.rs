@@ -134,6 +134,9 @@ struct Lower<'a, 'b> {
     arguments: Map<InputId, Trace>,
     providers: schema::Providers,
     plan: ExecutablePlan,
+    /// Finds a constant of the plan. An entry can be out of date, because a loop
+    /// that is lowered again drops its constants from the plan.
+    constants: Map<Constant, ConstantId>,
     lock: PlanLock,
     operations: Map<FunctionId, (String, String)>,
     /// The functions of `dates.ts` in use, by name and types of arguments.
@@ -564,6 +567,7 @@ pub(crate) fn build(
             arguments: Map::new(),
             providers,
             plan: emit::new_plan(LineageId(bytes)),
+            constants: Map::new(),
             lock,
             operations: Map::new(),
             dates: Map::new(),
@@ -1064,10 +1068,13 @@ impl Lower<'_, '_> {
     }
 
     fn intern_constant(&mut self, c: Constant) -> ConstantId {
-        if let Some(i) = self.plan.constants.iter().position(|x| *x == c) {
-            return ConstantId(i as u32);
+        if let Some(&id) = self.constants.get(&c)
+            && self.plan.constants.get(id.0 as usize) == Some(&c)
+        {
+            return id;
         }
         let id = ConstantId(self.plan.constants.len() as u32);
+        self.constants.insert(c.clone(), id);
         self.plan.constants.push(c);
         id
     }

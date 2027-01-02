@@ -1660,15 +1660,43 @@ A field of a list row can have its own scope, as in
 handler can give it a value in `push` or assign it later. The value then belongs
 to the person whom the handler runs for, or to their session if the field is
 `PerSession`. A person or a session without a value of its own reads the
-default. The field needs a `Default` for this: without one, an event that gives
-it a value is refused, also if its type allows `undefined`. `cf test` refuses
-every event that adds, changes or removes a row of a list with such a field.
+default. An optional field, as in `mine?: PerUser<string>`, needs none and then
+reads as `undefined`. So does one that a handler sets back to `undefined`. With
+a required field that has no `Default`, a person without a value sees the rest of
+the row and nothing in the place of the field. An event that needs the value
+fails. `cf check` lists a notice with the rule `DATA-23` for such a field,
+except in a wished list, whose provider stores the rows. A row, a record, a
+date and a file cannot be a default, so make a field of such a type optional.
+In a pattern test, a second session of the same person reads
+that person's `PerUser` value and has its own `PerSession` value.
 
 A value that a handler read from `Confidential` data makes the whole new row
 confidential, because the row then shows something about that value. So `push`
 cannot add such a row to a public list. Assign the value in another handler, in
 a later event. A field whose type is `Confidential` hides its own value, but not
 that the row exists.
+
+The same holds if the handler calls a verb of another instance in the same
+space, and a `Confidential` value decides what that verb does, for example
+whether it throws an error. If the call fails, the event stores nothing, so a
+change to a public field would show that the call did not fail. The event
+therefore stores nothing for any value. If the call fails, the event is refused
+for the reason of the call. If the call does not fail, it is refused with
+`policy`. Somebody who may not read the value is not told the reason. Make the
+public change in another event, or store it where only the readers of the value
+can read it.
+`PerUser` and `PerSession` alone do not limit the readers of a value. To clear a
+draft in the same event, declare it with readers, as in
+`PerSession<Confidential<Default<string, "">, Private>>`, where `Private` is
+`readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]`.
+If one of these handlers also calls an instance in another space, that call
+carries the limits of everything that decided any of them, including a value
+that only another handler read. A verb there cannot change a public field with
+it. In a space that not everybody can read, the call is also limited to the
+members of the space if any of these handlers reads stored data.
+If `once` sends the event, its answer and its error are for those who can read
+everything that decided one of the handlers. An output that uses them shows
+nothing to everybody else.
 
 An output can show a `Confidential` value and needs no declaration for this. It
 keeps the readers of the value, and nobody else gets it. If the type of the

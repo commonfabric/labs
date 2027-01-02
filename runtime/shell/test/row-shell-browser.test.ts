@@ -2681,7 +2681,7 @@ export default pattern((s:PatternState<Open>)=>({
         });
         await page.reload();
         const interrupted = page.getByText("Connection interrupted.");
-        await interrupted.waitFor();
+        await page.getByText("cannot open your Home").waitFor();
         refusals = 1;
         await draft.waitFor();
         expect(refused).toBeGreaterThanOrEqual(2);
@@ -2719,7 +2719,9 @@ export default pattern((s:PatternState<Open>)=>({
         });
         const loaded = page.waitForEvent("load");
         await page.getByLabel("Identity key file").setInputFiles(key);
-        await page.getByText("The server is busy. Trying again…").waitFor();
+        await page.getByText(
+          "The server is busy or cannot open your Home. Trying again…",
+        ).waitFor();
         refuse.next(1);
         await loaded;
         expect(refuse.refused).toBeGreaterThanOrEqual(2);
@@ -2744,7 +2746,9 @@ export default pattern((s:PatternState<Open>)=>({
         refuse.next(Infinity);
         await page.getByRole("button", { name: "New persona profile" }).click();
         // The person sees why nothing else happens.
-        await page.getByText("The server is busy. Trying again…").waitFor();
+        await page.getByText(
+          "The server is busy or cannot open your Home. Trying again…",
+        ).waitFor();
         refuse.alternate();
         await page.getByLabel("Identity key file").setInputFiles(key);
         const loaded = page.waitForEvent("load");
@@ -2871,7 +2875,9 @@ export default pattern((s:PatternState<Open>)=>({
         await page.getByRole("button", { name: "My Spaces" }).click();
         refuse.next(Infinity);
         await page.getByRole("button", { name: "New persona profile" }).click();
-        await page.getByText("The server is busy. Trying again…").waitFor();
+        await page.getByText(
+          "The server is busy or cannot open your Home. Trying again…",
+        ).waitFor();
         // Each attempt reads the server's address first.
         const address = "/.well-known/cf-server";
         const attempt = page.waitForRequest((r) => r.url().includes(address));

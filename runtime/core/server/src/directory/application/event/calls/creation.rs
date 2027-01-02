@@ -224,15 +224,15 @@ impl Delivery {
 }
 
 impl Execution<'_> {
-    /// Queues the genesis before any verb on the returned reference.
+    /// Registers the root for later calls in this event and returns its genesis.
     pub(in crate::directory::application::event) fn create_space(
         &self,
         installed: &InstancePlan,
         site: SubPlanUseId,
         handle: Id,
         label: Label,
-        effects: &mut Effects,
-    ) -> Result<(), ReasonClass> {
+        external: &mut BTreeMap<Id, ExternalInstance>,
+    ) -> Result<Outgoing, ReasonClass> {
         let SubPlanTarget::Plan { hash } = installed.plan.sub_plans[&site].target else {
             return Err(ReasonClass::Invalid);
         };
@@ -248,8 +248,8 @@ impl Execution<'_> {
             .and_then(|live| live.application.directory.upgrade())
             .ok_or(ReasonClass::Unavailable)?
             .hosts(to.space, true)?;
-        effects.external.insert(handle, to);
-        effects.calls.push(Outgoing {
+        external.insert(handle, to);
+        Ok(Outgoing {
             plan: installed.hash,
             to,
             creation: Some(Creation {
@@ -260,8 +260,7 @@ impl Execution<'_> {
             verb: VerbId(0),
             fields: BTreeMap::new(),
             label,
-        });
-        Ok(())
+        })
     }
 
     /// The runtime asks for an address only when the handler reaches the

@@ -194,6 +194,99 @@ export default pattern((s: PatternState<List>) => ({
     Ok(())
 }
 
+// A later local call reads a private limit. Both deliveries depend on its
+// success, including the argument of the verb queued behind the genesis.
+#[tokio::test]
+async fn creation_and_the_first_verb_carry_what_a_later_call_read() -> HostResult<()> {
+    use crate::{
+        directory::{
+            CreationPolicy, Directory,
+            routing::tests::{RuleSpace, connect},
+        },
+        lifecycle::Deployment,
+    };
+    let source = r#"
+import { createSpace, handler, pattern, type Confidential, type CurrentPrincipal, type Default, type InstanceRef, type PatternState, type PerUser, type Verb } from "@commonfabric/pattern-language";
+type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+type State = { limit: PerUser<Confidential<Default<number, 1>, Own>> };
+interface Checking { check: Verb<{ size: number }> }
+const check = handler<{ size: number }, State>(({ size }, s) => {
+  if (size > s.limit) throw new Error("Room full");
+});
+const Room = pattern<State, Checking>((s: PatternState<State>) => ({ check: check(s) }));
+type List = { guard?: InstanceRef<Checking> };
+const start = handler<void, List>((_, s) => {
+  const guard: InstanceRef<Checking> = Room({});
+  s.guard = guard;
+});
+const add = handler<void, List>((_, { guard }) => {
+  if (guard === undefined) throw new Error("Missing guard");
+  const room: InstanceRef<Checking> = createSpace(Room);
+  room.check({ size: 1 });
+  guard.check({ size: 1 });
+});
+export default pattern((s: PatternState<List>) => ({ start: start(s), add: add(s) }));"#;
+    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+    let (_lease, peer, _output) = connect(&host);
+    let dir = tempfile::tempdir()?;
+    let directory = Directory::open(
+        dir.path(),
+        CreationPolicy {
+            default: Some(2),
+            ..Default::default()
+        },
+    )?;
+    let list = RuleSpace::install(&directory, &peer, source, |_| {}).await?;
+    let shared = &directory.shared;
+    let mut turn = shared.turn(list.id).await.unwrap();
+    turn.slot.wake(shared, list.id)?;
+    list.submit(shared, &mut turn, 41, &peer, "start")?;
+    turn.slot.update(|live| {
+        let effects = live.application.effects.clone();
+        let (live, _, _) = live.application_event(
+            &peer,
+            &list.message(42, "add", None),
+            &shared.policy,
+            &effects,
+            None,
+        )?;
+        let routes = live.core.store().read(table::routes)?;
+        assert_eq!(routes.len(), 1);
+        let (space, actor) = routes[0];
+        let own = crate::exec_core::private(&did(&actor.0));
+        let first = live.next_call(&space, actor)?.unwrap();
+        assert!(first.call.creation.is_some());
+        assert!(
+            first
+                .call
+                .label
+                .confidentiality
+                .contains(&own.confidentiality[0])
+        );
+        let answer = Answer {
+            refusal: None,
+            unknown: false,
+            observation: None,
+        };
+        let live = live.settle_call(first, answer, &shared.policy)?;
+        let next = live.next_call(&space, actor)?.unwrap();
+        assert!(next.call.creation.is_none());
+        assert!(
+            next.call
+                .label
+                .confidentiality
+                .contains(&own.confidentiality[0])
+        );
+        let argument = next.call.fields.values().next().unwrap();
+        assert!(
+            argument.labels[0]
+                .confidentiality
+                .contains(&own.confidentiality[0])
+        );
+        Ok(live)
+    })
+}
+
 // SPACE-4, SPACE-7. Between restarts a single-thread runtime holds
 // scheduled deliveries until explicitly driven. Drop it with the directory.
 #[test]

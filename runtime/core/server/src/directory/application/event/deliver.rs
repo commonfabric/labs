@@ -5,18 +5,18 @@
 
 use super::{lent::Lenders, *};
 use crate::directory::application::{context, inputs, pattern};
-use crate::exec_core::{columns, composition};
+use crate::exec_core::{columns, composition, observed};
 use commonfabric_core_exec::{
     Reference, RowKey, World,
     cfc::Session,
     client::{BrowserPolicy, BrowserSession},
     eval::EventAllocations,
     runtime::{
-        Staged,
+        Staged, caused_by,
         collaborative::{Address, TextWrite},
     },
 };
-use commonfabric_core_kernel::{Clearance, Label, TimedLabel};
+use commonfabric_core_kernel::{Clearance, TimedLabel};
 use commonfabric_core_store::schema::outcome::ObservationLabel;
 use std::{collections::BTreeSet, ops::Deref};
 
@@ -248,6 +248,8 @@ pub(super) struct Calls<'a> {
     /// the person states.
     pub carried: Option<(&'a columns::Carried, &'a TimedLabel)>,
     pub revision: u64,
+    /// What the handlers of the event read, if it runs again with their label.
+    pub together: Option<&'a TimedLabel>,
     /// Whether the event's own instance has all its rows loaded.
     pub full: bool,
 }
@@ -284,19 +286,6 @@ pub(super) enum Delivered {
     /// The verb belongs to the event's own instance, which has only the rows
     /// that its first handler reads.
     Reload,
-}
-
-/// What the caller learns with an outcome that has this label. `None` if they
-/// may not know it.
-fn observed(
-    labels: &mut LabelDictionary,
-    viewer: &Clearance,
-    label: &TimedLabel,
-) -> Option<ObservationLabel> {
-    let shown = labels.can_access_id(viewer, label) == Ok(true);
-    let label = shown.then(|| labels.resolve(label).ok())??;
-    let label = super::super::bindings::portable(label)?;
-    Some(ObservationLabel { id: 0, label })
 }
 
 impl Execution<'_> {
@@ -340,6 +329,14 @@ impl Execution<'_> {
         // What chose the receiver also decides why a call fails.
         let mut cause = None;
         let called = self.call(calls, participants, sent, labels, fuel, &mut cause);
+        // The error of a rule's event depends on it as well.
+        if matches!(calls.input, Input::Issue(..))
+            && !matches!(called, Ok(Delivered::Ran(_)))
+            && let Some(cause) = &cause
+        {
+            let cause = labels.resolve(cause).map_err(|_| ReasonClass::Policy)?;
+            self.used.add(cause);
+        }
         match (called, cause) {
             // An event that waits for a space is sent again.
             (Err(class), Some(cause))
@@ -559,14 +556,7 @@ impl Execution<'_> {
             labels,
         ));
 
-        // What the callers read decided that there is a call. That the handler
-        // ran shows it, even if it reads no argument.
-        let shape = labels.resolve(&argument.label).map_err(unlabeled)?;
-        let caused = Label {
-            confidentiality: shape.confidentiality().to_vec(),
-            ..Default::default()
-        };
-        let trigger = labels.intern(caused).map_err(unlabeled)?;
+        let trigger = caused_by(&argument.label, labels).map_err(unlabeled)?;
         let (bindings, authority) = Default::default();
         let verified = destination.plan;
         let world = &part.world;
@@ -580,8 +570,11 @@ impl Execution<'_> {
         );
         evaluator.origin = EventOrigin::Engine;
         evaluator.allocations = Some(calls.allocations);
-        if !labels.is_public(&trigger) {
-            evaluator.trigger = Some(&trigger);
+        evaluator.trigger = Some(&trigger);
+        evaluator.together = calls.together;
+        if matches!(calls.input, Input::Issue(..)) {
+            self.used.begin();
+            evaluator.used = Some(&self.used);
         }
         let edits = self.edits_since(plan);
         evaluator.text_edits = Some(&edits);

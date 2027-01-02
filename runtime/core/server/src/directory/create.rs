@@ -2134,7 +2134,21 @@ impl SpaceSlot {
     }
 }
 
+/// A Home is registered to its own identity.
+fn registered_home(root: &Path, id: SpaceId) -> bool {
+    matches!(read_registration(root, id), Ok(Registration::Active { owner, .. }) if owner == id)
+}
+
 impl Shared {
+    /// Whether this server has the Home of `id`, even when it cannot read
+    /// the revocations there.
+    pub(super) fn has_home(&self, id: SpaceId) -> bool {
+        let Ok(_permit) = self.admit_local(id) else {
+            return false;
+        };
+        registered_home(&self.space_root(id), id)
+    }
+
     /// Whether this host answers for the revocations of `id`'s home. The first
     /// answer after a start, an eviction, an unmount or a revocation that
     /// failed puts the revocations in the home's files on record.
@@ -2148,8 +2162,7 @@ impl Shared {
         loop {
             let state = self.revocations_read.state(id);
             let root = self.space_root(id);
-            if !matches!(read_registration(&root, id), Ok(Registration::Active {owner,..}) if owner == id)
-            {
+            if !registered_home(&root, id) {
                 return false;
             }
             if state.known {

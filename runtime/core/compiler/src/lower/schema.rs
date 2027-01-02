@@ -1724,6 +1724,22 @@ impl Lower<'_, '_> {
                 if optional && !attribute_present(f) && attribute(f, "Default").is_some() {
                     return Err(policy_error("optional fields cannot also have defaults"));
                 }
+                let own = FieldUse { relation, field };
+                // The provider of a wished list stores its rows.
+                if self.plan.interface.field_scopes.contains_key(&own)
+                    && row.collection.as_ref().is_some_and(|f| wish(f).is_none())
+                    && !(optional || attribute_present(f))
+                    && attribute(f, "Default").is_none()
+                {
+                    let list = parent.rsplit('.').next().unwrap_or(parent);
+                    let message = format!(
+                        "Each person or session has its own value for `{name}` of the rows of \
+                         `{list}`, and the field has no `Default`. Whoever has no value yet sees \
+                         nothing in its place. An event that needs the value fails. Declare it \
+                         as `{name}?` to handle this case"
+                    );
+                    self.notice(file, declared, "DATA-23", &message);
+                }
                 let default = attribute(f, "Default")
                     .map(|value| self.default_value(ty, value))
                     .transpose()?
