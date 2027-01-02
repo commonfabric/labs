@@ -84,6 +84,12 @@ export const finds = test("marks the words that a search found", (t) => {
     ]),
     ada.fills(field("Search the journal"), "submarine"),
     ada.sees(journal.found, []),
+
+    // The search begins with the third letter.
+    ada.fills(field("Search the journal"), "he"),
+    ada.sees(journal.found, []),
+    ada.fills(field("Search the journal"), "her"),
+    ada.sees(journal.found, (found) => found.length >= 2),
   ];
 });
 
@@ -114,5 +120,38 @@ export const keepsMarkdown = test("marks no word inside an address", (t) => {
       "A heron, see [heron facts](https://heron.example/heron), " +
       "https://heron.example and `heron`. Café Zürich. **日**本語の**日記**。",
     ]),
+  ];
+});
+
+export const shortens = test("shows the best 20 pages of a search", (t) => {
+  const ada = t.owner("Ada");
+  const journal = PocketJournal({
+    entries: [
+      { day: "2026-05-01", text: "Rain again." },
+      { day: "2026-05-02", text: "Rain again." },
+      { day: "2026-05-03", text: "Rain again." },
+      { day: "2026-05-04", text: "Rain again." },
+      { day: "2026-05-05", text: "Rain again." },
+      { day: "2026-05-06", text: "Rain again." },
+      { day: "2026-05-07", text: "Rain again." },
+      { day: "2026-05-08", text: "Rain again." },
+      { day: "2026-05-09", text: "Rain again." },
+      { day: "2026-05-10", text: "Rain again." },
+      { day: "2026-05-11", text: "Rain again." },
+      { day: "2026-05-12", text: "Rain again." },
+      { day: "2026-05-13", text: "Rain again." },
+      { day: "2026-05-14", text: "Rain again." },
+      { day: "2026-05-15", text: "Rain again." },
+      { day: "2026-05-16", text: "Rain again." },
+      { day: "2026-05-17", text: "Rain again." },
+      { day: "2026-05-18", text: "Rain again." },
+      { day: "2026-05-19", text: "Rain again." },
+      { day: "2026-05-20", text: "Rain again." },
+      { day: "2026-05-21", text: "Rain again." },
+    ],
+  });
+  return [
+    ada.fills(field("Search the journal"), "rain"),
+    ada.sees(journal.found, (found) => found.length === 20),
   ];
 });

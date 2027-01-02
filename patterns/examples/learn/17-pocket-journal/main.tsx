@@ -50,8 +50,17 @@ interface State {
    */
   pageDay: Default<string, "">;
 
+  /** What the search field holds, and the part of it that is searched for. */
   query: PerSession<Default<string, "">>;
+  words: PerSession<Default<string, "">>;
 }
+
+/**
+ * How many of the entries that a search found the page shows. Marking the words
+ * takes much work, and a common word is in hundreds of entries after two years.
+ * Without a limit, such a search would need more work than a page may do.
+ */
+const MOST = 20;
 
 /** Moves the open page into the journal. A day has only one entry. */
 const closePage = handler<void, State>((_, s, ctx) => {
@@ -94,17 +103,38 @@ const write = handler<{ text: string }, State>(({ text }, s) => {
   s.page.applyChanges([{ from: end, to: end, insert: text }]);
 });
 
+/**
+ * What to search for. Nearly every word of a journal begins with one of a few
+ * letters. So somebody who types the first letters of "garden" would ask for more
+ * work than a page may do. One or two letters from A to Z search for nothing yet.
+ * In Chinese and Japanese, a word can be that short.
+ */
+function searchable(query: string): string {
+  const words = query.trim();
+  return /^[a-z]{1,2}$/i.test(words) ? "" : words;
+}
+
+/** What the page says about a search, for the number of entries that it found. */
+function countText(found: number): string {
+  if (found === 0) return "No page has these words.";
+  if (found === 1) return "1 page";
+  if (found < MOST) return `${found} pages`;
+  return `The ${MOST} pages that fit best`;
+}
+
 const search = handler<{ query: string }, State>(({ query }, s) => {
   s.query = query;
+  s.words = searchable(query);
 });
 
 export default pattern((s: PatternState<State>, { utcDay }) => {
   const today = s.pageDay === "" ? dayFrom(utcDay) : s.pageDay;
   // With `prefix`, the last word can be unfinished: "gard" finds "gardener".
-  const hits = searchText(s.entries, s.query, {
+  // The best hits come first.
+  const hits = searchText(s.entries, s.words, {
     fields: (entry) => [entry.text],
     prefix: true,
-  });
+  }).slice(0, MOST);
   return {
     page: s.page.slice(0),
     entries: s.entries.map((entry) => ({ day: entry.day, text: entry.text })),
@@ -168,7 +198,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                 oncf-input={(e) => search(s)({ query: e.value })}
               />
             </div>
-            {s.query.trim() === ""
+            {s.words === ""
               ? (
                 <div>
                   {s.entries.toSorted((a, b) => a.day < b.day ? 1 : -1).map((
@@ -199,11 +229,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
               : (
                 <div>
                   <p role="status" style="margin:0 0 1rem">
-                    {hits.length === 0
-                      ? "No page has these words."
-                      : hits.length === 1
-                      ? "1 page"
-                      : `${hits.length} pages`}
+                    {countText(hits.length)}
                   </p>
                   {hits.map((hit) => (
                     <article style="padding:1rem 0;border-top:1px solid var(--cf-theme-color-border)">
