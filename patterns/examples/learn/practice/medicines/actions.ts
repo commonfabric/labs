@@ -35,7 +35,7 @@ export const mark = handler<
   State
 >((e, s, ctx) => {
   const today = clockIn(s.zone, ctx.time).day;
-  if (e.day > today || e.day < today - 1) {
+  if (e.day !== today && e.day !== today - 1) {
     throw new Error("A new day has begun. Look at the page again.");
   }
   // The page never shows older doses, and a list that only grows makes it slow.

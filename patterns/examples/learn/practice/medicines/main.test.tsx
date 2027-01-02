@@ -350,3 +350,18 @@ export const full = test("holds thirty medicines and stays open", (t) => {
     ada.presses(button("Remove Medicine 30")),
   ];
 });
+
+export const strange = test("marks only a whole day", (t) => {
+  const ada = t.owner("Ada");
+  const box = Medicines({});
+  return [
+    // The clock of a test starts on day 19675. This would be between two days.
+    ada.sends(box.mark, ({ read }) => ({
+      medicine: read(box.medicines)[0],
+      time: "Morning",
+      day: read(box.now).day - 0.5,
+      taken: true,
+    })).refused("handler"),
+    ada.sees(box.summary, "0 of 5 taken"),
+  ];
+});

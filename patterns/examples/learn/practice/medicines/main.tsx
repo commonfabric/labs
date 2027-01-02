@@ -44,6 +44,7 @@ import {
   isShown,
   isTaken,
   lasts,
+  type Medicine,
   progress,
   supply,
 } from "./medicine.ts";
@@ -65,6 +66,9 @@ import {
   WARNING,
 } from "./styles.ts";
 
+/** A medicine in the list of one time of day. */
+type Dose = { medicine: Medicine; time: TimeOfDay };
+
 export default pattern((s: PatternState<State>, { time }) => {
   // The page is computed again every quarter of an hour, and so it changes to
   // the new day while it is open. A whole hour would be too long, because the
@@ -84,13 +88,13 @@ export default pattern((s: PatternState<State>, { time }) => {
   // element around it. `day-plan` explains this. Here one medicine can be in
   // several lists, so each dose carries its time.
   const morning = s.medicines.filter((m) => isShown(taken, m, "Morning"))
-    .map((medicine) => ({ medicine, time: "Morning" as TimeOfDay }));
+    .map((medicine): Dose => ({ medicine, time: "Morning" }));
   const noon = s.medicines.filter((m) => isShown(taken, m, "Noon"))
-    .map((medicine) => ({ medicine, time: "Noon" as TimeOfDay }));
+    .map((medicine): Dose => ({ medicine, time: "Noon" }));
   const evening = s.medicines.filter((m) => isShown(taken, m, "Evening"))
-    .map((medicine) => ({ medicine, time: "Evening" as TimeOfDay }));
+    .map((medicine): Dose => ({ medicine, time: "Evening" }));
   const bedtime = s.medicines.filter((m) => isShown(taken, m, "Bedtime"))
-    .map((medicine) => ({ medicine, time: "Bedtime" as TimeOfDay }));
+    .map((medicine): Dose => ({ medicine, time: "Bedtime" }));
   const planned = morning.length + noon.length + evening.length +
     bedtime.length;
   const summary = progress(taken.length, planned);
