@@ -69,6 +69,11 @@ export const alone = test("fills in the fields without a model", (t) => {
     wait(1),
     ada.sees(hunt.problem, "Timeout"),
     ada.sees(hunt.doubt, "The address is missing. The rent is missing."),
+    ada.fills(field("Address"), "4 Linden Row"),
+    ada.sees(
+      hunt.doubt,
+      "This address does not stand in the text. The rent is missing.",
+    ),
     ada.fills(field("Address"), "14 Linden Row"),
     // Two numbers are no rent, so nobody saves 148030 for 1480 + 30.
     ada.fills(field("Rent"), "1480 + 30"),

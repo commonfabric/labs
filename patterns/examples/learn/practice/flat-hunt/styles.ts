@@ -14,7 +14,7 @@ export const wrap = "white-space:normal;overflow-wrap:anywhere";
 export const sheet =
   "display:grid;gap:1rem;min-width:0;padding:1.25rem;border:1px solid var(--cf-theme-color-border);border-radius:0.75rem;background-color:var(--cf-theme-color-surface)";
 export const halves =
-  "display:grid;grid-template-columns:repeat(auto-fit,minmax(16rem,1fr));gap:1.25rem;align-items:start";
+  "display:grid;grid-template-columns:repeat(auto-fit,minmax(13.5rem,1fr));gap:1.25rem;align-items:start";
 export const original =
   "margin:0;padding:0.875rem;max-height:20rem;overflow-y:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-family:inherit;font-size:0.875rem;line-height:1.5;border-left:3px solid var(--cf-theme-color-accent);background-color:var(--cf-theme-color-background)";
 export const label = "display:grid;gap:0.25rem;font-size:0.875rem";

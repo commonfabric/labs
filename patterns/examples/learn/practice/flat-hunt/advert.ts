@@ -77,15 +77,21 @@ export function rentIn(text: string): number | undefined {
   return rent > 0 ? rent : undefined;
 }
 
+/** The words of a text in small letters, with one space around each. */
+function words(text: string): string {
+  return ` ${text.toLowerCase().replace(/[\s.,;:!?()"/-]+/g, " ").trim()} `;
+}
+
 /**
  * What a person should look at twice, because it does not stand in the text. The
  * rent can be a sum of two numbers, so this is a hint and no refusal.
  */
 export function doubts(text: string, address: string, rent: string): string {
   const open: string[] = [];
-  const street = (address.trim().split(/[,\n]/)[0] ?? "").trim().toLowerCase();
-  if (street === "") open.push("The address is missing.");
-  else if (!text.toLowerCase().replace(/\s+/g, " ").includes(street)) {
+  // With the spaces, "14 Linden Row" is not found in "114 Linden Row".
+  const street = words(address.trim().split(/[,\n]/)[0] ?? "");
+  if (street.trim() === "") open.push("The address is missing.");
+  else if (!words(text).includes(street)) {
     open.push("This address does not stand in the text.");
   }
   const found = rentIn(rent);
