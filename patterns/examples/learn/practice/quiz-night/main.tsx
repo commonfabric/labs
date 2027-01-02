@@ -118,15 +118,24 @@ export default pattern((s: PatternState<State>, { viewer }) => {
 
               {!opened && me !== undefined && !answered && (
                 <div style={column}>
-                  {/* `oncf-submit` is the Enter key. */}
-                  <cf-input
-                    aria-label="Your answer"
-                    inputmode="decimal"
-                    placeholder="A number"
-                    value={typed}
-                    oncf-input={write(s)}
-                    oncf-submit={() => lockIn({ question })}
-                  />
+                  {
+                    /* Each question has a field of its own. One field for all
+                      would keep its text when the others go on, and the next key
+                      would store that text for the new question. `oncf-submit`
+                      is the Enter key. */
+                  }
+                  {s.questions.filter((one) => one === question).map((one) => (
+                    <cf-input
+                      aria-label="Your answer"
+                      inputmode="decimal"
+                      placeholder="A number"
+                      value={typed}
+                      oncf-input={(e) =>
+                        write(s)({ question: one, value: e.value })}
+                      oncf-submit={() =>
+                        lockIn({ question: one })}
+                    />
+                  ))}
                   <p role="status" style="margin:0">
                     {draft === undefined
                       ? "Only numbers count. The closest one gets the point."

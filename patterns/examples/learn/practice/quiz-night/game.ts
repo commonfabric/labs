@@ -186,10 +186,12 @@ export const goOnWithout = handler<RequiresOwner<{ person: Person }>, State>(
 
 type Typed = { detail: { value: string } };
 
-export const write = handler<Typed, State>((e, s) => {
-  s.draft = e.detail.value;
-  s.draftFor = s.current ?? s.questions.at(0);
-});
+export const write = handler<{ question: Question; value: string }, State>(
+  ({ question, value }, s) => {
+    s.draft = value;
+    s.draftFor = question;
+  },
+);
 
 export const writeQuestion = handler<Typed, State>((e, s) => {
   s.newQuestion = e.detail.value;
