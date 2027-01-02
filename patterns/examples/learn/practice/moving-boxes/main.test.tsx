@@ -44,17 +44,26 @@ export const packs = test("puts each thing into its own box", (t) => {
 export const folds = test("folds only an empty box", (t) => {
   const ada = t.owner("Ada");
   const move = MovingBoxes({
-    boxes: [{ number: 1, room: "Kitchen" }, { number: 2, room: "Study" }],
+    boxes: [
+      { number: 1, room: "Kitchen" },
+      { number: 2, room: "Study" },
+      { number: 3, room: "Bedroom" },
+    ],
     things: [{ name: "Kettle", box: 1 }],
   });
   return [
     ada.sends(move.fold, ({ read }) => ({ box: read(move.boxes)[0] }))
       .refused("handler"),
     ada.sends(move.fold, ({ read }) => ({ box: read(move.boxes)[1] })),
-    ada.sees(move.boxes, [{ number: 1, room: "Kitchen" }]),
+    ada.sees(move.boxes, [{ number: 1 }, { number: 3 }]),
     ada.sends(move.addBox, { room: " " }).refused("handler"),
     ada.sends(move.addBox, { room: "Hall" }),
-    ada.sees(move.boxes, [{ number: 1 }, { number: 2, room: "Hall" }]),
+    // Two boxes with the number 3 would show the same things.
+    ada.sees(move.boxes, [
+      { number: 1 },
+      { number: 3 },
+      { number: 4, room: "Hall" },
+    ]),
   ];
 });
 

@@ -8,6 +8,9 @@
  * list inside the list of boxes, and an inner list cannot use the row around
  * it, neither in its `filter` nor in its `map`. Here the box is an input, and a
  * list can use the inputs.
+ *
+ * A part can hold parts in the same way, such as a day with cars and a car with
+ * riders. The day then takes the whole list of riders too, and passes it on.
  */
 
 import {
