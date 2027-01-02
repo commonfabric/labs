@@ -163,11 +163,16 @@ export const typeStory = handler<{ value: string }, State>(({ value }, s) => {
 /**
  * Keeps what the sender remembers. Each person has one story for each moment
  * and writes only that one, so nobody can change the words of somebody else.
+ *
+ * The button sends no text. What the page shows can lack the last letter if
+ * somebody presses right after typing it, and the stored draft has it.
  */
-export const tell = handler<{ moment: Moment; text: string }, State>(
-  ({ moment, text }, s, { issuer }) => {
+export const tell = handler<{ moment: Moment }, State>(
+  ({ moment }, s, { issuer }) => {
+    // The second of two quick presses finds no draft.
+    if (s.draft === undefined) return;
     const me = member(s.people, issuer);
-    const words = text.trim();
+    const words = s.draft.trim();
     const mine = s.stories.find((t) => t.moment === moment && t.by === me);
     if (mine === undefined) {
       if (words === "") throw new Error("Write what you remember.");

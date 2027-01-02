@@ -275,7 +275,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     disabled={s.draft === undefined}
                     style={SUBMIT}
                     onClick={() =>
-                      keep({ moment: open, text })}
+                      keep({ moment: open })}
                   >
                     Save your story
                   </button>
