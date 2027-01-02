@@ -318,8 +318,11 @@ export default pattern((s: PatternState<State>) => {
                 </cf-button>
               )}
               {last === undefined && s.evening > 1 && (
+                // On the right, where a second quick press on "Good night" does
+                // not hit it.
                 <cf-button
                   variant="outline"
+                  style="margin-left:auto"
                   onClick={() => setEvening(s)({ evening: s.evening - 1 })}
                 >
                   Not asleep yet, go back
