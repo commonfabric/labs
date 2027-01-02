@@ -57,7 +57,7 @@ export const together = test("two people tick the same job", (t) => {
   ];
 });
 
-export const removes = test("only a job that is not paid can go", (t) => {
+export const leavesOut = test("leaves out only an unpaid job", (t) => {
   const ada = t.owner("Ada");
   const cleo = t.reader("Cleo");
   const room = Room({
@@ -66,11 +66,22 @@ export const removes = test("only a job that is not paid can go", (t) => {
   });
   return [
     // Ada's page still showed the job as open when Ben ticked it.
-    ada.sends(room.remove, ({ read }) => ({ job: read(room.jobs)[0] }))
-      .refused("handler"),
+    ada.sends(
+      room.leaveOut,
+      ({ read }) => ({ job: read(room.jobs)[0], out: true }),
+    ).refused("handler"),
     ada.presses(control("checkbox", "Done: Lamp")),
-    ada.presses(button("Remove: Lamp")),
-    ada.sees(room.jobs, []),
+    ada.presses(button("Leave out: Lamp")),
+    ada.sees(room.sums, { cost: 0, paid: 0, jobs: 0, done: 0 }),
+    ada.presses(button("Put back: Lamp")),
+    ada.sees(room.sums, { cost: 140, paid: 0, jobs: 1, done: 0 }),
+    // Ben did it while Ada left it out.
+    ada.presses(button("Leave out: Lamp")),
+    ada.sends(
+      room.setDone,
+      ({ read }) => ({ job: read(room.jobs)[0], done: true }),
+    ),
+    ada.sees(room.sums, { cost: 140, paid: 140, jobs: 1, done: 1 }),
     ada.fills(field("Name of the room"), " Entrance "),
     ada.sees(room.name, "Entrance"),
     ada.presses(button("Paint it clay")),

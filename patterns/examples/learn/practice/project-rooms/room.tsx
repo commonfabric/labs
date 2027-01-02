@@ -57,6 +57,8 @@ const addJob = handler<{ line: string }, RoomState>(({ line }, s) => {
 const setDone = handler<{ job: Job; done: boolean }, RoomState>(
   ({ job, done }) => {
     job.done = done;
+    // Somebody can do a job that another person leaves out at the same time.
+    if (done) job.out = false;
   },
 );
 
@@ -70,11 +72,17 @@ const setPrice = handler<{ job: Job; text: string }, RoomState>(
   },
 );
 
-/** A job that is done stays, because its price has been paid. */
-const remove = handler<{ job: Job }, RoomState>(({ job }, s) => {
-  if (job.done) throw new Error("This job is done and paid.");
-  s.jobs.remove(job);
-});
+/**
+ * A job that is done stays, because its price has been paid. Another one is only
+ * marked, like a room in the project. If it left the list, a second quick press
+ * would hit the job that moves up.
+ */
+const leaveOut = handler<{ job: Job; out: boolean }, RoomState>(
+  ({ job, out }) => {
+    if (job.done) throw new Error("This job is done and paid.");
+    job.out = out;
+  },
+);
 
 const rename = handler<{ name: string }, RoomState>(({ name }, s) => {
   const text = name.trim().slice(0, 40);
@@ -86,7 +94,8 @@ const choosePaint = handler<{ paint: Paint }, RoomState>(({ paint }, s) => {
   s.paint = paint;
 });
 
-function jobStyle(done: boolean): string {
+function jobStyle(done: boolean, out: boolean): string {
+  if (out) return `${wrap};color:var(--cf-theme-color-text-muted)`;
   return done ? `${wrap};text-decoration:line-through` : wrap;
 }
 
@@ -119,7 +128,7 @@ export const Room = pattern((s: PatternState<RoomState>) => {
     addJob: addJob(s),
     setDone: setDone(s),
     setPrice: setPrice(s),
-    remove: remove(s),
+    leaveOut: leaveOut(s),
     rename: rename(s),
     [TITLE]: s.name,
     [UI]: (
@@ -169,10 +178,12 @@ export const Room = pattern((s: PatternState<RoomState>) => {
                   role="checkbox"
                   aria-label={`Done: ${job.what}`}
                   checked={job.done}
-                  disabled={!canEdit}
+                  disabled={!canEdit || job.out === true}
                   onClick={() => setDone(s)({ job, done: !job.done })}
                 />
-                <span style={jobStyle(job.done)}>{job.what}</span>
+                <span style={jobStyle(job.done, job.out === true)}>
+                  {job.what}
+                </span>
                 {canEdit
                   ? (
                     <input
@@ -187,11 +198,13 @@ export const Room = pattern((s: PatternState<RoomState>) => {
                   <cf-button
                     variant="ghost"
                     size="sm"
-                    aria-label={`Remove: ${job.what}`}
+                    aria-label={job.out
+                      ? `Put back: ${job.what}`
+                      : `Leave out: ${job.what}`}
                     disabled={job.done}
-                    onClick={() => remove(s)({ job })}
+                    onClick={() => leaveOut(s)({ job, out: !job.out })}
                   >
-                    Remove
+                    {job.out ? "Put back" : "Leave out"}
                   </cf-button>
                 )}
               </div>

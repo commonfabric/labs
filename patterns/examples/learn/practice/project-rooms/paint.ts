@@ -53,6 +53,9 @@ export interface Job {
 
   /** A job that is done is also paid. */
   done: boolean;
+
+  /** Left out for now. It stays in the list and does not count. */
+  out?: boolean;
 }
 
 /** What some jobs cost and how far they are. */
@@ -66,14 +69,17 @@ export type Sums = {
 export function sumsOf(jobs: readonly Job[]): Sums {
   let cost = 0;
   let paid = 0;
+  let count = 0;
   let done = 0;
   for (const job of jobs) {
+    if (job.out) continue;
+    count++;
     cost += job.price;
     if (!job.done) continue;
     paid += job.price;
     done++;
   }
-  return { cost, paid, jobs: jobs.length, done };
+  return { cost, paid, jobs: count, done };
 }
 
 /** The part that is done, from 0 to 100. */
