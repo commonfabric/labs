@@ -5,7 +5,6 @@ import {
   handler,
   type PatternState,
   type PerSession,
-  type PerUser,
 } from "@commonfabric/pattern-language";
 import { type Kind, starterAfter } from "./questions.ts";
 import {
@@ -38,9 +37,6 @@ export interface State {
   about: PerSession<Default<string, "">>;
   starting: PerSession<Default<boolean, false>>;
 
-  /** The answer that a person is writing. It is still there after a reload. */
-  draft: PerUser<Default<string, "">>;
-
   /** How many rounds this tab shows. */
   shown: PerSession<Default<number, 2>>;
 }
@@ -53,9 +49,11 @@ export const writeAbout = handler<{ value: string }, State>(({ value }, s) => {
   s.about = value.slice(0, LONGEST_ABOUT);
 });
 
-export const writeDraft = handler<{ value: string }, State>(({ value }, s) => {
-  s.draft = value;
-});
+export const writeDraft = handler<{ talk: Talk; value: string }, State>(
+  ({ talk, value }) => {
+    talk.draft = value;
+  },
+);
 
 /**
  * The button sends nothing, and the handler takes what is stored. What the page
@@ -138,7 +136,7 @@ export const answer = handler<
   if (talk === undefined) return;
   const rounds = roundsOf(s, talk);
   const last = rounds.at(-1);
-  const text = (e.text ?? s.draft).trim();
+  const text = (e.text ?? talk.draft).trim();
   if (text === "") {
     // The second of two quick presses finds the field empty.
     if (last !== undefined && time - last.time < 3) return;
@@ -151,7 +149,7 @@ export const answer = handler<
     throw new Error("The question has changed. Read it again.");
   }
   // A refusal keeps the text in the field, because nothing of it is stored.
-  if (e.text === undefined) s.draft = "";
+  if (e.text === undefined) talk.draft = "";
   talk.question = "";
   s.rounds.push({
     talk,

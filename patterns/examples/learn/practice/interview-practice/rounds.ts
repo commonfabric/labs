@@ -1,5 +1,6 @@
 /** A practice and its rounds, what the model gets, and how it is read. */
 
+import type { Default, PerUser } from "@commonfabric/pattern-language";
 import { type Kind, kindName, starterAfter } from "./questions.ts";
 
 /** One conversation that somebody prepares for. */
@@ -11,6 +12,9 @@ export interface Talk {
 
   /** The question that a person chose to answer next, or "". */
   question: string;
+
+  /** The answer that each person is writing. It is still there after a reload. */
+  draft: PerUser<Default<string, "">>;
 }
 
 /** One question with its answer. */

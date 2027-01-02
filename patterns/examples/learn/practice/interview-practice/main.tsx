@@ -310,12 +310,12 @@ export default pattern((s: PatternState<State>, { time }) => {
                     placeholder="Say it aloud first, and then write it down."
                     rows={5}
                     size="lg"
-                    value={s.draft}
-                    oncf-input={writeDraft(s)}
+                    value={talk.draft}
+                    oncf-input={(e) => writeDraft(s)({ talk, value: e.value })}
                   />
-                  {s.draft.length > LONGEST_ANSWER && (
+                  {talk.draft.length > LONGEST_ANSWER && (
                     <p role="status" style={mutedStyle}>
-                      {tooLong(s.draft.length)}
+                      {tooLong(talk.draft.length)}
                     </p>
                   )}
                   <div style={rowStyle}>

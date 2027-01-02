@@ -62,3 +62,49 @@ The handler refuses an answer if the question on the page has changed. The secon
 handler does not learn of that and empties the field all the same, which is the
 likely reason for the six lost entries. It was not traced. With one handler, a
 refusal keeps the text, because nothing of the event is stored.
+
+### The same forms at the speed of a person
+
+Kind: documentation. Severity: loses what a person typed. Checked by a second
+tester: run in Chrome with real keys, 80 to 150 ms between keys, 100 to 250 ms
+before the press, 0.3 to 1 s before the next entry, 20 entries for each run. The
+computer had 18 cores and was busy, and the load changed between the runs.
+
+| Form | Stored whole, load about 30 | Stored whole, load 40 to 80 |
+| --- | --- | --- |
+| `PerUser` draft, the handler that stores empties it | 19, 16, 20, 18 | 6, 8, 9 |
+| the same, with a draft in each row | not run | 6, 19, 20 |
+| `PerUser` draft, a second handler empties it | 18, 19, 5, 20 | 15, 2 |
+| `PerSession` draft, a second handler empties it | 16, 19, 20, 20 | 20, 20 |
+
+Most of the other entries were joined to the one before.
+
+- With one handler, no entry was missing: each was in a row or still in the
+  field. The person sees the old text in the field while typing.
+- With a second handler, single entries were in no row and no longer in the
+  field: one of the 80 in the last line at a load of 30, and 9 of 20 with 80 ms
+  between keys and 0.3 s between entries. In one run with the `PerUser` draft
+  the last entry was gone, and the page said "The question has changed. Read it
+  again." So the second handler empties the field after a refusal too.
+- The `PerSession` field is empty after a reload, and the `PerUser` one is not.
+
+The `PerSession` form joins the fewest entries. This pattern keeps the first
+form all the same, because an answer takes minutes to write, and the next one
+begins only after a new question was read.
+
+### A draft belongs in the row that it is about
+
+Kind: documentation. Severity: puts a text in the wrong place. Checked: run, in
+`cf test` and in Chrome.
+
+With one `PerUser` draft for the page, an answer that was begun in one practice
+was in the field of the next one, and a press stored it there. The same happens
+when another person opens a practice meanwhile. A `PerUser` field in the row
+type works: each person has a draft for each row.
+
+```text
+export interface Talk {
+  question: string;
+  draft: PerUser<Default<string, "">>;
+}
+```

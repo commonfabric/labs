@@ -11,7 +11,7 @@ import {
 import { answer, choose, start, type State } from "./actions.ts";
 
 const writeLong = handler<{ length: number }, State>(({ length }, s) => {
-  s.draft = "x".repeat(length);
+  if (s.open !== undefined) s.open.draft = "x".repeat(length);
 });
 
 export const LongAnswer = pattern((s: PatternState<State>) => ({
@@ -19,7 +19,7 @@ export const LongAnswer = pattern((s: PatternState<State>) => ({
   rounds: s.rounds,
   talks: s.talks,
   questions: s.talks.map((talk) => talk.question.length),
-  draftLength: s.draft.length,
+  draftLength: s.open?.draft.length,
   start: start(s),
   writeLong: writeLong(s),
   answer: answer(s),

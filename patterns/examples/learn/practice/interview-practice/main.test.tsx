@@ -296,6 +296,45 @@ export const severalTalks = test("keeps several practices apart", (t) => {
   ];
 });
 
+export const ownDraft = test("keeps a draft with its practice", (t) => {
+  const ada = t.owner("Ada");
+  const page = Practice({});
+  return [
+    ada.presses(button("Start")),
+    ada.fills(field("Your answer"), "I like people"),
+    ada.presses(button("Practice something else")),
+    ada.presses(button("Oral exam")),
+    ada.presses(button("Start")),
+    ada.presses(control("form", "Start a practice")),
+    // The other practice has an empty field, and nothing to keep.
+    ada.presses(button("Only keep my answer")).refused("handler"),
+    ada.presses(button("Job interview")),
+    ada.presses(button("Only keep my answer")),
+    ada.sees(page.rounds, [{ answer: "I like people" }]),
+  ];
+});
+
+export const lateReply = test("a late or second reply changes nothing", (t) => {
+  const ada = t.owner("Ada");
+  const page = Practice({});
+  return [
+    ada.presses(button("Start")),
+    ada.fills(field("Your answer"), "One"),
+    ada.presses(button("Answer and ask the model")),
+    ada.sends(page.take, { attempt: 1, reply: "Good.\nWhy?", problem: "" }),
+    ada.sends(page.take, { attempt: 1, reply: "Bad.\nNo?", problem: "" }),
+    ada.sends(page.take, { attempt: 1, reply: "", problem: "Timeout" }),
+    ada.sees(page.rounds, [{ feedback: "Good.", next: "Why?", problem: "" }]),
+    ada.fills(field("Your answer"), "Two"),
+    ada.presses(button("Answer and ask the model")),
+    ada.presses(button("Throw away for good: Why?")),
+    // The round of this reply is gone.
+    ada.sends(page.take, { attempt: 2, reply: "Bad.\nNo?", problem: "" }),
+    ada.sees(page.rounds, [{ feedback: "Good.", next: "Why?", problem: "" }]),
+    ada.sees(page.question, "Why?"),
+  ];
+});
+
 export const throwsAway = test("throws a round away", (t) => {
   const ada = t.owner("Ada");
   const page = Practice({});
