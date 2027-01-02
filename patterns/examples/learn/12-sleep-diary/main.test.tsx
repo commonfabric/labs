@@ -46,8 +46,13 @@ export const corrects = test("corrects and removes a night", (t) => {
     ada.presses(button("Correct this night")),
     ada.sees(diary.count, 1),
     ada.sees(diary.average, "8 h 30 min"),
+    // Another morning and back, so the times now come from the saved night.
+    ada.fills(field("Morning"), "2023-11-13"),
+    ada.fills(field("Morning"), "2023-11-14"),
     ada.presses(button("Remove it")),
     ada.sees(diary.isExample, true),
+    ada.presses(button("Save this night")),
+    ada.sees(diary.average, "8 h 30 min"),
   ];
 });
 

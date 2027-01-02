@@ -94,13 +94,15 @@ const save = handler<Entry, State>((e, s, { utcDay }) => {
     night.asleep = asleep;
     night.awake = awake;
   }
-  s.asleep = undefined;
-  s.awake = undefined;
 });
 
 const remove = handler<{ morning: string }, State>((e, s) => {
   const night = s.nights.find((row) => row.morning === e.morning);
-  if (night !== undefined) s.nights.remove(night);
+  if (night === undefined) return;
+  // The form keeps the times, so "Save this night" brings the night back.
+  s.asleep = timeOf(night.asleep);
+  s.awake = timeOf(night.awake);
+  s.nights.remove(night);
 });
 
 export default pattern((s: PatternState<State>, { utcDay }) => {
@@ -144,7 +146,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
     [TITLE]: "Sleep diary",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#4a4db0", dark: "#b7b9f7" } }}>
-        <main style="max-width:40rem;margin:0 auto;padding:1.5rem 1rem 3rem;display:grid;gap:1.5rem">
+        <div style="max-width:40rem;margin:0 auto;padding:1.5rem 1rem 3rem;display:grid;gap:1.5rem">
           <header style="display:grid;gap:0.25rem">
             <h1 style="margin:0;font-size:1.25rem">Sleep diary</h1>
             <p style="margin:0;font-size:2.5rem;line-height:1.1;font-weight:700">
@@ -276,7 +278,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
               )}
             </div>
           </section>
-        </main>
+        </div>
       </cf-theme>
     ),
   };
