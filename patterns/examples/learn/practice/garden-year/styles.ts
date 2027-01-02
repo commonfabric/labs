@@ -21,10 +21,13 @@ export function harvestPath(crop: Crop, late: number): string {
   } 23 H${from}Z`;
 }
 
-/** The time in pots as one line, or a dash for each week of sowing outdoors. */
-export function seedPath(crop: Crop): string {
+/**
+ * The time in pots as one line, up to the week of planting out, or a dash for
+ * each week in which the crop can be sown outdoors.
+ */
+export function seedPath(crop: Crop, late: number): string {
   if (crop.plant !== undefined) {
-    return `M${crop.sow * WEEK} 14 H${crop.plant * WEEK}`;
+    return `M${crop.sow * WEEK} 14 H${(crop.plant + late) * WEEK}`;
   }
   let path = "";
   for (let week = crop.sow; week < crop.sowEnd; week++) {

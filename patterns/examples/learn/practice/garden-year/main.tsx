@@ -224,7 +224,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                       fill="#5f9a4c"
                     />
                     <path
-                      d={seedPath(crop)}
+                      d={seedPath(crop, weeksLate(crop, garden))}
                       stroke="#f6ead8"
                       stroke-width={crop.plant === undefined ? 4 : 7}
                     />
