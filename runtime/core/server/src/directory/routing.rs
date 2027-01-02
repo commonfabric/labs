@@ -24611,7 +24611,7 @@ export const Reader=pattern((s:PatternState<State>)=>{
         // The handler has the number now. A field without declared readers counts
         // as public, so it cannot store what only the readers of the board may read.
         let refusal = reader.refusal(shared, &mut turn, (5, &peer), "copy", None)?;
-        assert_eq!(refusal, Some(ReasonClass::Policy));
+        assert_eq!(refusal, Some(ReasonClass::Label));
         Ok(())
     }
 
