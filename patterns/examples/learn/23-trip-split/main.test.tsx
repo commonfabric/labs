@@ -1,6 +1,11 @@
 /** Three people say who paid what and settle the trip among them. */
 
-import { button, field, test } from "@commonfabric/pattern-language/test";
+import {
+  button,
+  control,
+  field,
+  test,
+} from "@commonfabric/pattern-language/test";
 
 import Profile from "../testing/profile.tsx";
 import { Full } from "./full.fixture.tsx";
@@ -124,6 +129,40 @@ export const changes = test("stays right when the trip changes", (t) => {
     ben.presses(button("I gave it to Ada")),
     ben.presses(button("I gave it to Dan")),
     ben.sees(trip.people, (p) => p.every((one) => one.cents === 0)),
+  ];
+});
+
+/** With two quick presses, the page sends an event twice. */
+export const twice = test("two quick presses count as one", (t) => {
+  const ada = t.owner("Ada");
+  const trip = TripSplit({});
+  return [
+    ada.sends(trip.join, { name: "Ada" }),
+    ada.sends(
+      trip.claim,
+      ({ read }) => ({ expense: read(trip.expenses)[0] }),
+    ),
+    ada.sends(
+      trip.claim,
+      ({ read }) => ({ expense: read(trip.expenses)[0] }),
+    ),
+    // The second press on "Remove" hits the next expense, which can come back.
+    ada.presses(button("Remove: Groceries for the weekend")),
+    ada.presses(button("Remove: Gas for the car")),
+    ada.presses(button("Undo")),
+    ada.lacks(button("Undo")),
+    ada.sees(trip.expenses, [
+      { title: "Cabin by the lake, two nights" },
+      { title: "Rowing boat, three hours" },
+      { title: "Gas for the car", cents: 5230 },
+    ]),
+    ada.fills(field("What for"), "Tea"),
+    ada.fills(field("Amount"), "3.20"),
+    ada.presses(button("Add")),
+    // A browser submits the form with the same press, and that empties it.
+    ada.presses(control("form", "Something else")),
+    ada.presses(button("Add")).refused("handler"),
+    ada.sees(trip.expenses, (e) => e.length === 4 && e[3].title === "Tea"),
   ];
 });
 

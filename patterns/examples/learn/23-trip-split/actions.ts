@@ -31,6 +31,9 @@ export interface State extends People {
   absences: Default<Absence[], []>;
   transfers: Default<Transfer[], []>;
 
+  /** The expense that was removed last, so that it can come back. */
+  dropped?: { title: string; icon: string; cents: number };
+
   /**
    * The first expense that this tab shows, counted from the end of the list as a
    * number below zero. Without it, the tab shows the latest ones.
@@ -54,7 +57,10 @@ export const claim = handler<{ expense: Expense }, State>(
   ({ expense }, s, { issuer }) => {
     const me = s.people.find((p) => p.principal === issuer);
     if (me === undefined) throw new Error("Join the trip first.");
-    if (s.payments.some((p) => p.expense === expense)) {
+    const payment = s.payments.find((p) => p.expense === expense);
+    if (payment !== undefined) {
+      // The second of two quick presses finds the sender's own payment.
+      if (payment.by === me) return;
       throw new Error("Somebody has already paid this.");
     }
     s.payments.push({ expense, by: me });
@@ -72,7 +78,11 @@ export const unclaim = handler<{ expense: Expense }, State>(
   },
 );
 
-/** Only what nobody has paid can go, so no balance changes. */
+/**
+ * Only what nobody has paid can go, so no balance changes. The next expense
+ * moves up, and the second of two quick presses can remove that one too.
+ * `putBack` is for that one.
+ */
 export const removeExpense = handler<{ expense: Expense }, State>(
   ({ expense }, s) => {
     if (s.payments.some((p) => p.expense === expense)) {
@@ -81,9 +91,19 @@ export const removeExpense = handler<{ expense: Expense }, State>(
     for (const a of s.absences.filter((a) => a.expense === expense)) {
       s.absences.remove(a);
     }
+    const { title, icon, cents } = expense;
+    s.dropped = { title, icon, cents };
     s.expenses.remove(expense);
   },
 );
+
+export const putBack = handler<void, State>((_, s) => {
+  if (s.dropped === undefined) return;
+  const { title, icon, cents } = s.dropped;
+  s.expenses.push({ title, icon, cents });
+  s.dropped = undefined;
+  s.first = undefined;
+});
 
 /** Says whether the sender takes a share of an expense. */
 export const takePart = handler<{ expense: Expense; part: boolean }, State>(
@@ -100,17 +120,13 @@ export const takePart = handler<{ expense: Expense; part: boolean }, State>(
   },
 );
 
-export const editTitle = handler<{ detail: { value: string } }, State>(
-  ({ detail }, s) => {
-    s.newTitle = detail.value;
-  },
-);
+export const editTitle = handler<{ value: string }, State>(({ value }, s) => {
+  s.newTitle = value;
+});
 
-export const editAmount = handler<{ detail: { value: string } }, State>(
-  ({ detail }, s) => {
-    s.newAmount = detail.value;
-  },
-);
+export const editAmount = handler<{ value: string }, State>(({ value }, s) => {
+  s.newAmount = value;
+});
 
 /** Adds something that the sender paid. */
 export const add = handler<{ title: string; amount: string }, State>(
@@ -128,11 +144,21 @@ export const add = handler<{ title: string; amount: string }, State>(
     s.expenses.push({ title: name, icon: "🧾", cents });
     const expense = s.expenses.at(-1);
     if (expense !== undefined) s.payments.push({ expense, by: me });
-    s.newTitle = "";
-    s.newAmount = "";
     s.first = undefined;
   },
 );
+
+/**
+ * Empties the form after a press on its button. `add` runs on the server, so its
+ * answer would come so late that it meets what the person types next. This
+ * handler only changes what belongs to the tab, and runs in the browser at once.
+ */
+export const clearForm = handler<void, State>((_, s) => {
+  // `add` refuses these, and then the fields stay as they are.
+  if (s.newTitle.trim() === "" || centsIn(s.newAmount) === 0) return;
+  s.newTitle = "";
+  s.newAmount = "";
+});
 
 /** Records a payment between two people. Either of the two may do it. */
 export const record = handler<Debt, State>(

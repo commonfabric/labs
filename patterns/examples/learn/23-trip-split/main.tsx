@@ -23,8 +23,10 @@ import { nameOf, type Person } from "../people.ts";
 import {
   add,
   claim,
+  clearForm,
   editAmount,
   editTitle,
+  putBack,
   record,
   removeExpense,
   SHOWN,
@@ -72,6 +74,10 @@ const debt = "display:flex;align-items:center;gap:0.75rem;padding-top:0.75rem";
 const grow = "flex:1;min-width:0;overflow-wrap:anywhere";
 const quiet = "color:var(--cf-theme-color-text-muted);font-size:0.875rem";
 const heading = "margin:0;font-size:1.125rem";
+const field =
+  "box-sizing:border-box;width:100%;min-width:0;padding:0.5rem;border:1px solid var(--cf-theme-color-border);border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-surface);color:inherit;font-family:inherit;font-size:1rem";
+const submit =
+  "min-height:2.25rem;padding:0 1rem;border:1px solid var(--cf-theme-color-primary);border-radius:var(--cf-theme-border-radius);background-color:transparent;color:var(--cf-theme-color-primary);font-family:inherit;font-size:0.875rem";
 const amountStyle = "font-family:var(--cf-theme-mono-font-family)";
 const item =
   "display:grid;gap:0.25rem;padding:0.75rem 0;border-bottom:1px dashed var(--cf-theme-color-border)";
@@ -114,6 +120,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
   const notMe = unclaim(s);
   const part = takePart(s);
   const removed = removeExpense(s);
+  const undo = putBack(s);
   const added = add(s);
   const recorded = record(s);
   const back = takeBack(s);
@@ -352,34 +359,49 @@ export default pattern((s: PatternState<State>, { viewer }) => {
               </div>
             </section>
 
+            {me !== undefined && s.dropped !== undefined && (
+              <div role="status" style={line}>
+                <cf-button variant="outline" onClick={undo}>Undo</cf-button>
+                <span style={grow}>Removed: {s.dropped.title}</span>
+              </div>
+            )}
+
             {me !== undefined && (
-              <section style={column}>
+              <form
+                role="form"
+                aria-label="Something else"
+                onSubmit={clearForm(s)}
+                style={column}
+              >
                 <h2 style={heading}>Something else that you paid</h2>
                 <div style="display:grid;grid-template-columns:1fr 6rem;gap:0.5rem">
-                  <cf-input
+                  <input
                     aria-label="What for"
                     placeholder="Ice cream"
                     value={s.newTitle}
-                    oncf-input={editTitle(s)}
+                    onInput={editTitle(s)}
+                    style={field}
                   />
-                  <cf-input
+                  <input
                     aria-label="Amount"
                     placeholder="12.50"
                     value={s.newAmount}
-                    oncf-input={editAmount(s)}
+                    onInput={editAmount(s)}
+                    style={field}
                   />
                 </div>
                 <div>
-                  <cf-button
-                    color="primary"
-                    variant="outline"
+                  {/* A press, or Enter in a field, also submits the form. */}
+                  <button
+                    type="submit"
+                    style={submit}
                     onClick={() =>
                       added({ title: s.newTitle, amount: s.newAmount })}
                   >
                     Add
-                  </cf-button>
+                  </button>
                 </div>
-              </section>
+              </form>
             )}
 
             {s.people.length > 1 && (
