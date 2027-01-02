@@ -389,6 +389,241 @@ fn a_loaded_collection_needs_no_sql_count_for_its_tracked_owner() -> binding::Re
     Ok(())
 }
 
+/// The stored rows include the whole header, even for a row the viewer
+/// cannot read. A different owner or snapshot needs its own scan.
+#[test]
+fn a_collection_scan_follows_the_reader_and_its_snapshot() -> binding::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("collection");
+    let mut store = Store::open(&path)?;
+    store.install_plan(&plan())?;
+    let scope = binding::RowScope::space(id(99));
+    let scan = |s: &binding::Snapshot<'_>| {
+        let mut rows = vec![];
+        s.scan_collection(RELATION, scope, |batch| {
+            rows.extend(batch);
+            Ok(())
+        })?;
+        Ok(rows)
+    };
+    let first = row(1, GRANTED);
+    let second = row(2, WITHHELD);
+    store.write(|w| {
+        w.upsert(RELATION, &second)?;
+        w.upsert(RELATION, &first)?;
+        w.upsert(
+            RELATION,
+            &Row {
+                owner: id(98),
+                ..row(3, GRANTED)
+            },
+        )
+    })?;
+    let mut reader = store.reader()?;
+    let expected = reader.read(|s| s.scan_relation(RELATION))?;
+    assert_eq!(reader.read(scan)?, expected[..2]);
+    reader.take_work();
+    assert_eq!(reader.read(scan)?, expected[..2]);
+    assert_eq!(reader.take_work().rows_decoded, 0);
+    let mut other = store.reader()?;
+    assert_eq!(other.read(scan)?, expected[..2]);
+    assert_eq!(other.take_work().rows_decoded, 2);
+    other.read(|s| {
+        s.scan_collection(RELATION, binding::RowScope::space(id(98)), |batch| {
+            assert_eq!(batch, expected[2..]);
+            Ok(())
+        })
+    })?;
+    reader.read(|older| {
+        assert_eq!(scan(older)?, expected[..2]);
+        store.write(|w| {
+            w.upsert(
+                RELATION,
+                &Row {
+                    version: 2,
+                    ..row(1, WITHHELD)
+                },
+            )
+        })?;
+        assert_eq!(scan(older)?, expected[..2]);
+        Ok(())
+    })?;
+    let replaced = reader.read(scan)?;
+    assert_eq!(replaced[0].version, 2);
+    assert_eq!(replaced[0].labels.existence, WITHHELD);
+    let outside = Connection::open(&path)?;
+    let table = relation_table(&outside);
+    outside.execute(
+        &format!("UPDATE {table} SET version=3 WHERE id=?"),
+        [first.id],
+    )?;
+    assert_eq!(reader.read(scan)?[0].version, 3);
+    Ok(())
+}
+
+/// The observer and the shared image need every row, in key order. Only
+/// a complete collection from the same read mark can supply them.
+#[test]
+fn a_collection_supplies_the_image_only_when_it_covers_the_table() -> binding::Result<()> {
+    use commonfabric_core_store::{
+        binding::{RowScope, ScanBatch},
+        image::{FieldKind, MemoryImage, RelationColumnSpec},
+        schema::key::Kind,
+    };
+    for (count, sibling, decoded) in [(100, false, 0), (100, true, 101), (513, false, 513)] {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("promotion"))?;
+        store.install_plan(&plan())?;
+        store.write(|w| {
+            for n in 1..=count {
+                w.upsert(
+                    RELATION,
+                    &row(n, if n % 2 == 0 { GRANTED } else { WITHHELD }),
+                )?;
+            }
+            if sibling {
+                w.upsert(
+                    RELATION,
+                    &Row {
+                        owner: id(98),
+                        ..row(count + 1, WITHHELD)
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
+        let image = MemoryImage::new(store.read(|s| s.image_positions())?);
+        let spec = RelationColumnSpec {
+            fields: [
+                (2, FieldKind::Value(Kind::Number)),
+                (25, FieldKind::Ref(RELATION)),
+            ]
+            .into(),
+            indexes: store.image_indexes(RELATION)?,
+        };
+        let expected = store.read(|s| s.scan_relation(RELATION))?;
+        let scan = |s: &binding::Snapshot<'_>| {
+            let mut n = 0;
+            s.scan_collection(RELATION, RowScope::space(id(99)), |batch| {
+                n += batch.len();
+                Ok(())
+            })?;
+            Ok(n)
+        };
+        assert_eq!(store.read(scan)?, count as usize);
+        assert_eq!(store.read(scan)?, count as usize);
+        let mut headers = vec![];
+        let mut rows = vec![];
+        let ((head, loaded), work) = store.read_counted(|s| {
+            s.load_inline(
+                &image.accounting(),
+                RELATION,
+                &spec,
+                |_| false,
+                |batch| match batch {
+                    ScanBatch::Headers(iter) => headers.extend(iter),
+                    ScanBatch::Rows(batch) => rows.extend_from_slice(batch),
+                },
+            )
+        })?;
+        assert_eq!(work.rows_decoded, decoded);
+        assert_eq!(work.hydration_rows, decoded);
+        assert_eq!(&head, image.sequenced().positions());
+        assert_eq!(rows, expected);
+        assert!(
+            headers
+                .into_iter()
+                .eq(expected.iter().map(|r| (r.id, r.partition, r.owner)))
+        );
+        assert_eq!(loaded.slots().count(), expected.len());
+        for row in expected {
+            assert_eq!(loaded.row(loaded.slot(&row.id).unwrap()), Some(row.into()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_collection_window_rechecks_the_page_before_reusing_stored_rows() -> binding::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path().join("window"))?;
+    store.install_plan(&plan())?;
+    let owner = binding::RowScope::space(id(99));
+    store.write(|w| {
+        let mut expiring = row(1, GRANTED);
+        expiring.expiry = Some(commonfabric_core_store::TimestampSecs(12));
+        w.upsert(RELATION, &expiring)?;
+        w.upsert(RELATION, &row(2, GRANTED))?;
+        w.upsert(RELATION, &row(3, WITHHELD))
+    })?;
+    let page = |now| {
+        store.read_counted(|s| {
+            let ids = s.scoped_window_ids(RELATION, window(ORDERED), now, Some(owner))?;
+            ids.into_iter()
+                .map(|(key, _)| s.page_row(RELATION, &key))
+                .collect::<binding::Result<Vec<_>>>()
+        })
+    };
+    let (expected, first) = page(12)?;
+    assert_eq!(expected.len(), 2);
+    assert_eq!(first.rows_decoded, 2);
+    let (next, repeat) = page(12)?;
+    assert_eq!(next, expected);
+    assert_eq!(repeat.rows_decoded, 0);
+    assert_eq!(page(13)?.0, expected[1..]);
+    let (_, outside) = store.read_counted(|s| {
+        s.page_row(RELATION, &id(3))?;
+        s.page_row(RELATION, &id(3))
+    })?;
+    assert_eq!(outside.rows_decoded, 2);
+    store.write(|w| {
+        w.upsert(
+            RELATION,
+            &Row {
+                version: 2,
+                ..row(2, GRANTED)
+            },
+        )
+    })?;
+    let (replacement, current) = store.read_counted(|s| {
+        s.scoped_window_ids(RELATION, window(ORDERED), 12, Some(owner))?;
+        s.page_row(RELATION, &id(2))
+    })?;
+    assert_eq!(current.rows_decoded, 1);
+    assert_eq!(replacement.unwrap().version, 2);
+    Ok(())
+}
+
+#[test]
+fn a_collection_does_not_retain_a_failed_scan_or_an_oversized_value() -> binding::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path().join("bounds"))?;
+    let mut plan = plan();
+    let fields = &mut plan.relations.get_mut(&RELATION.relation).unwrap().fields;
+    fields.insert(FieldId(80), field(3, StorageClass::Packed));
+    store.install_plan(&plan)?;
+    let mut small = row(1, GRANTED);
+    small.fields.insert(80, Value::Bytes(vec![0; 1024]));
+    store.write(|w| w.upsert(RELATION, &small))?;
+    let owner = binding::RowScope::space(id(99));
+    let scan = |s: &binding::Snapshot<'_>| s.scan_collection(RELATION, owner, |_| Ok(()));
+    store.read(|s| {
+        assert!(
+            s.scan_collection(RELATION, owner, |_| Err(Error::Format("Rejected batch")))
+                .is_err()
+        );
+        Ok(())
+    })?;
+    assert_eq!(store.read_counted(scan)?.1.rows_decoded, 1);
+    assert_eq!(store.read_counted(scan)?.1.rows_decoded, 0);
+    small.fields.insert(80, Value::Bytes(vec![0; 1024 * 1024]));
+    store.write(|w| w.upsert(RELATION, &small))?;
+    for _ in 0..2 {
+        assert_eq!(store.read_counted(scan)?.1.rows_decoded, 1);
+    }
+    Ok(())
+}
+
 #[test]
 fn repeated_collection_reads_seek_once_per_snapshot() -> binding::Result<()> {
     let dir = tempfile::tempdir()?;

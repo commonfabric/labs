@@ -249,43 +249,12 @@ impl PageRows {
         if let Some(row) = self.rows.get(&key) {
             return Ok(Some(row.clone()));
         }
-        let Some(stored) = snapshot.get(relation, id)? else {
+        let Some(stored) = snapshot.page_row(relation, id)? else {
             return Ok(None);
         };
         let row = image::Row::from(stored);
         self.remember(key, &row);
         Ok(Some(row))
-    }
-
-    // A small record still allocates a tree node. Include that allowance
-    // even inside arrays, and count optional upload evidence on blob handles.
-    fn value_bytes(value: &Stored) -> usize {
-        match value {
-            Stored::Record(fields) => {
-                size_of::<Stored>()
-                    + if fields.is_empty() {
-                        0
-                    } else {
-                        1024 + 128 * fields.len()
-                    }
-                    + fields.values().map(Self::value_bytes).sum::<usize>()
-            }
-            Stored::Array(items) => {
-                size_of::<Stored>()
-                    + items
-                        .iter()
-                        .map(|v| {
-                            v.as_ref()
-                                .map_or(size_of::<Option<Stored>>(), Self::value_bytes)
-                        })
-                        .sum::<usize>()
-            }
-            Stored::Union(_, Some(v)) => size_of::<Stored>() + Self::value_bytes(v),
-            Stored::Blob(blob) => {
-                value.decoded_bytes() + blob.upload.as_deref().map_or(0, std::mem::size_of_val)
-            }
-            _ => value.decoded_bytes(),
-        }
     }
 
     // Include map slots, labels, occurrence keys and external payloads.
@@ -298,7 +267,11 @@ impl PageRows {
                     + row.field_labels.len()
                     + row.reference_labels.len()
                     + row.visibility.len())
-            + row.fields.values().map(Self::value_bytes).sum::<usize>()
+            + row
+                .fields
+                .values()
+                .map(Stored::retained_bytes)
+                .sum::<usize>()
     }
 
     fn forget(&mut self, key: StoredKey) {
@@ -1072,7 +1045,7 @@ impl Projected<'_> {
             demand::include_targets(self.plan, &mut fallback);
             fallback
                 .retain(|r| !projection.loaded.contains(r) && !projection.activated.contains(r));
-            self.activate(query, fallback)?;
+            self.activate(query, fallback, projection::ProjectionMode::Live)?;
         }
         Ok(())
     }
@@ -1083,6 +1056,7 @@ impl Projected<'_> {
         &mut self,
         query: &projection::Read,
         relations: BTreeSet<RelationId>,
+        mode: projection::ProjectionMode,
     ) -> HostResult<()> {
         let policy = query.policy;
         let mut reader = query.host.reader(query.actor.principal, policy.instance);
@@ -1126,7 +1100,7 @@ impl Projected<'_> {
                 let scope =
                     directory.collection_scope(r, plan.relations[&r].scope, query.actor.principal);
                 let mut count = 0;
-                s.scan_selected(key(plan, r), Some(scope), |batch| {
+                let consume = |batch: Vec<binding::Row>| {
                     count += batch.len();
                     let mut rows = Vec::with_capacity(batch.len());
                     for row in batch {
@@ -1154,7 +1128,13 @@ impl Projected<'_> {
                             failure = Some(error);
                             binding::Error::Format("Invalid collection")
                         })
-                })?;
+                };
+                // The reference projection reads an independent copy from SQLite.
+                if mode == projection::ProjectionMode::Live {
+                    s.scan_collection(key(plan, r), scope, consume)?;
+                } else {
+                    s.scan_selected(key(plan, r), Some(scope), consume)?;
+                }
                 projection.inspected.insert(r, count);
             }
             Ok(())

@@ -67,6 +67,23 @@ pub struct Row {
 }
 
 impl Row {
+    /// Includes the owned payloads and space for the field and label maps.
+    fn retained_bytes(&self) -> usize {
+        // A nonempty tree holds at least one node, even for a single key.
+        let slots = |len: usize| if len == 0 { 0 } else { 1024 + 128 * len };
+        size_of::<Self>()
+            + self.occurrence.as_ref().map_or(0, Vec::len)
+            + slots(self.fields.len())
+            + slots(self.field_labels.len())
+            + slots(self.reference_labels.len())
+            + slots(self.visibility.len())
+            + self
+                .fields
+                .values()
+                .map(Value::retained_bytes)
+                .sum::<usize>()
+    }
+
     /// Prepares the stored row for an event that writes it again. The row keeps
     /// its fields, with value and label, and the event then replaces those that
     /// it wrote (DATA-15). A row that it `created` keeps only the fields that
@@ -182,22 +199,47 @@ impl RowScope {
 }
 
 /// Readers of one store can share physical results within a stable writer
-/// epoch. Keep one count, one short page and two single classes at most.
+/// epoch. Keep one count, one index page, up to 256 stored rows
+/// and two single classes at most.
 #[derive(Default)]
 pub(super) struct CollectionReads {
     epoch: u64,
     length: Option<(RelationKey, RowScope, usize)>,
     page: Option<CollectionPage>,
-    admission: Option<(ClassSource, u32)>,
-    visibility: Option<(ClassSource, Index, i64, u32)>,
+    decoded: DecodedRows,
+    admission: Option<(CollectionSource, u32)>,
+    visibility: Option<(CollectionSource, Index, i64, u32)>,
 }
 
-/// Class numbers describe stored rows. Each viewer still decides which
-/// classes it admits. A commit on another connection changes the version.
+/// Keep complete owner scans separate from individual window rows. Only
+/// a complete scan can supply a shared image. Both draw on one store budget.
+#[derive(Default)]
+struct DecodedRows {
+    scans: Vec<(CollectionSource, Arc<[Row]>)>,
+    window: Vec<(CollectionSource, Arc<Row>)>,
+    count: usize,
+    bytes: usize,
+}
+
+impl DecodedRows {
+    const LIMIT: usize = 256;
+    const BYTES: usize = 1024 * 1024;
+
+    fn reserve(&mut self, count: usize, bytes: usize) {
+        if self.count + count > Self::LIMIT || self.bytes + bytes > Self::BYTES {
+            *self = Self::default();
+        }
+        self.count += count;
+        self.bytes += bytes;
+    }
+}
+
+/// Class numbers and stored rows belong to one reader snapshot. Each viewer
+/// decides which classes it admits.
 #[derive(Clone, Copy, PartialEq)]
-struct ClassSource {
+struct CollectionSource {
     relation: RelationKey,
-    owner: RowScope,
+    scope: RowScope,
     reader: (u64, i64),
 }
 
@@ -214,10 +256,14 @@ impl Database {
 }
 
 impl Snapshot<'_> {
-    fn class_source(&self, relation: RelationKey, owner: RowScope) -> Option<ClassSource> {
-        Some(ClassSource {
+    fn collection_source(
+        &self,
+        relation: RelationKey,
+        owner: RowScope,
+    ) -> Option<CollectionSource> {
+        Some(CollectionSource {
             relation,
-            owner,
+            scope: owner,
             reader: self.reader_version()?,
         })
     }
@@ -359,6 +405,44 @@ impl Snapshot<'_> {
         previous_row(self.db, &table, id, schema)?
             .map(|raw| raw.decode(self.db, self.catalog, &table, schema))
             .transpose()
+    }
+
+    /// Reuse the physical row only after the window seek selected its ID.
+    /// A page still checks visibility and resolves references for each viewer.
+    pub fn page_row(&self, relation: RelationKey, id: &[u8; 32]) -> Result<Option<Row>> {
+        let selected = self.collection_reads().and_then(|reads| {
+            let page = reads.page.as_ref()?;
+            if page.key.relation != relation || !page.ids.iter().any(|(row, _)| row == id) {
+                return None;
+            }
+            let source = self.collection_source(relation, page.key.scope)?;
+            let found = reads
+                .decoded
+                .window
+                .iter()
+                .find(|(key, row)| *key == source && &row.id == id)
+                .map(|(_, row)| row.clone());
+            Some((source, found))
+        });
+        let Some((source, previous)) = selected else {
+            return self.get(relation, id);
+        };
+        super::unwanted::check()?;
+        if let Some(row) = previous {
+            return Ok(Some((*row).clone()));
+        }
+        let row = self.get(relation, id)?;
+        if let Some(row) = &row
+            && row.owner == source.scope.owner
+            && row.partition == source.scope.partition
+            && let bytes = row.retained_bytes()
+            && bytes <= DecodedRows::BYTES
+            && let Some(mut reads) = self.collection_reads()
+        {
+            reads.decoded.reserve(1, bytes);
+            reads.decoded.window.push((source, Arc::new(row.clone())));
+        }
+        Ok(row)
     }
 
     /// Whether a row from the history still has the form of its table. A table
@@ -703,6 +787,90 @@ impl Snapshot<'_> {
         let sql = format!("SELECT id FROM {table} WHERE owner=? AND part=?");
         self.db
             .query(&sql, params![owner.owner, owner.partition], |r| r.get(0))
+    }
+
+    /// Reads the stored rows of a directory collection in identifier order.
+    /// Each projection applies its own bindings, expiry and label checks.
+    pub fn scan_collection(
+        &self,
+        relation: RelationKey,
+        owner: RowScope,
+        mut consume: impl FnMut(Vec<Row>) -> Result<()>,
+    ) -> Result<()> {
+        let Some(source) = self.collection_source(relation, owner) else {
+            return self.scan_selected(relation, Some(owner), consume);
+        };
+        let previous = self.collection_reads().and_then(|reads| {
+            reads
+                .decoded
+                .scans
+                .iter()
+                .find(|(key, _)| *key == source)
+                .map(|(_, rows)| rows.clone())
+        });
+        if let Some(rows) = previous {
+            super::unwanted::check()?;
+            return consume(rows.to_vec());
+        }
+
+        // A retained collection fits in one decoder range. Publish it only
+        // after every range and the consumer have succeeded.
+        let mut kept: Option<(Arc<[Row]>, usize)> = None;
+        let mut seen = 0;
+        self.scan_selected(relation, Some(owner), |batch| {
+            seen += batch.len();
+            if seen == batch.len() && seen <= DecodedRows::LIMIT {
+                let bytes = batch.iter().map(Row::retained_bytes).sum::<usize>();
+                if bytes <= DecodedRows::BYTES {
+                    kept = Some((Arc::from(batch.as_slice()), bytes));
+                }
+            } else {
+                kept = None;
+            }
+            consume(batch)
+        })?;
+        if let Some((rows, bytes)) = kept
+            && let Some(mut reads) = self.collection_reads()
+        {
+            reads.decoded.reserve(rows.len(), bytes);
+            reads.decoded.scans.push((source, rows));
+        }
+        Ok(())
+    }
+
+    /// A scan of one owner covers the table only when its row count equals
+    /// the table count from this snapshot. Deliver the same headers and
+    /// stored values to the image builder and its observer.
+    pub(crate) fn scan_image(
+        &self,
+        relation: RelationKey,
+        count: usize,
+        mut consume: impl FnMut(Vec<Row>) -> Result<()>,
+    ) -> Result<()> {
+        let Some(Observer::Inline(visit)) = self.observe else {
+            return self.scan_batches(relation, consume);
+        };
+        let rows = self.collection_reads().and_then(|reads| {
+            let reader = self.reader_version()?;
+            reads
+                .decoded
+                .scans
+                .iter()
+                .find(|(key, rows)| {
+                    key.relation == relation && key.reader == reader && rows.len() == count
+                })
+                .map(|(_, rows)| rows.clone())
+        });
+        let Some(rows) = rows else {
+            return self.scan_batches(relation, consume);
+        };
+        super::unwanted::check()?;
+        visit(ScanBatch::Headers(
+            &mut rows.iter().map(|r| (r.id, r.partition, r.owner)),
+        ));
+        visit(ScanBatch::Rows(&rows));
+        super::unwanted::check()?;
+        consume(rows.to_vec())
     }
 
     /// Delivers complete batches, optionally scoped to one collection.
@@ -2316,7 +2484,7 @@ impl Snapshot<'_> {
     ) -> Result<bool> {
         let schema = self.catalog.schema(relation)?;
         let table = schema.table(relation);
-        let source = self.class_source(relation, owner);
+        let source = self.collection_source(relation, owner);
         if let Some(source) = source
             && let Some((at, class)) = self.collection_reads().and_then(|r| r.admission)
             && source == at
@@ -2391,7 +2559,7 @@ impl Snapshot<'_> {
         now: i64,
         owner: RowScope,
     ) -> Result<Vec<u32>> {
-        let source = self.class_source(relation, owner);
+        let source = self.collection_source(relation, owner);
         if let Some(source) = source
             && let Some((at, key, time, class)) = self.collection_reads().and_then(|r| r.visibility)
             && at == source

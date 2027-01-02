@@ -61,7 +61,7 @@ fn redact_properties(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ProjectionMode {
+pub(super) enum ProjectionMode {
     Live,
     // Check the full instance against the ordered prefix on the same snapshot.
     Reference,
@@ -800,7 +800,7 @@ impl Read<'_> {
                 .filter(|r| !projection.loaded.contains(r) && !projection.activated.contains(r))
                 .collect();
             if mode == ProjectionMode::Reference {
-                projection.activate(self, missing)?;
+                projection.activate(self, missing, mode)?;
             } else {
                 projection.inspect(self, missing)?;
             }
@@ -815,7 +815,7 @@ impl Read<'_> {
             // The short read can have put a missing-input result in this
             // subscription's cache. Retry against complete collections.
             demand.cache.park();
-            projection.activate(self, needed)?;
+            projection.activate(self, needed, mode)?;
         }
     }
 
