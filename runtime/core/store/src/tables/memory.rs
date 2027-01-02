@@ -45,7 +45,6 @@ impl Memory {
                 schema.layout = layout;
                 let table = schema.table(key(id));
                 db.create(&schema, &table)?;
-                rows::cover_windows(db, plan, key(id), &schema)?;
                 added.layouts.insert(layout, (table, schema.packed()));
                 added.schemas.insert(key(id), schema);
             }

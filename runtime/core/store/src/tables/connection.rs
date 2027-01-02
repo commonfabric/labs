@@ -101,7 +101,10 @@ impl Connection {
     pub(crate) fn in_memory() -> Result<Self> {
         let db = rusqlite::Connection::open_in_memory()?;
         db.set_prepared_statement_cache_capacity(64);
-        Ok(Self::new(db, None, Work::default()))
+        let mut db = Self::new(db, None, Work::default());
+        // Such tables are small, and to make an index takes longer than it saves.
+        db.partial_projections = true;
+        Ok(db)
     }
 
     pub(crate) fn take_work(&self) -> Work {
