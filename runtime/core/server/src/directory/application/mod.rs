@@ -1080,6 +1080,8 @@ struct Projection {
     page: Option<crate::exec_core::window::Inputs>,
     mount_members: Option<commonfabric_core_store::members::Members>,
     preview_rows: Option<subscription::PreviewRows>,
+    /// The relations of which every row that this reader can have was loaded.
+    complete: std::collections::BTreeSet<RelationId>,
     historical: Option<Box<HistoricalRender>>,
     provider_rows: Option<Vec<ConfirmedRow>>,
     provider_expiry: ProviderExpiry,
@@ -1930,6 +1932,7 @@ impl Execution<'_> {
         let mut restricted = BTreeMap::new();
         let mut member_branch = None;
         let mut branch_keys = None;
+        let mut complete = std::collections::BTreeSet::new();
         let mut contextual = context::Rows::default();
         let mut append_positions = BTreeMap::new();
         let mut seeks = BTreeMap::new();
@@ -2021,6 +2024,7 @@ impl Execution<'_> {
                     .map(|(_, relation, id)| (RelationKey { lineage, relation }, id)),
             );
             branch_keys = Some(keys.clone());
+            complete.extend(plan.relations.keys());
             let clearance = crate::describe::clearance_at(actor, &store, time, limit);
             let mut reader = branch.reader(core.store(), actor, &clearance).ok()?;
             contextual = context::read(
@@ -2227,6 +2231,7 @@ impl Execution<'_> {
                                     .is_none_or(|end| end >= time as i64)
                                 {
                                     if site.scan_only {
+                                        complete.insert(relation);
                                         for row in relation_rows(snapshot, key, &|row, field| {
                                             belongs(key, row, field)
                                         })? {
@@ -2237,6 +2242,7 @@ impl Execution<'_> {
                                 } else {
                                     // An unpublished site or uncollected expiry cannot
                                     // supply the live statistics for this snapshot.
+                                    complete.insert(relation);
                                     for row in relation_rows(snapshot, key, &|row, field| {
                                         belongs(key, row, field)
                                     })? {
@@ -2293,6 +2299,7 @@ impl Execution<'_> {
                                     append_positions.insert(relation, position);
                                     continue;
                                 }
+                                complete.insert(relation);
                                 for row in relation_rows(snapshot, key, &|row, field| {
                                     belongs(key, row, field)
                                 })? {
@@ -2305,6 +2312,7 @@ impl Execution<'_> {
                             pending_windows.push((key, window.clone()));
                             continue;
                         }
+                        complete.insert(relation);
                         let wanted: &Wanted<'_> = &|row, field| {
                             collection.map_or_else(
                                 || belongs(key, row, field),
@@ -2549,6 +2557,7 @@ impl Execution<'_> {
             Ui {
                 inputs: None,
                 edits: Default::default(),
+                named: Default::default(),
                 returned: Default::default(),
             }
             .bind(plan, &mut policy, &store, actor)?;
@@ -2728,10 +2737,13 @@ impl Execution<'_> {
                     .map(|row| ConfirmedRow { relation, row }),
             );
         }
+        // The walk answers every reference in these stored rows. Values that
+        // arrive later from the tab can name other rows and need a full scan.
+        let mut stored_targets = std::borrow::Cow::Borrowed(&complete);
         if let Some(loaded) = &loaded
             && !loaded.referenced.is_empty()
         {
-            let complete = reader
+            let followed = reader
                 .read(|s| {
                     // A release can introduce a relation that has no table yet.
                     let stored = s.relations();
@@ -2770,13 +2782,14 @@ impl Execution<'_> {
                     })
                 })
                 .ok()?;
-            if !complete {
+            if !followed {
                 // A long chain is cheaper to scan. Retry the full projection
                 // with every normal admission check.
                 drop(reader);
                 return self
                     .project_with(actor, peer, instance, installed, skip, labels, None, limit);
             }
+            stored_targets.to_mut().extend(&loaded.referenced);
         }
         reader
             .read(|s| layout::fit_earlier_plan(plan, s, &mut rows))
@@ -3011,6 +3024,7 @@ impl Execution<'_> {
                     let directory = self.application.directory.upgrade()?;
                     preview_rows = Some(subscription::PreviewRows::capture(
                         &rows,
+                        &complete,
                         &policy,
                         &directory.preview_bytes,
                     )?);
@@ -3055,6 +3069,7 @@ impl Execution<'_> {
             (
                 Some(crate::exec_core::window::Inputs {
                     rows,
+                    stored_targets: stored_targets.into_owned(),
                     classes: std::mem::take(&mut classes),
                 }),
                 World::default(),
@@ -3062,26 +3077,42 @@ impl Execution<'_> {
                 BTreeMap::new(),
             )
         } else {
-            let mut world = client::materialize(&policy, plan, rows, labels, &classes).ok()?;
+            let (caller, _) = policy.session(&session, 0, labels).ok()?;
+            let missing = client::MissingTarget::Gone {
+                loaded: &|r| stored_targets.contains(&r),
+                reader: caller.clearance(),
+            };
+            let mut world = client::materialize_restricted(
+                &policy,
+                plan,
+                rows,
+                labels,
+                &classes,
+                missing,
+                |world, labels| {
+                    for (&relation, readers) in &restricted {
+                        readers.restrict(relation, world, labels)?;
+                    }
+                    for (relation, id) in grouped_labels {
+                        let value = labels
+                            .intern(bindings::portable(cursor::resolved_class(&store, id)?)?)
+                            .ok()?;
+                        let joined = labels
+                            .join_ids(world.existence.get(&relation)?, &value)
+                            .ok()?;
+                        world.existence.insert(relation, joined);
+                    }
+                    for (relation, class) in withheld_membership {
+                        let label = labels
+                            .join_ids(world.existence.get(&relation)?, &classes[&class])
+                            .ok()?;
+                        world.existence.insert(relation, label);
+                    }
+                    Some(())
+                },
+            )
+            .ok()?;
             inputs::apply_references(plan, &references, &did(&actor.0), &mut world, labels)?;
-            for (&relation, readers) in &restricted {
-                readers.restrict(relation, &mut world, labels)?;
-            }
-            for (relation, id) in grouped_labels {
-                let value = labels
-                    .intern(bindings::portable(cursor::resolved_class(&store, id)?)?)
-                    .ok()?;
-                let joined = labels
-                    .join_ids(world.existence.get(&relation)?, &value)
-                    .ok()?;
-                world.existence.insert(relation, joined);
-            }
-            for (relation, class) in withheld_membership {
-                let label = labels
-                    .join_ids(world.existence.get(&relation)?, &classes[&class])
-                    .ok()?;
-                world.existence.insert(relation, label);
-            }
             *world.omitted = withheld.into_iter().collect();
             world.append_positions = append_positions.into_iter().collect();
             let mut origins = pattern::Origins::default();
@@ -3134,7 +3165,6 @@ impl Execution<'_> {
                 .keys()
                 .any(|&id| plan.response_field(id).is_some())
             {
-                let (caller, _) = policy.session(&session, 0, labels).ok()?;
                 let host = std::rc::Rc::new(Requests::new(
                     &installed.plan.verified(),
                     &policy,
@@ -3298,6 +3328,7 @@ impl Execution<'_> {
             page,
             mount_members,
             preview_rows,
+            complete,
             historical,
             member_branch,
             provider_rows,

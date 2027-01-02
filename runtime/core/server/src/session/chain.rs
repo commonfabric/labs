@@ -304,6 +304,8 @@ pub struct Verified {
     pub(crate) mount_reuse: bool,
     /// Whether the client takes a window whose parent has another ordinal.
     pub(crate) mount_moves: bool,
+    /// Whether the browser can read the rows that a policy names as removed.
+    pub(crate) removed_rows: bool,
     pub(crate) views: commonfabric_core_abi::ViewEncoding,
     /// Whether the browser can show that a sub-pattern is not drawn.
     pub(crate) failed_parts: bool,
@@ -443,6 +445,7 @@ pub(crate) fn direct(
         restore_gap: false,
         mount_reuse: false,
         mount_moves: false,
+        removed_rows: false,
         views: Default::default(),
         failed_parts: false,
         called_values: false,
@@ -672,6 +675,7 @@ pub(crate) fn verify_delegated(
         restore_gap: false,
         mount_reuse: false,
         mount_moves: false,
+        removed_rows: false,
         views: Default::default(),
         failed_parts: false,
         called_values: false,

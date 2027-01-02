@@ -164,6 +164,10 @@ named features.
   the parts inside the other rows again. A first delivery establishes a new
   baseline and carries no references. A receipt replay without its delta
   discards the policy table.
+  With `removed-rows`, a browser's policy can name the removed rows that
+  optional references of the page lead to (DATA-15). A page without it goes
+  on showing such a reference as present, and so does a page whose session
+  another server routes.
   With `failed-parts`, the policy of a browser delivery also names the places
   of sub-patterns that the server could not draw
   ([CLIENT-41](09-client-and-rendering.md#sub-patterns-in-lists)). For a
@@ -204,10 +208,11 @@ named features.
   it names none, and the page sends the fields of the tab only for the views
   that it can tell are finished.
   With `computed-links`, these views can have links to rows, to instances and to
-  outside locations. The policy then has the addresses of the rows and instances
+  outside locations, and the title of the page. The policy then has the
+  addresses of the rows and instances
   ([CLIENT-49](09-client-and-rendering.md)). A page that does not list it gets
-  the views with such links finished. A server that does not offer it does the
-  same for every page.
+  the views with such links or a title finished. A server that does not offer
+  it does the same for every page.
   With `looked-up-values`, these views can read wishes and the fields of other
   instances. The policy then has the results of these lookups
   ([CLIENT-49](09-client-and-rendering.md)). A page that does not list it gets
