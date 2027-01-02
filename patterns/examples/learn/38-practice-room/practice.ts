@@ -58,20 +58,9 @@ export function reached(
   return best;
 }
 
-/** How many people before this one in the list have reached the same tempo. */
-export function ahead(
-  log: readonly Practice[],
-  piece: Piece,
-  people: readonly Person[],
-  person: Person,
-): number {
-  const tempo = reached(log, piece, person);
-  let count = 0;
-  for (const other of people) {
-    if (other === person) break;
-    if (reached(log, piece, other) === tempo) count++;
-  }
-  return count;
+/** How many of the numbers before this place in the list are equal to it. */
+export function ahead(tempos: readonly number[], place: number): number {
+  return tempos.slice(0, place).filter((one) => one === tempos[place]).length;
 }
 
 /** How far a tempo is on the way from the start to the goal, in percent. */
@@ -81,16 +70,15 @@ export function progress(piece: Piece, tempo: number): number {
   return Math.max(0, Math.min(100, 100 * (tempo - piece.start) / way));
 }
 
-/** Minutes that a person practiced from one day to another, both included. */
-export function minutesBetween(
+/** The minutes that a person practiced on one day, or on all days of the log. */
+export function minutesOf(
   log: readonly Practice[],
   person: Person,
-  from: number,
-  to: number,
+  day?: number,
 ): number {
   let sum = 0;
   for (const entry of log) {
-    if (entry.by === person && entry.day >= from && entry.day <= to) {
+    if (entry.by === person && (day === undefined || entry.day === day)) {
       sum += entry.minutes;
     }
   }

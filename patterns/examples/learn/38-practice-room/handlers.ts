@@ -89,6 +89,9 @@ export const save = handler<{ piece: Piece; tempo: number }, State>(
     if (!(minutes >= 1 && minutes <= 600)) {
       throw new Error("Enter how many minutes you practiced, such as 15.");
     }
+    // The page reads the whole log, and it does not open if that is too much work.
+    // These are four entries a day for four years.
+    if (s.log.length >= 6000) throw new Error("The log is full.");
     const note = s.note.trim();
     // Days are UTC days: late in the evening in America, it is already tomorrow.
     s.log.push({ piece, by: me, minutes, tempo, note, day: utcDay });

@@ -45,7 +45,7 @@ import {
   dayName,
   duration,
   FASTEST,
-  minutesBetween,
+  minutesOf,
   type Piece,
   type Practice,
   progress,
@@ -79,23 +79,30 @@ function markerStyle(percent: number, place: number): string {
 
 /** Where everybody is on the way from the start of a piece to its goal. */
 const Track = pattern(
-  (s: PatternState<{ piece: Piece; people: Person[]; log: Practice[] }>) => ({
-    [UI]: (
-      <div style="position:relative;height:1.5rem;margin:0 1.4rem">
-        <div style="position:absolute;left:0;right:0;top:0.65rem;height:0.2rem;background-color:var(--cf-theme-color-border)" />
-        {s.people.map((person) => (
-          <div
-            style={markerStyle(
-              progress(s.piece, reached(s.log, s.piece, person)),
-              ahead(s.log, s.piece, s.people, person),
-            )}
-          >
-            <cf-avatar size="sm" name={nameOf(person)} />
-          </div>
-        ))}
-      </div>
-    ),
-  }),
+  (s: PatternState<{ piece: Piece; people: Person[]; log: Practice[] }>) => {
+    const log = s.log.filter((entry) => entry.piece === s.piece);
+    const tempos = s.people.map((person) => reached(log, s.piece, person));
+    return {
+      [UI]: (
+        <div style="position:relative;height:1.5rem;margin:0 1.4rem">
+          <div style="position:absolute;left:0;right:0;top:0.65rem;height:0.2rem;background-color:var(--cf-theme-color-border)" />
+          {s.people.map((person) => {
+            const place = s.people.indexOf(person);
+            return (
+              <div
+                style={markerStyle(
+                  progress(s.piece, tempos[place] ?? s.piece.start),
+                  ahead(tempos, place),
+                )}
+              >
+                <cf-avatar size="sm" name={nameOf(person)} />
+              </div>
+            );
+          })}
+        </div>
+      ),
+    };
+  },
 );
 
 /** One pixel for each minute of a day, up to half an hour. */
@@ -118,6 +125,9 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   const tempo = s.tempo ??
     (piece === undefined ? 60 : reached(s.log, piece, me));
   const beats = piece === undefined ? 4 : piece.beats;
+
+  const mine = s.log.filter((entry) => entry.by === me);
+  const week = s.log.filter((entry) => entry.day > utcDay - 7);
 
   const pick = choose(s);
   const set = setTempo(s);
@@ -258,7 +268,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                     <button
                       type="button"
                       aria-label={`${p.title}, ${
-                        reached(s.log, p, me)
+                        reached(mine, p, me)
                       } of ${p.goal}`}
                       aria-pressed={p === piece}
                       onClick={() => pick({ piece: p })}
@@ -266,7 +276,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                     >
                       <strong>{p.title}</strong>
                       <span style="white-space:nowrap">
-                        {reached(s.log, p, me)} of {p.goal}
+                        {reached(mine, p, me)} of {p.goal}
                       </span>
                     </button>
                     <Track piece={p} people={s.people} log={s.log} />
@@ -336,18 +346,13 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                         {[6, 5, 4, 3, 2, 1, 0].map((ago) => (
                           <span
                             style={barStyle(
-                              minutesBetween(
-                                s.log,
-                                person,
-                                utcDay - ago,
-                                utcDay - ago,
-                              ),
+                              minutesOf(week, person, utcDay - ago),
                             )}
                           />
                         ))}
                       </div>
                       <span style="min-width:4.5rem;text-align:right">
-                        {minutesBetween(s.log, person, utcDay - 6, utcDay)} min
+                        {minutesOf(week, person)} min
                       </span>
                     </div>
                   ))}
@@ -357,6 +362,9 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
               {s.log.length > 0 && (
                 <section style={CARD} aria-label="Log">
                   <h2 style={H2}>Log</h2>
+                  {s.log.length > 20 && (
+                    <p style={QUIET}>The latest 20 of {s.log.length}</p>
+                  )}
                   {s.log.toReversed().slice(0, 20).map((entry) => {
                     // A button takes only a label that everybody here may read.
                     // So the label comes before the names, which can be private.
