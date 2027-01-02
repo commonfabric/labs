@@ -176,9 +176,15 @@ export default pattern((_s: PatternState<{}>) => ({
             let changed = source
                 .replace("Default<number, 0>", r#"Default<string, "">"#)
                 .replace("s.count += 1", r#"s.count = "one""#);
-            let (_, result) =
-                socket::try_save_pattern(app.addr, installed::id(7), &lock, revision, &changed)
-                    .await;
+            let (_, result) = socket::try_save_pattern(
+                app.addr,
+                installed::id(7),
+                &lock,
+                revision,
+                &changed,
+                vec![],
+            )
+            .await;
             let SaveResult::Rejected { diagnostics } = result else {
                 panic!("{result:?}");
             };

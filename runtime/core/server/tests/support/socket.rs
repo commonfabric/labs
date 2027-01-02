@@ -656,7 +656,7 @@ pub async fn save_pattern(
     source: &str,
 ) -> (u64, commonfabric_core_compiler::PlanLock) {
     use commonfabric_core_abi::source::SaveResult;
-    let (revision, result) = try_save_pattern(addr, space, lock, revision, source).await;
+    let (revision, result) = try_save_pattern(addr, space, lock, revision, source, vec![]).await;
     let SaveResult::Accepted { lock, .. } = &result else {
         panic!("{result:?}")
     };
@@ -664,13 +664,15 @@ pub async fn save_pattern(
     (revision.unwrap(), lock.unwrap())
 }
 
-/// Sends a save that can also return diagnostics about stored data.
+/// Sends a save that can also return diagnostics about stored data. `edits` says what
+/// becomes of names that the source no longer has.
 pub async fn try_save_pattern(
     addr: std::net::SocketAddr,
     space: [u8; 32],
     lock: &commonfabric_core_compiler::PlanLock,
     revision: u64,
     source: &str,
+    edits: Vec<commonfabric_core_protocol::administration::LockEdit>,
 ) -> (Option<u64>, commonfabric_core_abi::source::SaveResult) {
     use commonfabric_core_abi::{
         administration::{Condition, Options},
@@ -693,6 +695,7 @@ pub async fn try_save_pattern(
     .encode_with(&Options {
         condition: Some(Condition::ExpectedRevision(revision)),
         client_event_id: Some(vec![revision as u8; 32]),
+        edits,
         ..Default::default()
     })
     .unwrap();

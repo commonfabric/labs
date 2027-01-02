@@ -21,12 +21,21 @@
 //! of the server, which has then kept nothing from the presses. And a page that was
 //! open during the presses must show the same as one that is opened after them.
 //!
+//! Then the owner saves a next version on both servers. It declares other readers,
+//! limits or scopes for the same lists and fields, and has another page. If the
+//! server accepts it, the whole comparison runs again with the rows that are there.
+//! No version that the server accepts may show what private values did to older rows
+//! (LIFE-12).
+//!
 //! `PAIRED_PAGES` is the number of generated pages, and `PAIRED_FROM` the first
 //! seed. Use them for a longer run or to repeat one seed. The default includes
 //! seed 113, where a list cannot be computed and has also left out a row. Only the
 //! first of the two may show.
 use super::*;
-use commonfabric_core_abi::Core;
+use commonfabric_core_abi::{Core, source::SaveResult};
+use commonfabric_core_compiler::{
+    CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process, lock::Edits,
+};
 use commonfabric_core_exec::Datum;
 use commonfabric_core_ir::{
     identity::Id,
@@ -34,6 +43,7 @@ use commonfabric_core_ir::{
 };
 use commonfabric_core_kernel::Label;
 use commonfabric_core_protocol::{
+    administration::LockEdit,
     payload::{Changes, Edit, Field, read_edits},
     resolve::{Resolve, Resolved, ResolvedMessage},
     wire::Reader,
@@ -59,16 +69,16 @@ import {
 type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
 type Ada = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "ADA" }];
 interface Note { text: string; rank: number }
-interface Task { title: string; rank: number; hint: Confidential<string, Ada> }
+interface Task { title: string; rank: number; hint: HINT }
 interface State {
-  title: Default<string, "List">;
-  names: Default<string[], []>;
-  tasks: AllowListingSkip<Default<Task[], []>>;
-  notes: AllowListingSkip<Confidential<Default<Note[], []>, Own>>;
-  drafts: AllowListingSkip<Confidential<Default<Note[], []>, Ada>>;
-  plans: AllowListingSkip<MaxConfidentiality<Default<Note[], []>, Ada>>;
-  secret: Confidential<Default<number, 0>, Ada>;
-  own: PerUser<Confidential<Default<string, "">, Own>>;
+  title: TITLE;
+  names: NAMES;
+  tasks: TASKS;
+  notes: NOTES;
+  drafts: DRAFTS;
+  plans: PLANS;
+  secret: SECRET;
+  own: OWN;
 }
 interface Press { text: string; n: Confidential<number, Own> }
 interface Words { text: string }
@@ -117,6 +127,93 @@ export default pattern((s: PatternState<State>) => ({
   </main>,
 }));
 "#;
+
+/// The declarations of each field of the state. The first version has the first ones,
+/// and a next version can have any other.
+const DECLARED: [(&str, &[&str]); 9] = [
+    (
+        "HINT",
+        &[
+            "Confidential<string, Ada>",
+            "string",
+            "Confidential<string, Own>",
+        ],
+    ),
+    (
+        "TITLE",
+        &[
+            r#"Default<string, "List">"#,
+            r#"Confidential<Default<string, "List">, Ada>"#,
+            r#"PerUser<Default<string, "List">>"#,
+        ],
+    ),
+    (
+        "NAMES",
+        &[
+            "Default<string[], []>",
+            "Confidential<Default<string[], []>, Ada>",
+            "MaxConfidentiality<Default<string[], []>, readonly []>",
+            "PerUser<Default<string[], []>>",
+        ],
+    ),
+    (
+        "TASKS",
+        &[
+            "AllowListingSkip<Default<Task[], []>>",
+            "Default<Task[], []>",
+            "AllowListingSkip<Confidential<Default<Task[], []>, Ada>>",
+            "AllowListingSkip<MaxConfidentiality<Default<Task[], []>, Ada>>",
+            "AllowListingSkip<MaxConfidentiality<Default<Task[], []>, readonly []>>",
+        ],
+    ),
+    (
+        "NOTES",
+        &[
+            "AllowListingSkip<Confidential<Default<Note[], []>, Own>>",
+            "AllowListingSkip<Default<Note[], []>>",
+            "AllowListingSkip<Confidential<Default<Note[], []>, Ada>>",
+            "AllowListingSkip<Confidential<MaxConfidentiality<Default<Note[], []>, Own>, Own>>",
+            "AllowListingSkip<MaxConfidentiality<Default<Note[], []>, readonly []>>",
+        ],
+    ),
+    (
+        "DRAFTS",
+        &[
+            "AllowListingSkip<Confidential<Default<Note[], []>, Ada>>",
+            "AllowListingSkip<Default<Note[], []>>",
+            "AllowListingSkip<Confidential<Default<Note[], []>, Own>>",
+            "AllowListingSkip<MaxConfidentiality<Default<Note[], []>, Ada>>",
+            "AllowListingSkip<MaxConfidentiality<Default<Note[], []>, readonly []>>",
+        ],
+    ),
+    (
+        "PLANS",
+        &[
+            "AllowListingSkip<MaxConfidentiality<Default<Note[], []>, Ada>>",
+            "AllowListingSkip<Default<Note[], []>>",
+            "AllowListingSkip<MaxConfidentiality<Default<Note[], []>, readonly []>>",
+            "AllowListingSkip<Confidential<Default<Note[], []>, Ada>>",
+        ],
+    ),
+    (
+        "SECRET",
+        &[
+            "Confidential<Default<number, 0>, Ada>",
+            "Default<number, 0>",
+            "Confidential<Default<number, 0>, Own>",
+            "PerUser<Confidential<Default<number, 0>, Own>>",
+        ],
+    ),
+    (
+        "OWN",
+        &[
+            r#"PerUser<Confidential<Default<string, "">, Own>>"#,
+            r#"PerUser<Default<string, "">>"#,
+            r#"Confidential<Default<string, "">, Own>"#,
+            r#"Default<string, "">"#,
+        ],
+    ),
+];
 
 const VERBS: [&str; 12] = [
     "write", "draft", "drop", "assign", "hint", "hide", "keep", "rename", "name", "leak", "tell",
@@ -319,7 +416,15 @@ impl Shown {
 impl Side {
     /// Starts a server. If `watched` names a view, the first person has it open.
     async fn start(dir: tempfile::TempDir, plan: &CompiledPlan, watched: Option<u32>) -> Self {
-        let (addr, stop, task) = installed::serve(dir.path()).await;
+        // A server that closes an idle space skips some numbers of events when it opens
+        // it again. The identifiers of new rows would then differ.
+        let spaces = dir.path().join("spaces");
+        std::fs::write(
+            spaces.join("parking.json"),
+            r#"{"idle_ms":3600000,"sweep_ms":1000}"#,
+        )
+        .unwrap();
+        let (addr, stop, task) = installed::serve_with_policy(dir.path(), Default::default()).await;
         let prefix = format!("/spaces/{}", socket::hex(&[7; 32]));
         let hash = commonfabric_core_ir::plan::PlanHash(plan.plan_hash);
         let instance = socket::bootstrap(addr, &prefix, Some(hash)).await;
@@ -534,13 +639,12 @@ fn number(name: &str, default: u64) -> u64 {
 }
 
 /// Presses that differ per server only in the first person's private numbers.
-fn presses(choices: &mut Choices) -> Vec<Press> {
+/// `withheld` says whether the second person has a note withheld on both servers.
+fn presses(choices: &mut Choices, count: usize, withheld: &mut bool) -> Vec<Press> {
     let texts = ["tea", "milk", "bad rice", "figs", "oats"];
     // In half of the cases the first person has no notes on the second server.
     let none = choices.chance(50);
-    // Whether the second person has a note withheld on both servers.
-    let mut withheld = false;
-    (0..8)
+    (0..count)
         .map(|_| {
             let person = if choices.chance(70) { ADA } else { BEN };
             let n = choices.below(5) as i64;
@@ -556,9 +660,9 @@ fn presses(choices: &mut Choices) -> Vec<Press> {
                 choices.below(VERBS.len())
             };
             if person == ADA {
-                withheld |= VERBS[verb] == "write" && n.min(other) > 0;
+                *withheld |= VERBS[verb] == "write" && n.min(other) > 0;
             } else if match VERBS[verb] {
-                "leak" | "count" => !withheld,
+                "leak" | "count" => !*withheld,
                 "drop" => true,
                 _ => false,
             } {
@@ -584,6 +688,8 @@ struct Seen {
     read: u64,
     plans: u64,
     hidden: u64,
+    versions: u64,
+    rejected: u64,
 }
 
 /// Both servers start from the same store, so its identifiers are the same.
@@ -643,10 +749,12 @@ async fn second() -> f64 {
     now()
 }
 
-/// Compares one case. Returns `None` if a press crossed into the next second.
-async fn compare(seed: u64) -> Option<Seen> {
-    let mut seen = Seen::default();
-    let mut choices = Choices::seeded(seed);
+/// The number of presses with the first version, and with each next one. A server rejects
+/// most of the next ones.
+const PRESSES: [usize; 4] = [8, 4, 4, 4];
+
+/// Up to three parts of a page.
+fn body(choices: &mut Choices) -> Vec<&'static str> {
     let parts = if choices.chance(85) {
         PRIVATE_PARTS
     } else {
@@ -656,9 +764,272 @@ async fn compare(seed: u64) -> Option<Seen> {
     // A page cannot have the same part twice.
     body.sort_unstable();
     body.dedup();
-    let source = PAGE
-        .replace("ADA", socket::key(ADA).did().as_ref())
-        .replace("BODY", &body.join("\n    "));
+    body
+}
+
+/// The source of a version, from the number of each declaration.
+fn source(declared: &[usize; DECLARED.len()], body: &[&str]) -> String {
+    let mut source = PAGE.replace("BODY", &body.join("\n    "));
+    for ((name, declarations), &number) in DECLARED.iter().zip(declared) {
+        source = source.replace(name, declarations[number]);
+    }
+    source.replace("ADA", socket::key(ADA).did().as_ref())
+}
+
+/// Compiles the next version, unless the compiler refuses it. Retires each name that the
+/// source no longer has.
+fn compile_next(source: &str, lock: &PlanLock) -> Option<(CompiledPlan, Vec<LockEdit>)> {
+    let mut edits = BTreeMap::<String, Edits>::new();
+    loop {
+        let request = CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.into())].into(),
+            lock: Some(lock.clone()),
+            edits: edits.clone(),
+            lock_mode: LockMode::Update,
+            limits: Default::default(),
+        };
+        let errors = match compile_in_process(&request) {
+            CompileResponse::Analyzed { executable, .. } => {
+                let retired = edits.into_iter().flat_map(|(section, edits)| {
+                    edits.retire.into_iter().map(move |name| LockEdit {
+                        section: section.clone(),
+                        name,
+                        rename_to: None,
+                    })
+                });
+                return executable.map(|plan| (*plan, retired.collect()));
+            }
+            CompileResponse::Rejected(errors) => errors,
+        };
+        let asks = errors[0]
+            .message
+            .strip_prefix("confirm renames or retirements in ");
+        let (section, names) = asks.and_then(|asks| asks.split_once(" (missing "))?;
+        let (names, _) = names.split_once(", added ").unwrap();
+        let retired = edits.entry(section.into()).or_default();
+        assert!(retired.retire.is_empty(), "{errors:?}");
+        retired.retire = serde_json::from_str(names).unwrap();
+    }
+}
+
+/// Gives the next event of both stores the same number, which decides the identifiers of
+/// its rows. A server skips some numbers when it stops.
+fn align(stores: [std::path::PathBuf; 2]) {
+    let stores = stores.map(|path| rusqlite::Connection::open(path).unwrap());
+    let bound = "SELECT v FROM meta WHERE k = 'ingress_bound'";
+    let bounds = [0, 1].map(|n| stores[n].query_row(bound, [], |row| row.get::<_, [u8; 8]>(0)));
+    let bounds = bounds.map(|bound| bound.map_or(0, u64::from_le_bytes));
+    for store in stores {
+        let next = bounds[0].max(bounds[1]).to_le_bytes();
+        let set = "INSERT OR REPLACE INTO meta (k, v) VALUES ('ingress_bound', ?)";
+        store.execute(set, [next]).unwrap();
+    }
+}
+
+/// Two servers that run the same version, and what has happened on them.
+struct Pair {
+    sides: [Side; 2],
+    plan: CompiledPlan,
+    view: u32,
+    declared: [usize; DECLARED.len()],
+    revision: u64,
+    story: String,
+    pressed: u8,
+    seen: Seen,
+}
+
+impl Pair {
+    /// Sends the presses and compares what the second person gets. Returns whether
+    /// every press happened within one second.
+    async fn press(&mut self, presses: &[Press]) -> bool {
+        let Self {
+            sides,
+            plan,
+            view,
+            story,
+            pressed,
+            seen,
+            ..
+        } = self;
+        let view = *view;
+        let mut page = None;
+        let mut shown = [None, None];
+        for press in presses {
+            if page.is_none() {
+                let first = [sides[0].open(view).await, sides[1].open(view).await];
+                same(&first[0], &first[1], story);
+                match &first[0] {
+                    ServerMessage::First(first) => {
+                        seen.opened += 1;
+                        page = Some(first.sub_id);
+                    }
+                    ServerMessage::Refusal(_) => seen.refused += 1,
+                    other => panic!("{other:?}"),
+                }
+                shown = [0, 1].map(|side| Shown::after(&first[side]));
+            }
+            let at = second().await;
+            *pressed += 1;
+            let [one, other] = &mut *sides;
+            let (one, other) = tokio::join!(
+                one.press(plan, *pressed, press, press.n[0], at),
+                other.press(plan, *pressed, press, press.n[1], at),
+            );
+            if now() as u64 / 1_000 != at as u64 / 1_000 {
+                return false;
+            }
+            let outcomes = [one, other];
+            *story += &format!(
+                "\n{} {}({:?}, {:?}): {outcomes:?}",
+                press.person, VERBS[press.verb], press.text, press.n
+            );
+            seen.committed += u64::from(matches!(outcomes[0], Outcome::Committed { .. }));
+            if press.person == BEN {
+                assert_eq!(outcomes[0], outcomes[1], "{story}");
+            }
+            if let Some(open) = page {
+                let received = [sides[0].received(open).await, sides[1].received(open).await];
+                for (one, other) in received[0].iter().zip(&received[1]) {
+                    same(one, other, story);
+                }
+                assert_eq!(received[0].len(), received[1].len(), "{story}");
+                for (shown, received) in shown.iter_mut().zip(&received) {
+                    let shown = shown.as_mut().unwrap();
+                    for message in received {
+                        if let ServerMessage::Frame(frame) = message {
+                            let deltas = frame.deltas.iter().filter(|delta| delta.sub_id == open);
+                            deltas.for_each(|delta| shown.change(&delta.delta));
+                        }
+                    }
+                }
+                seen.changed += u64::from(received[0].len() > 1);
+                if matches!(received[0].last(), Some(ServerMessage::Refusal(_))) {
+                    page = None;
+                }
+            }
+        }
+        let first = [sides[0].open(view).await, sides[1].open(view).await];
+        same(&first[0], &first[1], story);
+        if page.is_some() {
+            for (shown, first) in shown.iter().zip(&first) {
+                assert_eq!(*shown, Shown::after(first), "kept open, {story}");
+            }
+        }
+        true
+    }
+
+    /// Looks up each row that one of the servers has.
+    async fn look_up(&mut self) {
+        let plans = DECLARED.iter().position(|(name, _)| *name == "PLANS");
+        // The first declaration keeps the rows of `plans` from the second person.
+        let limited = self.declared[plans.unwrap()] == 0;
+        let mut rows = self.sides[0].rows();
+        rows.extend(self.sides[1].rows());
+        let plans = self.plan.updated_lock.relations.active["entry#default.plans"];
+        let plans = format!("_{plans:08x}");
+        for (row, list) in rows {
+            let story = format!("{}\nthe address of {}", self.story, socket::hex(&row));
+            let [one, other] = &self.sides;
+            let (one, other) = tokio::join!(one.look_up(row), other.look_up(row));
+            assert_eq!(one.0, other.0, "{story}");
+            same(&one.1, &other.1, &story);
+            // A row with a field that the person may not read is found, and not read.
+            let found = matches!(one.0, Resolved::Found { .. });
+            let read = matches!(one.1, ServerMessage::First(_));
+            assert!(found || !read, "{story}");
+            if limited && list.ends_with(&plans) {
+                assert!(!found, "{story}");
+                self.seen.plans += 1;
+            }
+            self.seen.read += u64::from(read);
+            self.seen.hidden += u64::from(!found);
+        }
+    }
+
+    /// Starts both servers again. Each person's page must show the same as before.
+    async fn restart(mut self, watched: bool) -> Self {
+        let mut stopped = vec![];
+        for side in self.sides {
+            let before = side.opened(self.view).await;
+            stopped.push((before, side.end().await));
+        }
+        align([0, 1].map(|side| installed::path(stopped[side].1.path(), 7)));
+        let mut sides = vec![];
+        for (before, dir) in stopped {
+            let side = Side::start(dir, &self.plan, watched.then_some(self.view)).await;
+            let after = side.opened(self.view).await;
+            for (before, after) in before.iter().zip(&after) {
+                same(before, after, &format!("restarted, {}", self.story));
+            }
+            sides.push(side);
+        }
+        self.sides = sides.try_into().ok().unwrap();
+        self
+    }
+
+    /// Saves a version on both servers that differs in one or two declarations and has
+    /// another page. Returns whether they accept it.
+    async fn change(&mut self, choices: &mut Choices) -> bool {
+        let mut next = self.declared;
+        for _ in 0..=choices.below(2) {
+            let place = choices.below(DECLARED.len());
+            let all = DECLARED[place].1.len();
+            next[place] = (next[place] + 1 + choices.below(all - 1)) % all;
+        }
+        let parts = body(choices);
+        let source = &source(&next, &parts);
+        let lock = &self.plan.updated_lock;
+        let Some((plan, edits)) = compile_next(source, lock) else {
+            return false;
+        };
+        self.story += &format!("\nsaved with {parts:#?}");
+        for (place, (name, all)) in DECLARED.iter().enumerate() {
+            if next[place] != self.declared[place] {
+                self.story += &format!("\n{name}: {}", all[next[place]]);
+            }
+        }
+        let (space, revision) = (installed::id(7), self.revision);
+        let [one, other] = &self.sides;
+        let (one, other) = tokio::join!(
+            socket::try_save_pattern(one.addr, space, lock, revision, source, edits.clone()),
+            socket::try_save_pattern(other.addr, space, lock, revision, source, edits),
+        );
+        let accepted = [&one, &other].map(|r| matches!(r.1, SaveResult::Accepted { .. }));
+        assert_eq!(
+            accepted[0], accepted[1],
+            "{}\n{one:?}\n{other:?}",
+            self.story
+        );
+        if let SaveResult::Rejected { diagnostics } = &one.1 {
+            self.story += &format!("\nrejected: {}", diagnostics[0].message);
+        }
+        if !accepted[0] {
+            self.seen.rejected += 1;
+            return false;
+        }
+        self.seen.versions += 1;
+        self.view = plan.updated_lock.views.active["entry#default.[UI]"];
+        self.plan = plan;
+        self.declared = next;
+        self.revision = one.0.unwrap();
+        true
+    }
+
+    async fn end(self) -> Seen {
+        for side in self.sides {
+            side.end().await;
+        }
+        self.seen
+    }
+}
+
+/// Compares one case. Returns `None` if a press crossed into the next second.
+async fn compare(seed: u64) -> Option<Seen> {
+    let mut choices = Choices::seeded(seed);
+    let declared = [0; DECLARED.len()];
+    let parts = body(&mut choices);
+    let source = source(&declared, &parts);
     let plan = compile(&source);
     let view = plan.updated_lock.views.active["entry#default.[UI]"];
     let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
@@ -668,113 +1039,46 @@ async fn compare(seed: u64) -> Option<Seen> {
     let [one, other] = dirs;
     // The first person may read all of it. What the server keeps for their page
     // must not reach the second person's.
-    let watched = choices.chance(50).then_some(view);
-    let mut sides = [
-        Side::start(one, &plan, watched).await,
-        Side::start(other, &plan, watched).await,
-    ];
-    let mut story = format!("seed {seed}, watched: {}: {body:#?}", watched.is_some());
-    let mut page = None;
-    let mut shown = [None, None];
-    for (number, press) in presses(&mut choices).iter().enumerate() {
-        if page.is_none() {
-            let first = [sides[0].open(view).await, sides[1].open(view).await];
-            same(&first[0], &first[1], &story);
-            match &first[0] {
-                ServerMessage::First(first) => {
-                    seen.opened += 1;
-                    page = Some(first.sub_id);
-                }
-                ServerMessage::Refusal(_) => seen.refused += 1,
-                other => panic!("{other:?}"),
+    let watched = choices.chance(50);
+    let open = watched.then_some(view);
+    let mut pair = Pair {
+        sides: [
+            Side::start(one, &plan, open).await,
+            Side::start(other, &plan, open).await,
+        ],
+        plan,
+        view,
+        declared,
+        revision: 2,
+        story: format!("seed {seed}, watched: {watched}: {parts:#?}"),
+        pressed: 0,
+        seen: Seen::default(),
+    };
+    let mut withheld = false;
+    for count in PRESSES {
+        // The first presses use the version that is installed.
+        if pair.pressed > 0 {
+            if !pair.change(&mut choices).await {
+                continue;
             }
-            shown = [0, 1].map(|side| Shown::after(&first[side]));
+            pair = pair.restart(watched).await;
         }
-        let at = second().await;
-        let number = number as u8 + 1;
-        let [one, other] = &mut sides;
-        let (one, other) = tokio::join!(
-            one.press(&plan, number, press, press.n[0], at),
-            other.press(&plan, number, press, press.n[1], at),
-        );
-        if now() as u64 / 1_000 != at as u64 / 1_000 {
-            for side in sides {
-                side.end().await;
-            }
+        let presses = presses(&mut choices, count, &mut withheld);
+        if !pair.press(&presses).await {
+            pair.end().await;
             return None;
         }
-        let outcomes = [one, other];
-        story += &format!(
-            "\n{} {}({:?}, {:?}): {outcomes:?}",
-            press.person, VERBS[press.verb], press.text, press.n
-        );
-        seen.committed += u64::from(matches!(outcomes[0], Outcome::Committed { .. }));
-        if press.person == BEN {
-            assert_eq!(outcomes[0], outcomes[1], "{story}");
-        }
-        if let Some(open) = page {
-            let received = [sides[0].received(open).await, sides[1].received(open).await];
-            for (one, other) in received[0].iter().zip(&received[1]) {
-                same(one, other, &story);
-            }
-            assert_eq!(received[0].len(), received[1].len(), "{story}");
-            for (shown, received) in shown.iter_mut().zip(&received) {
-                let shown = shown.as_mut().unwrap();
-                for message in received {
-                    if let ServerMessage::Frame(frame) = message {
-                        let deltas = frame.deltas.iter().filter(|delta| delta.sub_id == open);
-                        deltas.for_each(|delta| shown.change(&delta.delta));
-                    }
-                }
-            }
-            seen.changed += u64::from(received[0].len() > 1);
-            if matches!(received[0].last(), Some(ServerMessage::Refusal(_))) {
-                page = None;
-            }
-        }
+        pair.look_up().await;
+        pair = pair.restart(watched).await;
     }
-    let first = [sides[0].open(view).await, sides[1].open(view).await];
-    same(&first[0], &first[1], &story);
-    let mut rows = sides[0].rows();
-    rows.extend(sides[1].rows());
-    let plans = plan.updated_lock.relations.active["entry#default.plans"];
-    let plans = format!("_{plans:08x}");
-    for (row, list) in rows {
-        let story = format!("{story}\nthe address of {}", socket::hex(&row));
-        let (one, other) = tokio::join!(sides[0].look_up(row), sides[1].look_up(row));
-        assert_eq!(one.0, other.0, "{story}");
-        same(&one.1, &other.1, &story);
-        // A row with a field that the person may not read is found, and not read.
-        let found = matches!(one.0, Resolved::Found { .. });
-        let read = matches!(one.1, ServerMessage::First(_));
-        assert!(found || !read, "{story}");
-        if list.ends_with(&plans) {
-            assert!(!found, "{story}");
-            seen.plans += 1;
-        }
-        seen.read += u64::from(read);
-        seen.hidden += u64::from(!found);
-    }
-    for ((side, first), shown) in sides.into_iter().zip(&first).zip(shown) {
-        if page.is_some() {
-            assert_eq!(shown, Shown::after(first), "kept open, {story}");
-        }
-        let before = side.opened(view).await;
-        let side = Side::start(side.end().await, &plan, None).await;
-        let after = side.opened(view).await;
-        for (before, after) in before.iter().zip(&after) {
-            same(before, after, &format!("restarted, {story}"));
-        }
-        side.end().await;
-    }
-    Some(seen)
+    Some(pair.end().await)
 }
 
 #[tokio::test]
 async fn a_page_is_the_same_whatever_its_reader_may_not_see() {
     let from = number("PAIRED_FROM", 112);
     let mut seen = Seen::default();
-    let pages = number("PAIRED_PAGES", 4);
+    let pages = number("PAIRED_PAGES", 2);
     for seed in from..from + pages {
         let case = loop {
             if let Some(case) = compare(seed).await {
@@ -788,14 +1092,24 @@ async fn a_page_is_the_same_whatever_its_reader_may_not_see() {
         seen.read += case.read;
         seen.plans += case.plans;
         seen.hidden += case.hidden;
+        seen.versions += case.versions;
+        seen.rejected += case.rejected;
     }
     println!(
         "{pages} cases: {} presses committed, {} pages opened, {} refused, {} changes, \
-         {} rows read by address, {} not found",
-        seen.committed, seen.opened, seen.refused, seen.changed, seen.read, seen.hidden
+         {} rows read by address, {} not found, {} next versions accepted, {} rejected",
+        seen.committed,
+        seen.opened,
+        seen.refused,
+        seen.changed,
+        seen.read,
+        seen.hidden,
+        seen.versions,
+        seen.rejected
     );
-    if pages >= 4 {
+    if pages > 1 {
         assert!(seen.committed > 0 && seen.opened > 0 && seen.changed > 0);
         assert!(seen.read > 0 && seen.hidden > 0 && seen.plans > 0);
+        assert!(seen.versions > 0 && seen.rejected > 0);
     }
 }
