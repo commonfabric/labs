@@ -317,6 +317,7 @@ impl Binary for IntegrityAtom {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonfabric_core_kernel::Operation as Approved;
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -371,7 +372,7 @@ mod tests {
                 image_hash: "image".into(),
             }],
         };
-        let operation = Operation::Verified {
+        let operation = Approved::Verified {
             code_hash: [1; 32],
             operation: "tally".into(),
         };
