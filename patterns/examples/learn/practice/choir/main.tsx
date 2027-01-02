@@ -100,12 +100,15 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
         ? 1
         : 0)
     );
-  const songs = s.songs.filter((song) => song.resting !== true);
+  // A song that rests stays here while this person writes a note on it. The
+  // field would take along what is not saved yet.
+  const songs = s.songs.filter((song) =>
+    song.resting !== true || song.number === s.editing
+  );
   const resting = s.songs.filter((song) => song.resting === true);
 
   // There is one draft, and opening a second note would replace what is in it.
-  // So the other buttons go until this note is closed. A song that rests shows
-  // no field, and then its note does not count as open.
+  // So the other buttons go until this note is closed.
   const writing = songs.some((song) => song.number === s.editing);
 
   const joinHere = join(s);
