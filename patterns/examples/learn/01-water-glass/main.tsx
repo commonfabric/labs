@@ -17,6 +17,9 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
+/** The page keeps the theme of its host and changes only this color. */
+const tint = { accentColor: { light: "#2a7fb8", dark: "#7cc4ee" } };
+
 /** What the pattern stores. Everything else on the page is derived from it. */
 interface State {
   /** Glasses drunk so far. */
@@ -65,7 +68,7 @@ export default pattern((s: PatternState<State>) => {
     startOver: startOver(s),
     [TITLE]: "Water today",
     [UI]: (
-      <cf-theme theme={{ accentColor: "#2a7fb8" }}>
+      <cf-theme theme={tint}>
         <main style="display:grid;justify-items:center;gap:1rem;padding:2rem 1rem;text-align:center">
           <h1 style="margin:0;font-size:1.25rem">Water today</h1>
           <svg viewBox="0 0 160 220" width="160" height="220">

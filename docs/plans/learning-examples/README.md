@@ -116,10 +116,10 @@ travel, family, play, making things and memory each appear at least twice.
 
 1. Build 01 alone, with the tools for tests and browser checks that the others
    share. Correct the instructions for builders with what that shows.
-2. Build the levels in order, several at a time where the machine allows it. One
-   agent builds one level, because the examples of a level share ideas. The notes
-   of earlier levels go to the builders of later ones.
-3. A different agent verifies each level from the files alone. It runs the tests,
+2. Build the rest in parallel, two or three neighboring numbers per agent. The
+   table says which ideas an example may assume, so the order of building does
+   not matter. 40 comes last, because it uses the others.
+3. Different agents verify the examples from the files alone. It runs the tests,
    uses each page in a browser, and checks that an example uses no idea before the
    table introduces it. The builder's claims are not evidence.
 4. Write `patterns/examples/learn/README.md`, the index for readers, and link it
@@ -132,7 +132,7 @@ that says what was missing. Work on the other examples goes on.
 
 ## Notes
 
-Builders and verifiers write to `notes/level-N.md` in this directory as they
+Builders and verifiers write to files in `notes/` beside this document as they
 work. Each note has a kind (documentation, bug, missing feature, surprise), what
 was expected, what happened with the exact message, the smallest source that shows
 it, and what was done instead. A note says whether its claim was run or only
