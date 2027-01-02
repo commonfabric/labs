@@ -227,6 +227,11 @@ export const forgotten = test("adds a reading that somebody forgot", (t) => {
     ada.fills(field("Read on"), "2023-11-16"),
     ada.sees(page.verdict, "This day is still to come."),
     ada.presses(button("Save")).refused("handler"),
+    // The field sends this while somebody types the year 2023, and keeps it.
+    ada.fills(field("Read on"), "0202-11-14"),
+    ada.sees(field("Read on").value, "0202-11-14"),
+    ada.sees(page.verdict, "Write all four digits of the year."),
+    ada.presses(button("Save")).refused("handler"),
   ];
 });
 

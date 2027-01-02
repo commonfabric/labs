@@ -50,6 +50,8 @@ export function judge(
   }
   if (typed.kind === "problem") return wrong(typed.text);
   if (day > lastDay) return wrong("This day is still to come.");
+  // That is January 1, 1900. A date field takes "27" as the year 27.
+  if (day < -25567) return wrong("Write all four digits of the year.");
   const value = typed.value;
   const before = points.findLast((point) => point.day < day);
   const after = points.find((point) => point.day > day);

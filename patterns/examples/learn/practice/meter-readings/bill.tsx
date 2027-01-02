@@ -12,6 +12,7 @@ import {
   UI,
   type Verb,
 } from "@commonfabric/pattern-language";
+import { dayNumber, shortDate } from "./dates.ts";
 import type { Meter } from "./meter.ts";
 import { FIELD, FIELDS, LABEL, MUTED, SMALL } from "./styles.ts";
 
@@ -19,10 +20,20 @@ interface BillInput {
   meter: Meter;
   title: string;
   text: string;
+
+  /** Whether the date field is open, and what it shows then. */
+  isOpen: boolean;
+  shownDay: string;
+  change: Verb<{ meter: Meter }>;
   setPrice: Verb<{ meter: Meter; value: string }>;
   setFee: Verb<{ meter: Meter; value: string }>;
   setBilled: Verb<{ meter: Meter; value: string }>;
   setMonths: Verb<{ meter: Meter; value: string }>;
+}
+
+/** Such as "Jun 24, 2027". */
+function billed(meter: Meter): string {
+  return shortDate(dayNumber(Temporal.PlainDate.from(meter.billed)));
 }
 
 export const NextBill = pattern((p: PatternState<BillInput>) => ({
@@ -54,16 +65,30 @@ export const NextBill = pattern((p: PatternState<BillInput>) => ({
             style={FIELD}
           />
         </label>
-        <label style={LABEL}>
-          A bill began on
-          <input
-            type="date"
-            aria-label="A bill began on"
-            value={p.meter.billed}
-            onChange={(e) => p.setBilled({ meter: p.meter, value: e.value })}
-            style={FIELD}
-          />
-        </label>
+        <div style={LABEL}>
+          <span>A bill began on</span>
+          {p.isOpen
+            ? (
+              <input
+                type="date"
+                aria-label="A bill began on"
+                value={p.shownDay}
+                onChange={(e) =>
+                  p.setBilled({ meter: p.meter, value: e.value })}
+                style={FIELD}
+              />
+            )
+            : (
+              <button
+                type="button"
+                aria-label={`${billed(p.meter)}, change when a bill began`}
+                onClick={() => p.change({ meter: p.meter })}
+                style={`${FIELD};text-align:left;cursor:pointer`}
+              >
+                {billed(p.meter)}
+              </button>
+            )}
+        </div>
         <label style={LABEL}>
           It covers
           <select

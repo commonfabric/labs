@@ -27,6 +27,7 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 import {
+  change,
   choose,
   chooseDay,
   goToToday,
@@ -416,6 +417,9 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                     : explain(bill, unit)}
                   setPrice={setPrice(s)}
                   setFee={setFee(s)}
+                  isOpen={meter === s.changing}
+                  shownDay={s.shownDay}
+                  change={change(s)}
                   setBilled={setBilled(s)}
                   setMonths={setMonths(s)}
                 />

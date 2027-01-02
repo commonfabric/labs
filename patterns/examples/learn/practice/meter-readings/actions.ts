@@ -30,6 +30,14 @@ export interface State {
   isNew: PerSession<boolean | undefined>;
   oldTyped: PerSession<string | undefined>;
 
+  /**
+   * The meter with an open field for the first day of a bill, and the day from
+   * when it was opened. The field goes on showing that day. One that comes back
+   * while somebody types would make it begin the year again.
+   */
+  changing: PerSession<Meter | undefined>;
+  shownDay: PerSession<Default<string, "">>;
+
   /** How many of the newest readings the list has turned past. */
   passed: PerSession<Default<number, 0>>;
 }
@@ -57,11 +65,12 @@ export const setNew = handler<{ isNew: boolean }, State>(({ isNew }, s) => {
 
 /** What is typed stays, because some people change the day after the number. */
 export const chooseDay = handler<{ value: string }, State>(({ value }, s) => {
-  // While somebody types, a date field sends "" and years such as 0202.
+  // While somebody types, a date field sends "" and years such as 0202. The form
+  // keeps the early years, because a field that gets back another day than it sent
+  // begins the year again. `judge` refuses them.
   if (value === "") return;
   const day = decode<Temporal.PlainDate>(value);
   if (day.status !== "fulfilled") throw new Error("Enter a date.");
-  if (day.value.year < 1900) return;
   s.day = dayNumber(day.value);
 });
 
@@ -199,6 +208,11 @@ export const setFee = handler<{ meter: Meter; value: string }, State>(
     meter.fee = fee;
   },
 );
+
+export const change = handler<{ meter: Meter }, State>(({ meter }, s) => {
+  s.changing = meter;
+  s.shownDay = meter.billed;
+});
 
 export const setBilled = handler<{ meter: Meter; value: string }, State>(
   ({ meter, value }) => {
