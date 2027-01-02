@@ -16,7 +16,6 @@ impl Source<'_> {
             Source::Loaded(image) => image
                 .live_classes(index, now)
                 .map_err(|_| Refusal::InvalidInput),
-            #[cfg(not(target_arch = "wasm32"))]
             Source::Sqlite(snapshot, relation) => snapshot
                 .live_classes(*relation, index, now)
                 .map_err(|_| Refusal::InvalidInput),

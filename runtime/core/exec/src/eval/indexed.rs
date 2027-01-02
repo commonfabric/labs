@@ -1,12 +1,9 @@
 //! Reads windows from a single durable position, merging approved class streams.
 
-#[cfg(not(target_arch = "wasm32"))]
 mod first;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod groups;
 
 use crate::Refusal;
-#[cfg(not(target_arch = "wasm32"))]
 use commonfabric_core_store::tables::RowScope;
 use commonfabric_core_store::{
     image::{Cursor, RelationImage, Row},
@@ -20,7 +17,6 @@ use std::{
 #[derive(Clone, Copy)]
 pub enum Source<'a> {
     Loaded(&'a RelationImage),
-    #[cfg(not(target_arch = "wasm32"))]
     Sqlite(&'a commonfabric_core_store::tables::Tables<'a>, RelationKey),
 }
 
@@ -28,7 +24,6 @@ impl Source<'_> {
     pub(super) fn relation(&self) -> RelationKey {
         match self {
             Source::Loaded(image) => image.relation_key(),
-            #[cfg(not(target_arch = "wasm32"))]
             Source::Sqlite(_, key) => *key,
         }
     }
@@ -61,7 +56,7 @@ impl WindowRead<'_> {
 
     /// A single public stream already has the final order. An expired
     /// loaded slot requires a longer seek, so defer to the full evaluator.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn public_ids(&self, mount: Mount<'_>) -> Option<Vec<[u8; 32]>> {
         let source = mount.access.source;
         let limit = self.count.try_into().ok()?;
@@ -132,7 +127,6 @@ impl WindowRead<'_> {
                     after,
                 )
                 .map_err(|_| Refusal::InvalidInput),
-            #[cfg(not(target_arch = "wasm32"))]
             Source::Sqlite(snapshot, relation) => snapshot
                 .ordered_page(
                     *relation,
@@ -305,8 +299,8 @@ impl WindowRead<'_> {
 use super::{EvalCounters, Evaluator, QueryOutput};
 use commonfabric_core_ir::plan::{
     Comparison, Direction, ExecutablePlan, Exit, FieldId, FunctionId, IndexDef, Operation,
-    Operator, OrderColumn, ParameterSource, QueryArgument, QueryId, RelationId, RowSetMode, Scope,
-    TypeDef, ValueId, WindowAnchor,
+    Operator, OrderColumn, ParameterSource, PlanTable, QueryArgument, QueryId, RelationId,
+    RowSetMode, Scope, TypeDef, ValueId, WindowAnchor,
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_verify::Operand;
@@ -458,7 +452,7 @@ impl EqualitySeek {
 /// Snapshot and the host's label dictionary at that same position.
 pub struct Access<'a> {
     pub source: Source<'a>,
-    pub classes: &'a BTreeMap<u32, TimedLabel>,
+    pub classes: &'a PlanTable<u32, TimedLabel>,
 }
 
 impl Evaluator<'_> {
@@ -473,11 +467,9 @@ impl Evaluator<'_> {
         counters: &mut EvalCounters,
     ) -> Result<Option<QueryOutput>, Refusal> {
         let query = self.plan.queries.get(&id).ok_or(Refusal::Missing)?;
-        #[cfg(not(target_arch = "wasm32"))]
         if self.instance_scoped {
             return Ok(None);
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if query
             .nodes
             .get(1)
@@ -487,7 +479,6 @@ impl Evaluator<'_> {
         }
         let (scan, window) = match query.nodes.as_slice() {
             [scan, window] => (scan, window),
-            #[cfg(not(target_arch = "wasm32"))]
             [scan, _, window] => (scan, window),
             _ => return Ok(None),
         };
@@ -541,7 +532,6 @@ impl Evaluator<'_> {
                     commonfabric_core_ir::plan::OrderColumn::RowIdentity)))
             .then_some(id)
         });
-        #[cfg(not(target_arch = "wasm32"))]
         let (index, aggregate) = if let [_, group, _] = query.nodes.as_slice() {
             let Source::Sqlite(snapshot, _) = access.source else {
                 return Ok(None);
@@ -566,15 +556,12 @@ impl Evaluator<'_> {
         } else {
             return Ok(None);
         };
-        #[cfg(target_arch = "wasm32")]
-        let Some(index) = direct else { return Ok(None) };
         let mut observation = crate::cfc::membership(self.world, *relation, labels)?;
         let now = self.session.event_time();
         let nonempty = match access.source {
             Source::Loaded(image) => image
                 .live_classes(Index::Declared(index.0), now)
                 .map_err(|_| Refusal::InvalidInput)?,
-            #[cfg(not(target_arch = "wasm32"))]
             Source::Sqlite(snapshot, key) => snapshot
                 .live_classes(key, Index::Declared(index.0), now)
                 .map_err(|_| Refusal::InvalidInput)?,
@@ -596,7 +583,6 @@ impl Evaluator<'_> {
             super::query::size(&self.constant(count, labels)?)?,
         );
         read.now = self.session.event_time();
-        #[cfg(not(target_arch = "wasm32"))]
         let (rows, counts) = if let Some((snapshot, target, field)) = aggregate {
             let groups = super::derived::representatives(
                 snapshot, key, target, read.index, &nonempty, read.count,
@@ -622,8 +608,6 @@ impl Evaluator<'_> {
         } else {
             (read.read(access.source, &nonempty)?, None)
         };
-        #[cfg(target_arch = "wasm32")]
-        let rows = read.read(access.source, &nonempty)?;
         let mut world = crate::World {
             existence: [(*relation, observation)].into(),
             field_labels: self.world.field_labels.clone(),
@@ -656,7 +640,6 @@ impl Evaluator<'_> {
             labels,
             budget,
             counters,
-            #[cfg(not(target_arch = "wasm32"))]
             counts,
         )
         .map(Some)
@@ -667,7 +650,6 @@ impl Evaluator<'_> {
 /// the equal range and leaves input order to the ordinary evaluator.
 #[derive(Clone)]
 pub struct SortedWindow {
-    #[cfg(not(target_arch = "wasm32"))]
     pub first: Option<groups::FirstRows>,
     pub relation: RelationId,
     pub index: Index,
@@ -689,7 +671,6 @@ pub enum Bound {
     Input(commonfabric_core_ir::plan::InputId),
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl SortedWindow {
     /// Finds a row that reaches the last test any row in this class reaches.
     /// An arbitrary nonmatch could skip a confidential argument of a later
@@ -919,10 +900,6 @@ pub fn sorted_window_for(
     {
         return None;
     }
-    #[cfg(target_arch = "wasm32")]
-    if read.grouped.is_some() {
-        return None;
-    }
     let relation = read.relation;
     let definition = plan.relations.get(&relation)?;
     if !matches!(definition.scope, Scope::PerSpace | Scope::PerUser)
@@ -963,7 +940,6 @@ pub fn sorted_window_for(
         None
     };
     let mut selection = SortedWindow {
-        #[cfg(not(target_arch = "wasm32"))]
         first: read.grouped.map(|index| groups::FirstRows {
             grouped: Index::Declared(index.0),
             demand: Default::default(),
@@ -1034,7 +1010,6 @@ pub fn sorted_window_for(
 
 /// One instance's index in a single snapshot. Hydration and evaluation can
 /// share the public prefix only while both read this same collection.
-#[cfg(not(target_arch = "wasm32"))]
 pub struct InstanceIndex<'a> {
     snapshot: &'a commonfabric_core_store::tables::Tables<'a>,
     relation: RelationKey,
@@ -1042,7 +1017,6 @@ pub struct InstanceIndex<'a> {
     prefix: std::cell::OnceCell<PublicPrefix>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl<'a> InstanceIndex<'a> {
     pub fn new(
         snapshot: &'a commonfabric_core_store::tables::Tables<'a>,
@@ -1059,7 +1033,6 @@ impl<'a> InstanceIndex<'a> {
 }
 
 /// Ordered IDs of a short, unfiltered window with just the public key class.
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub struct InstancePrefix {
     relation: RelationKey,
@@ -1069,14 +1042,12 @@ pub struct InstancePrefix {
     ids: Vec<commonfabric_core_ir::identity::Id>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl InstancePrefix {
     pub fn index(&self) -> Index {
         self.index
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Evaluator<'_> {
     /// Returns the physical seek made by `instance_window_ids()`. Parameter
     /// filters and comparison functions must run against the live index.
@@ -1094,7 +1065,6 @@ impl Evaluator<'_> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl InstanceIndex<'_> {
     /// Supplies a seek whose order, classes and live membership the host
     /// has established for this snapshot. The evaluator checks the query,
@@ -1113,7 +1083,7 @@ impl InstanceIndex<'_> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(super) struct PublicPrefix {
     pub index: Index,
     pub now: i64,
@@ -1125,7 +1095,8 @@ pub(super) struct PublicPrefix {
 
 /// A directory instance may narrow the mounted scan, but must never pass a
 /// shared relation to whole-relation shortcuts such as grouped counts.
-#[cfg(not(target_arch = "wasm32"))]
+// The queries of a page read the rows of its world, and nothing from a mount.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Clone, Copy)]
 pub(crate) struct Mount<'a> {
     pub(super) query: QueryId,
@@ -1138,7 +1109,7 @@ pub(crate) struct Mount<'a> {
     pub(super) target: Option<(commonfabric_core_verify::ReferenceLookup, RowScope)>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl Mount<'_> {
     // A loaded image and an unscoped index can contain many principals.
     pub(super) fn supports(&self, scope: Scope) -> bool {
@@ -1179,7 +1150,6 @@ impl Mount<'_> {
 impl Evaluator<'_> {
     /// Restrict this evaluator to the mounted query. A failed seek or a
     /// full-scan retry requires the host to supply the entire collection.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn with_instance_page<'a>(
         &'a self,
         world: &'a crate::World,
@@ -1197,12 +1167,11 @@ impl Evaluator<'_> {
 
     /// The host must supply the same scope and snapshot used to project
     /// this collection. Only the verified prefix can use the index.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn with_instance_prefix<'a>(
         &'a self,
         query: QueryId,
         index: &'a InstanceIndex<'a>,
-        classes: &'a BTreeMap<u32, TimedLabel>,
+        classes: &'a PlanTable<u32, TimedLabel>,
     ) -> Evaluator<'a> {
         Evaluator {
             instance_scoped: true,
@@ -1228,12 +1197,11 @@ impl Evaluator<'_> {
     /// Supply a scope only for complete per-space or per-user collections
     /// whose decoded references all resolve to live rows. A borrowed
     /// collection uses its supplier's scope.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn with_instance_lookup<'a>(
         &'a self,
         query: QueryId,
         snapshot: &'a commonfabric_core_store::tables::Tables<'a>,
-        classes: &'a BTreeMap<u32, TimedLabel>,
+        classes: &'a PlanTable<u32, TimedLabel>,
         scope: impl Fn(RelationId) -> Option<RowScope>,
     ) -> Evaluator<'a> {
         let plan = self.plan();
@@ -1276,7 +1244,6 @@ impl Evaluator<'_> {
         let reader = self.as_view();
         // A directory world contains just the instance's rows. Even when no
         // index qualified, global access would broaden that selection.
-        #[cfg(not(target_arch = "wasm32"))]
         if self.instance_scoped {
             return reader.query(id, args, labels, budget, counters);
         }
@@ -1286,7 +1253,6 @@ impl Evaluator<'_> {
         {
             return Ok(output);
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(access) = access {
             return Evaluator {
                 mounted: Some(Mount {

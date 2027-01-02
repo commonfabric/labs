@@ -5,7 +5,7 @@ use std::fmt::Write;
 
 use commonfabric_core_ir::plan::{
     Direction, ExecutablePlan, FieldId, FunctionId, IndexDef, NestedMember, Operator, OrderColumn,
-    OrderKey, RelationDef, RelationId, RelationSource, TypeId,
+    OrderKey, PlanTable, RelationDef, RelationId, RelationSource, TypeId,
 };
 #[cfg(feature = "server")]
 use serde::{Deserialize, Serialize};
@@ -423,8 +423,8 @@ impl Schema {
     /// `labels` are the row's field labels.
     pub(crate) fn normalize_values(
         &self,
-        fields: &mut std::borrow::Cow<'_, BTreeMap<u32, Value>>,
-        labels: &BTreeMap<u32, u32>,
+        fields: &mut std::borrow::Cow<'_, PlanTable<u32, Value>>,
+        labels: &PlanTable<u32, u32>,
     ) -> Result<(), &'static str> {
         let mut paths = self
             .fields
@@ -463,8 +463,8 @@ impl Schema {
 
     fn validate_values(
         &self,
-        fields: &BTreeMap<u32, Value>,
-        labels: &BTreeMap<u32, u32>,
+        fields: &PlanTable<u32, Value>,
+        labels: &PlanTable<u32, u32>,
     ) -> Result<(), &'static str> {
         self.invalid_value(fields, labels)
             .map_or(Ok(()), |(_, reason)| Err(reason))
@@ -476,8 +476,8 @@ impl Schema {
     /// one person or session (DATA-23).
     fn invalid_value(
         &self,
-        fields: &BTreeMap<u32, Value>,
-        labels: &BTreeMap<u32, u32>,
+        fields: &PlanTable<u32, Value>,
+        labels: &PlanTable<u32, u32>,
     ) -> Option<(u32, &'static str)> {
         self.fields.iter().find_map(|(&id, field)| {
             let value = fields.get(&id).or_else(|| {

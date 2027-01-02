@@ -8,6 +8,7 @@ use std::{
     sync::{Arc, MutexGuard},
 };
 
+use commonfabric_core_ir::plan::PlanTable;
 use rusqlite::{Params, Row as SqlRow, params, params_from_iter, types::Value as Sql};
 use sha2::{Digest, Sha256};
 
@@ -62,11 +63,11 @@ pub struct Row {
     pub expiry: Option<crate::TimestampSecs<i64>>,
     pub version: i64,
     pub occurrence: Option<Vec<u8>>,
-    pub fields: BTreeMap<u32, Value>,
-    pub field_labels: BTreeMap<u32, LabelClassId>,
-    pub reference_labels: BTreeMap<u32, ReferenceLabels>,
+    pub fields: PlanTable<u32, Value>,
+    pub field_labels: PlanTable<u32, LabelClassId>,
+    pub reference_labels: PlanTable<u32, ReferenceLabels>,
     /// Decisions supplied by the kernel-facing writer, one class per index.
-    pub visibility: BTreeMap<Index, LabelClassId>,
+    pub visibility: PlanTable<Index, LabelClassId>,
 }
 
 impl Row {
@@ -150,6 +151,44 @@ impl Row {
             }
         }
         Some(label)
+    }
+}
+
+impl From<Row> for crate::image::Row {
+    fn from(row: Row) -> Self {
+        Self {
+            id: row.id,
+            partition: row.partition,
+            owner: row.owner,
+            issuer: row.issuer,
+            labels: crate::image::RowLabels {
+                declared: row.labels.declared,
+                derived: row.labels.derived,
+                integrity: row.labels.integrity,
+                existence: row.labels.existence,
+                link: row.labels.link,
+            },
+            expiry: row.expiry.map(|t| t.0),
+            version: row.version,
+            occurrence: row.occurrence,
+            fields: row.fields,
+            field_labels: row.field_labels,
+            reference_labels: row
+                .reference_labels
+                .into_iter()
+                .map(|(id, labels)| {
+                    (
+                        id,
+                        crate::image::ReferenceLabels {
+                            link: labels.link,
+                            supplier: labels.supplier,
+                            requirement: labels.requirement,
+                        },
+                    )
+                })
+                .collect(),
+            visibility: row.visibility,
+        }
     }
 }
 
@@ -1347,10 +1386,10 @@ pub(crate) fn read_row(raw: &SqlRow<'_>, schema: &Schema) -> rusqlite::Result<Ra
         expiry: raw.get::<_, Option<i64>>(9)?.map(crate::TimestampSecs),
         version: raw.get(10)?,
         occurrence: raw.get(11)?,
-        fields: BTreeMap::new(),
-        field_labels: BTreeMap::new(),
-        reference_labels: BTreeMap::new(),
-        visibility: BTreeMap::new(),
+        fields: PlanTable::new(),
+        field_labels: PlanTable::new(),
+        reference_labels: PlanTable::new(),
+        visibility: PlanTable::new(),
     };
     let mut columns = BTreeMap::new();
     let mut slot = crate::schema::HEADER.len();
@@ -2318,7 +2357,7 @@ mod tests {
         let schema = Schema {
             layout: 0,
             generation: 0,
-            fields: BTreeMap::new(),
+            fields: PlanTable::new(),
             indexes: [(
                 index_name(index),
                 Access {
@@ -2381,7 +2420,7 @@ mod tests {
         let schema = Schema {
             layout: 0,
             generation: 0,
-            fields: BTreeMap::new(),
+            fields: PlanTable::new(),
             indexes: BTreeMap::from([(
                 index_name(index),
                 Access {

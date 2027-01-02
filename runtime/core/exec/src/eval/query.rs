@@ -1,9 +1,7 @@
 //! Recomputing query graph, with per-read work accounting.
 
 use crate::try_map;
-#[cfg(not(target_arch = "wasm32"))]
-use std::collections::BTreeMap;
-use std::{cell::Cell, cmp::Ordering, rc::Rc};
+use std::{cell::Cell, cmp::Ordering, collections::BTreeMap, rc::Rc};
 
 use crate::runtime::{
     ExecutionOrigin, KnownWrites, Limit, Positions, QueryCursor, QueryInputs, QueryOrder, ScanRows,
@@ -163,7 +161,6 @@ pub(super) fn recompute(
         labels,
         budget,
         counts,
-        #[cfg(not(target_arch = "wasm32"))]
         None,
     )
 }
@@ -177,7 +174,7 @@ pub(super) fn evaluate(
     labels: &mut LabelDictionary,
     budget: u64,
     counts: &mut EvalCounters,
-    #[cfg(not(target_arch = "wasm32"))] grouped_counts: Option<BTreeMap<Id, i64>>,
+    grouped_counts: Option<BTreeMap<Id, i64>>,
 ) -> Result<QueryOutput, Refusal> {
     #[cfg(not(target_arch = "wasm32"))]
     let original = (evaluator.mounted.is_some()
@@ -204,7 +201,6 @@ pub(super) fn evaluate(
         fuel: Fuel::new(budget),
         budget,
         queries: Vec::new(),
-        #[cfg(not(target_arch = "wasm32"))]
         grouped_counts,
         display,
         #[cfg(not(target_arch = "wasm32"))]
@@ -250,10 +246,7 @@ pub(super) fn evaluate(
     // runs again, and such a call then reads as pending (LANG-136). The fuel of
     // the first run does not count, so nobody reaches a limit only because of
     // what they may not read.
-    #[cfg(not(target_arch = "wasm32"))]
     let grouped = read.grouped_counts.is_some();
-    #[cfg(target_arch = "wasm32")]
-    let grouped = false;
     if evaluator.isolated
         && !evaluator.unread_as_pending
         && !grouped
@@ -273,7 +266,6 @@ pub(super) fn evaluate(
             read.labels,
             budget,
             read.counts,
-            #[cfg(not(target_arch = "wasm32"))]
             None,
         );
     }
@@ -394,7 +386,6 @@ struct Read<'a, 'b> {
     fuel: Fuel,
     budget: u64,
     queries: Vec<QueryId>,
-    #[cfg(not(target_arch = "wasm32"))]
     grouped_counts: Option<BTreeMap<Id, i64>>,
     display: Option<(ViewId, &'a Clearance)>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -3759,7 +3750,6 @@ impl Evaluator<'_> {
             fuel: Fuel::new(fuel),
             budget: fuel,
             queries: Vec::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             grouped_counts: None,
             display: None,
             #[cfg(not(target_arch = "wasm32"))]

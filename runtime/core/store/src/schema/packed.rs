@@ -1,6 +1,6 @@
 //! Encodes field slots with presence bits and offsets into a packed row.
 
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 use commonfabric_core_ir::plan::PlanTable;
 #[cfg(feature = "server")]
@@ -15,7 +15,7 @@ const EXTERNAL: u32 = 1 << 31;
 #[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 pub struct Layout {
     id: u32,
-    fields: PlanTable<u32, Kind>,
+    fields: BTreeMap<u32, Kind>,
 }
 
 /// The format check and byte offset of an invalid packed row.
@@ -45,7 +45,7 @@ pub enum Slot<'a> {
 
 impl Layout {
     /// Constructs the layout matched by this identifier in the space.
-    pub fn new(id: u32, fields: PlanTable<u32, Kind>) -> Self {
+    pub fn new(id: u32, fields: BTreeMap<u32, Kind>) -> Self {
         Self { id, fields }
     }
 
@@ -55,7 +55,7 @@ impl Layout {
     }
 
     /// Returns the field encodings in physical slot order.
-    pub fn fields(&self) -> &PlanTable<u32, Kind> {
+    pub fn fields(&self) -> &BTreeMap<u32, Kind> {
         &self.fields
     }
 
