@@ -249,6 +249,13 @@ export default pattern((s: PatternState<Kitchen>, { viewer }) => {
                         This is done
                       </cf-button>
                     )}
+                    <cf-button variant="ghost" size="lg" onClick={stepAway(s)}>
+                      Step away
+                    </cf-button>
+                    {
+                      /* Last, or a second quick press on "This is done" would hit
+                        this button and take the first one back. */
+                    }
                     {canCook && open.done && (
                       <cf-button
                         size="lg"
@@ -257,9 +264,6 @@ export default pattern((s: PatternState<Kitchen>, { viewer }) => {
                         Not done yet
                       </cf-button>
                     )}
-                    <cf-button variant="ghost" size="lg" onClick={stepAway(s)}>
-                      Step away
-                    </cf-button>
                   </div>
                 </div>
               )}
