@@ -16,6 +16,8 @@ const SOURCE: &str = r#"import {handler, pattern, type AnyOf, type Confidential,
 type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
 type Pair = readonly [AnyOf<readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal},
   {type: "https://commonfabric.org/cfc/atom/User"; subject: "bob"}]>];
+type Desk = readonly [AnyOf<readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal},
+  {type: "https://commonfabric.org/cfc/atom/User"; subject: "alice"}]>];
 type Team = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "team"}];
 interface Entry {
   size: number;
@@ -32,6 +34,7 @@ type State = {
   list: Confidential<Default<Entry[], []>, Own>;
   pair: Confidential<Default<Entry[], []>, Pair>;
   shared: Default<Entry[], []>;
+  desk: Confidential<Default<Entry[], []>, Desk>;
 };
 const run = handler<{value: number}, State>(({value}, s) => { BODY });
 export const App = pattern((s: PatternState<State>) => ({run: run(s)}));"#;
@@ -241,6 +244,7 @@ fn run_with_rows(body: &str, earlier: Label, row: Option<Label>) -> Option<Store
                     .fields
                     .insert(name(&row.relation, field), readers(&value.label));
             }
+            (Change::Remove(row), oracle::Change::Remove(other)) => assert_eq!(row.id, other.id),
             (Change::Create(key, row), oracle::Change::Create(_, other)) => {
                 assert_eq!(readers(&row.existence), readers(&other.existence), "{body}");
                 let fields = row.fields.iter().map(|(field, value)| {
@@ -300,13 +304,13 @@ fn a_later_write_into_a_row_keeps_the_readers_of_the_row() {
     // A clause for Alice alone absorbs one for Alice or Bob (§3.1.8).
     assert_eq!(fields["hint"], only(ACTOR));
 
-    // A row that was stored before rows kept readers names nobody, or people
-    // who come from the data that it was made from.
+    // A row that was stored before rows kept readers can name nobody.
     let body = "for (const item of s.list) { item.size = value; item.hint = value; }";
-    for row in [Label::default(), both.clone()] {
-        let fields = write(body, &row).unwrap();
-        assert_eq!(fields["size"], only(ACTOR));
-    }
+    let fields = write(body, &Label::default()).unwrap();
+    assert_eq!(fields["size"], only(ACTOR));
+    // It can also name people who come from the data that it was made from. What the
+    // loop finds in the list is for Alice, and Bob would learn of it.
+    assert_eq!(write(body, &both), None);
     // If the list is also for Bob, he reads the value, and nobody else does,
     // although everybody may know the row.
     let body = "for (const item of s.pair) { item.size = value; }";
@@ -441,4 +445,43 @@ fn a_private_text_is_written_only_by_a_person_who_may_read_it() {
     assert_eq!(store(body, Label::default()).fields["note"], only(ACTOR));
     assert_eq!(store(body, user(ACTOR)).fields["note"], only(ACTOR));
     assert!(run(body, user("bob")).is_none());
+}
+
+/// Bob and Alice know a row that is for both. Something that only Alice may read
+/// decides neither about its values nor whether it stays.
+#[test]
+fn a_private_fact_does_not_decide_that_a_row_of_two_people_changes() {
+    let both = Label {
+        confidentiality: vec![vec![Atom::User(ACTOR.into()), Atom::User("bob".into())]],
+        ..Default::default()
+    };
+    for change in ["item.size = value;", "s.desk.remove(item);"] {
+        let body = format!("if (s.own > 0) for (const item of s.desk) {change}");
+        let write = |row: Label| run_with_rows(&body, user(ACTOR), Some(row));
+        assert!(write(both.clone()).is_none(), "{body}");
+        assert!(write(user(ACTOR)).is_some(), "{body}");
+    }
+    // Both may know how many rows the list `pair` has.
+    for change in ["item.size = value;", "s.pair.remove(item);"] {
+        let body = format!("for (const item of s.pair) {change}");
+        let stored = run_with_rows(&body, Label::default(), Some(both.clone()));
+        assert!(stored.is_some(), "{body}");
+        // The list names Bob beside whoever acts. He may not read what Alice has.
+        let body = format!("if (s.own > 0) {body}");
+        let stored = run_with_rows(&body, user(ACTOR), Some(both.clone()));
+        assert!(stored.is_none(), "{body}");
+    }
+}
+
+/// Bob may not read the value, and he may know the row. He finds the value gone.
+#[test]
+fn a_private_fact_replaces_only_a_value_that_its_readers_alone_know() {
+    let bob_knows = Label {
+        confidentiality: vec![vec![Atom::User(ACTOR.into()), Atom::User("bob".into())]],
+        ..Default::default()
+    };
+    let body = "if (s.own > 0) for (const item of s.shared) item.hint = value;";
+    assert!(run_with_rows(body, user(ACTOR), Some(bob_knows)).is_none());
+    let stored = run_with_rows(body, user(ACTOR), Some(user(ACTOR))).unwrap();
+    assert_eq!(stored.fields["hint"], only(ACTOR));
 }

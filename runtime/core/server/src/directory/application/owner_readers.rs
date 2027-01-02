@@ -298,15 +298,11 @@ impl OwnerReaders {
     ) -> Option<()> {
         if let Some(readers) = &self.rows {
             let readers = labels.intern(readers.clone()).ok()?;
-            let declared = world.existence.get(&relation)?;
-            let joined = labels.join_ids(declared, &readers).ok()?;
-            world.existence.insert(relation, joined);
+            world.restrict(relation, None, &readers, labels)?;
         }
         for (&field, readers) in &self.fields {
-            let declared = world.field_labels.get(&(relation, field))?;
             let readers = labels.intern(readers.clone()).ok()?;
-            let joined = labels.join_ids(declared, &readers).ok()?;
-            world.field_labels.insert((relation, field), joined);
+            world.restrict(relation, Some(field), &readers, labels)?;
         }
         Some(())
     }

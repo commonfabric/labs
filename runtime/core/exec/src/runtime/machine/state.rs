@@ -1,5 +1,7 @@
 //! Read-your-writes rows and kernel-checked staging.
 
+use std::collections::BTreeMap;
+
 use commonfabric_core_ir::{
     identity::{Cause, Id, mint, mint_in_event},
     plan::*,
@@ -157,9 +159,6 @@ impl Machine<'_, '_, '_> {
 
     /// Records the row dependency before resolving its membership label.
     fn link_label(&mut self, key: &RowKey, link: &Datum) -> Step<TimedLabel> {
-        if self.trace_reads {
-            self.overlay.reads.rows.insert(key.clone());
-        }
         // A row that the host left out has the label of a row that is gone.
         let row = crate::cfc::membership_bound(self.environment.world, key.relation, self.labels)
             .map_err(|_| Failure::policy_unavailable())?;
@@ -169,12 +168,8 @@ impl Machine<'_, '_, '_> {
     /// Observes whether the row exists. A row that this reader may not know of
     /// gives the failure of a row that is gone, under the same label (DATA-15).
     fn observe_existence(&mut self, key: &RowKey, link: &Datum) -> Step<()> {
-        let label = self.link_label(key, link)?;
-        self.use_read_label(&label)?;
-        if let Some(target) = self.environment.world.references.get(key) {
-            target
-                .get(self.environment.session)
-                .map_err(|_| Failure::read_refused())?;
+        if self.trace_reads {
+            self.overlay.reads.rows.insert(key.clone());
         }
         let last_existence = self
             .row(key)
@@ -194,12 +189,33 @@ impl Machine<'_, '_, '_> {
                 let removed = world.tombstones.get(key);
                 removed.filter(|_| self.environment.in_scope(key))
             })
-            .or_else(|| self.environment.gone?.get(key));
-        if let Some(actual) = last_existence.cloned() {
-            // The join can drop the evidence that releases the row's own label.
-            // That refuses the read, and it does not make the row look removed.
-            let clearance = self.environment.session.clearance();
-            if !self.labels.can_access_id(clearance, &actual)? {
+            .or_else(|| self.environment.gone?.get(key))
+            .cloned();
+        // The join can drop the evidence that releases the row's own label.
+        // That refuses the read, and it does not make the row look removed.
+        let clearance = self.environment.session.clearance();
+        let known = match &last_existence {
+            Some(actual) => self.labels.can_access_id(clearance, actual)?,
+            None => false,
+        };
+        let world = self.environment.world;
+        let label = match (
+            &last_existence,
+            world.common_labels.get(&(key.relation, None)),
+        ) {
+            (Some(actual), Some(common)) if known && self.names_readers(actual)? => {
+                Self::join(self.labels, common, &link.label)?
+            }
+            _ => self.link_label(key, link)?,
+        };
+        self.use_read_label(&label)?;
+        if let Some(target) = self.environment.world.references.get(key) {
+            target
+                .get(self.environment.session)
+                .map_err(|_| Failure::read_refused())?;
+        }
+        if let Some(actual) = last_existence {
+            if !known {
                 return Err(Failure::removed_row());
             }
             let label = Self::join(self.labels, &label, &actual)?;
@@ -418,19 +434,25 @@ impl Machine<'_, '_, '_> {
         {
             return Err(Failure::policy_unavailable());
         }
-        let declared = self
-            .environment
-            .world
+        let world = self.environment.world;
+        let mut declared = world
             .field_labels
             .get(&(key.relation, field))
             .ok_or_else(Failure::policy_unavailable)?
             .clone();
         let row = self.existence(key, link)?;
-        let mut value = row
-            .fields
-            .get(&field)
-            .cloned()
-            .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
+        let existence = row.existence.clone();
+        let stored = row.fields.get(&field).cloned();
+        if let Some(common) = world.common_labels.get(&(key.relation, Some(field)))
+            && (self.names_readers(&existence)?
+                || match &stored {
+                    Some(value) => self.names_readers(&value.label)?,
+                    None => false,
+                })
+        {
+            declared = common.clone();
+        }
+        let mut value = stored.unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
         let definition = self
             .plan
             .relations
@@ -1436,7 +1458,16 @@ impl Machine<'_, '_, '_> {
             self.labels.depend(&mut self.branch, decided)?;
         }
         let mut replaced = vec![];
-        for entry in &changes {
+        let mut known = BTreeMap::new();
+        for (index, entry) in changes.iter().enumerate() {
+            let (key, field) = match &entry.change {
+                Change::Set(key, field, _) => (key, Some(*field)),
+                Change::Remove(key) | Change::MoveAfter(key, _) => (key, None),
+                _ => continue,
+            };
+            if let Some(place) = self.known_to(key, field)? {
+                known.insert(index, place);
+            }
             if let Change::Set(key, field, _) = &entry.change
                 && self
                     .lent(key.relation)
@@ -1453,26 +1484,29 @@ impl Machine<'_, '_, '_> {
                             .map(|v| v.label.clone())
                     })
             {
-                let row = self.snapshot.rows.get(key);
-                if let Some(row) = row.or_else(|| self.overlay.fetched.get(key))
-                    && self
-                        .lent(key.relation)
-                        .map_or(self.plan, Lent::plan)
-                        .replaces_unseen(key.relation, *field)
-                {
-                    replaced.push((row.existence.clone(), previous));
-                } else {
+                let plan = self.lent(key.relation).map_or(self.plan, Lent::plan);
+                if !plan.replaces_unseen(key.relation, *field) {
                     self.operand(&previous)?;
                 }
+                replaced.push((index, previous));
             }
         }
-        // Whoever stored a replaced value finds it gone. That may tell them
-        // only what everybody who knows the row may know.
+        // Whoever may read a replaced value finds it gone. That may tell them
+        // only what everybody who knows the place may know, or everybody who
+        // may read the value.
         // RULING-PENDING(LABEL-131)
         let decided = self.operation_label()?;
-        for (existence, previous) in &replaced {
-            if !self.labels.can_write_ids(&decided, existence)? {
-                self.operand(previous)?;
+        for (index, previous) in &replaced {
+            match known.get_mut(index) {
+                Some(place) if self.labels.can_write_ids(&decided, &place.label)? => {}
+                Some(place) => {
+                    self.operand(&place.label)?;
+                    self.operand(previous)?;
+                    if let Some(stored) = &place.stored {
+                        place.label = Self::join(self.labels, &place.label, stored)?;
+                    }
+                }
+                None => self.operand(previous)?,
             }
         }
         self.branch_on()?;
@@ -1481,6 +1515,8 @@ impl Machine<'_, '_, '_> {
         // session edits can leave this replay, under full local admission.
         if self.environment.committed_session {
             changes.retain(|entry| entry.is_session(self.plan));
+            // Nobody else knows the places of a session.
+            known.clear();
         }
         let admission = self.branch.clone();
         let mut overwrite = Observed::default();
@@ -1489,9 +1525,17 @@ impl Machine<'_, '_, '_> {
             let label = self.overwrite_label(&label, &attempted)?;
             self.labels.depend(&mut overwrite, &label)?;
         }
-        for entry in &mut changes {
+        for (index, entry) in changes.iter_mut().enumerate() {
             Self::join_into(self.labels, &admission, &mut entry.label)?;
             self.charge(1)?;
+            // RULING-PENDING(LABEL-131)
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/173
+            if let Some(place) = known.get(&index)
+                && place.owned
+                && !self.labels.can_write_ids(&entry.label, &place.label)?
+            {
+                return Err(Failure::write_refused(&entry.site));
+            }
             if let Change::Set(key, ..)
             | Change::Create(key, _)
             | Change::Remove(key)
@@ -1590,6 +1634,47 @@ impl Machine<'_, '_, '_> {
         }
         self.overlay.staged = changes;
         Ok(())
+    }
+
+    /// Whether a stored label says who may read.
+    fn names_readers(&mut self, label: &TimedLabel) -> Step<bool> {
+        let public = self.labels.public();
+        Ok(!self.labels.can_write_ids(label, &public)?)
+    }
+
+    /// Who may know that a place changes, where its declared readers name the acting
+    /// person: whoever the label of the row admits, among the readers that are the
+    /// same for everybody. Returns nothing where the declared readers say this, and
+    /// for a row that the event itself adds.
+    fn known_to(&mut self, key: &RowKey, field: Option<FieldId>) -> Step<Option<Known>> {
+        let lent = self.lent(key.relation);
+        let plan = lent.map_or(self.plan, Lent::plan);
+        let world = lent.map_or(self.environment.world, Lent::rules);
+        let Some(common) = plan.common_readers(key.relation, field) else {
+            return Ok(None);
+        };
+        let row = self.snapshot.rows.get(key);
+        let Some(row) = row.or_else(|| self.overlay.fetched.get(key)) else {
+            return Ok(None);
+        };
+        let mut label = row.existence.clone();
+        let stored = field.and_then(|field| row.fields.get(&field));
+        let stored = stored.map(|value| value.label.clone());
+        let owned = self.names_readers(&label)?
+            || match &stored {
+                Some(stored) => self.names_readers(stored)?,
+                None => false,
+            };
+        for policy in common.policies {
+            let readers = world.policies.get(&policy);
+            let readers = readers.ok_or_else(Failure::policy_unavailable)?;
+            label = Self::join(self.labels, &label, readers)?;
+        }
+        Ok(Some(Known {
+            label,
+            stored,
+            owned,
+        }))
     }
 
     /// Adds the readers that the place declares through the acting person
@@ -2022,6 +2107,16 @@ fn written(mut value: &Datum) -> &Datum {
         value = inner;
     }
     value
+}
+
+/// Who may know that a place changes (LABEL-131).
+struct Known {
+    label: TimedLabel,
+    /// The label of the value that the store has there.
+    stored: Option<TimedLabel>,
+    /// Whether the store says whose the row or the value is. A default of the
+    /// pattern has no owner, and neither has what was stored without readers.
+    owned: bool,
 }
 
 /// Returns the label of a field in the snapshot before any staged changes.

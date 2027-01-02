@@ -33,8 +33,13 @@ const ask = handler<Review, State>(({text}, s) => {
     s.visits = s.visits + 1;
 });
 const visit = handler<Review, State>((_, s) => { s.visits = s.visits + 1; });
+const clear = handler<Review, State>(({text}, s) => {
+    const stale = s.reviews.some(review => review.text === "Very stale");
+    for (const review of s.reviews)
+        if (stale && review.text === text) s.reviews.remove(review);
+});
 export const Page = pattern((s: PatternState<State>) => ({
-    add: add(s), ask: ask(s), visit: visit(s),
+    add: add(s), ask: ask(s), visit: visit(s), clear: clear(s),
     [UI]: <ul>{listWithSkip(s.reviews).map(review => <li>{review.text}</li>)}</ul>,
     wish: s.wish,
     visits: s.visits + 0
@@ -63,6 +68,19 @@ async fn session(server: &Server, who: u8) -> Socket {
 }
 
 async fn send(server: &Server, app: Space, who: u8, verb: &str, words: &str, nonce: u8) {
+    let outcome = attempt(server, app, who, verb, words, nonce).await;
+    let committed = matches!(outcome, Outcome::Committed { .. });
+    assert!(committed, "{who} {verb} {words}: {outcome:?}");
+}
+
+async fn attempt(
+    server: &Server,
+    app: Space,
+    who: u8,
+    verb: &str,
+    words: &str,
+    nonce: u8,
+) -> Outcome {
     use commonfabric_core_protocol::describe::Type;
     let mut socket = session(server, who).await;
     let mut message = unit_event(&mut socket, app, verb, nonce).await;
@@ -78,11 +96,8 @@ async fn send(server: &Server, app: Space, who: u8, verb: &str, words: &str, non
         panic!("{export:?}")
     };
     message.arguments = arguments(&[(fields[0].id, text(words))].into()).unwrap();
-    let frame = invoke(&mut socket, message).await;
-    assert!(
-        matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
-        "{who} {verb} {words}: {frame:?}"
-    );
+    let mut frame = invoke(&mut socket, message).await;
+    frame.outcomes.remove(0).kind
 }
 
 /// Which of `words` this reader gets with an export. A reader who may not have
@@ -238,6 +253,39 @@ async fn an_undo_keeps_the_baker_and_the_author_as_readers() {
             let reviews = found(&server, (app, &lock), who, "[UI]", ["Too dry"]).await;
             assert_eq!(reviews, [n == 32 && who != BEN], "{n} {who}");
         }
+    }
+    server.stop().await;
+}
+
+/// Ada may know that her review goes. She may not know what Ben wrote, so this
+/// does not decide it, also for the baker who reads both reviews.
+#[tokio::test]
+async fn what_one_customer_wrote_does_not_remove_the_review_of_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut baker, space) = setup(&server).await;
+    for member in [ADA, BEN] {
+        let grant = SpaceVerb::Grant(person(member), Role::Writer);
+        commit(&mut baker, space, 10 + member, grant).await;
+    }
+    let lock = pattern(&mut baker, space, BAKERY, 20).await;
+    let role = ("baker", text(&did(&id(BAKER))));
+    let app = instance(&mut baker, space, &lock, 21, &[role]).await;
+    send(&server, app, ADA, "add", "Too dry", 30).await;
+    send(&server, app, BEN, "add", "Very stale", 31).await;
+
+    let outcome = attempt(&server, app, BAKER, "clear", "Too dry", 32).await;
+    let refused =
+        matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy);
+    assert!(refused, "{outcome:?}");
+    for (who, expected) in [
+        (BAKER, [true, true]),
+        (ADA, [true, false]),
+        (BEN, [false, true]),
+    ] {
+        let words = ["Too dry", "Very stale"];
+        let reviews = found(&server, (app, &lock), who, "[UI]", words).await;
+        assert_eq!(reviews, expected, "{who}");
     }
     server.stop().await;
 }

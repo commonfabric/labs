@@ -47,6 +47,11 @@ fn oracle_world(world: &World) -> oracle::World {
             .iter()
             .map(|(&id, label)| (id, label.clone()))
             .collect(),
+        common_labels: world
+            .common_labels
+            .iter()
+            .map(|(&place, label)| (place, label.clone()))
+            .collect(),
         query_parameters: world
             .query_parameters
             .iter()

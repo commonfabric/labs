@@ -48,6 +48,10 @@ pub struct World {
     /// could be present in a different snapshot. A mixed-label relation must
     /// supply a bound here or through its membership write ceiling.
     pub existence_ceilings: BTreeMap<RelationId, TimedLabel>,
+    /// The declared labels of rows and fields without the clauses that name the
+    /// acting person, where different people can write. They apply where the store
+    /// says whose the row or the value is (LABEL-72).
+    pub common_labels: BTreeMap<(RelationId, Option<FieldId>), TimedLabel>,
     /// Stored occurrence order where it differs from row-identifier order.
     pub row_order: BTreeMap<RowKey, (u64, TimedLabel)>,
     /// Order positions named by authenticated query cursors.

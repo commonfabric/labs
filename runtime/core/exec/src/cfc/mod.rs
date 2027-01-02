@@ -446,6 +446,34 @@ pub(crate) fn row_membership(
     membership_bound(world, key.relation, labels)
 }
 
+/// The labels of [`World::common_labels`].
+fn common_labels(
+    plan: &ir::ExecutablePlan,
+    policies: &ir::PlanTable<ir::PolicyId, TimedLabel>,
+    labels: &mut LabelDictionary,
+) -> Result<ir::PlanTable<(ir::RelationId, Option<ir::FieldId>), TimedLabel>, Refusal> {
+    let mut common = ir::PlanTable::new();
+    let mut declared = plan.policies.values();
+    if !declared.any(|policy| policy.confidentiality.names_actor()) {
+        return Ok(common);
+    }
+    for (&relation, definition) in &plan.relations {
+        for field in std::iter::once(None).chain(definition.fields.keys().copied().map(Some)) {
+            let readers = plan.common_readers(relation, field);
+            let Some(readers) = readers.filter(|readers| readers.complete) else {
+                continue;
+            };
+            let mut label = labels.public();
+            for policy in readers.policies {
+                let readers = policies.get(&policy).ok_or(Refusal::Refused)?;
+                label = join(labels, &label, readers)?;
+            }
+            common.insert((relation, field), label);
+        }
+    }
+    Ok(common)
+}
+
 /// Reads of present and absent rows use the same authenticated bound.
 pub(crate) fn membership_bound(
     world: &World,
@@ -906,6 +934,7 @@ pub fn resolve(
         }
     }
     world.destinations.extend(memberships);
+    world.common_labels = common_labels(plan, &world.policies, labels)?;
     // A dynamic call cannot assume a private channel to its eventual provider.
     // The provider checks its own caller requirements on the labeled argument.
     for handler in plan.handlers.values() {

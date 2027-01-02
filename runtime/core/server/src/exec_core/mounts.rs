@@ -1568,6 +1568,8 @@ pub(crate) fn captured_world(
         held: Default::default(),
         existence: parent.existence.clone(),
         existence_ceilings: parent.existence_ceilings.clone(),
+        // The child numbers its own lists, and declares its own readers.
+        common_labels: Default::default(),
         omitted: Default::default(),
         row_order: Default::default(),
         append_positions: Default::default(),

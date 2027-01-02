@@ -202,6 +202,8 @@ impl PartPolicies {
     pub fn enter(&self, world: &mut World) {
         world.policies = self.ceilings.clone();
         world.integrity = self.floors.clone();
+        // Each program numbers its own lists.
+        world.common_labels.clear();
     }
 
     /// Labels the lists that the page does not pass to the part, as `resolve` does
