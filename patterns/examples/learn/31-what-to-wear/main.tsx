@@ -112,7 +112,7 @@ function lineStyle(waiting: boolean): string {
 
 export default pattern((s: PatternState<State>) => {
   // The first town stands in for a choice. There is none in an empty list.
-  const town = s.town ?? s.towns[0];
+  const town = s.town ?? s.towns.at(0);
 
   // The request goes out when somebody looks at the page. Without an address
   // nothing is sent, as for a person who says how it feels.
