@@ -160,15 +160,13 @@ impl Live {
             statement = bytes;
         }
         let session_values = Core::encode_tab_values(&values, &causes);
-        Ok(
-            match session_values {
-                Some(session_values) => Named::Filled {
-                    session_values,
-                    statement,
-                },
-                None => Named::Lacks,
+        Ok(match session_values {
+            Some(session_values) => Named::Filled {
+                session_values,
+                statement,
             },
-        )
+            None => Named::Lacks,
+        })
     }
 
     /// The plans of the results, or nothing if one is no longer the plan of its

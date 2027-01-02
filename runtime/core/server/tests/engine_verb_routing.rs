@@ -1686,11 +1686,7 @@ async fn a_click_of_an_older_page_runs_its_own_handler_once_after_a_markup_chang
     assert_eq!(upgraded.resent_before_mount, upgraded.first);
     assert_eq!(upgraded.resent, upgraded.first);
     expect_later_clicks(&upgraded);
-    let unmounted = &upgraded.unmounted;
-    assert!(
-        matches!(unmounted, Outcome::Committed { .. }),
-        "{unmounted:?}"
-    );
+    expect_unmounted_click(&upgraded);
     assert_eq!(
         stored(upgraded.dir.path(), &upgraded.lock, "count"),
         [number(3)]
@@ -1702,6 +1698,15 @@ fn expect_later_clicks(upgraded: &Upgraded) {
     let [stale, again] = &upgraded.stale;
     assert!(matches!(stale, Outcome::Committed { .. }), "{stale:?}");
     assert_eq!(again, stale);
+}
+
+/// Checks that a click of a session that has not opened the page yet committed.
+fn expect_unmounted_click(upgraded: &Upgraded) {
+    let unmounted = &upgraded.unmounted;
+    assert!(
+        matches!(unmounted, Outcome::Committed { .. }),
+        "{unmounted:?}"
+    );
 }
 
 /// `transfer` numbers its arguments in the order of their names.
@@ -1738,11 +1743,7 @@ async fn an_older_page_calls_a_verb_that_got_an_optional_argument() {
     assert_eq!(upgraded.resent_before_mount, upgraded.first);
     assert_eq!(upgraded.resent, upgraded.first);
     expect_later_clicks(&upgraded);
-    let unmounted = &upgraded.unmounted;
-    assert!(
-        matches!(unmounted, Outcome::Committed { .. }),
-        "{unmounted:?}"
-    );
+    expect_unmounted_click(&upgraded);
     assert_eq!(
         stored(upgraded.dir.path(), &upgraded.lock, "shown"),
         [shown("none, Ann to Bob, Ann to Bob 0, Ann to Bob 0")]
@@ -1803,9 +1804,10 @@ async fn a_resent_click_gets_its_receipt_when_its_handler_now_creates_an_instanc
     assert_eq!(upgraded.resent_before_mount, upgraded.first);
     assert_eq!(upgraded.resent, upgraded.first);
     expect_later_clicks(&upgraded);
+    expect_unmounted_click(&upgraded);
     let (dir, lock) = (upgraded.dir.path(), &upgraded.lock);
-    assert_eq!(stored(dir, lock, "count"), [number(2)]);
-    assert_eq!(stored(dir, lock, "piece").len(), 1);
+    assert_eq!(stored(dir, lock, "count"), [number(3)]);
+    assert_eq!(stored(dir, lock, "piece").len(), 2);
 }
 
 #[tokio::test]
@@ -1815,9 +1817,10 @@ async fn a_click_that_creates_an_instance_runs_once_across_an_upgrade() {
     assert_eq!(upgraded.resent_before_mount, upgraded.first);
     assert_eq!(upgraded.resent, upgraded.first);
     expect_later_clicks(&upgraded);
+    expect_unmounted_click(&upgraded);
     assert_eq!(
         stored(upgraded.dir.path(), &upgraded.lock, "piece").len(),
-        2
+        3
     );
 }
 

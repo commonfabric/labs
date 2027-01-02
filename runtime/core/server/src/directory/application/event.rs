@@ -1994,7 +1994,10 @@ impl Live {
                 outcome
             }
         };
-        if let Some(attempt) = attempt {
+        // An event that has to come again keeps its count.
+        if let Some(attempt) = attempt
+            && matches!(outcome, Outcome::Receipt(_) | Outcome::Opened(..))
+        {
             attempt.finish();
         }
         let mut ended = Vec::new();

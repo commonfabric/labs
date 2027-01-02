@@ -158,6 +158,11 @@ impl Board<'_> {
         };
         let mut event = click(&page, self.hash, lock, name, 2);
         match self.press {
+            Press::Button("note") => {
+                let by = Value::Number(Number::new(100.));
+                let by = Datum::new(by, LabelDictionary::new().public());
+                event.arguments.insert(0, by);
+            }
             Press::Member => {
                 let id = self.member.unwrap();
                 let handle = commonfabric_core_exec::Reference::Handle(
@@ -492,6 +497,56 @@ export const Topics = pattern((s: PatternState<Note>)=>({
 }));
 "#;
     let result = pressed(source, 1, Press::Edit).await;
+    result.commits();
+}
+
+/// The first edit of a text that still has its default stores the row of its state.
+/// That row is the same as one that a handler stores.
+#[tokio::test]
+async fn the_first_edit_of_a_text_stores_the_row_that_a_handler_stores() {
+    let source = r#"
+import { type Text, type Default, type PatternState, type PerUser, type Confidential, type CurrentPrincipal, pattern, handler, UI } from "@commonfabric/pattern-language";
+type Private<T> = Confidential<
+  T, readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]
+>;
+interface Topic { title: string }
+interface Note {
+  body: Default<Text,"abc">; count: Default<number,7>; topics: Default<Topic[],[]>; picked?: Topic;
+}
+const close = handler<void,Note>((_,s)=>{s.body="aAbc";});
+export const Topics = pattern((s: PatternState<Note>)=>({
+  body:s.body,[UI]:<div><cf-code-editor $value={s.body}/><p>{s.count}</p>
+    {s.topics.filter(t=>t===s.picked).map(t=><p>{t.title}</p>)}
+    <button onClick={close(s)}>Close</button></div>
+}));
+"#;
+    let personal = source.replace(
+        r#"Default<Text,"abc">"#,
+        r#"PerUser<Private<Default<Text,"abc">>>"#,
+    );
+    for source in [source, &personal] {
+        let mut stored = Vec::new();
+        for press in [Press::Edit, Press::Button("close")] {
+            let result = pressed(source, 1, press).await;
+            result.commits();
+            let rows = result.rows.into_iter().flat_map(|(key, rows)| {
+                let parts = move |row: Row| {
+                    let labels = (row.labels, row.field_labels, row.visibility);
+                    (key, row.fields, labels)
+                };
+                rows.into_iter().map(parts)
+            });
+            stored.push(rows.collect::<Vec<_>>());
+        }
+        assert_eq!(stored[0], stored[1]);
+    }
+}
+
+/// A page can name an exported handler that none of its controls uses, as every
+/// other client can.
+#[tokio::test]
+async fn a_page_reaches_an_exported_handler_without_a_control() {
+    let result = pressed(&once_source(), 1, Press::Button("note")).await;
     result.commits();
 }
 
