@@ -89,6 +89,11 @@ export const advises = test("finds harsh words without a model", (t) => {
     ada.sees(page.phrases, ["always"]),
     ada.fills(field("Your note"), "Nevertheless, mustard… You MUST\nhave to!"),
     ada.sees(page.phrases, ["have to", "must"]),
+    ada.fills(
+      field("Your note"),
+      "You ‘never’ ask—obviously. You must’ve seen.",
+    ),
+    ada.sees(page.phrases, ["never", "must", "obviously"]),
     ada.fills(field("Your note"), "  "),
     ada.sends(page.ask, { attempt: 0 }).refused("handler"),
   ];

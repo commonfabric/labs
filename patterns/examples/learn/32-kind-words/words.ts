@@ -32,7 +32,7 @@ export function explain(error: string): string {
  * search for " must " does not find "mustard".
  */
 export function wordsOf(text: string): string {
-  return ` ${text.toLowerCase().replace(/[\s.,:;!?…"“”()-]+/g, " ")} `;
+  return ` ${text.toLowerCase().replace(/[\s.,:;!?…"“”'‘’()–—-]+/g, " ")} `;
 }
 
 /** A turn of phrase that often sounds harsh, and what to write in its place. */
