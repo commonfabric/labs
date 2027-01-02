@@ -5,8 +5,9 @@
  * Rolls a die to decide which of six dinners to cook, at most three times an
  * evening.
  *
- * New here: constants at the top of the file, a random number in a
- * handler, and a handler that refuses an action and says why.
+ * New here: constants at the top of the file, a random number in a handler, a
+ * handler that refuses an action and says why, and `map`, which repeats a part
+ * of the page for each entry of a list.
  */
 
 import {
