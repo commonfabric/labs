@@ -11,6 +11,10 @@ people use.
 [Write a compiled pattern](../../../docs/common/patterns/compiled.md) has the
 rules behind the examples.
 
+When `cf test` refuses your source, search [REFUSALS.md](REFUSALS.md) for the
+message. It says what to write instead. The compiler reports one error at a
+time, so read the page once before you write your first pattern.
+
 ## Run an example
 
 Run the tests of an example from the root of the repository:
