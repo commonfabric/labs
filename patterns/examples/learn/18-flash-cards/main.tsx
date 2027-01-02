@@ -5,8 +5,8 @@
  * Asks for the words of a language and brings each card back at the right time.
  *
  * New here: a tagged union for the progress of a card, a schedule that is
- * computed from it, and keys: the space bar turns the card, and 1, 2 and 3
- * answer.
+ * computed from it, `PerUser`, and keys: the space bar turns the card, and 1, 2
+ * and 3 answer.
  */
 
 import {
@@ -15,6 +15,7 @@ import {
   pattern,
   type PatternState,
   type PerSession,
+  type PerUser,
   TITLE,
   UI,
 } from "@commonfabric/pattern-language";
@@ -39,14 +40,16 @@ interface Review {
 
 interface State {
   cards: Default<Card[], Starters>;
-  reviews: Default<Review[], []>;
 
-  /** Whether the back of the card is showing. */
-  turned: PerSession<Default<boolean, false>>;
+  /** Everybody shares the cards, and `PerUser` gives each person their own reviews. */
+  reviews: PerUser<Default<Review[], []>>;
+
+  /** The card whose back is showing. */
+  turned: PerSession<Card | undefined>;
 }
 
-const turn = handler<void, State>((_, s) => {
-  s.turned = !s.turned;
+const turn = handler<{ card: Card }, State>(({ card }, s) => {
+  s.turned = s.turned === card ? undefined : card;
 });
 
 const answer = handler<{ card: Card; answer: Answer }, State>((e, s, ctx) => {
@@ -58,12 +61,14 @@ const answer = handler<{ card: Card; answer: Answer }, State>((e, s, ctx) => {
   } else {
     review.progress = progress;
   }
-  s.turned = false;
+  s.turned = undefined;
 });
 
 /** Takes a card apart that is written as "il sale = the salt". */
 const addCard = handler<{ text: string }, State>(({ text }, s) => {
-  const [front = "", back = ""] = text.split("=").map((side) => side.trim());
+  const [first = "", ...rest] = text.split("=");
+  const front = first.trim();
+  const back = rest.join("=").trim();
   if (front === "" || back === "") {
     throw new Error("Write both sides, such as: il sale = the salt");
   }
@@ -85,26 +90,30 @@ function status(progress: Progress | undefined, now: number): string {
 
 export default pattern((s: PatternState<State>, { time }) => {
   const now = time({ minutes: 1 });
+  // Somebody else can remove a card that this person has a review of.
+  const reviews = s.reviews.filter((one) => s.cards.includes(one.card));
   const fresh = s.cards.filter((one) =>
-    !s.reviews.some((review) => review.card === one)
+    !reviews.some((review) => review.card === one)
   );
-  const learning = s.reviews.filter((one) => one.progress.kind === "learning");
-  const known = s.reviews.filter((one) => one.progress.kind === "known");
+  const learning = reviews.filter((one) => one.progress.kind === "learning");
+  const known = reviews.filter((one) => one.progress.kind === "known");
 
   // A card that is due comes first, and then the new ones.
-  const next = s.reviews.toSorted((a, b) => a.progress.due - b.progress.due)
+  const next = reviews.toSorted((a, b) => a.progress.due - b.progress.due)
     .at(0);
   const wait = next === undefined ? 0 : next.progress.due - now;
   const due = next !== undefined && wait <= 0 ? next : undefined;
-  const card = due === undefined ? fresh.at(0) : due.card;
-  const progress = due?.progress;
+  // A turned card stays until it is answered, even when another one becomes due.
+  const card = s.turned ?? due?.card ?? fresh.at(0);
+  const progress = reviews.find((one) => one.card === card)?.progress;
+  const turned = s.turned !== undefined;
   return {
     asks: card?.front,
     cards: s.cards.map((one) => ({
       front: one.front,
       back: one.back,
       status: status(
-        s.reviews.find((review) => review.card === one)?.progress,
+        reviews.find((review) => review.card === one)?.progress,
         now,
       ),
     })),
@@ -144,14 +153,14 @@ export default pattern((s: PatternState<State>, { time }) => {
                   <div style="position:absolute;inset:0;opacity:0.6;transform:rotate(-1.5deg);background-color:var(--cf-theme-color-primary);border-radius:1rem" />
                   <button
                     type="button"
-                    onClick={turn(s)}
+                    onClick={() => turn(s)({ card })}
                     style="position:relative;display:grid;place-items:center;box-sizing:border-box;width:100%;min-height:17rem;padding:1.5rem;font-family:inherit;color:var(--cf-theme-color-text);background-color:var(--cf-theme-color-surface);border:1px solid var(--cf-theme-color-border);border-radius:1rem;cursor:pointer"
                   >
                     <span style="display:grid;gap:0.75rem">
                       <span lang="it" style="font-size:2.25rem;font-weight:600">
                         {card.front}
                       </span>
-                      {s.turned && (
+                      {turned && (
                         <span style="display:grid;gap:0.75rem">
                           <span style="font-size:1.5rem;color:var(--cf-theme-color-primary)">
                             {card.back}
@@ -164,14 +173,15 @@ export default pattern((s: PatternState<State>, { time }) => {
                     </span>
                   </button>
                 </div>
-                {s.turned
+                {turned
                   ? (
                     <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0.75rem;margin:1.5rem 0 0">
                       <div style="display:grid;gap:0.375rem">
                         <cf-button
                           size="lg"
                           variant="outline"
-                          onClick={() => answer(s)({ card, answer: "again" })}
+                          onClick={() =>
+                            answer(s)({ card, answer: "again" })}
                         >
                           Again
                         </cf-button>
@@ -184,8 +194,7 @@ export default pattern((s: PatternState<State>, { time }) => {
                           size="lg"
                           variant="solid"
                           color="primary"
-                          onClick={() =>
-                            answer(s)({ card, answer: "good" })}
+                          onClick={() => answer(s)({ card, answer: "good" })}
                         >
                           Good
                         </cf-button>
@@ -218,19 +227,19 @@ export default pattern((s: PatternState<State>, { time }) => {
                   such as the card. The space bar presses the card, as it
                   presses any button. */
                 }
-                {s.turned && (
+                {turned && (
                   <cf-keybind
                     code="Digit1"
                     oncf-keybind={() => answer(s)({ card, answer: "again" })}
                   />
                 )}
-                {s.turned && (
+                {turned && (
                   <cf-keybind
                     code="Digit2"
                     oncf-keybind={() => answer(s)({ card, answer: "good" })}
                   />
                 )}
-                {s.turned && (
+                {turned && (
                   <cf-keybind
                     code="Digit3"
                     oncf-keybind={() => answer(s)({ card, answer: "easy" })}
@@ -255,7 +264,7 @@ export default pattern((s: PatternState<State>, { time }) => {
                 </span>
                 <span style="color:var(--cf-theme-color-text-muted)">
                   {status(
-                    s.reviews.find((review) => review.card === one)?.progress,
+                    reviews.find((review) => review.card === one)?.progress,
                     now,
                   )}
                 </span>
