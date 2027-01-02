@@ -27,6 +27,8 @@ export const packs = test("adds a thing to the open bag", (t) => {
     // The page shows the things of one bag only.
     ada.lacks(control("checkbox", "Passport")),
     ada.presses(button("Carry-on: 0 of 1")),
+    ada.lacks(button("Leave Passport at home")),
+    ada.presses(button("Leave something at home")),
     ada.presses(button("Leave Passport at home")),
     ada.sees(list.things, [{ name: "Water bottle", packed: true }]),
   ];

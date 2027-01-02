@@ -48,10 +48,14 @@ interface State {
 
   /** The bag that this browser tab shows. */
   open: PerSession<Default<Bag, "Suitcase">>;
+
+  /** Whether each thing has a button that takes it off the list. */
+  leaving: PerSession<Default<boolean, false>>;
 }
 
 const openBag = handler<{ bag: Bag }, State>(({ bag }, s) => {
   s.open = bag;
+  s.leaving = false;
 });
 
 const add = handler<{ name: string; bag: Bag }, State>((event, s) => {
@@ -64,8 +68,17 @@ const pack = handler<{ thing: Thing; packed: boolean }, State>((event) => {
   event.thing.packed = event.packed;
 });
 
+const askWhat = handler<{ leaving: boolean }, State>(({ leaving }, s) => {
+  s.leaving = leaving;
+});
+
+/**
+ * The next thing moves up to where the button was. The buttons go away with the
+ * thing, so the second press of a double click does not remove the next one.
+ */
 const leaveAtHome = handler<{ thing: Thing }, State>(({ thing }, s) => {
   s.things.remove(thing);
+  s.leaving = false;
 });
 
 /** For the way home, the same things have to go into the same bags again. */
@@ -95,6 +108,7 @@ export default pattern((s: PatternState<State>) => {
   const addThing = add(s);
   const packThing = pack(s);
   const leaveThing = leaveAtHome(s);
+  const ask = askWhat(s);
   return {
     things: s.things,
     packed,
@@ -105,7 +119,7 @@ export default pattern((s: PatternState<State>) => {
     [TITLE]: s.trip,
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#8a4b14", dark: "#f0b47a" } }}>
-        <main style="display:grid;gap:1.25rem;width:100%;max-width:32rem;box-sizing:border-box;margin:0 auto;padding:1.5rem 1rem">
+        <div style="display:grid;gap:1.25rem;width:100%;max-width:32rem;box-sizing:border-box;margin:0 auto;padding:1.5rem 1rem">
           <header>
             <h1 style="margin:0;font-size:1.75rem">{s.trip}</h1>
             <p role="status" style="margin:0.25rem 0 0">
@@ -130,7 +144,7 @@ export default pattern((s: PatternState<State>) => {
                   style={bagStyle(bag === s.open)}
                   onClick={() => showBag({ bag })}
                 >
-                  <svg viewBox="0 0 72 64" width="72" height="64">
+                  <svg viewBox="0 0 72 64" width="60" height="53">
                     <rect
                       x="6"
                       y={60 - height}
@@ -158,9 +172,23 @@ export default pattern((s: PatternState<State>) => {
             aria-label={s.open}
             style="display:grid;gap:0.5rem;padding:1rem;border:1px solid var(--cf-theme-color-border);border-radius:1rem;background-color:var(--cf-theme-color-surface)"
           >
-            <h2 style="margin:0;font-size:1.125rem">{s.open}</h2>
+            <div style="display:flex;align-items:center;justify-content:space-between;min-height:2.25rem">
+              <h2 style="margin:0;font-size:1.125rem">{s.open}</h2>
+              {inside.length > 0 && (
+                <cf-button
+                  variant="ghost"
+                  color="neutral"
+                  aria-label={s.leaving
+                    ? "Keep all"
+                    : "Leave something at home"}
+                  onClick={() => ask({ leaving: !s.leaving })}
+                >
+                  {s.leaving ? "Keep all" : "Leave something at home"}
+                </cf-button>
+              )}
+            </div>
             {inside.map((thing) => (
-              <div style="display:flex;align-items:center;justify-content:space-between">
+              <div style="display:flex;align-items:center;justify-content:space-between;min-height:2.5rem">
                 <cf-checkbox
                   role="checkbox"
                   aria-label={thing.name}
@@ -169,15 +197,16 @@ export default pattern((s: PatternState<State>) => {
                 >
                   {thing.name}
                 </cf-checkbox>
-                <cf-button
-                  variant="ghost"
-                  color="neutral"
-                  size="lg"
-                  aria-label={`Leave ${thing.name} at home`}
-                  onClick={() => leaveThing({ thing })}
-                >
-                  ×
-                </cf-button>
+                {s.leaving && (
+                  <cf-button
+                    variant="outline"
+                    color="neutral"
+                    aria-label={`Leave ${thing.name} at home`}
+                    onClick={() => leaveThing({ thing })}
+                  >
+                    Leave it
+                  </cf-button>
+                )}
               </div>
             ))}
             {inside.length === 0 && (
@@ -197,7 +226,7 @@ export default pattern((s: PatternState<State>) => {
               Unpack everything for the way home
             </cf-button>
           )}
-        </main>
+        </div>
       </cf-theme>
     ),
   };
