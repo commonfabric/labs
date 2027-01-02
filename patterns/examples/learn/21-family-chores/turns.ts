@@ -10,9 +10,6 @@ export interface Chore {
 
   /** Days from one time to the next. */
   every: number;
-
-  /** Who does it first, as a position in the list of people. */
-  first: number;
 }
 
 /** Somebody did a chore. */
@@ -26,6 +23,7 @@ export interface Turn {
   at: number;
 }
 
+/** The day of a turn in UTC, counted as `utcDay` counts days. */
 export function dayOf(turn: Turn): number {
   return Math.floor(turn.at / 86400);
 }
@@ -40,7 +38,8 @@ export function latest(turns: Turn[]): Turn | undefined {
 
 /**
  * The person who has not done this chore for the longest time. Before the
- * first turns, the order of the list decides, beginning at `first`.
+ * first turns, the order of the list decides. `first` is the position at which
+ * it begins, so that each chore can begin with another person.
  */
 export function whoseTurn(
   people: Person[],

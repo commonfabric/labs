@@ -35,11 +35,11 @@ import {
 /** `People` adds the list of people and the viewer's own profile. */
 interface State extends People {
   chores: Default<Chore[], [
-    { title: "Wash the dishes"; icon: "🍽️"; every: 1; first: 0 },
-    { title: "Feed the cat"; icon: "🐈"; every: 1; first: 1 },
-    { title: "Take out the trash"; icon: "🗑️"; every: 3; first: 2 },
-    { title: "Water the plants"; icon: "🪴"; every: 4; first: 3 },
-    { title: "Clean the bathroom"; icon: "🛁"; every: 7; first: 4 },
+    { title: "Wash the dishes"; icon: "🍽️"; every: 1 },
+    { title: "Feed the cat"; icon: "🐈"; every: 1 },
+    { title: "Take out the trash"; icon: "🗑️"; every: 3 },
+    { title: "Water the plants"; icon: "🪴"; every: 4 },
+    { title: "Clean the bathroom"; icon: "🛁"; every: 7 },
   ]>;
   turns: Default<Turn[], []>;
   newEvery: PerSession<Default<number, 7>>;
@@ -82,12 +82,7 @@ const addChore = handler<RequiresOwner<{ title: string }>, State>(
   ({ title }, s) => {
     const trimmed = title.trim();
     if (trimmed === "") throw new Error("What is there to do?");
-    s.chores.push({
-      title: trimmed,
-      icon: "🧹",
-      every: s.newEvery,
-      first: s.chores.length,
-    });
+    s.chores.push({ title: trimmed, icon: "🧹", every: s.newEvery });
   },
 );
 
@@ -138,7 +133,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   const list = s.chores.map((chore) => {
     const turns = s.turns.filter((t) => t.chore === chore);
     const last = latest(turns);
-    const next = whoseTurn(s.people, turns, chore.first);
+    const next = whoseTurn(s.people, turns, s.chores.indexOf(chore));
     return {
       chore,
       left: daysLeft(chore, turns, utcDay),
