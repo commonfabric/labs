@@ -483,12 +483,17 @@ const shown = s.donuts.length === 0
 
 ### `work budget exhausted`
 
-The place is always 1:1. This is a limit on the work of the compiler, and not on
-the page. For a list that is written out in the source, the compiler repeats the
-content of the callback for each entry, and a literal list in a literal list
-multiplies. It compiles the content once for a list of stored rows, for a
-pattern that you use as an element, and for a function. Move the content into
-one of these.
+This is a limit on the work of the compiler, and not on the page. The place is
+always 1:1, and the file in the message is not the cause: it is the file that
+the compiler was reading when the work ran out, often one that you only import.
+
+Look for a list that is written out in the source. The compiler repeats the
+content of its callback for each entry, and a literal list in a literal list
+multiplies. It compiles the content once for a list of stored rows. So if the
+entries are fixed groups with buttons, store the groups as starting rows, as in
+[A list inside a list](#a-list-inside-a-list). Otherwise move the content into a
+function, or into a pattern that you use as an element. A test cannot press a
+button in such a pattern.
 
 ```text
 // Refused
@@ -535,9 +540,41 @@ use the outer entry. So can one value, such as the result of `find` or `length`.
 ))}
 ```
 
-Four forms work. If people can add groups, use a pattern for each group, and
-pass it the whole list. Practice pattern
-[moving-boxes](practice/moving-boxes/main.tsx).
+Five forms work. If the groups are fixed, store them as starting rows. Make one
+list for each group above the view, and choose among the lists by a field of the
+group. A test can press the buttons of the inner rows. Practice pattern
+[day-plan](practice/day-plan/main.tsx).
+
+```text
+// Works
+interface Tray { name: string }
+interface State {
+  trays: Default<Tray[], [{ name: "Left" }, { name: "Sold" }]>;
+  donuts: Default<Donut[], []>;
+}
+const sell = handler<{ donut: Donut }, State>(({ donut }) => {
+  donut.sold = true;
+});
+const sold = s.donuts.filter((donut) => donut.sold === true);
+const left = s.donuts.filter((donut) => donut.sold !== true);
+{s.trays.map((tray) => (
+  <section>
+    <h2>{tray.name}</h2>
+    {(tray.name === "Sold" ? sold : left).map((donut) => (
+      <button type="button" onClick={() => sell(s)({ donut })}>
+        Sell {donut.name}
+      </button>
+    ))}
+  </section>
+))}
+```
+
+The same choice works in a list that is written out, `["Left", "Sold"].map(…)`.
+Use that only for a few groups with little in them, because the compiler repeats
+the content for each group.
+
+If people can add groups, use a pattern for each group, and pass it the whole
+list. Practice pattern [moving-boxes](practice/moving-boxes/main.tsx).
 
 ```text
 // Works
@@ -553,21 +590,6 @@ const BoxCard = pattern((p: PatternState<BoxInput>) => ({
   ),
 }));
 {s.boxes.map((box) => <BoxCard box={box} donuts={s.donuts} />)}
-```
-
-If there are a few fixed groups, make one list for each group above the view,
-and choose among them. Practice pattern [day-plan](practice/day-plan/main.tsx).
-
-```text
-// Works
-const sold = s.donuts.filter((donut) => donut.sold === true);
-const left = s.donuts.filter((donut) => donut.sold !== true);
-{["Sold", "Left"].map((group) => (
-  <section>
-    <h2>{group}</h2>
-    {(group === "Sold" ? sold : left).map((donut) => <p>{donut.name}</p>)}
-  </section>
-))}
 ```
 
 If names are enough, make one text. If a group has at most a few rows, write out
@@ -590,6 +612,36 @@ their places.
       const donut = s.donuts.filter((donut) => donut.box === box).at(place);
       return donut !== undefined && <p>{donut.name}</p>;
     })}
+  </section>
+))}
+```
+
+### `duplicate mounted child position`
+
+Also `missing child application site`. A pattern stands as an element in a list
+that a condition chooses, `(tray === "Sold" ? sold : left).map(…)`. The first
+message comes inside a list that is written out, the second one elsewhere. Write
+the elements in place, and compute their texts in functions.
+
+```text
+// Refused
+const Label = pattern((p: PatternState<{ name: string }>) => ({
+  [UI]: <b>{p.name}</b>,
+}));
+const sold = s.donuts.filter((donut) => donut.sold === true);
+const left = s.donuts.filter((donut) => donut.sold !== true);
+{["Left", "Sold"].map((tray) => (
+  <section>
+    {(tray === "Sold" ? sold : left).map((donut) => <Label name={donut.name} />)}
+  </section>
+))}
+
+// Works
+const sold = s.donuts.filter((donut) => donut.sold === true);
+const left = s.donuts.filter((donut) => donut.sold !== true);
+{["Left", "Sold"].map((tray) => (
+  <section>
+    {(tray === "Sold" ? sold : left).map((donut) => <b>{donut.name}</b>)}
   </section>
 ))}
 ```
@@ -1090,7 +1142,9 @@ In this section a _part_ is a pattern that a page uses as an element.
 
 ### `indistinguishable applications, use separate declarations`
 
-The same part stands twice in a view. Map over a list, or make two constants.
+The same part stands twice in a view, or in two `map`s of the same list. Map
+over a list, or make two constants. Two `map`s of different lists can show the
+same part.
 
 ```text
 // Refused
@@ -1165,9 +1219,11 @@ const Buy = pattern((p: PatternState<{ buy: Verb<void>; can: boolean }>) => ({
 
 ### `handler and pattern disagree about policies or scope for NAME`
 
-You import something from a file that also has a handler for another state. The
-compiler compares the two states, even if you do not use the handler. Move the
-function that you need to a file without handlers.
+You import something, perhaps only a type, from a file that also has a handler
+for another state. The compiler compares the two states, even if you do not use
+the handler. While the pattern is only an element of a page, this can compile,
+and the message comes when a test makes an instance of it. Keep types and
+functions in one file, and the handlers that use them in another.
 
 ### Reading an output of a part
 
@@ -1199,9 +1255,10 @@ const Tag = pattern((p: PatternState<{ cents: number }>) => ({
 
 ### `unsupported or ill-typed pure test expression`
 
-A test can compare the number of rows, and ask `every` or `some` row to fulfill
-a comparison. It cannot read one row by its place, search in a text or call
-`repeat`. State the whole value, or export the answer from the pattern.
+The callback of `sees` can compare, calculate, read a field, read a row by its
+place, and use `length`, `map`, `filter`, `some` and `every`. It cannot use
+`?.`, `at`, `find`, `includes` or another method. State the whole value, or
+export the answer from the pattern.
 
 ```text
 // Refused
@@ -1213,8 +1270,119 @@ ada.sees(app.text, (text) => text.includes("Plain")),
 // Works
 ada.sees(app.donuts, []),
 ada.sees(app.donuts, (rows) => rows.every((row) => row.cents > 0)),
-ada.sees(app.donuts, (rows) => rows.length === 0),
+ada.sees(app.donuts, (rows) => rows.length === 0 || rows[0].name === "Plain"),
 ```
+
+The same message comes for two more things that a test cannot do:
+
+| In the test                                                    | What to do                                                                                                               |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `Card({ name: app.name })`, an export as an input              | Write the value: `Card({ name: "Plain" })`. An input that is an `InstanceRef` takes the instance, `Card({ shop: app })`. |
+| `(rows) => rows[0].card.open`, a field of an instance in a row | Read the instance itself, `ada.sees(card.open, true)`, or export `s.rows.map((row) => row.card.open)`.                   |
+
+### `unsupported non-row handler effect`
+
+The handler calls another instance, and `cf test` does not run that. Test the
+other instance with `sends`, and the call in a browser.
+
+### A part that takes a `Verb`
+
+A test cannot give a part its `Verb`, so it cannot press a button of this part.
+An export, `buy: app.buy`, gives
+`unsupported or ill-typed pure test expression`. Without it, the message is
+`` missing field `buy` ``. A fixture that shows the part does not help, because
+`cf test` does not draw parts. A list of parts in an export gives
+`pass an input or a constant to a value library`.
+
+Test the handler through the page, which exports it, and look at the button in a
+browser:
+
+```text
+// Works: files
+// card.tsx
+interface CardInput { name: string; buy: Verb<{ by: number }> }
+export const Card = pattern((p: PatternState<CardInput>) => ({
+  [UI]: (
+    <button type="button" onClick={() => p.buy({ by: 2 })}>Buy {p.name}</button>
+  ),
+}));
+// main.tsx
+import { Card } from "./card.tsx";
+interface State { count: Default<number, 0> }
+const buy = handler<{ by: number }, State>(({ by }, s) => {
+  s.count += by;
+});
+export default pattern((s: PatternState<State>) => ({
+  count: s.count,
+  buy: buy(s),
+  [UI]: <main><Card name="Plain" buy={buy(s)} /></main>,
+}));
+// main.test.tsx
+import Shop from "./main.tsx";
+export const buys = test("buys two", (t) => {
+  const ada = t.owner("Ada");
+  const shop = Shop({});
+  return [ada.sends(shop.buy, { by: 2 }), ada.sees(shop.count, 2)];
+});
+```
+
+If a test has to press the button, keep the button in the page. A part without a
+`Verb` can have a test of its own: `Card({ donuts: [{ name: "Plain" }] })` gives
+it rows, and the test can press the buttons that run the handlers of the part.
+
+### `module syntax limit exceeded (2049 markers, maximum 2048)`
+
+The test has too many rows written out. Each row of two fields counts three
+markers, and each further field one more. So a test can give a page about 600
+rows of two fields, `Shop({ donuts: [{ name: "Plain", cents: 150 }, …] })`, also
+if the page has starting rows. A person in a row is `ada`.
+
+For more rows, and for rows with a date or a reference to another row, write a
+fixture: a pattern with the same state and a handler that makes the rows. The
+state and the handlers are in a file without a pattern, which can declare
+starting rows. Examples 23 and 38.
+
+```text
+// Works: files
+// actions.ts
+export interface Donut { name: string; cents: number }
+export interface State {
+  donuts: Default<Donut[], [{ name: "Plain"; cents: 150 }]>;
+}
+export const add = handler<{ name: string }, State>(({ name }, s) => {
+  if (s.donuts.length >= 2000) throw new Error("The list is full.");
+  s.donuts.push({ name, cents: 150 });
+});
+// full.fixture.tsx
+import { add, type State } from "./actions.ts";
+const fill = handler<{ count: number }, State>(({ count }, s) => {
+  for (let i = 0; i < count; i++) s.donuts.push({ name: "Glazed", cents: 180 });
+});
+export const Full = pattern((s: PatternState<State>) => ({
+  count: s.donuts.length,
+  add: add(s),
+  fill: fill(s),
+  [UI]: <ul>{s.donuts.map((donut) => <li>{donut.name}</li>)}</ul>,
+}));
+// main.test.tsx
+import { Full } from "./full.fixture.tsx";
+export const full = test("takes 2,000 donuts", (t) => {
+  const ada = t.owner("Ada");
+  const shop = Full({});
+  return [
+    ada.sends(shop.fill, { count: 999 }),
+    ada.sends(shop.fill, { count: 1000 }),
+    ada.sees(shop.count, 2000),
+    ada.sends(shop.add, { name: "Plain" }).refused("handler"),
+  ];
+});
+```
+
+This tests the handler. The view of the page is not in the fixture. To test that
+the view stays under its limit, give the rows to the page itself, or copy its
+list into the fixture. Then look at the page in a step after the rows are there,
+such as `ada.lacks(button("nothing"))`. Without such a step the test passes,
+even if the page is over the limit.
 
 ### `expected an exported test constant`
 
@@ -1241,9 +1409,9 @@ send the event with `sends`, which has it.
 
 ### A mocked request stays without an answer
 
-No message appears: the result is `undefined` after `wait`. The pattern sends a
-request only after a step has read something of it. Read the result once before
-the `wait`.
+The result is still `undefined` after `wait`, and the test says `received null`.
+The pattern sends a request, to a service or to a model, only after a step has
+read something of it. Read the result or `pending` once before the `wait`.
 
 ```text
 return [
@@ -1253,6 +1421,8 @@ return [
   ada.sees(app.degrees, 21),
 ];
 ```
+
+For a model the name is `"model"`. Example 33.
 
 ## People and privacy
 
@@ -1413,9 +1583,10 @@ that describes the case. Each of them was seen in a second run.
 
 A page has a limit for the work of its view. A page over the limit does not open
 for anybody, so nobody can remove a row from it. `cf test` has the message
-`projection refused: Limit`, but only if the test has that many rows. So test
-with as many rows as two years of use would bring, and let the handler stop
-before the page does. 23 and 38 test their limits with `full.fixture.tsx`.
+`projection refused: Limit`, but only if the test has that many rows and a later
+step looks at the page, such as `ada.lacks(button("nothing"))`. So test with as
+many rows as two years of use would bring, and let the handler stop before the
+page does. 23 and 38 test their limits with `full.fixture.tsx`.
 
 Three rules avoid most of these limits. The numbers are the rows that one small
 page held in `cf test`. A server gives a view 16 times as much work.
