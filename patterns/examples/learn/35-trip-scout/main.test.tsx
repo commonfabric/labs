@@ -19,12 +19,14 @@ export const finds = test("shows what the agent found", (t) => {
     ben.sees(trip.looking, true),
     ben.lacks(button("Ask")),
     ada.sends(trip.suggest, {
+      attempt: 1,
       title: "National Tile Museum",
       why: "The cloister is covered.",
       kind: "see",
     }),
     // An agent can repeat itself.
     ada.sends(trip.suggest, {
+      attempt: 1,
       title: " National Tile Museum ",
       why: "Blue tiles.",
       kind: "see",
@@ -76,6 +78,7 @@ export const stops = test("takes nothing from a run after Stop", (t) => {
   const trip = TripScout({ place: "Porto" });
   return [
     ada.sends(trip.suggest, {
+      attempt: 0,
       title: "Ribeira",
       why: "Houses by the river.",
       kind: "see",
@@ -84,11 +87,35 @@ export const stops = test("takes nothing from a run after Stop", (t) => {
     ben.presses(button("Stop")),
     ada.sees(trip.looking, false),
     ada.sends(trip.suggest, {
+      attempt: 1,
       title: "Ribeira",
       why: "Houses by the river.",
       kind: "see",
     }).refused("handler"),
     ada.sees(trip.ideas, []),
+  ];
+});
+
+export const again = test("takes nothing for an older question", (t) => {
+  const ada = t.owner("Ada");
+  const trip = TripScout({});
+  return [
+    ada.presses(button("Find two places for lunch in Lisbon")),
+    ada.presses(button("Stop")),
+    ada.presses(button("Find a view over Lisbon without a queue")),
+    ada.sends(trip.suggest, {
+      attempt: 1,
+      title: "Time Out Market",
+      why: "Many small kitchens.",
+      kind: "eat",
+    }).refused("handler"),
+    ada.sends(trip.suggest, {
+      attempt: 2,
+      title: "Miradouro da Graça",
+      why: "Pine trees and a view.",
+      kind: "see",
+    }),
+    ada.sees(trip.ideas, [{ title: "Miradouro da Graça" }]),
   ];
 });
 

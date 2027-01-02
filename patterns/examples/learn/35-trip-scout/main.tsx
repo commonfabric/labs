@@ -80,12 +80,19 @@ const stop = handler<void, State>((_, s) => {
  * The tool of the agent. It is an ordinary verb, and the agent calls it with
  * the access of its person. A harness offers the verbs of the page that its
  * profile names as `target`, so that has to be this page.
+ *
+ * Stop ends the wait of this page, and the run itself can go on for a while.
+ * Somebody may have asked again by then. So each call says which question it
+ * answers, and what an older run still finds is refused.
  */
-const suggest = handler<{ title: string; why: string; kind: Kind }, State>(
+const suggest = handler<
+  { attempt: number; title: string; why: string; kind: Kind },
+  State
+>(
   (e, s) => {
-    // Stop ends the wait of this page. The run itself can go on for a while,
-    // and nothing that it still finds is wanted.
-    if (s.wish === "" || s.stopped) throw new Error("Nobody is asking now.");
+    if (s.wish === "" || s.stopped || e.attempt !== s.attempt) {
+      throw new Error("Nobody is asking now.");
+    }
     const title = e.title.trim();
     if (title === "") throw new Error("Give the idea a name.");
     if (s.ideas.some((idea) => idea.title === title)) return;
@@ -158,7 +165,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
       ? {
         prompt: [
           "Help to plan a trip. Call `suggest` once for each thing that you find. Leave out what is in `ideas`. The result is a summary in one sentence.",
-          `The trip goes to ${s.place}.`,
+          `The trip goes to ${s.place}. Send ${s.attempt} as \`attempt\` with each call.`,
           s.wish,
         ],
         inputs: { ideas: s.ideas },
