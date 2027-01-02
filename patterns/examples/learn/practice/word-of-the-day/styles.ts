@@ -9,11 +9,15 @@ export const mutedStyle =
 export const bigStyle =
   "margin:0.25rem 0 0.5rem;font-size:2.25rem;line-height:1.2;font-weight:700;letter-spacing:0.2em;color:var(--cf-theme-color-primary)";
 
-/** The ground below the steps above. It moves each step further to the right. */
+/**
+ * The ground below the steps above. It moves each step further to the right.
+ * Five letters are 15rem wide, and the six steps share the room beside them, so
+ * the stairs fit on a small phone too.
+ */
 export function groundStyle(step: number): string {
-  return `flex:none;width:${
-    step * 1.125 + 0.25
-  }rem;background-color:var(--cf-theme-color-primary-subtle)`;
+  return `flex:none;width:calc((100% - 15rem) * ${
+    step / 5
+  });background-color:var(--cf-theme-color-primary-subtle)`;
 }
 
 /** `now` is true for the step that waits for a guess. */

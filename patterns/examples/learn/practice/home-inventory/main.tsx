@@ -133,7 +133,7 @@ export default pattern((s: PatternState<State>) => {
     [TITLE]: "Home inventory",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#8a5a00", dark: "#f2c14e" } }}>
-        <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(19rem, 1fr));align-items:start;gap:1.5rem 2.5rem;box-sizing:border-box;width:100%;max-width:64rem;margin:0 auto;padding:1.5rem 1rem">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(16rem, 1fr));align-items:start;gap:1.5rem 2.5rem;box-sizing:border-box;width:100%;max-width:64rem;margin:0 auto;padding:1.5rem 1rem">
           <section aria-label="Floor plan" style="display:grid;gap:1rem">
             <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.5rem">
               <h1 style="margin:0;font-size:1.25rem">
