@@ -178,7 +178,6 @@ In `calls.rs`, land 2.4 before 3.5. In `state.rs`, land 1.4 before 2.5.
 | 9.7 | Calls to another server | 9.6 | C |  |
 | 9.8 | Complete reads | 9.6, 1.6, 5.7, 5.8, [labs#11186](https://github.com/commonfabric/labs/pull/11186) | C |  |
 | 9.9 | Rules that read another server | 9.8 | C |  |
-| 9.11 | A handler creates a space | nothing | B |  |
 | 12.6 | Parts on another server | 9.6 | C | The page's server passes the messages on, and `connect-src 'self'` stays |
 | 16.3 to 16.9 | Groups. [Plan 16](16-groups.md) says what each needs. 16.3 can start after 2.3a, and 16.4 after 2.4 | 2.3a, 2.4, then 2.5 and 9.6 | G | Until 16.5, somebody who gets in through a group can only read |
 

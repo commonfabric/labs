@@ -1419,3 +1419,29 @@ export const ends=test("ends",t=>{
     );
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
+
+#[test]
+fn a_page_with_a_computed_instance_keeps_its_button() {
+    let report = run(
+        r#"import {pattern,handler,UI,type Default,type InstanceRef,type JSX,type PatternState} from "@commonfabric/pattern-language";
+const Greeting=pattern((s:PatternState<{name:string}>)=>({result:"Hello "+s.name}));
+type Greets=InstanceRef<{result:string;[UI]?:JSX.Element}>;
+const Shown=pattern((s:PatternState<{greeting:Greets}>)=>({[UI]:<p>{s.greeting.result}</p>}));
+type State={name:Default<string,"Ada">};
+const rename=handler<void,State>((_,s)=>{s.name="Eve";});
+export default pattern((s:PatternState<State>)=>{
+ const greeting=Greeting({name:s.name});
+ return {name:s.name,[UI]:<main><Shown greeting={greeting}/><button onClick={rename(s)}>Rename</button></main>};
+});"#,
+        r#"import {test,button} from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const rename=test("rename",t=>{
+ const ada=t.owner("ada");
+ const page=Page({});
+ return [ada.sees(page.name,"Ada"),ada.presses(button("Rename",page)),ada.sees(page.name,"Eve")];
+});"#,
+        42,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}

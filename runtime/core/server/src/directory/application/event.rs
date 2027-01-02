@@ -35,7 +35,7 @@ use commonfabric_core_exec::{
         page_request,
     },
     roles::{self, SpaceRoles},
-    runtime::{Change, Destination, Run, apply_rows, setter_field},
+    runtime::{Change, Destination, Run, Staged, apply_rows, setter_field},
     space_instance::{
         AdminError, PrincipalId, Role, SpaceInstance, following, needed_role, response_role,
         write_scope,
@@ -119,6 +119,21 @@ impl From<super::pattern::CaptureError> for Unprepared {
 }
 
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
+
+/// Returns the receiver of a verb or the root of a signed creation.
+/// A call that leaves the space shares the queue with signed creations.
+fn call_target<'a>(plan: &ExecutablePlan, entry: &'a Staged) -> Option<&'a Datum> {
+    match &entry.change {
+        Change::SendMember(target, ..) => Some(target),
+        Change::CreateInstance { instance, .. }
+            if let Destination::Instance(site) = entry.destination
+                && plan.sub_plans[&site].mode == SubPlanMode::NewSpace =>
+        {
+            Some(instance)
+        }
+        _ => None,
+    }
+}
 
 /// A row that an instance of this event has stored or deleted already.
 #[derive(Default)]
@@ -1709,8 +1724,18 @@ impl Live {
                     (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => {
                         (self.core.into_store()?, rejected(ReasonClass::ENDED), false)
                     }
-                    (Ok((overlay, _, _)), Some((view, image))) => {
+                    (Ok((overlay, _, effects)), Some((view, image))) => {
                         let id = view.branch_id;
+                        // Branch rows use the space's class numbers, including
+                        // for uploads and the visibility of a new index entry.
+                        if !effects.staged_labels.is_empty() {
+                            let (mut store, resume) = self.core.pause_rows()?;
+                            record_classes(&mut store, &effects.staged_labels)?;
+                            if let Some(engine) = &mut self.engine {
+                                engine.paused().replace_labels(LabelStore::open(&store)?);
+                            }
+                            self.core = resume(store)?;
+                        }
                         // Contextual rows move into the branch log below. Session
                         // edits have already been removed from the overlay.
                         let writes_rows =
@@ -3060,6 +3085,7 @@ impl Execution<'_> {
             // Only the selected read supplies the gesture evidence and the
             // label of a rule's refusal, even when we cannot compare the two.
             let reference = Self {
+                fresh: self.fresh.clone(),
                 event_labels: None,
                 over_rate: Default::default(),
                 over_day: Default::default(),
@@ -4200,8 +4226,7 @@ impl Execution<'_> {
                 }
             }
         }
-        commonfabric_core_exec::runtime::admit_calls(plan, handler, &mut world, &mut labels)
-            .map_err(Unprepared::fault)?;
+        self.admit_calls(plan, handler, &mut world, &mut labels, event)?;
         // Only these events write to a list of another instance so far.
         let lends = installed.branch.is_none()
             && matches!(input, Input::Verb(..) | Input::Call(_) | Input::Response(_));
@@ -4672,9 +4697,10 @@ impl Execution<'_> {
         // The labels of a call into another space can depend on every row.
         let calls_another_space = || -> Result<bool, ReasonClass> {
             for entry in &run.changes {
-                if let Change::SendMember(target, ..) = &entry.change
+                if let Some(target) = call_target(plan, entry)
                     && let Some(id) = target.instance()
-                    && self.outgoing_target(&external, id)?.is_some()
+                    && (self.fresh.address(id).is_some()
+                        || self.outgoing_target(&external, id)?.is_some())
                 {
                     return Ok(true);
                 }
@@ -4732,8 +4758,10 @@ impl Execution<'_> {
         let mut effects = Effects::default();
         let from_tab = installed.ui.is_some() && matches!(input, Input::Verb(..));
         let mut tab = columns::Tab::of_event(&values);
-        let mut sends = run.changes.iter();
-        let sends = sends.any(|entry| matches!(entry.change, Change::SendMember(..)));
+        let sends = run
+            .changes
+            .iter()
+            .any(|entry| call_target(plan, entry).is_some());
         let mut together = commonfabric_core_exec::runtime::Together::default();
         if sends {
             together.ran(&run, &labels).map_err(Unprepared::fault)?;
@@ -4786,14 +4814,14 @@ impl Execution<'_> {
             if let Some(id) = classes.find_class(shape) {
                 return Ok(id);
             }
-            if installed.branch.is_some() {
+            if installed.branch.is_some()
+                && let Some(unmarked) = shape.without_direct_event()
+            {
                 // SPEC-PENDING https://github.com/commonfabric/specs/pull/172
-                // A branch adds no class. If the space has none for a text with the
-                // mark that a person entered it, the branch stores the text
-                // without the mark, and an address in it does not open there.
-                return shape
-                    .without_direct_event()
-                    .and_then(|shape| classes.find_class(&shape))
+                // A branch can use an existing mark that a person entered the
+                // text, but it cannot register a new one.
+                return classes
+                    .find_class(&unmarked)
                     .ok_or_else(|| ReasonClass::Unsupported(Unsupported::Branch).into());
             }
             let mut staged = staged_labels.borrow_mut();
@@ -4886,8 +4914,8 @@ impl Execution<'_> {
         let mut fuel = fuel.saturating_sub(run.fuel_used.max(1));
         let mut required = required;
         let mut pending = std::collections::VecDeque::new();
-        // The run that makes each call into another space, by the run's number, with the
-        // label of the call. And whether a run has used data of this space.
+        // Keep each delivery with its run and label, in order. The genesis
+        // must reach a new space before the first verb on its root.
         let mut leaving = Vec::new();
         let mut used_space = false;
         let mut runs = 0;
@@ -4971,10 +4999,8 @@ impl Execution<'_> {
             let calls_from_here = run
                 .changes
                 .iter()
-                .filter_map(|entry| match &entry.change {
-                    Change::SendMember(target, ..) => Some(target.instance()),
-                    _ => None,
-                })
+                .filter_map(|entry| call_target(plan, entry))
+                .map(Datum::instance)
                 .collect::<Vec<_>>();
             if !used_space
                 && !(calls_from_here.is_empty() && pending.is_empty() && leaving.is_empty())
@@ -5036,6 +5062,24 @@ impl Execution<'_> {
                             Ok(change) => effects.space_changes.push((installed.hash, change)),
                             Err(reason) => return refuse(reason, &disposition, &observation),
                         }
+                    }
+                    Change::CreateInstance { instance: root, .. }
+                        if installed.branch.is_none()
+                            && let Destination::Instance(site) = entry.destination
+                            && plan.sub_plans[&site].mode == SubPlanMode::NewSpace =>
+                    {
+                        let handle = root.instance().ok_or(ReasonClass::Invalid)?;
+                        let label = labels.resolve(&entry.label).map_err(Unprepared::fault)?;
+                        let label = super::bindings::portable(label)
+                            .ok_or_else(|| Unprepared::fault("call label"))?;
+                        let call = self.create_space(
+                            installed,
+                            site,
+                            handle,
+                            label,
+                            &mut effects.external,
+                        )?;
+                        leaving.push((call, runs, entry.label.clone()));
                     }
                     Change::CreateInstance { .. } if installed.branch.is_none() => {
                         let live = self
@@ -5309,6 +5353,7 @@ impl Execution<'_> {
                     }
                     Change::SendMember(..) => {
                         let outgoing = self.outgoing(
+                            actor,
                             peer,
                             installed,
                             &run,
@@ -5320,8 +5365,7 @@ impl Execution<'_> {
                             &mut labels,
                         )?;
                         if let Some(call) = outgoing {
-                            leaving.push((runs, entry.label.clone()));
-                            effects.calls.push(call);
+                            leaving.push((call, runs, entry.label.clone()));
                         } else {
                             pending.push_back((at, entry.clone()));
                         }
@@ -5527,7 +5571,7 @@ impl Execution<'_> {
             Some(live) if used_space && !leaving.is_empty() => Some(members_label(live)),
             _ => None,
         };
-        for (call, (number, label)) in effects.calls.iter_mut().zip(leaving) {
+        for (mut call, number, label) in leaving {
             let known = labels.resolve(&label).map_err(Unprepared::fault)?;
             let others = together.others(number);
             let others = super::bindings::portable(&others)
@@ -5540,6 +5584,7 @@ impl Execution<'_> {
             if let Some(members) = &members {
                 call.add(&members.confidentiality);
             }
+            effects.calls.push(call);
         }
         if let Some(ui) = &installed.ui {
             // The page keeps the rows of its lists itself. Only the fields that a

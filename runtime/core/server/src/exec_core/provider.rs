@@ -760,6 +760,10 @@ impl<'a> Provider<'a> {
 }
 
 impl QueryBindings for Provider<'_> {
+    fn identifies_instances(&self) -> bool {
+        true
+    }
+
     fn input(
         &self,
         input: InputId,

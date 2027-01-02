@@ -1999,7 +1999,21 @@ impl Machine<'_, '_, '_> {
         self.allocate_value(&target)?;
         let label = self.operation_label()?;
         let target = Datum::new(target, label);
-        let instance = Value::Reference(Reference::Handle(self.created_id(site)?));
+        let id = self.created_id(site)?;
+        let id = if self.plan.sub_plans[&use_id].mode == SubPlanMode::NewSpace {
+            #[cfg(target_arch = "wasm32")]
+            return Err(Failure::unavailable());
+            #[cfg(not(target_arch = "wasm32"))]
+            self.environment
+                .world
+                .new_space
+                .as_ref()
+                .and_then(|allocate| allocate(use_id, id))
+                .ok_or(Failure::unavailable())?
+        } else {
+            id
+        };
+        let instance = Value::Reference(Reference::Handle(id));
         let label = self.operation_label()?;
         let instance = Datum::new(instance, label.clone());
         self.stage(

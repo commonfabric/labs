@@ -302,7 +302,8 @@ State is declared by TypeScript types, and by nothing else.
   does one for which the page's view passes an absent value, subject to the
   child's integrity requirement on the value that the page passes (LABEL-92).
 
-  On an entry pattern, `Default<Row[], [{ title: "Dawn" }, { title: "Dusk" }]>`
+  On an entry pattern or the root of a space made by `createSpace`,
+  `Default<Row[], [{ title: "Dawn" }, { title: "Dusk" }]>`
   supplies starting rows for an ordinary per-space collection. Each row
   supplies the required fields. The collection and its columns have no
   policy or scope overrides. Columns have no defaults and hold strings,
@@ -1004,8 +1005,10 @@ ends.
   it and not a copy. Two sub-patterns that are passed the same field read
   and write the same field. A page can also pass an instance that it applies
   itself, as `note` in `const note = Note({})` and `<Card item={note} />`.
-  No server makes that instance yet, so a server cannot open such a page,
-  and the compiler says so in a notice.
+  If the instance only computes values, the page passes those values and
+  the part can pass them on. If the instance has a view, no server makes
+  that instance yet, so a server cannot open the page and the compiler
+  says so in a notice.
   An input whose type is an `interface` refers to a row if a pattern that
   uses this one has rows of that `interface`, in a list or in an input.
   Otherwise it is a record if a use of the pattern gives it, or if a pattern

@@ -452,6 +452,7 @@ impl<'a> Frame<'a> {
             Slot::Application(id, bindings) => {
                 let sub = &evaluator.plan().sub_plans[id];
                 let owner = match sub.mode {
+                    SubPlanMode::NewSpace => return Err(Refusal::Missing),
                     SubPlanMode::Once => None,
                     SubPlanMode::PerRow { .. } => Some(row.ok_or(Refusal::Missing)?.id),
                 };

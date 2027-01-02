@@ -4720,8 +4720,10 @@ async fn mixed_merge(interrupt_replay: bool) {
     assert!(space.branches(actor).unwrap().is_empty());
 }
 
+/// A write on a branch can need a label class that no row of the space has yet, here for the
+/// place of a row in an index. The branch then stores the same row as the main line.
 #[tokio::test]
-async fn branch_refuses_an_uninstalled_index_visibility_join() {
+async fn branch_stores_a_new_label_class_of_an_index() {
     use commonfabric_core_ir::plan::{LineageId, RelationId};
     use commonfabric_core_kernel::{Atom, Clearance, IntegrityAtom, Label, make_principal};
     use commonfabric_core_store::{
@@ -4836,19 +4838,12 @@ export const List = pattern((s: PatternState<State>) => ({
         panic!()
     };
     let branch = u64::from_le_bytes(bytes.as_slice().try_into().unwrap());
-    let request = ClientMessage::Event(edit.clone())
+    let request = ClientMessage::Event(edit)
         .encode_scoped(Some(branch))
         .unwrap();
     let (reply, _) = FrameMessage::decode_batch(&exchange(&mut owner, request).await).unwrap();
-    let Outcome::Receipt(receipt) = &reply.replies[0].kind else {
-        panic!("{reply:?}")
-    };
-    assert_eq!(
-        receipt.disposition,
-        Disposition::Refused {
-            reason: call::ReceivedReason::plain(ReasonClass::Unsupported(Unsupported::Branch))
-        }
-    );
+    assert_eq!(result(&reply), &Value::Unit);
+    let edit = unit_event(&mut owner, app, "edit", 7).await;
     assert_eq!(result(&invoke(&mut owner, edit).await), &Value::Unit);
     server.stop().await;
 
@@ -4863,8 +4858,9 @@ export const List = pattern((s: PatternState<State>) => ({
         .get(&store, actor, &clearance, relation, &row.id)
         .unwrap()
         .unwrap();
-    assert_eq!(saved.visibility, row.visibility);
-    assert_eq!(saved.fields, row.fields);
+    assert_ne!(saved.fields, row.fields);
+    assert_eq!(saved.visibility, main.visibility);
+    assert_eq!(saved.fields, main.fields);
 }
 
 #[tokio::test]
@@ -7321,6 +7317,8 @@ mod older_fields;
 mod older_indexes;
 #[path = "support/open_again.rs"]
 mod open_again;
+#[path = "support/optional_fields.rs"]
+mod optional_fields;
 #[path = "support/page_limits.rs"]
 mod page_limits;
 #[path = "support/pages_of_others.rs"]

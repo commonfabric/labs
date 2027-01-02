@@ -60,7 +60,7 @@ use created::Created;
 pub use created::{CreatedPlans, CreatedRefusal, CreatedSources, HeldBack};
 
 type Hash = [u8; 32];
-const SAVE_HANDLER: u32 = 0;
+pub(super) const SAVE_HANDLER: u32 = 0;
 const DESIGNATE_ROOT_HANDLER: u32 = u32::MAX;
 const INVALID: Error = Error::Format("Inconsistent space administration journal");
 const REHEARSAL: &[u8] = b"CF/branch/save/1";
@@ -91,6 +91,8 @@ impl std::fmt::Display for AdminError {
         }
     }
 }
+
+impl std::error::Error for AdminError {}
 
 impl From<Reason> for AdminError {
     fn from(reason: Reason) -> Self {
@@ -2689,6 +2691,32 @@ impl SpaceInstance {
         existence: Option<u32>,
         prepare: impl FnOnce(&mut Store, Instance) -> Result<Option<InitialState>>,
     ) -> Result<InstanceView> {
+        self.instantiate_at(creation, derived, existence, None, prepare)
+    }
+
+    /// Installs the root at the address that the creating event committed.
+    pub fn instantiate_space_root(
+        &mut self,
+        creation: Creation<'_>,
+        id: Id,
+        derived: &std::collections::BTreeSet<InputId>,
+        existence: u32,
+        prepare: impl FnOnce(&mut Store, Instance) -> Result<Option<InitialState>>,
+    ) -> Result<InstanceView> {
+        if !creation.is_root {
+            return Err(ReasonClass::Invalid.into());
+        }
+        self.instantiate_at(creation, derived, Some(existence), Some(id), prepare)
+    }
+
+    fn instantiate_at(
+        &mut self,
+        creation: Creation<'_>,
+        derived: &std::collections::BTreeSet<InputId>,
+        existence: Option<u32>,
+        reserved: Option<Id>,
+        prepare: impl FnOnce(&mut Store, Instance) -> Result<Option<InitialState>>,
+    ) -> Result<InstanceView> {
         let Creation {
             session,
             lineage,
@@ -2759,12 +2787,15 @@ impl SpaceInstance {
             lineage.0,
             now_ms,
         )?;
-        let id = mint_instance(
-            &self.store.space_identity()?,
-            call.entry.ingress(),
-            SiteId(content_hash(b"CF/admin/instance")),
-            0,
-        );
+        let id = match reserved {
+            Some(id) => id,
+            None => mint_instance(
+                &self.store.space_identity()?,
+                call.entry.ingress(),
+                SiteId(content_hash(b"CF/admin/instance")),
+                0,
+            ),
+        };
         let instance = Instance {
             id,
             owner: None,

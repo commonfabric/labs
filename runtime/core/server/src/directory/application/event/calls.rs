@@ -4,6 +4,10 @@
 //! an event of its own, and a second batch in the calling space records the
 //! outcome (XSPACE-9, XSPACE-10). [`crate::directory::calls`] takes these
 //! steps and holds the turn of one space at a time.
+mod creation;
+pub(in crate::directory::application) use creation::NewSpaces;
+use creation::Root;
+
 use super::*;
 use crate::{
     directory::{
@@ -255,10 +259,20 @@ struct Author {
 pub(in crate::directory::application) struct Outgoing {
     plan: PlanHash,
     to: ExternalInstance,
+    creation: Option<Creation>,
     interface: InterfaceId,
     verb: VerbId,
     fields: BTreeMap<u32, Argument>,
     label: Label,
+}
+
+/// The first delivery to a new space carries the signed CREATE and the
+/// linked plan of its root. A retry uses these same bytes (SPACE-7).
+#[derive(PartialEq, Serialize, Deserialize)]
+struct Creation {
+    #[serde(with = "serde_bytes")]
+    request: Vec<u8>,
+    root: [u8; 32],
 }
 
 impl Outgoing {
@@ -268,7 +282,10 @@ impl Outgoing {
     pub(super) fn add(&mut self, limits: &[Clause]) {
         let values = self.fields.values_mut();
         for label in values.flat_map(|v| &mut v.labels).chain([&mut self.label]) {
-            label.confidentiality = join_confidentiality(&label.confidentiality, limits);
+            // A private decision can already name the space's sole member.
+            if !limits.is_empty() && label.confidentiality != limits {
+                label.confidentiality = join_confidentiality(&label.confidentiality, limits);
+            }
         }
     }
 }
@@ -373,6 +390,8 @@ pub(super) struct Call {
     // The verb to call, in terms of the caller's own contract.
     #[serde(with = "serde_bytes")]
     instance: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    creation: Option<Creation>,
     interface: u32,
     verb: u32,
     fields: BTreeMap<u32, Argument>,
@@ -450,6 +469,7 @@ pub(in crate::directory) struct Delivery {
     /// Identifies the call in the called space, however often it is delivered.
     key: [u8; 32],
     call: Call,
+    root: Option<Root>,
     /// The plan that made the call, whose contract the argument follows, or how
     /// the call ends without it.
     program: Result<super::super::compose::Program, Disposition>,
@@ -462,6 +482,11 @@ pub(in crate::directory) struct Delivery {
 impl Delivery {
     pub(in crate::directory) fn principal(&self) -> PrincipalId {
         PrincipalId(self.call.principal)
+    }
+
+    fn expired(&self) -> bool {
+        let kept = AdmissionConfig::default().retry_window_ms;
+        self.call.admitted_at_ms.saturating_add_unsigned(kept) < now() as i64
     }
 
     /// The session that made the call. Once it has ended, the server's own
@@ -745,6 +770,27 @@ impl Execution<'_> {
             .filter(|to| self.core.is_none_or(|core| core.space_id() != to.space)))
     }
 
+    /// Prepares the handler's new roots and the verbs it can call.
+    pub(super) fn admit_calls(
+        &self,
+        plan: &ExecutablePlan,
+        handler: HandlerId,
+        world: &mut World,
+        labels: &mut LabelDictionary,
+        event: &QueuedEvent,
+    ) -> Result<(), Unprepared> {
+        let definition = plan.handlers.get(&handler).ok_or(ReasonClass::Invalid)?;
+        self.prepare_spaces(
+            plan,
+            &definition.effects.creates_instances,
+            world,
+            labels,
+            event,
+        )?;
+        commonfabric_core_exec::runtime::admit_calls(plan, handler, world, labels)
+            .map_err(Unprepared::fault)
+    }
+
     /// The page supplied only the outer event. All local calls it makes
     /// carry the same restrictions on data that the page could have sent. A
     /// called verb wrote the `given` fields in this event, and in earlier ones
@@ -827,6 +873,7 @@ impl Execution<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn outgoing(
         &self,
+        actor: PrincipalId,
         peer: Option<&Peer>,
         installed: &InstancePlan,
         run: &Run,
@@ -863,11 +910,33 @@ impl Execution<'_> {
         if paired {
             return Err(ReasonClass::Unsupported(Unsupported::Call).into());
         }
-        live.application
-            .directory
-            .upgrade()
-            .ok_or(ReasonClass::Unavailable)?
-            .hosts(to.space)?;
+        if self.fresh.address(handle).is_none() {
+            let directory = live
+                .application
+                .directory
+                .upgrade()
+                .ok_or(ReasonClass::Unavailable)?;
+            if let Err(reason) = directory.hosts(to.space, false) {
+                // A second event can use the reference before the first
+                // delivery. Only this person's route orders the two calls.
+                if reason != ReasonClass::NotFound
+                    || !live.application.calls.routes.contains(&(to.space, actor))
+                {
+                    return Err(reason.into());
+                }
+                let pending = self
+                    .reader
+                    .borrow_mut()
+                    .read(|s| table::next(s, &to.space, actor))
+                    .map_err(|_| ReasonClass::Unavailable)?
+                    .ok_or(reason)?;
+                let first: Call =
+                    persistence::decode(&pending.record).map_err(|_| ReasonClass::Unavailable)?;
+                if first.creation.is_none() {
+                    return Err(reason.into());
+                }
+            }
+        }
         let contract = plan
             .interface
             .requires
@@ -942,6 +1011,7 @@ impl Execution<'_> {
         Ok(Some(Outgoing {
             plan: installed.hash,
             to,
+            creation: None,
             interface: *interface,
             verb: *verb,
             fields,
@@ -1592,6 +1662,7 @@ impl Dispatch {
                 evidence: queued.evidence.clone(),
                 review,
                 instance: *call.to.instance.as_bytes(),
+                creation: call.creation,
                 interface: call.interface.0,
                 verb: call.verb.0,
                 fields: call.fields,
@@ -1809,7 +1880,14 @@ impl Live {
             .get(&first)
             .map(|event| event.origin.clone())
             .unwrap_or_default();
+        let root = call
+            .creation
+            .as_ref()
+            .and_then(|create| program.as_ref().ok()?.with(PlanHash(create.root)))
+            .map(|root| Root::load(self, plan, root))
+            .transpose()?;
         Ok(Some(Delivery {
+            root,
             first,
             sequence: pending.sequence,
             kept,
@@ -1880,9 +1958,9 @@ impl Live {
                 .answer((delivery.principal(), session), &target, outcome)
                 .map(Some);
         }
-        let kept = AdmissionConfig::default().retry_window_ms;
-        let expires = delivery.call.admitted_at_ms.saturating_add_unsigned(kept);
-        Ok((expires < now() as i64).then(|| Answer::refused(ReasonClass::Expired)))
+        Ok(delivery
+            .expired()
+            .then(|| Answer::refused(ReasonClass::Expired)))
     }
 
     /// Runs a call that another space recorded, under the access its caller
@@ -2660,8 +2738,9 @@ fn consumed(store: &Store, id: [u8; 32]) -> HostResult<bool> {
 }
 
 impl Shared {
-    /// Refuses a call to a space that this server does not hold.
-    fn hosts(&self, space: SpaceId) -> Result<(), ReasonClass> {
+    /// A new address needs a turn on this server. Other addresses also
+    /// need a registration.
+    fn hosts(&self, space: SpaceId, creating: bool) -> Result<(), ReasonClass> {
         use crate::directory::create::{Registration, read_registration};
         let _permit = self.admit_local(space).map_err(|refusal| match refusal {
             GateRefusal::GateClosed { current: None } => ReasonClass::NotFound,
@@ -2669,6 +2748,7 @@ impl Shared {
         })?;
         match read_registration(&self.space_root(space), space) {
             Ok(Registration::Active { .. }) => Ok(()),
+            Ok(Registration::Unknown) if creating => Ok(()),
             Ok(Registration::Deleted | Registration::Unknown) => Err(ReasonClass::NotFound),
             Ok(Registration::Fenced) | Err(_) => Err(ReasonClass::Unavailable),
         }

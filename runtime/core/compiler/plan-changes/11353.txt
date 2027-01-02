@@ -1,0 +1,1 @@
+A part can show the values of an instance without a view using the identity of its owning row.
