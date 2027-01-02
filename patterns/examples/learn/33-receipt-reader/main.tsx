@@ -199,7 +199,7 @@ export default pattern((s: PatternState<State>) => {
     [TITLE]: "Receipts",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#1f7a5c", dark: "#7fd6b4" } }}>
-        <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(19rem, 1fr));align-items:start;gap:2.5rem;width:100%;max-width:64rem;box-sizing:border-box;margin:0 auto;padding:2rem 1rem">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(16rem, 1fr));align-items:start;gap:2.5rem;width:100%;max-width:64rem;box-sizing:border-box;margin:0 auto;padding:2rem 1rem">
           <section
             aria-label="Receipt"
             style="display:grid;gap:1rem;justify-self:center;width:100%;max-width:21rem;box-sizing:border-box;padding:1.5rem 1.25rem;border:1px solid var(--cf-theme-color-border);border-top:4px dashed var(--cf-theme-color-border);border-bottom:4px dashed var(--cf-theme-color-border);box-shadow:0 6px 20px rgba(0, 0, 0, 0.12)"

@@ -180,9 +180,9 @@ export default pattern((s: PatternState<State>, { viewer }) => {
   const looking = asked && run.pending;
 
   const wishes = [
-    `Find two places for lunch in ${s.place}`,
-    `Find something for a rainy morning in ${s.place}`,
-    `Find a view over ${s.place} without a queue`,
+    "Find two places for lunch",
+    "Plan a rainy morning",
+    "Find a view without a queue",
   ];
   // Something to begin with. A pattern that asks an agent cannot have starting
   // rows, so these are written here and become rows when somebody keeps them.

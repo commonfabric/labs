@@ -15,7 +15,7 @@ export const finds = test("shows what the agent found", (t) => {
   return [
     mock("harness", { ok: '{"summary":"A museum with a covered cloister."}' }),
     ada.sees(trip.looking, false),
-    ada.presses(button("Find something for a rainy morning in Lisbon")),
+    ada.presses(button("Plan a rainy morning")),
     ben.sees(trip.looking, true),
     ben.lacks(button("Ask")),
     ada.sends(trip.suggest, {
@@ -46,7 +46,7 @@ export const fails = test("offers another run after a failure", (t) => {
   return [
     mock("harness", { error: "Timeout" }),
     mock("harness", { ok: '{"summary":"Two places near the river."}' }),
-    ada.presses(button("Find two places for lunch in Lisbon")),
+    ada.presses(button("Find two places for lunch")),
     ada.lacks(button("Try again")),
     wait(1),
     ada.sees(trip.looking, false),
@@ -63,7 +63,7 @@ export const malformed =
     const trip = TripScout({});
     return [
       mock("harness", { ok: '{"places":["Alfama"]}' }),
-      ada.presses(button("Find two places for lunch in Lisbon")),
+      ada.presses(button("Find two places for lunch")),
       wait(1),
       ada.sees(trip.looking, false),
       ada.sees(trip.run, { result: undefined, stopClass: "other" }),
@@ -83,7 +83,7 @@ export const stops = test("takes nothing from a run after Stop", (t) => {
       why: "Houses by the river.",
       kind: "see",
     }).refused("handler"),
-    ada.presses(button("Find a view over Porto without a queue")),
+    ada.presses(button("Find a view without a queue")),
     ben.presses(button("Stop")),
     ada.sees(trip.looking, false),
     ada.sends(trip.suggest, {
@@ -100,9 +100,9 @@ export const again = test("takes nothing for an older question", (t) => {
   const ada = t.owner("Ada");
   const trip = TripScout({});
   return [
-    ada.presses(button("Find two places for lunch in Lisbon")),
+    ada.presses(button("Find two places for lunch")),
     ada.presses(button("Stop")),
-    ada.presses(button("Find a view over Lisbon without a queue")),
+    ada.presses(button("Find a view without a queue")),
     ada.sends(trip.suggest, {
       attempt: 1,
       title: "Time Out Market",
