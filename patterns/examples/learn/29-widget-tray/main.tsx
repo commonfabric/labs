@@ -17,6 +17,7 @@ import {
   type PatternRef,
   type PatternState,
   type PerSession,
+  type PerUser,
   TITLE,
   UI,
 } from "@commonfabric/pattern-language";
@@ -46,14 +47,25 @@ interface State {
   /** The game that is being played. */
   game?: GameRef;
   arranging: PerSession<Default<boolean, false>>;
+
+  /** Counts what each person took from the drawer. */
+  taken: PerUser<Default<number, 0>>;
 }
 
 /**
  * Takes a tool from the drawer. These three need nothing but the name, so
  * `bind({})` only turns the pattern into a value that a row can keep.
+ *
+ * `taken` is the count that the page showed. Two quick presses send the same
+ * one, and the second press then takes nothing.
  */
-const take = handler<{ kind: "counter" | "dice" | "note" }, State>(
-  ({ kind }, s) => {
+const take = handler<
+  { kind: "counter" | "dice" | "note"; taken: number },
+  State
+>(
+  ({ kind, taken }, s) => {
+    if (taken !== s.taken) return;
+    s.taken += 1;
     switch (kind) {
       case "counter":
         s.widgets.push({
@@ -81,6 +93,8 @@ const put = handler<{ icon: string; name: string; tool: Tool }, State>(
 
 /** Sets the tray up for an evening of games. */
 const begin = handler<void, State>((_, s) => {
+  // The second of two quick presses finds the tray full.
+  if (s.game !== undefined || s.widgets.length > 0) return;
   const game: GameRef = Game({});
   s.game = game;
   s.widgets.push({ icon: "🎲", name: "Dice", tool: Dice.bind({}) });
@@ -88,6 +102,7 @@ const begin = handler<void, State>((_, s) => {
 });
 
 const startGame = handler<void, State>((_, s) => {
+  if (s.game !== undefined) return;
   const game: GameRef = Game({});
   s.game = game;
 });
@@ -96,9 +111,11 @@ const startGame = handler<void, State>((_, s) => {
  * `Leader` needs a name and a game. `bind` gives it the game, and what is left
  * needs only a name, as the tray wants it. The tray never learns of the game.
  */
-const watchGame = handler<void, State>((_, s) => {
+const watchGame = handler<{ taken: number }, State>(({ taken }, s) => {
   const { game } = s;
   if (game === undefined) throw new Error("Start a game first.");
+  if (taken !== s.taken) return;
+  s.taken += 1;
   s.widgets.push({
     icon: "🏆",
     name: "Who leads",
@@ -109,21 +126,29 @@ const watchGame = handler<void, State>((_, s) => {
 /** A tool that was bound to the game goes on showing it. */
 const endGame = handler<void, State>((_, s) => {
   s.game = undefined;
+  s.arranging = false;
 });
 
+/**
+ * Removes a tool with what it stores, and ends the arranging. The next tool
+ * moves into the gap, where a second quick press would put it away too.
+ */
 const putAway = handler<{ widget: Widget }, State>(({ widget }, s) => {
   s.widgets.remove(widget);
+  s.arranging = false;
 });
 
-/** Moves the widget before this one behind it. */
-const moveForward = handler<{ widget: Widget }, State>(({ widget }, s) => {
-  let before: Widget | undefined = undefined;
-  for (const other of s.widgets) {
-    if (other === widget) break;
-    before = other;
-  }
-  if (before !== undefined) s.widgets.moveAfter(before, widget);
-});
+/**
+ * Moves the widget before this one behind it. `place` is where the page showed
+ * the widget, so two quick presses move it once.
+ */
+const moveForward = handler<{ widget: Widget; place: number }, State>(
+  ({ widget, place }, s) => {
+    if (place === 0 || s.widgets.indexOf(widget) !== place) return;
+    const before = s.widgets.at(place - 1);
+    if (before !== undefined) s.widgets.moveAfter(before, widget);
+  },
+);
 
 const arrange = handler<void, State>((_, s) => {
   s.arranging = !s.arranging;
@@ -142,7 +167,7 @@ export default pattern((s: PatternState<State>) => {
     [TITLE]: "Tray",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#0f766e", dark: "#5eead4" } }}>
-        <main style="display:grid;gap:1.5rem;box-sizing:border-box;width:100%;max-width:60rem;margin:0 auto;padding:1.5rem 1rem 3rem">
+        <div style="display:grid;gap:1.5rem;box-sizing:border-box;width:100%;max-width:60rem;margin:0 auto;padding:1.5rem 1rem 3rem">
           <div style="display:flex;align-items:center;justify-content:space-between">
             <h1 style="margin:0;font-size:1.5rem">Tray</h1>
             {!empty && (
@@ -212,7 +237,11 @@ export default pattern((s: PatternState<State>) => {
                             size="sm"
                             variant="outline"
                             aria-label={`Move ${widget.name} forward`}
-                            onClick={() => moveForward(s)({ widget })}
+                            onClick={() =>
+                              moveForward(s)({
+                                widget,
+                                place: s.widgets.indexOf(widget),
+                              })}
                           >
                             ←
                           </cf-button>
@@ -221,8 +250,7 @@ export default pattern((s: PatternState<State>) => {
                             variant="outline"
                             color="danger"
                             aria-label={`Put ${widget.name} away`}
-                            onClick={() =>
-                              putAway(s)({ widget })}
+                            onClick={() => putAway(s)({ widget })}
                           >
                             Put away
                           </cf-button>
@@ -237,38 +265,43 @@ export default pattern((s: PatternState<State>) => {
           <section style="display:grid;gap:0.75rem">
             <h2 style="margin:0;font-size:1.125rem">Drawer</h2>
             <div style="display:flex;flex-wrap:wrap;gap:0.5rem">
-              {game === undefined
-                ? (
-                  <cf-button variant="outline" onClick={startGame(s)}>
-                    🏓 Score of a game
-                  </cf-button>
-                )
-                : (
-                  <cf-button variant="outline" onClick={watchGame(s)}>
-                    🏆 Who leads the game
-                  </cf-button>
-                )}
               <cf-button
                 variant="outline"
-                onClick={() => take(s)({ kind: "counter" })}
+                disabled={game !== undefined}
+                onClick={startGame(s)}
+              >
+                🏓 Score of a game
+              </cf-button>
+              <cf-button
+                variant="outline"
+                onClick={() =>
+                  take(s)({ kind: "counter", taken: s.taken })}
               >
                 ☕ Counter for coffee
               </cf-button>
               <cf-button
                 variant="outline"
-                onClick={() => take(s)({ kind: "dice" })}
+                onClick={() => take(s)({ kind: "dice", taken: s.taken })}
               >
                 🎲 Dice
               </cf-button>
               <cf-button
                 variant="outline"
-                onClick={() => take(s)({ kind: "note" })}
+                onClick={() => take(s)({ kind: "note", taken: s.taken })}
               >
                 📌 Note
               </cf-button>
+              {game !== undefined && (
+                <cf-button
+                  variant="outline"
+                  onClick={() => watchGame(s)({ taken: s.taken })}
+                >
+                  🏆 Who leads the game
+                </cf-button>
+              )}
             </div>
           </section>
-        </main>
+        </div>
       </cf-theme>
     ),
   };
