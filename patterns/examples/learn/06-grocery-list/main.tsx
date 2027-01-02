@@ -6,8 +6,8 @@
  * clear it when everything is put away.
  *
  * New here: a list of rows, adding and removing a row, changing one field of a
- * row, and counting rows. The rows and the handlers that change them are in
- * `list.ts`, so that 40-household can use them too.
+ * row, counting rows, and a pattern in two files. The rows and the handlers
+ * that change them are in `list.ts`, so that 40-household can use them too.
  */
 
 import {
