@@ -497,8 +497,12 @@ pub(crate) fn build(
     }
     let mut lock = lock;
     let mut implemented = Map::<String, Vec<Ty>>::new();
+    // Starting rows belong to entries. A linked declaration can supply
+    // them only if every use makes it the root of a new space.
+    let mut space_roots = Map::new();
     for pattern in patterns.values() {
         for (key, app) in &pattern.applications {
+            *space_roots.entry(app.target.clone()).or_insert(true) &= app.new_space;
             if let Some(contract) = &app.contract {
                 implemented
                     .entry(app.target.clone())
@@ -624,7 +628,8 @@ pub(crate) fn build(
                 .insert(key.clone(), HandlerId(l.lock.handlers.active[name]));
         }
         let declared = Span::new(origin.1, origin.1);
-        l.schema(&root, rows, &origin.0, declared)
+        let space_root = space_roots.get(&root).copied().unwrap_or(false);
+        l.schema(&root, rows, &origin.0, declared, space_root)
             .map_err(|error| l.locate(&origin.0, declared, error))?;
         if let Some(attr) = l.graph.facts.record_policies.get(&origin).cloned() {
             if !handlers.is_empty() {

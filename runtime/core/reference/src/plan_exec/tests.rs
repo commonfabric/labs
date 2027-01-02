@@ -2654,15 +2654,14 @@ fn a_probe_tells_a_removed_row_from_an_unknown_one() {
         };
         let gone = body.add(probe, Some(BOOL));
         let gone = handler(&mut plan, body.finish(ret(gone.0)), &[]);
-        for (world, answer) in [(&present, false), (&removed, expected)] {
-            let link = fixture.link();
-            let run = fixture.run_in(&plan, gone, vec![link], 96, world, false);
-            assert_eq!(*run.result.unwrap().value, Value::Bool(answer));
-        }
         let link = fixture.link();
+        let run = fixture.run_in(&plan, gone, vec![link.clone()], 96, &present, false);
+        assert_eq!(*run.result.unwrap().value, Value::Bool(false));
         let owner = std::mem::replace(&mut fixture.reader, fixture.viewer.clone());
-        let run = fixture.run_in(&plan, gone, vec![link.clone()], 96, &hidden, false);
-        assert_eq!(*run.result.unwrap().value, Value::Bool(expected));
+        for world in [&removed, &hidden] {
+            let run = fixture.run_in(&plan, gone, vec![link.clone()], 96, world, false);
+            assert_eq!(run.result, Ok(fixture.public(Value::Bool(expected))));
+        }
         fixture.reader = owner;
         let run = fixture.run_in(&plan, gone, vec![link], 96, &unknown, false);
         assert_eq!(run.result.unwrap_err().fault, RunFault::MissingRow);

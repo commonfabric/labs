@@ -302,7 +302,8 @@ State is declared by TypeScript types, and by nothing else.
   does one for which the page's view passes an absent value, subject to the
   child's integrity requirement on the value that the page passes (LABEL-92).
 
-  On an entry pattern, `Default<Row[], [{ title: "Dawn" }, { title: "Dusk" }]>`
+  On an entry pattern or the root of a space made by `createSpace`,
+  `Default<Row[], [{ title: "Dawn" }, { title: "Dusk" }]>`
   supplies starting rows for an ordinary per-space collection. Each row
   supplies the required fields. The collection and its columns have no
   policy or scope overrides. Columns have no defaults and hold strings,

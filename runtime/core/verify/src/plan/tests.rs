@@ -5645,6 +5645,15 @@ fn first_rows_match_an_open_collection_of_the_new_instance() {
     };
     let same: Change = |_| {};
     check(same, same).unwrap();
+    assert_eq!(
+        check(
+            |plan| {
+                plan.sub_plans.get_mut(&SubPlanUseId(0)).unwrap().mode = SubPlanMode::NewSpace;
+            },
+            same
+        ),
+        Err(InvalidBinding)
+    );
 
     fn fields(plan: &mut ExecutablePlan, back: usize) -> &mut PlanTable<u32, FieldType> {
         let index = plan.types.len() - back;

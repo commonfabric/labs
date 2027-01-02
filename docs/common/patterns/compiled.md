@@ -227,8 +227,9 @@ If a handler starts with a partial load and calls a verb on an instance in
 another space, the server runs the handler again with all lists loaded. Even
 a row the handler skips can affect which labels the call carries.
 
-Declare an empty stored collection as `Default<Row[], []>`. An entry pattern can
-start a shared collection with public literals such as
+Declare an empty stored collection as `Default<Row[], []>`. An entry pattern or
+the root passed to `createSpace` can start a shared collection with literals
+such as
 `Default<Row[], [{ flavor: "plum" }]>`. Use plain scalar fields without
 policies, scope overrides or field defaults. Passing rows at creation replaces
 the starting rows. Passing `[]` starts empty. In a handler, append an inline
@@ -684,7 +685,9 @@ Give changed records their own type, as in `{ texts: { text: string }[] }`.
 Match record fields by name. A provider can export more fields than the reader
 uses in a record, also inside a list, an optional value, a value that can be
 `null` or the values of a map. It can add a field later without a change to its
-readers. If the provider removes or renames a required field the reader
+readers. If the reader declares a field as `tag?: string` or
+`tag: string | undefined`, the provider can also let its value be missing later.
+If the provider removes or renames a required field the reader
 declares, or changes its type, the value that contains it becomes
 unavailable to the reader. The lock has an entry for the
 exported value and none for the fields inside it, so `--rename` cannot name
@@ -1583,9 +1586,14 @@ Stored fields, events and outputs can hold `null` too. A `filter`, a `find`, a
 value, `null` and a value apart. A view shows nothing for `null` and for a
 missing value. To sort by such a field, choose a value for `null` first.
 
-An update of an installed pattern cannot add `null` to the type of a stored
-field, or remove it. Add a new field instead. An iframe guest cannot receive or
-send `null` yet.
+An update of an installed pattern can make a required stored field optional,
+except for a `Text` that people edit together. Stored rows keep their values,
+including defaults supplied to older rows. If the update removes a `PerUser`
+default, a person without a stored value now reads `undefined`.
+
+The update cannot make an optional field required, add `null` to the type of a
+stored field or remove it, or add a field to a record that a field holds. Add a
+new optional field instead. An iframe guest cannot receive or send `null` yet.
 
 ## Choose the lifetime and the readers
 
@@ -2796,6 +2804,14 @@ same template. Put `data-ui-action="Reserve"` and `onClick={commit(state)}`
 on the button. Use `discloses={[state.savedDate, state.savedItems]}` when
 the date and item list are the two strings under review. Show each disclosed
 value in the same template.
+
+To create a private space in a handler, call `createSpace(Room)` with a
+named pattern that needs no arguments. The result is an `InstanceRef` to
+the root. You can store it in a row and call its verbs in the same handler.
+For example, `const room = createSpace(Room)` can be followed by
+`room.invite({ name: "Ben" })` if the room exports that verb. The call
+waits for the root. The caller owns the space. Recording an invitation
+does not itself give Ben access.
 
 To show a membership change, put `<cf-access value={act}/>` inside the
 button and list the same value in `discloses={[act]}`. For example, use
