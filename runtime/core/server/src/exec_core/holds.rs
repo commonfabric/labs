@@ -527,6 +527,7 @@ fn checked_views(plan: &ExecutablePlan, demand: &Demand, links: bool) -> BTreeSe
                 SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title => !links,
                 sink => *sink == SinkClass::BlobSource,
             })
+            || template.root.gives_files()
             // The server draws the parts of this page, or the browser opens
             // each of them by itself.
             || (demand.project_children || demand.opens_parts)

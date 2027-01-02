@@ -382,7 +382,7 @@ impl Facts<'_> {
         }
         for template in plan.templates.values().filter(|t| t.view == id) {
             let mut holes = template.holes.values();
-            if holes.any(|hole| hole.sink == SinkClass::BlobSource) {
+            if holes.any(|hole| hole.sink == SinkClass::BlobSource) || template.root.gives_files() {
                 needs.insert(Need::File);
             }
             if template.has_reviewed_event() {
