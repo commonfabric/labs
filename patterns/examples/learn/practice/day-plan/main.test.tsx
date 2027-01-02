@@ -43,8 +43,13 @@ export const moves = test("moves a task to another part of the day", (t) => {
   });
   return [
     ada.lacks(button("Remove Cook soup")),
+    // The second press of a double click does not close the row.
+    ada.presses(button("Change Cook soup")),
     ada.presses(button("Change Cook soup")),
     ada.lacks(button("Move to Evening: Cook soup")),
+    ada.presses(button("Close Cook soup")),
+    ada.lacks(button("Remove Cook soup")),
+    ada.presses(button("Change Cook soup")),
     ada.presses(button("Move to Afternoon: Cook soup")),
     ada.sees(day.tasks, [
       { name: "Cook soup", part: "Afternoon", done: false },

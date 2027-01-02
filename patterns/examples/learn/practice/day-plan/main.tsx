@@ -133,20 +133,16 @@ export default pattern((s: PatternState<State>) => {
                           <span aria-hidden="true" style={boxStyle(task.done)}>
                             {task.done && "✓"}
                           </span>
-                          <span style={nameStyle(task.done)}>{task.name}</span>
                         </button>
+                        <span style={nameStyle(task.done)}>{task.name}</span>
                         <cf-button
                           variant="ghost"
                           color="neutral"
-                          aria-label={task === s.open
-                            ? `Close ${task.name}`
-                            : `Change ${task.name}`}
+                          aria-label={`Change ${task.name}`}
                           onClick={() =>
-                            changeTask({
-                              task: task === s.open ? undefined : task,
-                            })}
+                            changeTask({ task })}
                         >
-                          {task === s.open ? "Close" : "Change"}
+                          Change
                         </cf-button>
                       </div>
                       {task === s.open && (
@@ -167,10 +163,17 @@ export default pattern((s: PatternState<State>) => {
                             variant="ghost"
                             color="danger"
                             aria-label={`Remove ${task.name}`}
-                            onClick={() =>
-                              removeTask({ task })}
+                            onClick={() => removeTask({ task })}
                           >
                             Remove
+                          </cf-button>
+                          <cf-button
+                            variant="ghost"
+                            color="neutral"
+                            aria-label={`Close ${task.name}`}
+                            onClick={() => changeTask({})}
+                          >
+                            Close
                           </cf-button>
                         </div>
                       )}

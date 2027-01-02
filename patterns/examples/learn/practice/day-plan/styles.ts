@@ -51,7 +51,7 @@ export function nameStyle(done: boolean): string {
   const look = done
     ? "text-decoration:line-through;color:var(--cf-theme-color-text-muted)"
     : "color:var(--cf-theme-color-text)";
-  return `min-width:0;overflow-wrap:anywhere;${look}`;
+  return `flex:1;min-width:0;overflow-wrap:anywhere;${look}`;
 }
 
 export function boxStyle(done: boolean): string {
@@ -67,13 +67,17 @@ export const headingStyle =
   "display:flex;align-items:baseline;justify-content:space-between;gap:0.5rem;padding:0.75rem 0.75rem 0.25rem";
 
 export const taskStyle =
-  "padding:0 0.25rem 0 0.75rem;border-bottom:1px solid var(--cf-theme-color-border)";
+  "padding:0 0.25rem 0 0;border-bottom:1px solid var(--cf-theme-color-border)";
 
+/**
+ * Only the box ticks a task. When a task moves away, the next one comes up under
+ * the pointer, and the second press of a double click must not tick it.
+ */
 export const tickStyle =
-  "flex:1;min-width:0;display:flex;align-items:center;gap:0.75rem;padding:0.75rem 0;border:0;background-color:transparent;font-family:inherit;font-size:1rem;text-align:left;cursor:pointer";
+  "display:flex;padding:0.75rem;border:0;background-color:transparent;cursor:pointer";
 
 export const choicesStyle =
-  "display:flex;flex-wrap:wrap;gap:0.5rem;padding:0 0 0.75rem 2rem";
+  "display:flex;flex-wrap:wrap;gap:0.5rem;padding:0 0 0.75rem 2.75rem";
 
 export const mutedStyle =
   "color:var(--cf-theme-color-text-muted);font-size:0.875rem";
