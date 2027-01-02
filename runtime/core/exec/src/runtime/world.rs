@@ -383,6 +383,43 @@ impl World {
     }
 }
 
+impl World {
+    /// Adds the rows that own the instances which a query of `plan` creates.
+    /// A part has no stored row of its own, so `owner` is the place that shows
+    /// the part. A relation without a declared label gets `public`.
+    pub fn own_created_instances(&mut self, plan: &ExecutablePlan, owner: Id, public: &TimedLabel) {
+        if plan.sub_plans.is_empty() {
+            return;
+        }
+        for query in plan.queries.values() {
+            for node in &query.nodes {
+                let Operator::PerRow { from, .. } = &node.operator else {
+                    continue;
+                };
+                let source = query.nodes.get(from.node.0 as usize);
+                let Some(&Operator::Scan { relation }) = source.map(|node| &node.operator) else {
+                    continue;
+                };
+                let label = self.existence.get(&relation).unwrap_or(public).clone();
+                self.existence.insert(relation, label.clone());
+                let key = RowKey {
+                    relation,
+                    id: owner,
+                };
+                // A change of the table clears what it has indexed.
+                let known = self.rows.contains_key(&key);
+                if !known {
+                    let row = Row {
+                        existence: label,
+                        fields: Default::default(),
+                    };
+                    self.rows.insert(key, row);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl World {
     /// Estimated size of the decoded rows, text history, indexes after evaluation,
@@ -521,9 +558,15 @@ pub enum ArraySource {
     Capture(Id, Datum),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type AllocateSpace = dyn Fn(SubPlanUseId, Id) -> Option<Id>;
+
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    /// Maps the event's allocation to a stable handle for a new space's root.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub new_space: Option<Rc<AllocateSpace>>,
     /// On a page, the stored lists delivered in full for handler predictions.
     /// The server reads its own snapshot.
     pub prediction_lists: Option<Rc<PlanKeys<RelationId>>>,
@@ -928,7 +971,7 @@ impl World {
             return Ok(None);
         };
         let label = labels.join_ids(&place, &value.label);
-        label.map(Some).map_err(|_| crate::Refusal::Refused)
+        label.map(Some).map_err(crate::Refusal::from)
     }
 
     /// The label of a field of a row, also where the field has no value. `None`
@@ -947,9 +990,7 @@ impl World {
         };
         let mut label = crate::cfc::row_membership(self, key, labels)?;
         for part in [&row.existence, declared] {
-            label = labels
-                .join_ids(&label, part)
-                .map_err(|_| crate::Refusal::Refused)?;
+            label = labels.join_ids(&label, part)?;
         }
         Ok(Some(label))
     }

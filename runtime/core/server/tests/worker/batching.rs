@@ -16,7 +16,7 @@ use commonfabric_core_server::{
     http::PlanAssets,
     protocol::{
         ClientMessage, Dictionaries, EventMessage, FirstMessage, FrameMessage, Outcome, Positions,
-        Reason, ReasonClass, ServerMessage, SubscribeMessage, SubscriptionDelta,
+        ReasonClass, ReceivedReason, ServerMessage, SubscribeMessage, SubscriptionDelta,
         UnsubscribeMessage, ViewWindow, WindowMessage,
     },
     queue::{
@@ -473,7 +473,7 @@ async fn t_call_8_queue_rejects_without_consuming_the_retry_key() {
         assert_eq!(
             reply.replies[0].kind,
             Outcome::Rejected {
-                reason: Reason::new(class)
+                reason: ReceivedReason::plain(class)
             }
         );
         assert!(server.observed.try_recv().is_err());

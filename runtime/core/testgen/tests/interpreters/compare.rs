@@ -36,8 +36,8 @@ pub enum Known {
     /// The distance of vectors that have none is undefined, though its type is
     /// a number. Library operations of the two interpreters differ on it.
     MissingDistance,
-    /// The executor refuses to filter a row that the same run gave a present
-    /// optional value.
+    /// The executor reports an invalid value when a filter reads a row that
+    /// the same run gave a present optional value.
     CreatedOptional,
 }
 
@@ -226,11 +226,12 @@ fn known(case: &Case, reference: &Trace, executor: &Trace) -> Option<Known> {
     // The executor stops at the library operation. The reference goes on, and
     // can end with the same fault later.
     let stopped = reference.result != executor.result || executor.fuel.0 < reference.fuel.0;
-    if is(&right, "InvalidValue") && stopped && uses(&["Distance"]) && uses(&["Library"]) {
+    let invalid = is(&right, "InvalidValue");
+    if invalid && stopped && uses(&["Distance"]) && uses(&["Library"]) {
         return Some(Known::MissingDistance);
     }
     if left != right {
-        return (refused && filters && uses(&["RowCreate", "RowSet", "FieldSet"]))
+        return (invalid && filters && uses(&["RowCreate", "RowSet", "FieldSet"]))
             .then_some(Known::CreatedOptional);
     }
     if let (Err((_, a)), Err((_, b))) = (&reference.result, &executor.result)

@@ -741,7 +741,7 @@ pub fn materialize_restricted(
     let mut world = World::default();
     let public = dictionary.public();
     crate::cfc::resolve(plan, policy, classes, dictionary, &mut world)?;
-    restrict(&mut world, dictionary).ok_or(Refusal::Refused)?;
+    restrict(&mut world, dictionary).ok_or(Refusal::Unavailable)?;
     let rows: Vec<_> = rows.into_iter().collect();
     let held = &reference_map(&rows)?;
     let targets = Targets { held, missing };
@@ -811,7 +811,7 @@ pub fn decode_rows(
         if class == 0 {
             Ok(public.clone())
         } else {
-            classes.get(&class).cloned().ok_or(Refusal::Refused)
+            classes.get(&class).cloned().ok_or(Refusal::Unavailable)
         }
     };
     let mut unsettled = Unsettled::default();
@@ -910,7 +910,7 @@ pub fn settle_rows(
     // The header reserves the identifier even after expiry. In a complete
     // relation only a decoded row can still be present.
     let held = |key: &RowKey| !loaded(key.relation) && targets.held.contains_key(key.id.as_bytes());
-    let loaded = |relation| loaded(relation).then_some(true).ok_or(Refusal::Refused);
+    let loaded = |relation| loaded(relation).then_some(true).ok_or(Refusal::Missing);
     for key in unsettled {
         settle_row(world, policy, plan, key, (&held, &loaded), reader, labels)?;
     }
@@ -977,7 +977,7 @@ fn settle_row(
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
     let definition = &plan.relations[&key.relation];
-    let row = world.rows.get(&key).ok_or(Refusal::Refused)?;
+    let row = world.rows.get(&key).ok_or(Refusal::Missing)?;
     let mut references = References {
         plan,
         world,
@@ -985,7 +985,6 @@ fn settle_row(
         held: exists,
         loaded,
         reader,
-        shared: definition.scope != Scope::PerSession,
         labels,
         gone: Gone::default(),
     };
@@ -1002,6 +1001,12 @@ fn settle_row(
     let mut row = row.clone();
     for (id, value) in row.fields.iter_mut() {
         let before = of_tab.then(|| value.clone());
+        let column = FieldUse {
+            relation: key.relation,
+            field: *id,
+        };
+        let scope = plan.interface.field_scopes.get(&column);
+        references.scope = scope.copied().unwrap_or(definition.scope);
         references.settle(&definition.fields[id].ty, value)?;
         if let Some(before) = before.filter(|before| *before != *value) {
             held.push(((key.clone(), *id), (value.clone(), before)));
@@ -1099,7 +1104,6 @@ impl SessionValue {
             held: &|_| false,
             loaded: &|relation| Ok(loaded(relation)),
             reader,
-            shared: false,
             labels,
             gone: Gone::default(),
         };
@@ -1515,16 +1519,13 @@ fn has_readers_by_role(plan: &ExecutablePlan, def: &RelationDef) -> bool {
 struct References<'a> {
     plan: &'a ExecutablePlan,
     world: &'a World,
-    /// The scope of the row that has the value.
+    /// The scope of the field that holds the reference.
     scope: Scope,
     /// Whether a row exists that `world` can lack.
     held: Held<'a>,
     /// Whether the image has every row of a relation that the reader can have.
     loaded: Loaded<'a>,
     reader: &'a commonfabric_core_kernel::Clearance,
-    /// Whether others can read the value too. The label of the reference says
-    /// who can.
-    shared: bool,
     labels: &'a mut LabelDictionary,
     /// The rows that a read does not find, each with the label of that read.
     gone: Gone,
@@ -1652,11 +1653,10 @@ impl References<'_> {
             let membership = crate::cfc::membership_bound(self.world, relation, self.labels)?;
             bound = crate::cfc::join(self.labels, &bound, &membership)?;
         }
-        known &= match self.shared {
-            false => self.labels.can_access_id(self.reader, &bound),
-            true => self.labels.can_write_ids(&bound, label),
-        }
-        .map_err(|_| Refusal::Refused)?;
+        known &= match self.scope {
+            Scope::PerSession => self.labels.can_access_id(self.reader, &bound),
+            Scope::PerSpace | Scope::PerUser => self.labels.can_write_ids(&bound, label),
+        }?;
         Ok(Some((home.unwrap_or(key.relation), bound, known)))
     }
 
@@ -1669,7 +1669,7 @@ impl References<'_> {
             return Ok(!(self.held)(key));
         };
         let known = self.labels.can_access_id(self.reader, &row.existence);
-        Ok(!known.map_err(|_| Refusal::Refused)?)
+        Ok(!known?)
     }
 }
 
@@ -1687,7 +1687,7 @@ impl Decoder<'_> {
             (None, _) => homes(self.plan, row_type).map(|(id, _)| id).next(),
         };
         Ok(RowKey {
-            relation: relation.ok_or(Refusal::Refused)?,
+            relation: relation.ok_or(Refusal::Missing)?,
             id: parse_id(id),
         })
     }
@@ -1757,7 +1757,7 @@ impl Decoder<'_> {
                 let (RefKind::Writable { field, row_type } | RefKind::FieldRef { field, row_type }) =
                     kind
                 else {
-                    return Err(Refusal::Refused);
+                    return Err(Refusal::InvalidInput);
                 };
                 Value::Reference(Reference::Field {
                     row: self.row(*row_type, &id)?,

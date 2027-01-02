@@ -227,8 +227,9 @@ If a handler starts with a partial load and calls a verb on an instance in
 another space, the server runs the handler again with all lists loaded. Even
 a row the handler skips can affect which labels the call carries.
 
-Declare an empty stored collection as `Default<Row[], []>`. An entry pattern can
-start a shared collection with public literals such as
+Declare an empty stored collection as `Default<Row[], []>`. An entry pattern or
+the root passed to `createSpace` can start a shared collection with literals
+such as
 `Default<Row[], [{ flavor: "plum" }]>`. Use plain scalar fields without
 policies, scope overrides or field defaults. Passing rows at creation replaces
 the starting rows. Passing `[]` starts empty. In a handler, append an inline
@@ -520,8 +521,8 @@ have only one list of that `interface`. If the new instance adds a row and
 leaves out a field that names its writer, needs a press or belongs to one
 person, the row gets the default that the owner of the collection declares.
 
-The server refuses these changes from the new instance. The first two get
-`policy`, and the others `unsupported`:
+The server refuses these changes from the new instance. The first gets
+`label`, the second `evidence`, and the others `unsupported`.
 
 - The collection names its writers, as in
   `WriteAuthorizedBy<Review[], typeof addReview>`. The server's log names the
@@ -533,7 +534,7 @@ The server refuses these changes from the new instance. The first two get
 - The change sets a `PerSession` field of a row.
 
 A handler cannot create an instance with a collection that is `PerUser`, or that
-is `Confidential` as a whole. The server refuses it with `policy`, because it
+is `Confidential` as a whole. The server refuses it because it
 cannot store yet that only some people may know of the new instance. Use
 `Confidential` for the fields of a row instead. If such a field names a role, as
 `UserRole<"team">` does, give the new instance the same people for that role, or
@@ -616,7 +617,7 @@ export default pattern((s: PatternState<State>) => ({
 A new instance starts with public data only:
 
 - When an argument or a row contains a private value, or when a private value
-  decides whether the instance is created, the event is refused with `policy`.
+  decides whether the instance is created, the event is refused.
 - A collection takes no first rows when it has a policy, or when each person has
   their own rows in it, or when it is a list of statements. The same holds when
   one of its columns has a policy, a scope, a reference, a file or collaborative
@@ -650,10 +651,10 @@ removed together with that row.
 After an update of the source that has the pattern, a stored reference gives the
 version that the space runs. If the updated source no longer has the pattern, if
 a bound instance is removed, or if a bound instance no longer gives what the
-pattern needs, a view paints nothing for the reference, and the server refuses
-an event that creates an instance from it with `policy`. The same refusal
-applies if the pattern now requires an input that nothing binds. The rest of the
-view and the other rows stay as they are.
+pattern needs, a view paints nothing for the reference. An event that creates an
+instance from it gets `not-found` for a missing pattern or instance. It gets
+`invalid` if the contract does not fit or a required input has no binding. The
+rest of the view and the other rows stay as they are.
 
 `cf test` shows the values of an instance that a handler created. It does not run
 the events of that instance, so a test cannot call its verbs, and its `once` and
@@ -684,7 +685,9 @@ Give changed records their own type, as in `{ texts: { text: string }[] }`.
 Match record fields by name. A provider can export more fields than the reader
 uses in a record, also inside a list, an optional value, a value that can be
 `null` or the values of a map. It can add a field later without a change to its
-readers. If the provider removes or renames a required field the reader
+readers. If the reader declares a field as `tag?: string` or
+`tag: string | undefined`, the provider can also let its value be missing later.
+If the provider removes or renames a required field the reader
 declares, or changes its type, the value that contains it becomes
 unavailable to the reader. The lock has an entry for the
 exported value and none for the fields inside it, so `--rename` cannot name
@@ -1583,9 +1586,14 @@ Stored fields, events and outputs can hold `null` too. A `filter`, a `find`, a
 value, `null` and a value apart. A view shows nothing for `null` and for a
 missing value. To sort by such a field, choose a value for `null` first.
 
-An update of an installed pattern cannot add `null` to the type of a stored
-field, or remove it. Add a new field instead. An iframe guest cannot receive or
-send `null` yet.
+An update of an installed pattern can make a required stored field optional,
+except for a `Text` that people edit together. Stored rows keep their values,
+including defaults supplied to older rows. If the update removes a `PerUser`
+default, a person without a stored value now reads `undefined`.
+
+The update cannot make an optional field required, add `null` to the type of a
+stored field or remove it, or add a field to a record that a field holds. Add a
+new optional field instead. An iframe guest cannot receive or send `null` yet.
 
 ## Choose the lifetime and the readers
 
@@ -1659,15 +1667,43 @@ A field of a list row can have its own scope, as in
 handler can give it a value in `push` or assign it later. The value then belongs
 to the person whom the handler runs for, or to their session if the field is
 `PerSession`. A person or a session without a value of its own reads the
-default. The field needs a `Default` for this: without one, an event that gives
-it a value is refused, also if its type allows `undefined`. `cf test` refuses
-every event that adds, changes or removes a row of a list with such a field.
+default. An optional field, as in `mine?: PerUser<string>`, needs none and then
+reads as `undefined`. So does one that a handler sets back to `undefined`. With
+a required field that has no `Default`, a person without a value sees the rest of
+the row and nothing in the place of the field. An event that needs the value
+fails. `cf check` lists a notice with the rule `DATA-23` for such a field,
+except in a wished list, whose provider stores the rows. A row, a record, a
+date and a file cannot be a default, so make a field of such a type optional.
+In a pattern test, a second session of the same person reads
+that person's `PerUser` value and has its own `PerSession` value.
 
 A value that a handler read from `Confidential` data makes the whole new row
 confidential, because the row then shows something about that value. So `push`
 cannot add such a row to a public list. Assign the value in another handler, in
 a later event. A field whose type is `Confidential` hides its own value, but not
 that the row exists.
+
+The same holds if the handler calls a verb of another instance in the same
+space, and a `Confidential` value decides what that verb does, for example
+whether it throws an error. If the call fails, the event stores nothing, so a
+change to a public field would show that the call did not fail. The event
+therefore stores nothing for any value. If the call fails, the event is refused
+for the reason of the call. If the call does not fail, it is refused with
+`label`. Somebody who may not read the value is not told the reason. Make the
+public change in another event, or store it where only the readers of the value
+can read it.
+`PerUser` and `PerSession` alone do not limit the readers of a value. To clear a
+draft in the same event, declare it with readers, as in
+`PerSession<Confidential<Default<string, "">, Private>>`, where `Private` is
+`readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]`.
+If one of these handlers also calls an instance in another space, that call
+carries the limits of everything that decided any of them, including a value
+that only another handler read. A verb there cannot change a public field with
+it. In a space that not everybody can read, the call is also limited to the
+members of the space if any of these handlers reads stored data.
+If `once` sends the event, its answer and its error are for those who can read
+everything that decided one of the handlers. An output that uses them shows
+nothing to everybody else.
 
 An output can show a `Confidential` value and needs no declaration for this. It
 keeps the readers of the value, and nobody else gets it. If the type of the
@@ -2019,6 +2055,12 @@ shows "This page does not exist, or you cannot open it." The rest of the page wo
 A part that fails for another reason shows the same text. Where the browser
 draws the parts, they share the limits of the page. Reaching one of these
 limits ends the page.
+
+A page or a part can pass an instance that only computes values to one
+part. For example, given `const greeting = Greeting({ name: s.name })`,
+`<Shown greeting={greeting} />` can show `s.greeting.result`. The input
+of `Shown` declares `InstanceRef<{ result: string; [UI]?: JSX.Element }>`
+because `Greeting` has no view. The result follows changes to the name.
 
 A page can pass a stored field to a part, as in
 `<Rating stars={state.stars} />`. When the server draws the part, its handler
@@ -2763,6 +2805,14 @@ on the button. Use `discloses={[state.savedDate, state.savedItems]}` when
 the date and item list are the two strings under review. Show each disclosed
 value in the same template.
 
+To create a private space in a handler, call `createSpace(Room)` with a
+named pattern that needs no arguments. The result is an `InstanceRef` to
+the root. You can store it in a row and call its verbs in the same handler.
+For example, `const room = createSpace(Room)` can be followed by
+`room.invite({ name: "Ben" })` if the room exports that verb. The call
+waits for the root. The caller owns the space. Recording an invitation
+does not itself give Ben access.
+
 To show a membership change, put `<cf-access value={act}/>` inside the
 button and list the same value in `discloses={[act]}`. For example, use
 `const act = { act: "invite", subject: guest, role: "writer", space: room } as const`
@@ -3031,8 +3081,8 @@ export default pattern((s: PatternState<State>) => {
 The person who presses needs their own access to the board. A reader of
 your view's space can call the board from an ordinary handler. Writes in the
 view still need their own permissions. The board's space checks access as for a
-call made there. If it refuses, the person sees the kind of refusal. The text of an error
-thrown by the board stays in its space, so check what you can in your own view.
+call made there. The board's space decides whether the person may see a
+refusal and which details they may read, including any text the board throws.
 
 You can pass an `InstanceRef` or a `Vector<"numbers">` to a verb, also
 inside a record or an array. For example, `board.pin({ page, point })`
@@ -3051,7 +3101,7 @@ data saved beside your view, in the argument or in a condition, that data goes
 to the board with the label of your view's space. A field of the board admits
 it if everybody can read your view's space, or if the field declares
 confidentiality for people who can read it. Any other field refuses it, and the
-person sees `policy`. What the person typed, constants, and the board's own
+person sees `label`. What the person typed, constants, and the board's own
 exports do not add this label. An export of another board does, because which
 boards your view names is data of its space.
 

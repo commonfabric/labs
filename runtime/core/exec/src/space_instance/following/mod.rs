@@ -105,7 +105,7 @@ impl SpaceInstance {
         {
             let mut out = not_found(event.key);
             out.disposition = Disposition::Refused {
-                reason: Reason::new(ReasonClass::Invalid),
+                reason: Reason::invalid(),
             };
             return Ok(Start::Settled(out));
         }

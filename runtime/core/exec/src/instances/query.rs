@@ -62,6 +62,11 @@ where
             .collection_point(field, reference)
     }
 
+    fn identifies_instances(&self) -> bool {
+        self.projections
+            .is_some_and(QueryBindings::identifies_instances)
+    }
+
     fn project(&self, operator: &Operator, rows: &[OutputRow]) -> Result<QueryOutput, Refusal> {
         self.projections
             .ok_or(Refusal::Missing)?
@@ -135,11 +140,7 @@ impl RangeSource<'_> {
                 return Err(Refusal::InvalidInput);
             }
             let argument = parameters.get(id).ok_or(Refusal::InvalidInput)?;
-            if !cfc::readable(argument, self.session.clearance(), labels)
-                .map_err(|_| Refusal::Refused)?
-            {
-                return Err(Refusal::Refused);
-            }
+            cfc::require_read(argument, self.session.clearance(), labels)?;
             let mut pending = vec![argument];
             while let Some(part) = pending.pop() {
                 existence = join(labels, &existence, &part.label)?;
@@ -150,12 +151,7 @@ impl RangeSource<'_> {
         for label in self.access.classes.values() {
             existence = join(labels, &existence, label)?;
         }
-        if !labels
-            .can_access_id(self.session.clearance(), &existence)
-            .map_err(|_| Refusal::Refused)?
-        {
-            return Err(Refusal::Refused);
-        }
+        Refusal::checked(labels.check_read(self.session.clearance(), &existence)?)?;
         let mut read = WindowRead::new(self.index, self.limit as usize);
         read.now = self.session.event_time();
         read.prefix = &prefix;
@@ -214,11 +210,7 @@ impl RangeSource<'_> {
                 projected.insert(local.0, value);
             }
             let record = Datum::new(Value::Record(projected), label);
-            if !cfc::readable(&record, self.session.clearance(), labels)
-                .map_err(|_| Refusal::Refused)?
-            {
-                return Err(Refusal::Refused);
-            }
+            cfc::require_read(&record, self.session.clearance(), labels)?;
             rows.push(OutputRow {
                 id: key.id,
                 record,
@@ -238,5 +230,5 @@ fn join(
     a: &TimedLabel,
     b: &TimedLabel,
 ) -> Result<TimedLabel, Refusal> {
-    labels.join_ids(a, b).map_err(|_| Refusal::Refused)
+    labels.join_ids(a, b).map_err(Refusal::from)
 }

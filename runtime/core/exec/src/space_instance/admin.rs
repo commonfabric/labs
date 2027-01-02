@@ -31,7 +31,7 @@ use commonfabric_core_store::{
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     schema::{
         RelationKey, Value,
-        outcome::{Disposition, Limit, ReasonClass, Unsupported},
+        outcome::{Disposition, Limit, Reason, ReasonClass, Unsupported},
     },
     sequencer::{BatchLimits, DeriveHook, EventOverlay, QueuedEvent, RowId, Sequencer},
     signers::{self, SignedBy},
@@ -60,7 +60,7 @@ use created::Created;
 pub use created::{CreatedPlans, CreatedRefusal, CreatedSources, HeldBack};
 
 type Hash = [u8; 32];
-const SAVE_HANDLER: u32 = 0;
+pub(super) const SAVE_HANDLER: u32 = 0;
 const DESIGNATE_ROOT_HANDLER: u32 = u32::MAX;
 const INVALID: Error = Error::Format("Inconsistent space administration journal");
 const REHEARSAL: &[u8] = b"CF/branch/save/1";
@@ -68,6 +68,7 @@ const REHEARSAL: &[u8] = b"CF/branch/save/1";
 #[derive(Debug)]
 pub enum AdminError {
     Refused(ReasonClass),
+    Denied(Reason),
     Save(SaveRefusal),
     Store(Error),
     History(history::Error),
@@ -77,6 +78,7 @@ impl std::fmt::Display for AdminError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused(class) => f.write_str(class.name()),
+            Self::Denied(reason) => f.write_str(reason.class().name()),
             Self::Save(refusal) => {
                 let reason = match refusal {
                     SaveRefusal::TooLarge => Limit::CommitPages.name(),
@@ -90,6 +92,19 @@ impl std::fmt::Display for AdminError {
     }
 }
 
+impl std::error::Error for AdminError {}
+
+impl From<Reason> for AdminError {
+    fn from(reason: Reason) -> Self {
+        match reason.class() {
+            class @ (ReasonClass::Role(_) | ReasonClass::NotFound) if reason.detail().is_none() => {
+                Self::Refused(class)
+            }
+            _ => Self::Denied(reason),
+        }
+    }
+}
+
 impl From<ReasonClass> for AdminError {
     fn from(reason: ReasonClass) -> Self {
         Self::Refused(reason)
@@ -99,6 +114,16 @@ impl From<ReasonClass> for AdminError {
 impl From<Error> for AdminError {
     fn from(error: Error) -> Self {
         Self::Store(error)
+    }
+}
+
+impl From<commonfabric_core_store::labels::Error> for AdminError {
+    fn from(error: commonfabric_core_store::labels::Error) -> Self {
+        if let commonfabric_core_store::labels::Error::Binding(error) = error {
+            return Self::Store(error);
+        }
+        eprintln!("Cannot store the label of a space operation: {error}");
+        Self::Store(Error::Format("space operation label"))
     }
 }
 
@@ -2080,7 +2105,7 @@ impl SpaceInstance {
                 let receipt = Self::save_entry(&self.admin, p, &[], &[], None)?;
                 Sequencer::open(&mut self.store, Default::default())?.submit_space(
                     &call.event(None),
-                    EventOverlay::new(EventOutcome::Refused(RefusalReason::class(
+                    EventOverlay::new(EventOutcome::Refused(RefusalReason::from(
                         ReasonClass::Guard,
                     ))),
                     commonfabric_core_store::sequencer::BatchOptions {
@@ -2653,10 +2678,8 @@ impl SpaceInstance {
     /// the metadata write. A failed reservation cannot publish an object.
     pub fn admin_class(&mut self, label: commonfabric_core_kernel::Label) -> Result<u32> {
         use commonfabric_core_store::labels::LabelStore;
-        let mut classes = LabelStore::open(&self.store).map_err(|_| ReasonClass::Policy)?;
-        classes
-            .write(&mut self.store, |tx| tx.intern_class(label))
-            .map_err(|_| ReasonClass::Policy.into())
+        let mut classes = LabelStore::open(&self.store)?;
+        Ok(classes.write(&mut self.store, |tx| tx.intern_class(label))?)
     }
 
     /// The source compiler identifies derived inputs that the host resolves at
@@ -2666,6 +2689,32 @@ impl SpaceInstance {
         creation: Creation<'_>,
         derived: &std::collections::BTreeSet<InputId>,
         existence: Option<u32>,
+        prepare: impl FnOnce(&mut Store, Instance) -> Result<Option<InitialState>>,
+    ) -> Result<InstanceView> {
+        self.instantiate_at(creation, derived, existence, None, prepare)
+    }
+
+    /// Installs the root at the address that the creating event committed.
+    pub fn instantiate_space_root(
+        &mut self,
+        creation: Creation<'_>,
+        id: Id,
+        derived: &std::collections::BTreeSet<InputId>,
+        existence: u32,
+        prepare: impl FnOnce(&mut Store, Instance) -> Result<Option<InitialState>>,
+    ) -> Result<InstanceView> {
+        if !creation.is_root {
+            return Err(ReasonClass::Invalid.into());
+        }
+        self.instantiate_at(creation, derived, Some(existence), Some(id), prepare)
+    }
+
+    fn instantiate_at(
+        &mut self,
+        creation: Creation<'_>,
+        derived: &std::collections::BTreeSet<InputId>,
+        existence: Option<u32>,
+        reserved: Option<Id>,
         prepare: impl FnOnce(&mut Store, Instance) -> Result<Option<InitialState>>,
     ) -> Result<InstanceView> {
         let Creation {
@@ -2738,12 +2787,15 @@ impl SpaceInstance {
             lineage.0,
             now_ms,
         )?;
-        let id = mint_instance(
-            &self.store.space_identity()?,
-            call.entry.ingress(),
-            SiteId(content_hash(b"CF/admin/instance")),
-            0,
-        );
+        let id = match reserved {
+            Some(id) => id,
+            None => mint_instance(
+                &self.store.space_identity()?,
+                call.entry.ingress(),
+                SiteId(content_hash(b"CF/admin/instance")),
+                0,
+            ),
+        };
         let instance = Instance {
             id,
             owner: None,
@@ -3819,9 +3871,10 @@ impl<'a, H> ReplayGuard<'a, H> {
         let (ingress, outcome) = &mut merge.report.outcomes[merge.index];
         *outcome = match replay {
             Ok(outcome) => outcome,
-            Err(AdminError::Refused(class)) => EventOutcome::Refused(RefusalReason::class(class)),
+            Err(AdminError::Denied(reason)) => EventOutcome::Refused(RefusalReason::Denied(reason)),
+            Err(AdminError::Refused(class)) => EventOutcome::Refused(RefusalReason::from(class)),
             Err(AdminError::Save(reason)) => {
-                EventOutcome::Refused(RefusalReason::class(reason.class()))
+                EventOutcome::Refused(RefusalReason::from(reason.class()))
             }
             // Nothing of the step remains (STORE-83).
             Err(AdminError::Store(Error::WalBudgetExceeded)) => {

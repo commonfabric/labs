@@ -1600,6 +1600,7 @@ impl Lower<'_, '_> {
         rows: Vec<Row>,
         file: &str,
         declared: Span,
+        space_root: bool,
     ) -> Result<()> {
         for row in &rows {
             if row.key.is_none() && row.collection.is_none() && row.scope == Scope::PerSpace {
@@ -1723,6 +1724,22 @@ impl Lower<'_, '_> {
                 if optional && !attribute_present(f) && attribute(f, "Default").is_some() {
                     return Err(policy_error("optional fields cannot also have defaults"));
                 }
+                let own = FieldUse { relation, field };
+                // The provider of a wished list stores its rows.
+                if self.plan.interface.field_scopes.contains_key(&own)
+                    && row.collection.as_ref().is_some_and(|f| wish(f).is_none())
+                    && !(optional || attribute_present(f))
+                    && attribute(f, "Default").is_none()
+                {
+                    let list = parent.rsplit('.').next().unwrap_or(parent);
+                    let message = format!(
+                        "Each person or session has its own value for `{name}` of the rows of \
+                         `{list}`, and the field has no `Default`. Whoever has no value yet sees \
+                         nothing in its place. An event that needs the value fails. Declare it \
+                         as `{name}?` to handle this case"
+                    );
+                    self.notice(file, declared, "DATA-23", &message);
+                }
                 let default = attribute(f, "Default")
                     .map(|value| self.default_value(ty, value))
                     .transpose()?
@@ -1825,10 +1842,10 @@ impl Lower<'_, '_> {
                     if let Some(Ty::Tuple(items)) = default
                         && !items.is_empty()
                     {
-                        if !self.entry {
+                        if !self.entry && !space_root {
                             let pattern = root.rsplit(['#', '/']).next().unwrap_or(root);
                             return Err(policy_error(&format!(
-                                "`{name}` of `{pattern}` declares starting rows, which only the entry pattern can do. Default it to `[]`, and write the rows where a handler creates the instance, as in `{pattern}({{ {name}: [{{ ... }}] }})`."
+                                "`{name}` of `{pattern}` declares starting rows, which only an entry pattern or the root of a new space can do. Default it to `[]`, and write the rows where a handler creates the instance, as in `{pattern}({{ {name}: [{{ ... }}] }})`."
                             )));
                         }
                         if row.scope != Scope::PerSpace

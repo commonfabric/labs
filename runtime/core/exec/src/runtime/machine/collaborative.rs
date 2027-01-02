@@ -73,7 +73,7 @@ impl Machine<'_, '_, '_> {
                     })
                 )
             {
-                return Err(Failure::read_refused());
+                return Err(crate::Refusal::Unsupported.into());
             }
             self.use_read_label(&value.label)?;
             value.clone()
@@ -326,7 +326,7 @@ impl Evaluator<'_> {
         self.text_run(input, mapped, labels)?
             .changes
             .pop()
-            .ok_or(crate::Refusal::Refused)
+            .ok_or(crate::Refusal::Unavailable)
     }
 
     /// Returns the checked write with its observations for a directory commit.
@@ -354,7 +354,7 @@ impl Evaluator<'_> {
         self.admit_direct(input, value, ExecutionOrigin::Setter(input), labels)?
             .changes
             .pop()
-            .ok_or(crate::Refusal::Refused)
+            .ok_or(crate::Refusal::Unavailable)
     }
 
     fn admit_direct(
@@ -377,10 +377,10 @@ impl Evaluator<'_> {
         let clearance = self.session.clearance();
         crate::cfc::event_admitted(&run, clearance, labels)?;
         let [entry] = run.changes.as_slice() else {
-            return Err(crate::Refusal::Refused);
+            return Err(crate::Refusal::Unavailable);
         };
         let crate::runtime::Destination::Field(relation, _) = entry.destination else {
-            return Err(crate::Refusal::Refused);
+            return Err(crate::Refusal::Unavailable);
         };
         crate::cfc::check_roles(
             self.plan(),

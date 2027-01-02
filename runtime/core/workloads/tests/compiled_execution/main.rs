@@ -148,10 +148,10 @@ fn counter_writes_render_and_confidential_events_cannot_write_public_state() {
         "{:?}",
         trace.result
     );
-    assert_eq!(
+    assert!(matches!(
         eval.handler(add, args(private), 1, &mut labels, 100000),
-        Err(Refusal::Refused)
-    );
+        Err(Refusal::Denied(_))
+    ));
     let changes = eval
         .handler(add, args(public.clone()), 2, &mut labels, 100000)
         .unwrap();
@@ -564,7 +564,13 @@ impl Survey {
             1_000_000,
         ) {
             Ok(changes) => changes,
-            Err(Refusal::Refused) => {
+            Err(
+                Refusal::Handler
+                | Refusal::Denied(_)
+                | Refusal::Unavailable
+                | Refusal::Evidence
+                | Refusal::Observed(_),
+            ) => {
                 let trace = eval
                     .trace_handler(handler, args, self.ingress, &mut self.labels, 1_000_000)
                     .unwrap();
@@ -929,6 +935,10 @@ struct Snapshot<'a> {
 
 // The test host binds one provider per singleton application site.
 impl QueryBindings for Snapshot<'_> {
+    fn identifies_instances(&self) -> bool {
+        true
+    }
+
     fn input(&self, _: InputId, _: &PlanTable<ParameterId, Datum>) -> Result<QueryOutput, Refusal> {
         Err(Refusal::Missing)
     }
@@ -2214,7 +2224,18 @@ fn only_reviewed_writers_can_post_edit_and_obliterate_the_same_body() {
                 }]
             );
         } else {
-            assert_eq!(result, Err(Refusal::Refused));
+            if name == "unlisted" {
+                assert!(
+                    matches!(&result, Err(Refusal::Observed(reason))
+                    if reason.class() == commonfabric_core_store::schema::outcome::ReasonClass::Label),
+                    "{name}: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(Refusal::Denied(_))),
+                    "{name}: {result:?}"
+                );
+            }
         }
         stored = world.rows;
     }
@@ -4295,11 +4316,10 @@ fn t_lang_25_and_t_label_39_profile_projection_and_guarded_admission() {
         assert!(admit(&mut app, "alice").is_err());
         for subject in ["alice", "bob"] {
             set(&mut app, &[subject], Some("bob"));
-            assert_eq!(
-                app.query_with_budget(query, &mut EvalCounters::default(), 1_000_000)
-                    .err(),
-                Some(Refusal::Refused)
-            );
+            assert!(matches!(
+                app.query_with_budget(query, &mut EvalCounters::default(), 1_000_000),
+                Err(Refusal::Denied(_))
+            ));
             assert!(admit(&mut app, "alice").is_err());
         }
         app.world.rows.remove(&key);
@@ -4341,10 +4361,10 @@ fn t_client_25_principal_display_obeys_clearance() {
             integrity: vec![],
         })
         .unwrap();
-    assert_eq!(
+    assert!(matches!(
         app.try_paint(&mut render::Composition::default()).err(),
-        Some(Refusal::Refused)
-    );
+        Some(Refusal::Denied(_))
+    ));
 }
 
 #[test]
@@ -4420,7 +4440,7 @@ fn t_xspace_15_per_reference_guards_strict_count_and_storing_a_link() {
             1_000_000
         )
         .err(),
-        Some(Refusal::Refused)
+        Some(Refusal::Unavailable)
     );
     assert!(
         app.invoke("open", app.record(vec![]), app.labels.public())

@@ -755,10 +755,7 @@ impl Read<'_, '_> {
             self.predicate(function, row)?
         };
         if kept {
-            row.record.label = self
-                .labels
-                .passed_on(&[&row.record.label], LedBy::Data(&self.shared))
-                .map_err(|_| Refusal::Refused)?;
+            cfc::include(self.labels, &self.shared, &mut row.record.label)?;
         }
         if !first {
             self.shared = shared;

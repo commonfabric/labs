@@ -161,11 +161,10 @@ pub(crate) fn slot_text(
         text.label = crate::cfc::observe(labels, &text.label, value)?;
     }
     if !matches!(*text.value, Value::Text(_))
-        || !crate::cfc::readable(&text, eval.session.clearance(), labels)
-            .map_err(|_| Refusal::Refused)?
+        || !crate::cfc::readable(&text, eval.session.clearance(), labels)?
         || !crate::cfc::sink_allowed(&SinkClass::Text, false, &text, eval.world, display, labels)?
     {
-        return Err(Refusal::Refused);
+        return Err(Refusal::Unavailable);
     }
     Ok(text)
 }
@@ -341,7 +340,7 @@ fn hidden_region(
                 } => {
                     let selected = |row: &crate::eval::OutputRow| {
                         let value = row.fields()?.get(&def.holes[selector].field.0);
-                        Ok(value.map(|value| render::selected(value, arms, *default)))
+                        Ok::<_, Refusal>(value.map(|value| render::selected(value, arms, *default)))
                     };
                     let hidden: Vec<_> = if id != template {
                         arms.values().chain(default).copied().collect()
@@ -418,7 +417,7 @@ fn hidden_region(
         }
     }
     if outside_window {
-        return Err(Refusal::Refused);
+        return Err(Refusal::Unavailable);
     }
     Ok(false)
 }
@@ -698,12 +697,12 @@ impl Windows {
                         let Some(Binding::Column { field }) =
                             host.interface.ref_sites.get(sub_plan)
                         else {
-                            return Err(Refusal::Refused);
+                            return Err(Refusal::Unavailable);
                         };
                         (Some(interface), Some(*field))
                     }
                     SubPlanTarget::Plan { hash } if hash == m.plan => (None, None),
-                    _ => return Err(Refusal::Refused),
+                    _ => return Err(Refusal::Unavailable),
                 },
                 // The view of an instance reads nothing through the host's contract.
                 TemplateNode::MemberView { .. } => (None, None),
@@ -711,7 +710,7 @@ impl Windows {
             };
             let child = plans.get(&m.plan).ok_or(Refusal::Missing)?.verified();
             if contract.is_some_and(|id| !host.accepts_slot(id, &child)) {
-                return Err(Refusal::Refused);
+                return Err(Refusal::Unavailable);
             }
             let scalar = if let TemplateNode::Application { sub_plan, .. } = site
                 && host.interface.ref_outputs.contains_key(sub_plan)
@@ -852,7 +851,7 @@ impl Windows {
                         continue;
                     };
                     if self::member(value) != Some(m.instance) {
-                        return Err(Refusal::Refused);
+                        return Err(Refusal::Unavailable);
                     }
                     ChildKey::Member {
                         interface: *interface,
@@ -926,7 +925,13 @@ impl Windows {
                     counters,
                     BUDGET,
                 ) {
-                    Err(Refusal::Refused | Refusal::Missing) => continue,
+                    Err(
+                        Refusal::Unavailable
+                        | Refusal::Missing
+                        | Refusal::Denied(_)
+                        | Refusal::Evidence
+                        | Refusal::Handler,
+                    ) => continue,
                     result => result?,
                 };
                 self.texts.push(parent_slot.clone());
@@ -945,7 +950,12 @@ impl Windows {
                 ..root.clone()
             };
             let scene = match crate::subs::compose(&eval, &sub, labels, counters, BUDGET) {
-                Err(Refusal::Refused) => {
+                Err(
+                    Refusal::Unavailable
+                    | Refusal::Denied(_)
+                    | Refusal::Evidence
+                    | Refusal::Handler,
+                ) => {
                     // Leave the previous entry in `old` for the removal pass.
                     continue;
                 }

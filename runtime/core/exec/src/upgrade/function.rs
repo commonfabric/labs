@@ -30,7 +30,7 @@ impl<'a> Runner<'a> {
         let session = cfc::Session::authenticated(
             "".into(),
             labels.public(),
-            cfc::Access::default().clearances(0, Default::default()).0,
+            cfc::Stored::default().clearances(0, Default::default()).0,
             vec![],
             vec![],
             0,
@@ -183,7 +183,7 @@ impl<'a> Runner<'a> {
         .function(migration.function, args, &mut self.labels, 1_048_576)?;
         let result = run
             .result
-            .map_err(|_| Error::Evaluation(Refusal::Refused))?;
+            .map_err(|error| Error::Evaluation(cfc::query_fault(error.fault)))?;
         for label in [&run.branch_label, &result.label] {
             bound = cfc::join(&mut self.labels, &bound, label)?;
         }
@@ -198,7 +198,7 @@ impl<'a> Runner<'a> {
                 }
                 LabelExpr::Join { terms: more } => terms.extend(more),
                 LabelExpr::Param { .. } => (),
-                _ => return Err(Error::Evaluation(Refusal::Refused)),
+                _ => return Err(Error::Evaluation(Refusal::Unavailable)),
             }
         }
         let label = self

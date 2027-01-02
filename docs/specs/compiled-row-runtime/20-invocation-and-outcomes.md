@@ -112,7 +112,9 @@ a restart and through a restore that the restore journal covers
   Calls within one space commit with the event. A verb called on an instance
   that the event creates reads its initial inputs and the changes of earlier
   calls. A failure of a local call leaves the instance and the event's other
-  writes uncommitted.
+  writes uncommitted. So each change of the event, and each call into another
+  space, is checked against what all of its handlers in this space read
+  (LABEL-132).
   An outcome never changes after it is recorded. A verb's _argument
   contract_ is its event type and the requirements a caller has to meet
   (PLAN-51). Where the plan an event states (CALL-2) is not the plan its
@@ -242,10 +244,10 @@ enum Shown<T> { Value(T), Withheld }
   | `expired` | The created time is outside the retry window (STORE-17), or further ahead of the server's clock than CALL-6 allows | The window | `rejected` |
   | `expired-burst` | A standalone `seal` or an `event` carrying `LiveBurst` names a burst whose seal deadline passed or whose live slot is no longer open on this session, leaving `burst_id` and `client_event_id` unconsumed for recovery (CLIENT-116) | The `burst_id` | `rejected` |
   | `dependency` | An event this one depends on was refused, or is not known (CLIENT-47). Or the event names an earlier one, and the server does not have what that one left in the tab. The page then sends the event again with the values (CLIENT-53) | The identifier of that event, in the first case | Refused, and `rejected` without a recorded outcome in the second case |
-  | `handler` | The handler refused with `throw` (LANG-40) | The handler's text | Refused |
-  | `policy` | A commit check refused a write or a flow | The record of LABEL-88 | Refused |
+  | `handler` | The handler refused with `throw` (LANG-40) or a computation failed | The handler's text, if any. If another instance failed to compute a member, the message names the member (VIEW-84) | Refused |
+  | `label` | The kernel refused a read, a flow or a declared writer | The record of LABEL-88 | Refused |
   | `guard` | A guard on a row version failed (STORE-22), or a home already records the delegation (IDENT-19) | The row, where a guard on it failed | Refused, and `rejected` for a delegation |
-  | `evidence` | A trusted action's evidence is absent or does not verify (CLIENT-66), or the event names a predicted row that the server's run did not create in the predicted place (CLIENT-46) | Which covered field, for a trusted action | Refused |
+  | `evidence` | A value lacks the integrity its reader or writer requires (LABEL-93), a trusted action's evidence is absent or does not verify (CLIENT-66), or the event names a predicted row that the server's run did not create in the predicted place (CLIENT-46) | Which covered field, for a trusted action | Refused |
   | `stale-render` | A reviewed action names a delivery that the server replaced by a later one more than `render_validity_ms` ago, or one that the session did not receive, so the shell must refresh and ask for a fresh gesture (CLIENT-68). A signed space act is more than one day old (SPACE-25) | None | Refused |
   | `budget` | The handler used its fuel, the event passed the hop bound (SERVER-27), a run or its commit reached another bound of the server, or the message (or `sealed_burst` pair) is larger than one event or one batch may be | The bound and its value (CALL-29) | Refused, and `rejected` for a message or pair rejected before admission |
   | `unavailable` | The commit relied on state of another space or server that could not be confirmed in time (XSPACE-34), or the server cannot run the plan of the target, of the instance to create or of the instance that made a call (LIFE-98) | None | Refused, and `rejected` for an event to an instance whose plan cannot run |
@@ -259,8 +261,8 @@ enum Shown<T> { Value(T), Withheld }
   shows a class it does not know as a refusal with no detail, and `session`
   or `unsupported` with an entry it does not know as that class. The log keeps
   the refusal class and its case. An event that is sent again gets that
-  verdict, even if the session's role has changed. A stored `policy` remains
-  `policy`.
+  verdict, even if the session's role has changed. A stored `policy` reads as
+  `label`.
 
   | Entry of `unsupported` | What the runtime cannot do yet |
   | --- | --- |

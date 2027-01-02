@@ -578,6 +578,7 @@ pub(super) struct Library<'a> {
     minimum: PlanTable<(InterfaceId, Id), (ExportFieldId, Datum)>,
     pages: Vec<Page>,
     count: Cell<usize>,
+    public: TimedLabel,
 }
 
 type MemberText = ((InterfaceId, Id), (ExportFieldId, Datum));
@@ -719,9 +720,7 @@ impl<'a> Library<'a> {
                 continue;
             }
             let membership = crate::cfc::row_membership(evaluator.world, key, labels)?;
-            let existence = labels
-                .join_ids(&membership, &row.existence)
-                .map_err(|_| Refusal::Refused)?;
+            let existence = labels.join_ids(&membership, &row.existence)?;
             let mut fields = PlanTable::new();
             for (&field, value) in &row.fields {
                 let ty = &parent.relations[&key.relation].fields[&field].ty;
@@ -753,9 +752,7 @@ impl<'a> Library<'a> {
                     continue;
                 };
                 for row in &output.rows {
-                    let label = labels
-                        .join_ids(&output.existence, &row.record.label)
-                        .map_err(|_| Refusal::Refused)?;
+                    let label = labels.join_ids(&output.existence, &row.record.label)?;
                     for (&id, value) in row.fields()? {
                         let ty = fields.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?.ty;
                         member_text(parent, labels, &mut minimum, &label, ty, value, &|id| {
@@ -779,6 +776,7 @@ impl<'a> Library<'a> {
             minimum: crate::table(minimum),
             pages: crate::map_vec(0..256, |_| OnceCell::new()),
             count: Cell::new(0),
+            public: labels.public(),
         })
     }
     fn into_contexts(self) -> Vec<Rc<Context>> {
@@ -805,7 +803,7 @@ impl<'a> Library<'a> {
         });
         let hash = *matches.next().ok_or(Refusal::Missing)?;
         if matches.next().is_some() {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         Ok(hash)
     }
@@ -925,7 +923,13 @@ impl render::Snapshot for Library<'_> {
                 })
             })
             .unwrap_or(ViewId(0));
-        let mut world = self.bases.get(&hash).ok_or(Refusal::Missing)?.clone()?;
+        let mut world = self
+            .bases
+            .get(&hash)
+            .ok_or(Refusal::Missing)?
+            .as_ref()
+            .map_err(Refusal::withheld)?
+            .clone();
         // Copy only reachable rows, never the whole parent window per mount.
         let mut pending = Vec::with_capacity(inputs.len());
         for value in inputs.values() {
@@ -1024,6 +1028,7 @@ impl render::Snapshot for Library<'_> {
             }
         }
         if let ChildKey::Application { named, .. } = key {
+            world.own_created_instances(plan, collection, &self.public);
             let passed = |id: &InputId| inputs.contains_key(id) || world.inputs.contains_key(id);
             let left_out = crate::eval::left_out(plan, *named, passed).map(|id| (id, collection));
             world.left_out = left_out.collect();

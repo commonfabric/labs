@@ -1,13 +1,13 @@
 //! The executable's access policy uses the kernel evidence codec.
 use super::{Reader, Result, Writer};
-use commonfabric_core_exec::cfc::Access;
+use commonfabric_core_exec::cfc::Stored;
 use commonfabric_core_kernel::Atom;
 pub(super) use commonfabric_core_protocol::payload::evidence::*;
 
-pub(super) struct Policy(pub Access);
+pub(super) struct Policy(pub Stored);
 impl Binary for Policy {
     fn read(input: &mut Reader) -> Result<Self> {
-        Ok(Self(Access {
+        Ok(Self(Stored {
             facts: Binary::read(input)?,
             display: Binary::read(input)?,
             required: Binary::read(input)?,

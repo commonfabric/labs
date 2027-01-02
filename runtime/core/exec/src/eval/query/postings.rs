@@ -280,7 +280,7 @@ impl Read<'_, '_> {
         };
         let compared = functions.map_or(&[][..], |f| &f.parts);
         let parts = try_map(compared, |(function, argument)| {
-            Ok((*function, self.argument(argument, params)?))
+            Ok::<_, Refusal>((*function, self.argument(argument, params)?))
         })?;
         let scan = |read: &mut Self| {
             let terms =
@@ -417,13 +417,18 @@ impl Read<'_, '_> {
         let mut readable = BTreeMap::new();
         let mut known = BTreeSet::new();
         let mut classes = BTreeMap::new();
-        for (at, part) in sources.iter().enumerate() {
-            let held = if at < selected.len() {
-                source.snapshot.text_classes_for(site.index, part.equality)
-            } else {
-                source.snapshot.text_presence(site.index, part.equality)
-            };
+        for key in &selected {
+            let held = source.snapshot.text_classes_for(site.index, key);
             classes.extend(held.map_err(|_| Refusal::Missing)?);
+        }
+        for (key, parameter) in &tested {
+            let held = source.snapshot.text_presence(site.index, key);
+            let held = held.map_err(|_| Refusal::Missing)?;
+            // A parameter matters only if a row reached its comparison.
+            if let Some(parameter) = parameter.filter(|_| !held.is_empty()) {
+                self.observe(&parameter.label)?;
+            }
+            classes.extend(held);
         }
         for (class, components) in classes {
             known.extend(components.first());
@@ -433,7 +438,7 @@ impl Read<'_, '_> {
                     0 => None,
                     class => {
                         let next = source.classes.label(class, self.labels);
-                        Some(next.ok_or(Refusal::Refused)?)
+                        Some(next.ok_or(Refusal::Unavailable)?)
                     }
                 };
                 let declared = field.map(|field| {
@@ -441,17 +446,13 @@ impl Read<'_, '_> {
                     labels[&(site.relation, field)].clone()
                 });
                 for next in stored.iter().chain(&declared) {
-                    let joined = self.labels.join_ids(&label, next);
-                    label = joined.map_err(|_| Refusal::Refused)?;
+                    label = self.labels.join_ids(&label, next)?;
                 }
             }
-            if self
-                .labels
-                .can_access_id(self.evaluator.session.clearance(), &label)
-                .map_err(|_| Refusal::Refused)?
-            {
-                readable.insert(class, label);
-            }
+            // A strict search reads every contributor and every comparison
+            // the filter made, including those on rows it left out.
+            self.observe(&label)?;
+            readable.insert(class, label);
         }
         let relation = commonfabric_core_store::schema::RelationKey {
             lineage: self.evaluator.plan.header.lineage,
@@ -472,7 +473,8 @@ impl Read<'_, '_> {
             Err(fts::SearchError::NeedsRebuild) if page.is_some() => return Ok(None),
             Err(fts::SearchError::NeedsRebuild) => return scan(self),
             Err(fts::SearchError::Operation(op)) => return Err(search::fault(op)),
-            Err(_) => return Err(Refusal::Refused),
+            Err(fts::SearchError::Kernel(fault)) => return Err(fault.into()),
+            Err(_) => return Err(Refusal::Unavailable),
         };
         for key in &failed {
             let held = source.snapshot.text_presence(site.index, key);
@@ -481,18 +483,6 @@ impl Read<'_, '_> {
                     Some(_) => Ok(None),
                     None => scan(self),
                 };
-            }
-        }
-        // Whether a row is in the filtered collection depends on every
-        // value that the filter compared, also for the rows left out.
-        for (key, parameter) in &tested {
-            let held = source.snapshot.text_presence(site.index, key);
-            let held = held.map_err(|_| Refusal::Missing)?;
-            for (class, _) in &held {
-                self.observe(readable.get(class).ok_or(Refusal::Refused)?)?;
-            }
-            if let Some(parameter) = parameter.filter(|_| !held.is_empty()) {
-                self.observe(&parameter.label)?;
             }
         }
         if counts(self.evaluator.plan, query) {
@@ -544,7 +534,7 @@ impl Read<'_, '_> {
                 }
                 Ok(texts)
             })
-            .map_err(|_| Refusal::Refused)?;
+            .map_err(|_| Refusal::Unavailable)?;
         Ok(Some(Prepared {
             query: id,
             site: site.clone(),
@@ -595,7 +585,7 @@ impl Read<'_, '_> {
                     .world
                     .rows
                     .get(&key)
-                    .ok_or(Refusal::Refused)?;
+                    .ok_or(Refusal::Missing)?;
                 self.scan_row(
                     &key,
                     row,
