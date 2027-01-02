@@ -58,7 +58,7 @@ async function checkAssets(origin: string, manifest: BuildManifest) {
     headers: { "accept-encoding": "gzip" },
   });
   expect(listing.headers.get("content-encoding")).toBe("gzip");
-  expect(listing.headers.get("cache-control")).toBe("no-store");
+  expect(listing.headers.get("cache-control")).toBe("no-cache");
   expect(await listing.json()).toEqual(manifest);
   for (const file of manifest.files) {
     for (const path of [file.path, "/" + file.name]) {
