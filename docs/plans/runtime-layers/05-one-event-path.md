@@ -106,10 +106,9 @@ enum RowOwner { Instance, Author }
 
 Tests are in `runtime/core/server/tests/`. Sizes are estimates. Pages keep the
 present choice until 7, so each change leaves `main` working. 1 needs nothing.
-4d needs a ruling in `commonfabric/specs`, and 7 needs 2 and the
-[cost target](#cost). 11 comes directly after 7 if its trial succeeds. 8 and 9
-follow in order. 10 comes at the end, because no person notices it. Open pull
-requests that come first: labs#10959 before 2, labs#11056 before 8.
+7 needs 2 and the [cost target](#cost). 11 comes directly after 7 if its trial
+succeeds. 8 and 9 follow in order. 10 comes at the end, because no person notices
+it. Open pull requests that come first: labs#10959 before 2, labs#11056 before 8.
 
 **1. A role belongs to a write.** (+650/-250) `describe::verb_role` returns
 `Option<Role>`, the declared role. `authorize_mount` and `verb_access` ask for
@@ -179,18 +178,6 @@ Remove `AdmitsSender` from the handlers of `m1-tracker`, and from `hide` and
 **2. Compare the implementations.** (+500) A test-only setting forces the
 directory. `event_paths.rs` sends one case for each row of the first table
 through both, and compares rows, receipt and frames. 4 repairs what fails.
-
-**4d. What a failed call shows.** (+250/-30) If a called verb fails, nothing of
-the event is stored. So everybody who may read a row that the caller writes in the
-same event learns that the call failed, even if it failed because of data that
-they may not read. Inside one handler this cannot happen: `Machine::commit` checks
-each write against everything that the handler read. Between the handlers of one
-event nothing checks it, on the queue and on the directory. Check each write,
-request and new instance of the event against what its other handlers read too.
-This decides something about labels, so a pull request in `commonfabric/specs`
-comes first. *Tests:* a page changes a public count and calls a verb that throws
-if a private number is large; the event is refused for each number, and it commits
-if only the readers of the number may read the count.
 
 **7. Remove the queue's implementation.** (+200/-2,700 with tests) All page
 events go to the directory. Delete `invocation`, `calls_references`,

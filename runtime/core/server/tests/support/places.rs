@@ -28,7 +28,7 @@ use commonfabric_core_protocol::{
 use commonfabric_core_server::{
     directory::sharded_path,
     interconnect::SessionDelegation,
-    peer_protocol::consumer::{Limits, RemoteExports},
+    peer_protocol::consumer::{LEASE, Limits, RemoteExports},
     protocol::{Disposition, Outcome, ReasonClass, Refusal, ServerMessage},
 };
 use commonfabric_core_store::schema::Value;
@@ -325,6 +325,9 @@ struct Stage {
     events: u8,
     /// How many of them called [`NUDGE`].
     nudges: u32,
+    /// When the pattern last got a new version. It can withhold a value that another
+    /// server still shows (XSPACE-50).
+    saved: Option<Instant>,
 }
 
 async fn page_host(dir: tempfile::TempDir, place: Place) -> (Arc<Cluster>, Host) {
@@ -380,6 +383,7 @@ impl Stage {
             far,
             events: 0,
             nudges: 0,
+            saved: None,
         };
         if place != Alone {
             let answer = stage.show(outputs, watched).await;
@@ -692,6 +696,7 @@ impl Stage {
         };
         let saved = owner.send_save(&pattern.base, save).await.unwrap();
         assert_eq!(saved["status"], "committed", "{saved}");
+        self.saved = Some(Instant::now());
         Done
     }
 
@@ -781,11 +786,17 @@ impl Stage {
                         _ => continue,
                     }
                     // Nobody may see a withheld value, not even before the reason
-                    // or beside it.
+                    // or beside it. But a server can learn of a new version later
+                    // than the one that holds the pattern. Then the value goes.
                     if matches!(step.answer, Missing(_) | Refused(_))
                         && let Some(value) = rows.value()
                     {
-                        return Shown(value.clone());
+                        let shown = Shown(value.clone());
+                        if !self.may_lag() {
+                            return shown;
+                        }
+                        sees(shown);
+                        continue;
                     }
                     rows.answer(expected)
                 };
@@ -798,6 +809,12 @@ impl Stage {
         found
             .await
             .map_err(|_| format!("expected {expected:?}, saw {seen:?}"))
+    }
+
+    /// Whether the server of the page can still show what it knew before the last
+    /// version was saved.
+    fn may_lag(&self) -> bool {
+        self.far.is_some() && self.saved.is_some_and(|saved| saved.elapsed() < LEASE)
     }
 
     async fn stop(self) {

@@ -2121,6 +2121,32 @@ export const Page = pattern((s:PatternState<State>)=>({
       });
     });
   }
+  it("updates a part that shows the result of an instance without a view", async () => {
+    const source = `
+import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternState} from "@commonfabric/pattern-language";
+const Greeting = pattern((s:PatternState<{name:string}>)=>({result:"Hello "+s.name}));
+type Greets = InstanceRef<{result:string;[UI]?:JSX.Element}>;
+const Shown = pattern((s:PatternState<{greeting:Greets}>)=>({[UI]:<p>{s.greeting.result}</p>}));
+const Card = pattern((s:PatternState<{name:string}>)=>{
+  const greeting = Greeting({name:s.name});
+  return {[UI]:<section><Shown greeting={greeting}/></section>};
+});
+type State = {name:Default<string,"Ada">};
+const rename = handler<void,State>((_,s)=>{s.name="Eve";});
+export default pattern((s:PatternState<State>)=>({
+  [UI]:<main><Card name={s.name}/><button onClick={rename(s)}>Rename</button></main>
+}));`;
+    await visitRootAndInstance(source, false, async (page) => {
+      const first = page.getByText("Hello Ada", { exact: true });
+      const renamed = page.getByText("Hello Eve", { exact: true });
+      await first.waitFor();
+      await page.getByRole("button", { name: "Rename", exact: true }).click();
+      await renamed.waitFor();
+      expect(await first.count()).toBe(0);
+      await page.reload();
+      await renamed.waitFor();
+    });
+  });
   it("keeps the session fields of two uses of a part apart", async () => {
     const source = `
 import {handler,pattern,UI,type Default,type PatternState,type PerSession} from "@commonfabric/pattern-language";
@@ -2681,7 +2707,7 @@ export default pattern((s:PatternState<Open>)=>({
         });
         await page.reload();
         const interrupted = page.getByText("Connection interrupted.");
-        await interrupted.waitFor();
+        await page.getByText("cannot open your Home").waitFor();
         refusals = 1;
         await draft.waitFor();
         expect(refused).toBeGreaterThanOrEqual(2);
@@ -2719,7 +2745,9 @@ export default pattern((s:PatternState<Open>)=>({
         });
         const loaded = page.waitForEvent("load");
         await page.getByLabel("Identity key file").setInputFiles(key);
-        await page.getByText("The server is busy. Trying again…").waitFor();
+        await page.getByText(
+          "The server is busy or cannot open your Home. Trying again…",
+        ).waitFor();
         refuse.next(1);
         await loaded;
         expect(refuse.refused).toBeGreaterThanOrEqual(2);
@@ -2744,7 +2772,9 @@ export default pattern((s:PatternState<Open>)=>({
         refuse.next(Infinity);
         await page.getByRole("button", { name: "New persona profile" }).click();
         // The person sees why nothing else happens.
-        await page.getByText("The server is busy. Trying again…").waitFor();
+        await page.getByText(
+          "The server is busy or cannot open your Home. Trying again…",
+        ).waitFor();
         refuse.alternate();
         await page.getByLabel("Identity key file").setInputFiles(key);
         const loaded = page.waitForEvent("load");
@@ -2871,7 +2901,9 @@ export default pattern((s:PatternState<Open>)=>({
         await page.getByRole("button", { name: "My Spaces" }).click();
         refuse.next(Infinity);
         await page.getByRole("button", { name: "New persona profile" }).click();
-        await page.getByText("The server is busy. Trying again…").waitFor();
+        await page.getByText(
+          "The server is busy or cannot open your Home. Trying again…",
+        ).waitFor();
         // Each attempt reads the server's address first.
         const address = "/.well-known/cf-server";
         const attempt = page.waitForRequest((r) => r.url().includes(address));

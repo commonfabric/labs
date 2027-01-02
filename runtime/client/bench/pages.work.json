@@ -101,28 +101,36 @@
         "bytes": 6343,
         "rows": 15,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 554,
+        "firstRows": 25
       },
       "Clear vote": {
         "local": true,
         "bytes": 6260,
         "rows": 18,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 642,
+        "firstRows": 18
       },
       "green, 10 visitors": {
         "local": true,
         "bytes": 6343,
         "rows": 15,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 764,
+        "firstRows": 15
       },
       "Clear vote, 10 visitors": {
         "local": true,
         "bytes": 6260,
         "rows": 18,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 852,
+        "firstRows": 18
       }
     }
   },
@@ -259,7 +267,8 @@
         "rows": 23,
         "syncs": 1,
         "transactions": 1,
-        "readSteps": 838
+        "readSteps": 779,
+        "firstRows": 29
       },
       "Unstar Counter 3": {
         "local": true,
@@ -267,7 +276,8 @@
         "rows": 19,
         "syncs": 1,
         "transactions": 1,
-        "readSteps": 743
+        "readSteps": 684,
+        "firstRows": 19
       },
       "Increment Counter 3": {
         "local": true,
@@ -275,7 +285,7 @@
         "rows": 9,
         "syncs": 1,
         "transactions": 1,
-        "readSteps": 355
+        "readSteps": 339
       },
       "Decrement Counter 3": {
         "local": true,
@@ -283,7 +293,7 @@
         "rows": 13,
         "syncs": 1,
         "transactions": 1,
-        "readSteps": 450
+        "readSteps": 434
       }
     }
   },
@@ -343,7 +353,8 @@
         "rows": 15,
         "syncs": 1,
         "transactions": 1,
-        "firstRows": 27
+        "firstRows": 15,
+        "readSteps": 582
       },
       "Bar 11*": {
         "local": true,
@@ -351,7 +362,8 @@
         "rows": 15,
         "syncs": 1,
         "transactions": 1,
-        "firstRows": 27
+        "firstRows": 15,
+        "readSteps": 582
       },
       "plans it": {
         "local": true,
@@ -359,7 +371,8 @@
         "rows": 15,
         "syncs": 1,
         "transactions": 1,
-        "firstRows": 27
+        "firstRows": 15,
+        "readSteps": 582
       },
       "opens it": {
         "local": true,
@@ -367,7 +380,8 @@
         "rows": 15,
         "syncs": 1,
         "transactions": 1,
-        "firstRows": 27
+        "firstRows": 15,
+        "readSteps": 582
       }
     }
   },
@@ -384,14 +398,17 @@
         "bytes": 8795,
         "rows": 18,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 677
       },
       "Clay pot": {
         "local": true,
         "bytes": 8796,
         "rows": 18,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 677,
+        "firstRows": 18
       }
     }
   },
@@ -441,14 +458,18 @@
         "bytes": 7604,
         "rows": 20,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 863,
+        "firstRows": 20
       },
       "Take my wash out": {
         "local": true,
         "bytes": 7582,
         "rows": 20,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 863,
+        "firstRows": 20
       }
     }
   },
@@ -527,14 +548,18 @@
         "bytes": 13283,
         "rows": 17,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 645,
+        "firstRows": 15
       },
       "The shop is closed. Open it.": {
         "local": true,
         "bytes": 13657,
         "rows": 17,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 645,
+        "firstRows": 17
       }
     }
   },
@@ -560,14 +585,17 @@
         "bytes": 10464,
         "rows": 17,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 621
       },
       "Put the covers*": {
         "local": true,
         "bytes": 6448,
         "rows": 17,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 609,
+        "firstRows": 17
       }
     }
   },
@@ -620,14 +648,17 @@
         "bytes": 6517,
         "rows": 17,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 645
       },
       "5 minutes back": {
         "local": true,
         "bytes": 6115,
         "rows": 17,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "readSteps": 645,
+        "firstRows": 17
       }
     }
   },
