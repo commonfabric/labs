@@ -1558,6 +1558,17 @@ impl<'a> Lower<'a, '_> {
                 .filter(|(_, v)| v.id.0 as usize >= f.types.len() || self.guarded_scalar(f, v))
                 .collect::<Vec<_>>();
             if computed.is_empty() {
+                // Nothing shows a value of this arm, but a statement in it runs.
+                if self.acts(&mut inner)? {
+                    let other = self.branch_frame(f, index as u32)?;
+                    let mut arms = [inner, other].map(|arm| Box::new(arm.into_arm()));
+                    if index == 0 {
+                        arms.reverse();
+                    }
+                    let [yes, no] = arms;
+                    let condition = condition.id;
+                    f.effect(Operation::If { condition, yes, no });
+                }
                 continue;
             }
             let mut empty = vec![];

@@ -397,6 +397,15 @@ pub(crate) fn depend(
     labels.depend(on, input).map_err(Refusal::from)
 }
 
+/// What a result depends on that depends on both.
+pub(crate) fn both(
+    labels: &mut LabelDictionary,
+    left: &Observed,
+    right: &Observed,
+) -> Result<Observed, Refusal> {
+    labels.combined(left, right).map_err(Refusal::from)
+}
+
 /// Gives a value computed from `label` and from what `on` observed its label.
 pub(crate) fn include(
     labels: &mut LabelDictionary,

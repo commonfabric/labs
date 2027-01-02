@@ -188,23 +188,9 @@ impl Evaluator<'_> {
         let site = source.sites.get(&id).ok_or(Refusal::Missing)?;
         let query = &self.plan.queries[&id];
         let budget = 16_777_216;
-        let mut read = Read {
-            evaluator: self,
-            observation: labels.observed_public(),
-            shared: labels.observed_public(),
-            labels,
-            counts: &mut EvalCounters::default(),
-            fuel: Fuel::new(budget),
-            budget,
-            queries: vec![id],
-            grouped_counts: None,
-            omitted_fuel: 0,
-            row_bytes: 0,
-            unavailable: vec![],
-            positions: Default::default(),
-            writes: Default::default(),
-            display: None,
-        };
+        let mut counts = EvalCounters::default();
+        let mut read = Read::new(self, labels.observed_public(), labels, budget, &mut counts);
+        read.queries.push(id);
         let (params, _) = read.parameters(id, query, arguments)?;
         read.select(source, site, id, &params, Some(page))
     }

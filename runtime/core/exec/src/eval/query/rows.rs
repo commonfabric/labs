@@ -67,23 +67,8 @@ impl Evaluator<'_> {
         mut done: impl FnMut(Id, Result<TimedLabel, (Refusal, &EvalCounters)>, &mut LabelDictionary),
     ) -> Result<(Turn, BTreeSet<Id>), Refusal> {
         let public = labels.observed_public();
-        let mut read = Read {
-            evaluator: self,
-            observation: public.clone(),
-            shared: public,
-            labels,
-            counts,
-            fuel: Fuel::new(budget),
-            budget,
-            queries: vec![query],
-            grouped_counts: None,
-            display: None,
-            omitted_fuel: 0,
-            row_bytes: 0,
-            unavailable: Vec::new(),
-            positions: Default::default(),
-            writes: Default::default(),
-        };
+        let mut read = Read::new(self, public, labels, budget, counts);
+        read.queries.push(query);
         let list = self.world.rows.range(RowKey::start(steps.relation)..);
         let list = list.take_while(|(key, _)| key.relation == steps.relation);
         let list = list.filter(|(key, _)| self.in_scope(key));
@@ -181,6 +166,9 @@ impl<'a> Read<'a, '_> {
         let demand = node_uses(self.evaluator.plan(), query);
         self.scope_legacy_guards(query, &demand)?;
         let mut lists = vec![Vec::new(); query.nodes.len()];
+        // Every row depends on all of the shared work, so each list has the label
+        // of everything that was read up to it.
+        self.nodes = vec![[self.observation.clone(), self.shared.clone()]; lists.len()];
         if !is_empty {
             for node in &steps.shared {
                 let at = node.0 as usize;
@@ -197,6 +185,7 @@ impl<'a> Read<'a, '_> {
                 }
                 self.charge(rows.len())?;
                 lists[at] = rows;
+                self.nodes[at] = [self.observation.clone(), self.shared.clone()];
             }
         }
         let prepared = try_map(&steps.nodes, |node| {

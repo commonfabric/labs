@@ -12,7 +12,7 @@ interface State {
   names: PerSpace<Default<string[], []>>;
   title: PerSpace<Default<string, "Ada">>;
   items: PerSpace<Default<Item[], []>>;
-  notes: PerUser<Private<Default<Note[], []>>>;
+  notes: SCOPE<Private<Default<Note[], []>>>;
 }
 interface Item { name: string; hint: Confidential<string, readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: OWNER }]> }
 interface Note { text: string }
@@ -86,7 +86,7 @@ async fn an_element_for_public_data_stands_beside_a_condition_on_a_private_value
         // The property computes nothing, but its condition does.
         format!(r#"{note}{{s.title !== "" && <cf-copy-button text={{s.title}} />}}"#),
         // One function computes both values for all rows.
-        r#"{s.items.map((item) => <p><b>{shown(s.note)}</b><cf-copy-button text={last(s.names)} /></p>)}"#.into(),
+        r#"{s.items.map((item) => <p><b>{shown(s.note)}</b><cf-copy-button text={last(s.names) + item.name} /></p>)}"#.into(),
         // A public condition shows both.
         format!("<main>{{s.names.length > 0 && <div>{note}{BOARD}</div>}}</main>"),
         format!("{note}{{s.names.length > 0 ? <div>{note}{BOARD}{COPY}</div> : <p>no names</p>}}"),
@@ -109,6 +109,35 @@ async fn an_element_for_public_data_stands_beside_a_condition_on_a_private_value
         for (signer, own) in [(1, true), (2, false)] {
             assert!(app.receives(signer, "Ada").await, "{body} {signer}");
             assert_eq!(app.receives(signer, "secret").await, own, "{body} {signer}");
+        }
+        app.shutdown().await;
+    }
+}
+
+/// A total over private rows stands beside such an element, in either order and
+/// in the rows of a public list. Each person sees their own total.
+#[tokio::test]
+async fn an_element_for_public_data_stands_beside_a_total_over_private_rows() {
+    let sum = "<b>{s.notes.reduce((sum, note) => sum + note.text.length, 0)}</b>";
+    let count = "<b>{s.notes.length}</b>";
+    let named = "<cf-copy-button text={item.name} />";
+    let mut bodies = vec![
+        format!("{{s.items.map((item) => <div>{sum}{named}</div>)}}"),
+        format!("{{s.names.length > 0 && <div>{sum}{BOARD}</div>}}"),
+    ];
+    for total in [sum, count] {
+        for element in [BOARD, COPY] {
+            bodies.push([total, element].concat());
+            bodies.push([element, total].concat());
+        }
+    }
+    for body in bodies {
+        let app = written(&body).await;
+        let own = if body.contains(count) { "1" } else { "7" };
+        assert_eq!(texts(app.view(0), "b"), [own], "{body}");
+        assert_eq!(texts(app.view(1), "b"), ["0"], "{body}");
+        for signer in [1, 2] {
+            assert!(app.receives(signer, "Ada").await, "{body} {signer}");
         }
         app.shutdown().await;
     }
@@ -142,6 +171,8 @@ async fn an_element_that_a_private_value_brings_is_refused() {
         format!(r#"{BOARD}{{s.note !== "" && {BOARD}}}"#),
         format!(r#"{{s.note === "" ? <i>none</i> : <div>{BOARD}</div>}}"#),
         format!("{{s.notes.map((note) => <div><i>{{note.text}}</i>{COPY}</div>)}}"),
+        format!("{{s.notes.map((note) => <div>{BOARD}</div>)}}"),
+        format!("{{s.items.filter((item) => s.notes.length > 0).map((item) => <p>{BOARD}</p>)}}"),
     ] {
         // The page shows it once there is a name, which the other person adds.
         let body = format!("{{s.names.length > 0 && <div>{body}</div>}}");
@@ -161,8 +192,13 @@ async fn an_element_that_a_private_value_brings_is_refused() {
 #[tokio::test]
 async fn a_condition_on_a_private_value_tells_another_person_nothing() {
     let condition = r#"{s.note !== "" && <b>{s.note}</b>}"#;
-    let element = r#"<cf-copy-button text={s.names.join(", ")} />"#;
-    for body in [[condition, element], [element, condition]] {
+    let total = "<b>secret</b><i>{s.notes.length}</i>";
+    for body in [
+        [condition, COPY],
+        [COPY, condition],
+        [total, COPY],
+        [COPY, total],
+    ] {
         let plan = compile_modules(modules("PerSpace", &owner(), &body.concat()));
         let mut app = Harness::everyone_writes(plan, &[1]).await;
         let mut answers = Vec::new();
@@ -237,23 +273,27 @@ fn an_element_for_public_data_takes_nothing_that_a_private_value_decided() {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
-    for value in ["s.note", r#"s.note === "" ? "none" : s.names.join(", ")"#] {
-        for element in [
-            format!("<Board roster={{{value}}} onAdd={{named(s)}} />"),
-            format!("<cf-copy-button text={{{value}}} />"),
-        ] {
-            let CompileResponse::Rejected(diagnostics) = compile_in_process(&CompileRequest {
-                entry: "main.tsx".into(),
-                modules: modules("PerUser", "CurrentPrincipal", &element),
-                lock: None,
-                edits: Default::default(),
-                lock_mode: LockMode::Init,
-                limits: Default::default(),
-            }) else {
-                panic!("{element} compiles")
-            };
-            let named = |rule: &str| diagnostics.iter().any(|found| found.rule == rule);
-            assert!(named("D18"), "{element}: {diagnostics:?}");
-        }
+    let mut elements = vec![format!("{{s.notes.length > 0 && {COPY}}}")];
+    for value in [
+        "s.note",
+        r#"s.note === "" ? "none" : s.names.join(", ")"#,
+        "String(s.notes.length)",
+    ] {
+        elements.push(format!("<Board roster={{{value}}} onAdd={{named(s)}} />"));
+        elements.push(format!("<cf-copy-button text={{{value}}} />"));
+    }
+    for element in elements {
+        let CompileResponse::Rejected(diagnostics) = compile_in_process(&CompileRequest {
+            entry: "main.tsx".into(),
+            modules: modules("PerUser", "CurrentPrincipal", &element),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        }) else {
+            panic!("{element} compiles")
+        };
+        let named = |rule: &str| diagnostics.iter().any(|found| found.rule == rule);
+        assert!(named("D18"), "{element}: {diagnostics:?}");
     }
 }

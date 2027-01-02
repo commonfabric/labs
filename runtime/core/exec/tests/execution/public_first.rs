@@ -312,6 +312,15 @@ fn a_list_shows_no_other_value_because_a_property_moves() {
             r#"const names: string[] = [String(t.rank)]; return <div>{names.length > 0 && <div>{t.rank > 0 && <div><b>{names.join("")}</b><cf-copy-button text={String(t.rank)} /><b>{uniq(names)}</b></div>}<i>{t.text}</i></div>}</div>;"#.into(),
             vec!["Bool(true)", "Bool(true)", "3", "3", FAILED, "a"],
         ),
+        // The arm shows nothing that it computes.
+        (
+            r#"const names: string[] = [String(t.rank)]; return <div>{t.rank > 0 && ["x"].map((n) => { add(names); return <hr />; })}{t.rank > 5 && ["x"].map((n) => { add(names); return <hr />; })}<b>{names.join("")}</b></div>;"#.into(),
+            vec!["Bool(true)", "Bool(false)", "3a"],
+        ),
+        (
+            r#"const names: string[] = [String(t.rank)]; return <div>{t.rank > 5 ? <i>x</i> : ["x"].map((n) => { const size = add(names); return <hr />; })}<b>{names.join("")}</b></div>;"#.into(),
+            vec!["Bool(false)", "3a"],
+        ),
         // The statement changes the list and can end the row.
         (
             r#"const names = [String(t.rank)]; const before = names.join(""); const word = kind(t.text); if (t.rank > 0) { add(names); if (names.length > 5) throw new Error("a"); } return <div><cf-copy-button text={before} /><i>{word}</i></div>;"#.into(),
@@ -706,10 +715,11 @@ type Columns = Option<Vec<(String, bool)>>;
 /// The columns of a view whose properties for public data are written
 /// `<COPY text=…/>`: with the button, and with a title in its place. A title
 /// takes any data, so everything keeps its place. Gives nothing if the compiler
-/// refuses the button, and no columns for a view that fails.
-fn with_and_without_order(item: &str, text: &str) -> Option<[Columns; 2]> {
+/// refuses the button, and no columns for a view that fails. If the other task is
+/// `hidden`, which tasks there are is private.
+fn with_and_without_order(item: &str, text: &str, hidden: bool) -> Option<[Columns; 2]> {
     let first = item.replace("COPY text", "cf-copy-button text");
-    let ordered = try_view_of(&first.replace("BOARD", "Board"), text).ok()?;
+    let ordered = try_tasks_with("", &first.replace("BOARD", "Board"), text).ok()?;
     let mut plain = item.replace("COPY text", "p title");
     // Only a guest takes a list. The parent row can be private, so the compiler
     // keeps this one in its place.
@@ -717,8 +727,11 @@ fn with_and_without_order(item: &str, text: &str) -> Option<[Columns; 2]> {
         let (list, after) = after.split_once("} />").unwrap();
         plain = format!("{before}<Board roster={{t.parent ? {list} : {list}}} />{after}");
     }
-    let plain = view_of(&plain, text);
+    let plain = try_tasks_with("", &plain, text).unwrap_or_else(|e| panic!("{plain}: {e}"));
     Some([ordered, plain].map(|mut tasks| {
+        if hidden {
+            tasks.hide(4);
+        }
         tasks.view().ok()?;
         Some(columns(&mut tasks))
     }))
@@ -772,7 +785,7 @@ fn a_property_keeps_its_place_beside_statements_under_a_condition() {
         )),
     ] {
         for text in ["a", "b", "z"] {
-            let [ordered, plain] = with_and_without_order(&item, text).expect(&item);
+            let [ordered, plain] = with_and_without_order(&item, text, true).expect(&item);
             assert!(
                 same_or_more(&ordered, &plain),
                 "{item} {text}\n{ordered:?}\n{plain:?}"
@@ -791,11 +804,14 @@ fn the_order_of_a_generated_view_shows_in_no_value() {
     };
     let (mut ran, mut gained) = (0, 0);
     let mut wrong = Vec::new();
-    for _ in 0..600 {
+    for round in 0..1200 {
         let item = items.item();
+        let hidden = round % 2 == 1;
         let [Some(first), Some(second)] = ["a", "z"].map(|text| {
-            let [ordered, plain] = with_and_without_order(&item, text)?;
-            if !same_or_more(&ordered, &plain) {
+            let [ordered, plain] = with_and_without_order(&item, text, hidden)?;
+            // A property that is private although its type is public can fail
+            // before the others. No page shows such a property.
+            if !hidden && !same_or_more(&ordered, &plain) {
                 wrong.push(format!("{text}: {item}\n  {ordered:?}\n  {plain:?}"));
             }
             Some([ordered, plain].map(|columns| {
@@ -820,4 +836,21 @@ fn the_order_of_a_generated_view_shows_in_no_value() {
     wrong.sort_by_key(String::len);
     assert!(wrong.is_empty(), "{:#?}", &wrong[..wrong.len().min(4)]);
     assert!(ran > 400 && gained > 15, "{ran} {gained}");
+}
+
+/// All rows share a private word and a public total. A button that uses only
+/// the total does not wait for the word, which stands before it.
+#[test]
+fn a_shared_value_for_a_button_does_not_wait_for_a_private_one() {
+    let item = |shown: &str| {
+        format!(
+            r#"const word = kind(s.tasks.map((u) => u.text).join("")); const total = size([1, 2, 3].length); return <div><i>{{word}}</i><cf-copy-button text={{{shown}}} /></div>;"#
+        )
+    };
+    for text in ["a", "z"] {
+        let columns =
+            columns(&mut try_tasks_with("", &item("size(t.rank) + total"), text).unwrap());
+        let public: Vec<_> = columns.iter().map(|(_, public)| *public).collect();
+        assert_eq!(public, [false, true], "{columns:?}");
+    }
 }
