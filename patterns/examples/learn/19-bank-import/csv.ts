@@ -1,0 +1,58 @@
+/** One row of a CSV text. */
+export interface CsvRow {
+  /** The line on which the row starts, counted from 1. */
+  line: number;
+  fields: string[];
+  /** Whether the text ends inside quotation marks that this row opened. */
+  unclosed: boolean;
+}
+
+/** Takes one row apart. Two quotation marks inside a field stand for one. */
+function readFields(row: string, separator: string): string[] {
+  // The parts with an odd index were between quotation marks.
+  const parts = row.split('"');
+  const fields: string[] = [];
+  let field = "";
+  for (const [i, part] of parts.entries()) {
+    if (i % 2 === 1) {
+      field += part;
+    } else if (part === "" && i > 0 && i < parts.length - 1) {
+      field += '"';
+    } else {
+      const [end = "", ...others] = part.split(separator);
+      field += end;
+      for (const other of others) {
+        fields.push(field.trim());
+        field = other;
+      }
+    }
+  }
+  fields.push(field.trim());
+  return fields;
+}
+
+/** Takes a CSV text apart, and leaves out empty lines. */
+export function readCsv(text: string): CsvRow[] {
+  const lines = text.split("\n");
+  // Semicolons separate fields in countries that write 12,50 for an amount.
+  const separator = (lines[0] ?? "").includes(";") ? ";" : ",";
+  const rows: CsvRow[] = [];
+  let row = "";
+  let start = 1;
+  for (const [i, line] of lines.entries()) {
+    row += line;
+    // With an odd number of quotation marks, a field goes on in the next line.
+    const unclosed = row.split('"').length % 2 === 0;
+    if (unclosed && i < lines.length - 1) {
+      row += "\n";
+      continue;
+    }
+    if (row.trim() !== "") {
+      const fields = readFields(row, separator);
+      rows.push({ line: start, fields, unclosed });
+    }
+    row = "";
+    start = i + 2;
+  }
+  return rows;
+}
