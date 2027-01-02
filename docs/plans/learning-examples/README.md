@@ -1,6 +1,6 @@
 # Examples that teach the pattern language in order
 
-`patterns/examples/learn/` will hold forty patterns for personal use, numbered
+`patterns/examples/learn/` holds forty patterns for personal use, numbered
 in reading order. Each one introduces one to three new ideas and otherwise uses
 only ideas from earlier numbers. A person or an agent can read from the start
 and stop at the level that their own pattern needs.
@@ -43,9 +43,9 @@ policy, and have no order. They stay as they are.
 
 | Number | Pattern | Use | New |
 | --- | --- | --- | --- |
-| 06 | `grocery-list` | Shop from one list | Rows, `push`, `remove`, changing a field of a row, a count |
+| 06 | `grocery-list` | Shop from one list | Rows, `push`, `remove`, changing a field of a row, a count, a second file |
 | 07 | `packing-list` | Pack for a trip, by bag | Starting rows, groups, progress, an empty state |
-| 08 | `book-shelf` | Books to read, reading and finished | Filter, sort, a selected row kept by reference, editing a row, a second file |
+| 08 | `book-shelf` | Books to read, reading and finished | Filter, sort, a selected row kept by reference, editing a row |
 | 09 | `plant-care` | Which plant needs water today | Dates, `utcDay`, a value computed for each row |
 | 10 | `workout-log` | Log sets and see personal records | Two linked lists, a maximum, a small chart |
 
