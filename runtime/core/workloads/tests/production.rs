@@ -119,7 +119,16 @@ async fn nested_authors_survive_reopen_and_subsequent_edits() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compiled_ballot_converges_recomputes_and_upgrades() {
-    let mut module = Module::compile("lunch-poll/main.tsx");
+    // A vote belongs to one UTC day. Keep that day fixed across live
+    // presses, replay, and the first view after the upgrade.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.tsx");
+    let source = include_str!("../../../../base/pattern-language/survey/lunch-poll/main.tsx");
+    let context = ", utcDay }) => {";
+    assert_eq!(source.matches(context).count(), 3);
+    let ballot = source.replace(context, " }) => { const utcDay = 20000;");
+    std::fs::write(&path, ballot).unwrap();
+    let mut module = Module::compile(path.to_str().unwrap());
     let service = module.start().await;
     let mut host = service.socket(1).await;
     let mut guest = service.socket(2).await;
@@ -146,7 +155,7 @@ async fn compiled_ballot_converges_recomputes_and_upgrades() {
     assert_eq!(
         guest.outcome(module.add(3, "forbidden")).await,
         Outcome::Refused {
-            reason: Reason::detailed(call::Detail::Handler(
+            reason: call::ReceivedReason::detailed(call::Detail::Handler(
                 "Only the host can change the poll."
                     .encode_utf16()
                     .collect()
@@ -157,7 +166,7 @@ async fn compiled_ballot_converges_recomputes_and_upgrades() {
     assert_eq!(
         guest.outcome(spoof).await,
         Outcome::Refused {
-            reason: Reason::new(ReasonClass::Invalid)
+            reason: call::ReceivedReason::plain(ReasonClass::Invalid)
         }
     );
     let receipt = host.commit(module.add(5, "Noodles")).await;
@@ -373,7 +382,7 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     actor.commit(m.event(3, "join", [])).await;
     let presses = vec![create(), edit(), unplaced, remove()];
     let mut outcomes = actor.pipeline(presses).await;
-    let reason = Reason::new(ReasonClass::Evidence);
+    let reason = call::ReceivedReason::plain(ReasonClass::Evidence);
     assert_eq!(outcomes.remove(2).kind, Outcome::Refused { reason });
     let transient = created(&outcomes[0].kind);
     // The retry record keeps the allocation for dependency resolution.
@@ -408,7 +417,10 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
         let Outcome::Refused { reason } = &outcome.kind else {
             panic!("dependent ran")
         };
-        assert_eq!(*reason, Reason::new(ReasonClass::Dependency));
+        assert_eq!(
+            *reason,
+            call::ReceivedReason::plain(ReasonClass::Dependency)
+        );
     }
     drop(actor);
     service.stop().await;
@@ -426,7 +438,7 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     assert_eq!(
         actor.outcome(dependent).await,
         Outcome::Refused {
-            reason: Reason::new(ReasonClass::Dependency)
+            reason: call::ReceivedReason::plain(ReasonClass::Dependency)
         }
     );
     let mut update = edit();
@@ -551,13 +563,13 @@ async fn mixed_scope_uses_only_the_authenticated_sessions_supplied_field() {
     assert_eq!(
         actor.outcome(wrong).await,
         Outcome::Refused {
-            reason: Reason::new(ReasonClass::Invalid)
+            reason: call::ReceivedReason::plain(ReasonClass::Invalid)
         }
     );
     assert_eq!(
         actor.outcome(m.add(4, "ignored")).await,
         Outcome::Refused {
-            reason: Reason::new(ReasonClass::Invalid)
+            reason: call::ReceivedReason::plain(ReasonClass::Invalid)
         }
     );
     drop(actor);

@@ -4,6 +4,10 @@ import { type Deployment, whenAvailable } from "@commonfabric/lib-shell/row";
 
 import { element } from "./controls.ts";
 
+/** The server gives both causes the same refusal (CONN-11). */
+export const unavailableNotice =
+  "The server is busy or cannot open your Home. Trying again…";
+
 /**
  * Returns what `open` opens. While the server is unavailable, the page says
  * so. Before each further attempt it reads the server's address again, which
@@ -18,7 +22,7 @@ export async function openWithNotice<T>(
   let notice: HTMLElement | undefined;
   try {
     return await whenAvailable(open, wanted, async (ms) => {
-      notice ??= element("output", "The server is busy. Trying again…");
+      notice ??= element("output", unavailableNotice);
       // The page can have been drawn again since the last attempt.
       if (!notice.isConnected) document.body.append(notice);
       if (server.channels && !server.channels.inUse) {

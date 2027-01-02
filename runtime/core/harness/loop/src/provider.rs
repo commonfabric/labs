@@ -63,6 +63,9 @@ pub struct Opening<'a> {
     pub workspace: &'a str,
     /// The run that started the session, for a child (AGENT-39).
     pub parent: Option<&'a ParentRef>,
+    /// How many firings of rules lead from an act of a person to the session's
+    /// request (VIEW-70), or zero for a session that has none.
+    pub hops: u32,
 }
 
 /// The files of a session, as a tool call may use them (AGENT-48).
@@ -163,6 +166,17 @@ pub trait Provider: Send + Sync {
     /// no host request. Its reference inherits the conversation's label.
     fn selects_observation(&self, _tool: &ToolName) -> bool {
         false
+    }
+
+    /// Additional inputs the provider can reach, such as files mounted
+    /// in a process that has a network.
+    fn call_inputs<'a>(
+        &'a self,
+        _tool: &'a ToolName,
+        _input: &'a Value,
+        _context: &'a CallContext,
+    ) -> BoxFuture<'a, Result<Option<harness_records::Label>, Fault>> {
+        Box::pin(async { Ok(None) })
     }
 
     /// Opens the provider for a session and returns the tools it describes.

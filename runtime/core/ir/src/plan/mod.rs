@@ -319,6 +319,22 @@ record! {
     }
 }
 
+impl FieldType {
+    /// This type with `undefined` in its flag only. A stored field whose own
+    /// type is optional is optional too (LANG-96). Both forms store the same
+    /// values.
+    pub fn held(&self, types: &[TypeDef]) -> Self {
+        match types.get(self.ty.0 as usize) {
+            Some(&TypeDef::Optional { value }) => Self {
+                ty: value,
+                optional: true,
+                ..*self
+            },
+            _ => self.clone(),
+        }
+    }
+}
+
 tagged! {
     #[derive(Copy)]
     Scope {
@@ -559,6 +575,7 @@ tagged! {
 }
 
 tagged! {
+    #[derive(Ord, PartialOrd)]
     Constant {
         0 => Value { ty: TypeId, value: Literal },
         1 => Regex { source: Text, global: bool, ignore_case: bool, multiline: bool,
@@ -573,6 +590,7 @@ tagged! {
     /// The JSON form of a type. It holds the field names and literal values
     /// that the type table omits. Another shape is named by its constant,
     /// which precedes this one.
+    #[derive(Ord, PartialOrd)]
     JsonShape {
         // Every value of a scalar or enum type, or of the type of `null`.
         0 => Scalar,
@@ -594,6 +612,7 @@ tagged! {
 }
 
 record! {
+    #[derive(Ord, PartialOrd)]
     JsonField {
         name: Text,
         shape: ConstantId,
@@ -647,6 +666,7 @@ impl Constant {
 
 tagged! {
     /// Data literals, including the values used as stored defaults.
+    #[derive(Ord, PartialOrd)]
     Literal {
         0 => Unit,
         1 => Bool { value: bool },
@@ -684,6 +704,7 @@ impl Literal {
 }
 
 record! {
+    #[derive(Ord, PartialOrd)]
     LiteralField {
         field: u32,
         value: Literal,
@@ -691,6 +712,7 @@ record! {
 }
 
 tagged! {
+    #[derive(Ord, PartialOrd)]
     VectorOrigin {
         0 => Numbers,
         1 => Model { digest: [u8; 32] },
@@ -740,6 +762,7 @@ tagged! {
     SubPlanMode {
         0 => Once,
         1 => PerRow { query: QueryId },
+        2 => NewSpace,
     }
 }
 
@@ -954,10 +977,58 @@ pub fn is_plain_scalar(types: &[TypeDef], ty: TypeId) -> bool {
 }
 
 impl ExecutablePlan {
-    /// The declarations of readers that a value keeps when it is stored in a
-    /// field, or a row when it is created if `field` is absent. They name the
-    /// acting person, so only the write tells who that is (LABEL-130). A place
-    /// that each person has for themselves keeps none.
+    /// Whether the plan stores a field whose own type is optional. The compiler
+    /// marks the field as optional instead.
+    pub fn wraps_stored_field(&self) -> bool {
+        let stored = |def: &&RelationDef| def.source == RelationSource::Stored;
+        let mut fields =
+            (self.relations.values().filter(stored)).flat_map(|def| def.fields.values());
+        fields.any(|field| field.ty.held(&self.types).ty != field.ty.ty)
+    }
+
+    /// Whether different people can write the same place.
+    pub fn shared_place(&self, relation: RelationId, field: Option<FieldId>) -> bool {
+        self.relations.get(&relation).is_some_and(|definition| {
+            definition.scope == Scope::PerSpace
+                && field.is_none_or(|field| {
+                    let column = FieldUse { relation, field };
+                    let scope = self.interface.field_scopes.get(&column);
+                    scope.is_none_or(|scope| *scope == Scope::PerSpace)
+                })
+        })
+    }
+
+    /// Whether a write can depend on the value that it replaces.
+    ///
+    /// An edit of a collaborative text tells something of the text before it.
+    /// A shared declaration can bind its readers to the person who stored
+    /// the value. When `replaces_unseen` holds, admission checks whether
+    /// the decision to write fits the readers of the row (LABEL-131).
+    /// A list's write ceiling also bounds membership (LABEL-80). If it names
+    /// the acting person, the bound at this write can differ from the one
+    /// at the previous write. A field's own ceiling does not bound membership.
+    pub fn observes_replaced(&self, relation: RelationId, field: FieldId) -> bool {
+        let definition = self.relations.get(&relation);
+        let written = definition.and_then(|d| Some((d, d.fields.get(&field)?)));
+        let Some((definition, column)) = written else {
+            return true;
+        };
+        let bounds = [
+            definition.policies.existence,
+            definition.policies.declared_floor,
+            definition.policies.write_ceiling,
+            column.floor,
+        ];
+        column.storage == StorageClass::CollaborativeText
+            || self.shared_place(relation, Some(field))
+                && bounds.into_iter().flatten().any(|id| {
+                    let policy = self.policies.get(&id);
+                    policy.is_none_or(|policy| policy.confidentiality.names_actor())
+                })
+    }
+
+    /// The readers of a shared field or row that bind to the acting person
+    /// at the write (LABEL-130). A personal field uses its resolved label.
     pub fn stored_readers(
         &self,
         relation: RelationId,
@@ -974,15 +1045,10 @@ impl ExecutablePlan {
         field: Option<FieldId>,
         bind_collection: bool,
     ) -> impl Iterator<Item = PolicyId> + '_ {
-        let shared = |field| {
-            let column = FieldUse { relation, field };
-            let scope = self.interface.field_scopes.get(&column);
-            scope.is_none_or(|scope| *scope == Scope::PerSpace)
-        };
         let declared = self
             .relations
             .get(&relation)
-            .filter(|definition| definition.scope == Scope::PerSpace && field.is_none_or(shared))
+            .filter(|_| self.shared_place(relation, field))
             .map(|definition| match field {
                 Some(field) => [
                     definition.policies.declared_floor.filter(|floor| {

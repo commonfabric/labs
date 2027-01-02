@@ -21,7 +21,7 @@ use support::*;
 
 /// The tool `send`, which changes something outside the session.
 fn send(repeatable_for_ms: Option<u64>, stall: bool) -> KitTool {
-    let mut send = descriptor("send", ToolEffect::Change);
+    let mut send = descriptor("send", ToolEffect::External);
     send.repeatable_for_ms = repeatable_for_ms;
     let run: Run = Arc::new(|_| Ok(outcome("sent", Some(Label::default()))));
     KitTool {

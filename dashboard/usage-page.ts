@@ -44,13 +44,14 @@ import { themedChartSeries } from "./theme.ts";
 import type { Status } from "./types.ts";
 import {
   groupName,
-  REFUSAL_KINDS,
   kindLast,
+  kindsOf,
   lastRefusals,
   refusedText,
 } from "./usage-refusals.ts";
 import { routersOf, usageFindings, type UsageRead } from "./usage-findings.ts";
 import { usageStatus } from "./usage-problems.ts";
+import { reasonSums, reasonText, unitsOf, withReasons } from "./usage-reasons.ts";
 import {
   clock,
   dayOf,
@@ -130,7 +131,7 @@ function routerLimits(routers: AllUsage, now: number): string {
   if (uses.length === 0) {
     return `<p class="note">${
       reportedLately(routers, now)
-        ? "The routers that reported in the last two hours have no hourly limit."
+        ? "The reports of the last two hours name no hourly limit. A report names a limit only for what was used in its hour."
         : "No router reported in the last two hours. An idle router reports late."
     }</p>`;
   }
@@ -222,7 +223,7 @@ function refusalSection(read: UsageRead, now: number): string {
   if (!read.routers) return "";
   const routers = routersOf(read);
   const last = lastRefusals(routers, now);
-  const rows = REFUSAL_KINDS.map((kind) => {
+  const rows = kindsOf(routers).map((kind) => {
     const { acts, count, most, status } = kindLast(kind, last, routers);
     const row = (name: string, text: string) =>
       `<dt>${name}</dt><dd>${text}</dd>`;
@@ -232,16 +233,16 @@ function refusalSection(read: UsageRead, now: number): string {
       row(
         "It says",
         acts
-          ? groupName(kind.group)
-          : `${groupName(kind.group)}, or would have: it only reports`,
+          ? groupName(kind)
+          : `${groupName(kind)}, or would have: it only reports`,
       )
     }${
       row(
         "Last hour",
         count > 0
-          ? `at least ${refusedText(kind, count)}, up to ${
-            groupDigits(most)
-          } by one of them`
+          ? `at least ${refusedText(kind, count)}${
+            most > 0 ? `, up to ${groupDigits(most)} by one of them` : ""
+          }`
           : "none",
       )
     }${row("Meaning", escapeHtml(kind.meaning))}${
@@ -257,7 +258,29 @@ function refusalSection(read: UsageRead, now: number): string {
   });
   return `<section id="kinds"><h2>kinds of refusal</h2>${
     rows.join("")
-  }<p class="note">The reports do not count the clients that a block turned away.</p></section>`;
+  }<p class="note">${
+    withReasons(routers) > 0
+      ? "Clients that a block turned away are among those that met a limit."
+      : "The reports do not count the clients that a block turned away."
+  }</p></section>`;
+}
+
+/** The word that the journal has for each reason, and where to look for it. */
+function reasonWords(read: UsageRead): string {
+  const sums = reasonSums(routersOf(read));
+  if (sums.length === 0) return "";
+  const rows = sums.map((sum) =>
+    `<tr>${cells(reasonText(sum.reason))}<td><code>${
+      escapeHtml(sum.reason)
+    }</code></td><td><code>${
+      unitsOf(sum.reason).join("<br>")
+    }</code></td>${
+      numberCell(groupDigits(sum.requests))
+    }${numberCell(groupDigits(sum.times))}${cells(`${utc(sum.last)} UTC`)}</tr>`
+  );
+  return `<section id="reasons"><h2>reasons in the journal</h2><div class="wide"><table><thead><tr><th>reason</th><th>its word in the journal</th><th>programs on the router's host</th><th class="number">requests</th><th class="number">refusals</th><th>last ten minutes with it began</th></tr></thead><tbody>${
+    rows.join("")
+  }</tbody></table></div><p class="note">A request that is refused again is one request and a further refusal.</p></section>`;
 }
 
 function todayTable(today: AiToday): string {
@@ -287,6 +310,17 @@ function todayTable(today: AiToday): string {
 }
 
 const DAY_COLOR = themedChartSeries("#6ea8fe").color;
+
+/**
+ * How much a day lacks whose beginning was not stored, where somebody compared it
+ * with the AI gateway's own log.
+ */
+const TOO_LOW = new Map([
+  [
+    "2026-12-30",
+    "about 4% too low: the first 79 minutes are not stored",
+  ],
+]);
 
 /** A bar for each of the last 30 days, and the numbers of the last seven. */
 function dayHistory(usage: AiUsage, now: number): string {
@@ -318,10 +352,17 @@ function dayHistory(usage: AiUsage, now: number): string {
   const recent = shown.slice(-8).reverse();
   const row = (ends: number) => {
     const day = days.get(ends);
-    const parts = (day?.runs.length ?? 0) > 1
-      ? `counted in ${day!.runs.length} parts`
-      : day
-      ? ""
+    const notes = day && [
+      ...(day.runs.length > 1 ? [`counted in ${day.runs.length} parts`] : []),
+      ...(day.unsure
+        ? [
+          TOO_LOW.get(dayOf(ends - 1)) ??
+            "can be too low: when the count began is not stored",
+        ]
+        : []),
+    ];
+    const parts = notes
+      ? notes.join("; ")
       : ends === end
       ? "not reported yet"
       : "no total";
@@ -555,6 +596,7 @@ export function usageDetailsPage(
     head: `routers and AI · times are in UTC`,
     status: usageStatus(read, now),
     body: nowSection(read, now) + refusalSection(read, now) +
+      reasonWords(read) +
       aiSection(read, now) +
       historySection(usageEvents(read.routers?.history, read.ai), params),
   };

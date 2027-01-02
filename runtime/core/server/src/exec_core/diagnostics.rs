@@ -2,7 +2,11 @@
 
 use super::{InputId, PlanHash, SubscribeMessage, ViewId};
 use crate::protocol::{self, call::Limit};
-use commonfabric_core_exec::{Refusal, eval::member::Member};
+use commonfabric_core_exec::{
+    Refusal,
+    cfc::{ComponentProperty, withheld_properties},
+    eval::member::Member,
+};
 use std::{
     collections::BTreeSet,
     error::Error,
@@ -22,6 +26,21 @@ pub(super) struct Failure {
 }
 
 impl Failure {
+    fn name(&self) -> &'static str {
+        match self.variant {
+            Refusal::Denied(_) => "Denied",
+            Refusal::Observed(_) => "Observed",
+            Refusal::Fault(_) => "Fault",
+            Refusal::InvalidInput => "InvalidInput",
+            Refusal::Limit => "Limit",
+            Refusal::Missing => "Missing",
+            Refusal::Evidence => "Evidence",
+            Refusal::Unsupported => "Unsupported",
+            Refusal::Unavailable => "Unavailable",
+            Refusal::Handler => "Handler",
+        }
+    }
+
     pub fn new(step: &'static str, variant: Refusal) -> Self {
         Self {
             phase: None,
@@ -63,7 +82,7 @@ pub(super) fn names_limit(error: &(dyn Error + 'static)) -> bool {
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} refused ({:?})", self.step, self.variant)
+        write!(f, "{} refused ({})", self.step, self.name())
     }
 }
 
@@ -79,7 +98,7 @@ fn diagnostic(
     let failure = error.downcast_ref::<Failure>();
     let phase = failure.and_then(|f| f.phase).unwrap_or(phase);
     let step = failure.map_or(step, |f| f.step);
-    let variant = failure.map_or_else(|| "HostError".into(), |f| format!("{:?}", f.variant));
+    let variant = failure.map_or("HostError", Failure::name);
     let view = failure
         .and_then(|f| f.view)
         .or(view)
@@ -208,6 +227,24 @@ fn misfit_line(plan: PlanHash, input: InputId, unchecked: Option<u32>) -> String
     format!("Wish unavailable plan={hash} input={} {reason}", input.0)
 }
 
+/// One delivery can check several plans and visit a property more than once.
+/// Name each withheld property once per plan without logging its value (CLIENT-62).
+pub(super) fn report_withheld<T>(deliver: impl FnOnce() -> T) -> T {
+    let (result, properties) = withheld_properties(deliver);
+    for (page, property) in properties {
+        eprintln!(
+            "{}",
+            crate::auth::scrub_log_text(&withheld_line(page, &property))
+        );
+    }
+    result
+}
+
+fn withheld_line(page: PlanHash, (component, property): &ComponentProperty) -> String {
+    let hash = crate::auth::hex(&page.0[..6]);
+    format!("Property withheld plan={hash} place={component} {property} reason=public-data-only")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{super::ExportFieldId, *};
@@ -241,10 +278,10 @@ mod tests {
                 error,
             )
         };
-        let failure = Failure::new("pack", Refusal::Refused).at("projection", ViewId(1));
+        let failure = Failure::new("pack", Refusal::Unavailable).at("projection", ViewId(1));
         assert_eq!(
             describe(&failure),
-            "Execution refused phase=projection step=pack plan=abababababab view=1 error=Refused"
+            "Execution refused phase=projection step=pack plan=abababababab view=1 error=Unavailable"
         );
         let limited = |visible| {
             Failure::new("read_view", Refusal::Limit)
@@ -274,6 +311,13 @@ mod tests {
         assert_eq!(
             ungiven_line(PlanHash([0xab; 32]), PlanHash([0xcd; 32]), field(4)),
             "Export unavailable plan=cdcdcdcdcdcd reader=abababababab export=4 reason=shape"
+        );
+        assert_eq!(
+            withheld_line(
+                PlanHash([0xab; 32]),
+                &("cf-copy-button".into(), "text".into())
+            ),
+            "Property withheld plan=abababababab place=cf-copy-button text reason=public-data-only"
         );
         let private = std::io::Error::other("private row value");
         assert_eq!(

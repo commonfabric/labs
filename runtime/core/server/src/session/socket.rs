@@ -30,7 +30,10 @@ use commonfabric_core_abi::space::{
     CREATE, CREATED, Create, CreateResult, Created, NONCE, REVIEW, Review,
 };
 use commonfabric_core_address::{Address, parse_strict};
-use commonfabric_core_exec::space_instance::Session as SpaceSession;
+use commonfabric_core_exec::{
+    firing::HOP_LIMIT,
+    space_instance::{Session as SpaceSession, SpaceVerbId},
+};
 use commonfabric_core_identity::MlDsa65Did;
 use futures_util::{
     SinkExt,
@@ -110,13 +113,15 @@ pub(super) async fn description(
     }
 }
 
+const DEFLATE_PROTOCOL: &str = "cf-row-v1.deflate";
+
 pub(super) fn upgrade(state: Arc<HttpState>, headers: HeaderMap, upgrade: RawUpgrade) -> Response {
     let Some(authority) = authority(&state, &headers) else {
         return StatusCode::FORBIDDEN.into_response();
     };
     let tracked = state.connections.token();
     upgrade
-        .protocols([PROTOCOL])
+        .protocols([DEFLATE_PROTOCOL, PROTOCOL])
         .max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
@@ -286,8 +291,12 @@ fn authenticate(
             (lease.live_edits, "live-edits"),
             (lease.restore_gap, "restore-gap"),
             (lease.mount_reuse, "mount-reuse"),
+            (lease.mount_moves, "mount-moves"),
+            (lease.removed_rows, "removed-rows"),
             (lease.compact_views, session::COMPACT_VIEWS),
             (lease.failed_parts, "failed-parts"),
+            (lease.called_values, "called-values"),
+            (lease.unanswered_events, session::UNANSWERED_EVENTS),
             (lease.first_drawing, session::FIRST_DRAWING),
             (lease.list_reason, "list-reason"),
             (lease.tab_list_changes, session::TAB_LIST_CHANGES),
@@ -304,7 +313,8 @@ fn authenticate(
     {
         offers.push(commonfabric_core_protocol::presence::FEATURE.into());
     }
-    let verified = lease.verified().ok_or_else(invalid)?;
+    let mut verified = lease.verified().ok_or_else(invalid)?;
+    verified.hops = route.hops.min(HOP_LIMIT);
     let acts_for = verified.acts_for();
     let session = SpaceSession {
         principal: verified.access_principal(),
@@ -481,7 +491,7 @@ fn refused_at_end(reply: EventOutcome) -> Option<(Vec<u8>, ReasonClass)> {
         return None;
     };
     let class = reason.class();
-    matches!(class, ReasonClass::ENDED | ReasonClass::Policy)
+    matches!(class, ReasonClass::ENDED | ReasonClass::Label)
         .then_some((reply.client_event_id, class))
 }
 
@@ -529,7 +539,25 @@ async fn signed_lookup(
         let wait = directory.shared.fenced_for_ms(space)?;
         peer.verified.covers(&space).then_some(wait)
     };
+    let hold = async || -> Result<(), End> {
+        if let Invocation::Event(event, _) = &verified.message
+            && options.branch.is_none()
+            && event.handler == SpaceVerbId::RevokeDelegation as u32
+        {
+            let (shared, peer, event) = (directory.shared.clone(), peer.clone(), event.clone());
+            tokio::task::spawn_blocking(move || {
+                shared
+                    .hold_revocation(&peer, space, &event)
+                    .map_err(|error| crate::auth::log_error("Cannot hold a revocation", error))
+            })
+            .await
+            .map_err(|_| Closing::Restart)?
+            .map_err(|()| Closing::Restart)?;
+        }
+        Ok(())
+    };
     if let Some(wait) = fenced() {
+        hold().await?;
         return Ok(SignedLookup {
             verified,
             recorded: false,
@@ -567,12 +595,16 @@ async fn signed_lookup(
     } else {
         true
     };
+    // A lookup can itself fence the space.
+    let fenced = fenced().filter(|_| !recorded);
+    if fenced.is_some() {
+        hold().await?;
+    }
     Ok(SignedLookup {
         verified,
         recorded,
         ready,
-        // The space can also be fenced during these lookups.
-        fenced: fenced().filter(|_| !recorded),
+        fenced,
     })
 }
 
@@ -1127,12 +1159,16 @@ pub(crate) fn register(
     verified.live_edits = lease.live_edits;
     verified.restore_gap = lease.restore_gap;
     verified.mount_reuse = lease.mount_reuse;
+    verified.mount_moves = lease.mount_moves;
+    verified.removed_rows = lease.removed_rows;
     verified.views = if lease.compact_views {
         commonfabric_core_abi::ViewEncoding::Compact
     } else {
         commonfabric_core_abi::ViewEncoding::Base
     };
     verified.failed_parts = lease.failed_parts;
+    verified.called_values = lease.called_values;
+    verified.unanswered_events = lease.unanswered_events;
     verified.list_reason = lease.list_reason;
     verified.parts = lease.parts;
     verified.tab_list_changes = lease.tab_list_changes;
@@ -2033,10 +2069,35 @@ async fn write(
         }
         .attach(bytes)?
     };
+    // Routing, size checks and the session queue all use the original frame.
+    let bytes = if socket.protocol().is_some_and(|p| p == DEFLATE_PROTOCOL)
+        && bytes.len() >= 4096
+        && matches!(bytes[5], 4 | 5)
+    {
+        tokio::task::spawn_blocking(move || compress_delivery(bytes))
+            .await
+            .ok()?
+    } else {
+        bytes
+    };
     timeout(WRITE_DEADLINE, socket.send(Message::Binary(bytes.into())))
         .await
         .ok()?
         .ok()
+}
+
+/// Uses a fresh zlib stream for one routed delivery. A zero byte
+/// distinguishes the length and stream from a plain CRAB frame.
+fn compress_delivery(bytes: Vec<u8>) -> Vec<u8> {
+    let stream = miniz_oxide::deflate::compress_to_vec_zlib(&bytes, 1);
+    if stream.len() + 5 >= bytes.len() {
+        return bytes;
+    }
+    let mut packet = Vec::with_capacity(stream.len() + 5);
+    packet.push(0);
+    packet.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    packet.extend_from_slice(&stream);
+    packet
 }
 
 /// How many requests of any size can wait for a session's worker.
@@ -2508,6 +2569,34 @@ mod tests {
         // A worker that has ended reports its own reason.
         drop(rx);
         assert!(post(&tx, small()));
+    }
+
+    #[test]
+    fn repeated_rows_shrink_and_each_delivery_decodes_on_its_own() {
+        let mut first = crate::protocol::FirstMessage {
+            seq: 1,
+            sub_id: 1,
+            request_id: 1,
+            positions: Default::default(),
+            dictionaries: Default::default(),
+            rows: vec![],
+            support_rows: vec![],
+            changes: None,
+        };
+        for i in 0..500u32 {
+            first.rows.extend_from_slice(&i.to_le_bytes());
+            first.rows.extend_from_slice(&[37; 128]);
+        }
+        let bytes = ServerMessage::First(first).encode().unwrap();
+        let packet = compress_delivery(bytes.clone());
+        assert!(packet.len() < bytes.len() / 10);
+        assert_eq!(packet[0], 0);
+        assert_eq!(packet[1..5], (bytes.len() as u32).to_le_bytes());
+        assert_eq!(
+            miniz_oxide::inflate::decompress_to_vec_zlib(&packet[5..]).unwrap(),
+            bytes
+        );
+        assert_eq!(compress_delivery(vec![1, 2, 3]), [1, 2, 3]);
     }
 
     #[test]

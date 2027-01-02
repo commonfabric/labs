@@ -207,7 +207,7 @@ mod vectors {
         LockMode, SaveResult, SourceBundle, SourceMessage, SourceResult,
     };
     use commonfabric_core_server::protocol::{
-        ClientMessage, DecodeError, Disposition, EventOutcome, Outcome, Reason, Refusal,
+        ClientMessage, DecodeError, Disposition, EventOutcome, Outcome, ReceivedReason, Refusal,
         ServerMessage, Shown, ViewWindow, call,
     };
     use hex::encode as hex;
@@ -281,7 +281,7 @@ mod vectors {
         }
     }
 
-    fn reason(r: &Reason) -> Value {
+    fn reason(r: &ReceivedReason) -> Value {
         use call::Detail::*;
         let mut value = json!({"class": r.class().name()});
         if let Some(case) = r.class().case() {
@@ -303,7 +303,7 @@ mod vectors {
         value
     }
 
-    fn receipt(item: &call::Outcome) -> Value {
+    fn receipt(item: &call::ReceivedOutcome) -> Value {
         let mut value = match &item.disposition {
             Disposition::Committed {
                 positions: p,

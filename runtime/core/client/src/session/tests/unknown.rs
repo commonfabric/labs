@@ -728,14 +728,15 @@ fn save_result(result: SaveResult, disposition: Option<Disposition>) -> Vec<u8> 
         request_id: 5,
         result,
         outcome: disposition.map(|disposition| {
-            Box::new(Receipt {
+            let receipt = Receipt {
                 not_kept: vec![],
                 observation: None,
                 event: None,
                 request: Some(5),
                 generation: 1,
                 disposition,
-            })
+            };
+            Box::new(receipt.into())
         }),
     }
     .encode()

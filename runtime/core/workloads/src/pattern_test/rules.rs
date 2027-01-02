@@ -12,7 +12,7 @@ use commonfabric_core_exec::{
     requests::Host,
 };
 use commonfabric_core_ir::identity::Id as RowId;
-use commonfabric_core_kernel::{FactoredLabel, Label, can_write};
+use commonfabric_core_kernel::FactoredLabel;
 use commonfabric_core_server::{
     connectors::{AgentPayload, agent_bytes},
     exec_core::reads_call,
@@ -235,32 +235,31 @@ pub(super) fn agent_request(
     effect: EffectId,
     payload: &Datum,
     world: &World,
-    labels: &LabelDictionary,
+    labels: &mut LabelDictionary,
     space: Id,
-) -> std::result::Result<(Vec<u8>, TimedLabel), ReasonClass> {
+) -> std::result::Result<(Vec<u8>, TimedLabel), commonfabric_core_exec::Refusal> {
+    use commonfabric_core_exec::Refusal;
     let RulePrincipal::Writer { ceiling, .. } = plan.rules[&RuleId(effect.0)].principal else {
-        return Err(ReasonClass::Policy);
+        return Err(Refusal::Unsupported);
     };
     // A test does not record which press began a chain, so no text is a command.
     let presses = &[];
-    let bytes = agent_bytes(payload, labels, space, presses, ceiling.is_none())
-        .ok_or(ReasonClass::Invalid)?;
+    let bytes = agent_bytes(payload, labels, space, presses, 0, ceiling.is_none())
+        .ok_or(Refusal::InvalidInput)?;
     let Some(policy) = ceiling else {
         return Ok((bytes, payload.label.clone()));
     };
-    let bound = world.policies.get(&policy).ok_or(ReasonClass::Policy)?;
-    let portable = |label: &TimedLabel| {
-        let label = labels.resolve(label).ok()?;
-        label.exchange_units().is_empty().then(|| Label {
-            confidentiality: label.confidentiality().to_vec(),
-            integrity: label.integrity().to_vec(),
-        })
-    };
-    portable(&payload.label)
-        .zip(portable(bound))
-        .is_some_and(|(payload, bound)| can_write(&payload, &bound))
-        .then(|| (bytes, bound.clone()))
-        .ok_or(ReasonClass::Policy)
+    let bound = world
+        .policies
+        .get(&policy)
+        .ok_or_else(|| Refusal::fault("agent request ceiling"))?;
+    for label in [&payload.label, bound] {
+        if !labels.resolve(label)?.exchange_units().is_empty() {
+            return Err(Refusal::Unsupported);
+        }
+    }
+    Refusal::checked(labels.check_write(&payload.label, bound)?)?;
+    Ok((bytes, bound.clone()))
 }
 
 /// Records the harness's answer in the marker that the request belongs to.
@@ -654,7 +653,9 @@ impl Runner<'_> {
                     }
                     reason.class()
                 }
-                Disposition::Fault => ReasonClass::Policy,
+                Disposition::Fault => {
+                    return Err(format!("the event of {name} ended in a server fault"));
+                }
                 _ => {
                     passes.fired();
                     continue;

@@ -1,15 +1,14 @@
 //! Resolves the live declarations attached to installed relation and field IDs.
-//! Only self-contained policy atoms and the current person can be evaluated
-//! here. Missing bindings, contextual rules and ambiguous plan versions fail
-//! closed.
+//! An undo keeps the recorded readers of a value whose declaration names
+//! the current person or the people of an input.
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeSet, HashMap};
 
 use commonfabric_core_ir::plan::{
-    AtomParameter, ContextValue, FieldId, IntegrityExpr, PolicyDef, PolicyId, SearchIndexId,
-    atom_kind,
+    AtomParameter, ContextValue, FieldId, IntegrityExpr, LineageId, PolicyAtom, PolicyDef,
+    PolicyId, SearchIndexId, atom_kind,
 };
 use commonfabric_core_kernel::{
     Atom, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, can_write,
@@ -42,9 +41,9 @@ struct Declaration {
 }
 
 /// Resolves a declaration, for a value with this label if there is one. A
-/// clause that names the current person adds nobody to a stored value. The
-/// value keeps the people that its label names, so an undo or a branch never
-/// puts another person in their place.
+/// clause that names people through context keeps its recorded alternatives.
+/// The person asking for an undo and the people of an input can both differ
+/// from those at the time of the write.
 fn resolve(
     key: PolicyKey,
     definition: &PolicyDef,
@@ -72,20 +71,15 @@ fn resolve(
     for clause in &definition.confidentiality.clauses {
         // Only the projection can resolve a live role. It evaluates the
         // entire clause, including any named readers alongside the role.
-        if check == Check::Project
-            && clause.alternatives.iter().any(|atom| {
-                atom.kind == atom_kind::USER
-                    && atom.guards.is_empty()
-                    && atom.evidence.is_empty()
-                    && matches!(atom.parameters.as_slice(), [AtomParameter::Input { .. }])
-            })
-        {
+        let input = clause.alternatives.iter().any(names_input);
+        if check == Check::Project && input {
             continue;
         }
         let mut alternatives = Vec::new();
         let mut current = false;
         for a in &clause.alternatives {
             alternatives.push(match a.kind {
+                atom_kind::USER if matches!(check, Check::Undo(_)) && names_input(a) => continue,
                 atom_kind::USER if names_current(a) => {
                     current = true;
                     continue;
@@ -100,11 +94,20 @@ fn resolve(
                 _ => return Err(unavailable()),
             });
         }
-        if current {
-            let mut carried = data.ok_or_else(unavailable)?.confidentiality().iter();
-            let Some(clause) = carried.find(|clause| carries(clause, &alternatives)) else {
+        if current || input {
+            let mut carried = data
+                .ok_or_else(unavailable)?
+                .confidentiality()
+                .iter()
+                .filter(|clause| carries(clause, &alternatives, input));
+            let Some(clause) = carried.next() else {
                 continue;
             };
+            // A stored clause has no input ID. Two sets of people can
+            // both fit the same role, so neither identifies its readers.
+            if input && carried.next().is_some() {
+                return Err(unavailable());
+            }
             alternatives.clone_from(clause);
         }
         result.label.confidentiality.push(alternatives);
@@ -152,8 +155,29 @@ fn resolve(
     Ok(result)
 }
 
+/// Whether the store can check this definition. It knows neither the principal
+/// nor the handler of an event, nor the people that an input names.
+pub fn is_checkable(definition: &PolicyDef) -> bool {
+    let key = (LineageId([0; 32]), PolicyId(0));
+    resolve(
+        key,
+        definition,
+        Some(&FactoredLabel::default()),
+        Check::Write,
+    )
+    .is_ok()
+}
+
+/// Whether the readers of a clause include the people of an input.
+fn names_input(atom: &PolicyAtom) -> bool {
+    atom.kind == atom_kind::USER
+        && atom.guards.is_empty()
+        && atom.evidence.is_empty()
+        && matches!(atom.parameters.as_slice(), [AtomParameter::Input { .. }])
+}
+
 /// Whether an atom stands for the current person.
-fn names_current(atom: &commonfabric_core_ir::plan::PolicyAtom) -> bool {
+fn names_current(atom: &PolicyAtom) -> bool {
     atom.guards.is_empty()
         && atom.evidence.is_empty()
         && matches!(
@@ -164,15 +188,13 @@ fn names_current(atom: &commonfabric_core_ir::plan::PolicyAtom) -> bool {
         )
 }
 
-/// Whether a clause consists of these alternatives and at most one more person.
-/// That person can already be one of the alternatives.
-fn carries(clause: &[Atom], alternatives: &[Atom]) -> bool {
+/// The current person contributes at most one reader. An input can name
+/// several. Either can repeat a person already named in the declaration.
+fn carries(clause: &[Atom], alternatives: &[Atom], input: bool) -> bool {
     let mut others = clause.iter().filter(|atom| !alternatives.contains(atom));
     alternatives.iter().all(|atom| clause.contains(atom))
-        && others
-            .next()
-            .is_none_or(|atom| matches!(atom, Atom::User(_)))
-        && others.next().is_none()
+        && others.clone().all(|atom| matches!(atom, Atom::User(_)))
+        && (input || others.nth(1).is_none())
 }
 
 // LABEL-53. A proposed conjunction must entail the live confidentiality
@@ -437,6 +459,19 @@ impl Policy {
             {
                 return Err(Error::WriteDenied(location));
             }
+            // A ceiling alone leaves no record of who the input named.
+            // An unrelated set of readers cannot stand in for that input.
+            if matches!(check, Check::Undo(_))
+                && Some(id) == ceiling
+                && ![p.declared_floor, p.existence, floor].contains(&Some(id))
+                && definition
+                    .confidentiality
+                    .clauses
+                    .iter()
+                    .any(|clause| clause.alternatives.iter().any(names_input))
+            {
+                return Err(Error::PolicyUnavailable(key));
+            }
             let rule = resolve(key, definition, Some(data), check)?;
             for required in rule.floor {
                 if !integrity_satisfies_floor(
@@ -455,8 +490,13 @@ impl Policy {
                 let mut dictionary = LabelDictionary::new();
                 let source = dictionary.intern(data.clone())?;
                 let destination = dictionary.intern(rule.label.clone())?;
-                if !dictionary.can_write_ids(&source, &destination)? {
-                    return Err(Error::WriteDenied(location));
+                if let commonfabric_core_kernel::Access::Refused(denied) =
+                    dictionary.check_write(&source, &destination)?
+                {
+                    return Err(Error::Label(
+                        location,
+                        Box::new(crate::schema::outcome::Reason::label(denied, None)),
+                    ));
                 }
             }
             if [p.declared_floor, p.existence, floor].contains(&Some(id))
@@ -500,7 +540,7 @@ impl Policy {
         store: &Store,
         relation: RelationKey,
         row: &Row,
-        evidence: &[IntegrityAtom],
+        undo: Option<PrincipalId>,
     ) -> Result<()> {
         let plan = self.plan(store, relation, row)?;
         self.check(
@@ -510,9 +550,9 @@ impl Policy {
                 id: row.id,
                 field: None,
             },
-            evidence,
+            &[],
             &self.class(row.labels.existence)?,
-            Check::Write,
+            undo.map_or(Check::Write, Check::Undo),
         )?;
         Ok(())
     }

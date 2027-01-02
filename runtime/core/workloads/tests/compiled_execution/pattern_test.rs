@@ -126,7 +126,7 @@ fn activation_refusals_and_deadline() {
     }
     let early = TEST
         .replace("hours: 25", "hours: 23")
-        .replace("refused(\"policy\")", "returns(undefined)");
+        .replace("refused(\"label\")", "returns(undefined)");
     let report = run(MAIN, &early, 9, None);
     assert_eq!(report.kind.exit_code(), 0, "{report}");
 }
@@ -220,6 +220,11 @@ fn fault_keeps_the_vm_cause() {
     let report = run(&main, TEST, 10, None);
     assert_eq!(report.kind, ResultKind::TestFailed, "{report}");
     assert!(report.to_string().contains("fault: Range"), "{report}");
+    let expected = TEST
+        .replace("})),", r#"})).refused("handler"),"#)
+        .replace("votes: 1", "votes: 0");
+    let report = run(&main, &expected, 10, None);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
 #[test]
@@ -295,8 +300,8 @@ fn reviewed_chain_checks_each_copy_before_publication() {
       const b=t.writer("b");
       const s=App({});
       return [
-        b.reviews(s.save,{title:"not mine"},"Save","SaveSurface",["SaveSurface"]).refused("policy"),
-        a.sends(s.save,{title:"unsigned"}).refused("policy"),
+        b.reviews(s.save,{title:"not mine"},"Save","SaveSurface",["SaveSurface"]).refused("evidence"),
+        a.sends(s.save,{title:"unsigned"}).refused("evidence"),
         a.reviews(s.save,{title:"wrong action"},"Other","SaveSurface",["SaveSurface"]).refused("evidence"),
         a.reviews(s.save,{title:"wrong surface"},"Save","Other",["SaveSurface"]).refused("evidence"),
         a.sees(s.attempts,0),
@@ -305,10 +310,10 @@ fn reviewed_chain_checks_each_copy_before_publication() {
         a.sees(s.attempts,1),
         a.sees(s.receipt,"draft"),
         // `saved` already has the certificate that a press gives `repeated`.
-        a.sends(s.repeat,{}).refused("policy"),
+        a.sends(s.repeat,{}).refused("evidence"),
         a.reviews(s.repeat,{},"Save","SaveSurface",["SaveSurface"]),
         a.sees(s.repeated,"draft"),
-        a.reviews(s.publish,{},"Publish","PublishSurface",["PublishSurface"]).refused("not-found"),
+        a.reviews(s.publish,{},"Publish","PublishSurface",["PublishSurface"]).refused("evidence"),
         a.reviews(s.review,{},"Review","ReviewSurface",["ReviewSurface"]).refused("evidence"),
         a.reviews(s.review,{},"Review","ReviewSurface",["Rendered","ReviewSurface"]).refused("evidence"),
         a.reviews(s.review,{},"Review","ReviewSurface",["ReviewSurface","Rendered"]),
@@ -342,14 +347,14 @@ fn owner_and_certified_writer_are_independent() {
         const c=t.owner("c");
         const s=App({});
         return [
-            b.sends(s.grant,{}).refused("policy"),
-            c.sends(s.grant,{}).refused("policy"),
-            a.sends(s.other,{}).refused("policy"),
+            b.sends(s.grant,{}).refused("evidence"),
+            c.sends(s.grant,{}).refused("evidence"),
+            a.sends(s.other,{}).refused("label"),
             a.sees(s.role,""),
-            a.sends(s.use,{}).refused("policy"),
+            a.sends(s.use,{}).refused("evidence"),
             a.sends(s.grant,{}),
-            a.sends(s.fixed,{}).refused("policy"),
-            b.sends(s.mix,{suffix:"!"}).refused("policy"),
+            a.sends(s.fixed,{}).refused("evidence"),
+            b.sends(s.mix,{suffix:"!"}).refused("evidence"),
             b.sends(s.use,{}),
             a.sees(s.used,"admin")
         ];
@@ -388,8 +393,8 @@ fn active_admin_role_certifies_only_the_authorized_assignment() {
             used:{subject:{name:""},displayName:""}
         });
         return [
-            a.sends(s.fake,{}).refused("policy"),
-            a.sends(s.use,{}).refused("policy"),
+            a.sends(s.fake,{}).refused("label"),
+            a.sends(s.use,{}).refused("evidence"),
             a.sends(s.grant,{}),
             a.sends(s.use,{}),
             a.sees(s.display,"Admin")
@@ -1397,9 +1402,9 @@ fn a_handler_uses_one_value_library_in_several_places() {
 const Scale=pattern((s:PatternState<{by:number}>)=>({result:s.by-3}));
 type State={ns:Default<number[],[]>;ends:Default<number[],[]>};
 const sort=handler<void,State>((_,s)=>{
- const least=s.ns.toSorted((a,b)=>(a-b)*Scale({by:4}).result).at(0)??0;
+ const least=(ns:readonly number[])=>ns.toSorted((a,b)=>(a-b)*Scale({by:4}).result).at(0)??0;
  const most=s.ns.toSorted((a,b)=>(a-b)*Scale({by:2}).result).at(0)??0;
- s.ends=[least,most];
+ s.ends=[least(s.ns),least(s.ns.filter(n=>n>2)),most];
 });
 export default pattern((s:PatternState<State>):{sort:Verb<void>;ends:number[]}=>({sort:sort(s),ends:s.ends}));"#,
         r#"import {test} from "@commonfabric/pattern-language/test";
@@ -1407,7 +1412,33 @@ import P from "./main.tsx";
 export const ends=test("ends",t=>{
  const a=t.owner("ada");
  const p=P({ns:[5,9,2]});
- return [a.sends(p.sort,undefined),a.sees(p.ends,[2,9])];
+ return [a.sends(p.sort,undefined),a.sees(p.ends,[2,5,9])];
+});"#,
+        42,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_page_with_a_computed_instance_keeps_its_button() {
+    let report = run(
+        r#"import {pattern,handler,UI,type Default,type InstanceRef,type JSX,type PatternState} from "@commonfabric/pattern-language";
+const Greeting=pattern((s:PatternState<{name:string}>)=>({result:"Hello "+s.name}));
+type Greets=InstanceRef<{result:string;[UI]?:JSX.Element}>;
+const Shown=pattern((s:PatternState<{greeting:Greets}>)=>({[UI]:<p>{s.greeting.result}</p>}));
+type State={name:Default<string,"Ada">};
+const rename=handler<void,State>((_,s)=>{s.name="Eve";});
+export default pattern((s:PatternState<State>)=>{
+ const greeting=Greeting({name:s.name});
+ return {name:s.name,[UI]:<main><Shown greeting={greeting}/><button onClick={rename(s)}>Rename</button></main>};
+});"#,
+        r#"import {test,button} from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const rename=test("rename",t=>{
+ const ada=t.owner("ada");
+ const page=Page({});
+ return [ada.sees(page.name,"Ada"),ada.presses(button("Rename",page)),ada.sees(page.name,"Eve")];
 });"#,
         42,
         None,

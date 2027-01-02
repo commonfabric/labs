@@ -1,5 +1,6 @@
 //! Exercises the portable receipt independently of subscriptions and server logs.
 
+use commonfabric_core_abi::outcome::ReceivedReason as Reason;
 use commonfabric_core_abi::outcome::*;
 use commonfabric_core_store::schema;
 
@@ -39,8 +40,8 @@ fn t_call_8_closed_classes_and_separate_observations() {
         (Dependency, Some(Detail::Dependency(vec![2]))),
         (Handler, Some(Detail::Handler(vec![0xd800]))),
         (
-            Policy,
-            Some(Detail::Policy(PolicyDetail {
+            Label,
+            Some(Detail::Policy(LabelDetail {
                 function: 1,
                 instruction: 2,
                 source: 3,
@@ -55,7 +56,7 @@ fn t_call_8_closed_classes_and_separate_observations() {
         (Session(SessionReason::Scope), None),
         (Unsupported(schema::outcome::Unsupported::Proposal), None),
     ] {
-        let reason = Reason::new(class);
+        let reason = Reason::plain(class);
         assert_eq!(reason.detail(), None);
         decisions.push(Disposition::Refused { reason });
         if let Some(detail) = detail {
@@ -117,7 +118,7 @@ fn unknown_class_skips_the_complete_detail() {
     assert_eq!(
         Response::decode(None, &bytes),
         Some(Response::Rejected {
-            reason: Reason::new(ReasonClass::Unknown(255))
+            reason: Reason::plain(ReasonClass::Unknown(255))
         })
     );
     bytes[1] = ReasonClass::NotFound.code();
@@ -141,12 +142,12 @@ fn an_unknown_case_keeps_its_class() {
             ReasonClass::Unsupported(Unsupported::Other),
         ),
     ] {
-        let reason = Reason::new(class);
+        let reason = Reason::plain(class);
         let mut bytes = Response::Rejected { reason }.encode().unwrap();
         // Tag, class and the length of the case, which is one byte.
         assert_eq!(bytes[2..7], [1, 0, 0, 0, 0]);
         bytes[6] = 255;
-        let reason = Reason::new(shown);
+        let reason = Reason::plain(shown);
         assert_eq!(
             Response::decode(None, &bytes),
             Some(Response::Rejected { reason })

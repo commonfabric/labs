@@ -263,6 +263,8 @@ impl Lower<'_, '_> {
         let settled = receive.param(response);
         self.sinks.push(Sink {
             write: false,
+            membership: false,
+            observes_replaced: false,
             direct: None,
             site: receive.site(),
             name: format!("response from {sink}"),
@@ -272,6 +274,7 @@ impl Lower<'_, '_> {
             earlier: Rc::default(),
             destination: Trace::new(),
             ceiling: vec![],
+            writers: None,
             dynamic: true,
         });
         let published = receive.push(

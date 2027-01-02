@@ -4,8 +4,8 @@ pub(crate) mod lock;
 mod session;
 pub use session::SessionIds;
 pub(crate) use session::{
-    MountIdentity, RoutedSession, RoutedSessions, checked_event_arguments, valid_principals,
-    valid_tab_values,
+    MountIdentity, RoutedSession, RoutedSessions, checked_event_arguments, take_called,
+    valid_principals, valid_tab_values,
 };
 
 use crate::{
@@ -15,6 +15,7 @@ use crate::{
 };
 use commonfabric_core_abi::resolve::{ExportKind, Kind, Resolved};
 use commonfabric_core_address::{Address, Authority, Entity, parse_strict};
+use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     roles::{Role, SpaceRoles, role},
     space_instance::{SPACE_LINEAGE, reserved_instance},
@@ -122,6 +123,12 @@ impl<'a> PathReader<'a> {
 /// person may read the stored reference.
 type Step = (Label, Option<Identifier>, bool);
 
+/// A wrapper reads its input at the fork, under its version on the branch.
+pub(crate) struct BranchInputs<'a> {
+    pub bindings: BTreeMap<InputId, Binding>,
+    pub lock: Option<&'a PlanLock>,
+}
+
 /// The instances that supply the exports which a wrapper does not declare.
 /// Bounds a lookup to sixteen installed edges. A repeated instance, a missing
 /// authenticated endpoint or an input that the reader may not read terminates
@@ -181,6 +188,50 @@ impl<'a> ExportPath<'a> {
         self.label.confidentiality.extend(label.confidentiality);
     }
 
+    /// Follows a wrapper that this event created. Its captured bindings
+    /// have already passed the checks on the provider and the interface.
+    pub(crate) fn created(
+        &mut self,
+        store: &Store,
+        id: Identifier,
+        hash: PlanHash,
+        plan: &ExecutablePlan,
+        bindings: &BTreeMap<InputId, Binding>,
+        staged: &[FactoredLabel],
+    ) -> HostResult<Option<Identifier>> {
+        let Some(input) = plan.interface.delegate else {
+            return Ok(None);
+        };
+        let Some(commonfabric_core_store::instances::Source::Instance(edge)) =
+            bindings.get(&input).map(|binding| &binding.source)
+        else {
+            return Ok(None);
+        };
+        if !self.visit(id)
+            || store
+                .read(|s| s.instance_label(Id::from_bytes(edge.instance)))?
+                .unwrap_or(0)
+                != 0
+        {
+            return Ok(None);
+        }
+        let Some((label, follows)) = self.reader.delegate_label(
+            store,
+            (id, hash, None),
+            plan,
+            input,
+            bindings,
+            (edge.label, staged),
+        )?
+        else {
+            self.hidden = true;
+            return Ok(None);
+        };
+        self.enter(label);
+        self.hidden = !follows;
+        Ok(follows.then_some(edge.instance))
+    }
+
     /// Goes on to the instance that the wrapper `id` names in the input whose
     /// fields it passes on.
     pub(crate) fn next(
@@ -190,6 +241,17 @@ impl<'a> ExportPath<'a> {
         hash: PlanHash,
         plan: &ExecutablePlan,
     ) -> HostResult<Option<Identifier>> {
+        self.next_at(store, id, hash, plan, None)
+    }
+
+    pub(crate) fn next_at(
+        &mut self,
+        store: &Store,
+        id: Identifier,
+        hash: PlanHash,
+        plan: &ExecutablePlan,
+        branch: Option<BranchInputs<'_>>,
+    ) -> HostResult<Option<Identifier>> {
         if !self.visit(id) {
             return Ok(None);
         }
@@ -197,7 +259,7 @@ impl<'a> ExportPath<'a> {
         let step = match known {
             Some(step) => step,
             None => {
-                let step = self.reader.step(store, id, hash, plan)?;
+                let step = self.reader.step(store, id, hash, plan, branch)?;
                 self.reader.steps.borrow_mut().insert(id, step.clone());
                 step
             }
@@ -221,6 +283,7 @@ impl PathReader<'_> {
         id: Identifier,
         hash: PlanHash,
         plan: &ExecutablePlan,
+        branch: Option<BranchInputs<'_>>,
     ) -> HostResult<Option<Step>> {
         use commonfabric_core_store::instances::Source;
         let Some(input) = plan.interface.delegate else {
@@ -235,14 +298,23 @@ impl PathReader<'_> {
         else {
             return Ok(None);
         };
+        let lock = branch.as_ref().and_then(|b| b.lock);
+        if branch.is_some() && lock.is_none() && !plan.policies.is_empty() {
+            // A protected input needs the declarations of the branch itself.
+            return Ok(None);
+        }
         let found = store.read(|s| {
-            let Some(child) = s.instance(Id::from_bytes(id))? else {
-                return Ok(None);
+            let bindings = if let Some(branch) = branch {
+                branch.bindings
+            } else {
+                let Some(child) = s.instance(Id::from_bytes(id))? else {
+                    return Ok(None);
+                };
+                if child.plan != hash || child.lineage != plan.header.lineage {
+                    return Ok(None);
+                }
+                s.authenticated_bindings(child)?
             };
-            if child.plan != hash || child.lineage != plan.header.lineage {
-                return Ok(None);
-            }
-            let bindings = s.authenticated_bindings(child)?;
             let edge = match bindings.get(&input).map(|b| &b.source) {
                 Some(Source::Instance(edge)) if edge.interface == interface.0 => {
                     let existence = s.instance_label(Id::from_bytes(edge.instance))?;
@@ -257,7 +329,14 @@ impl PathReader<'_> {
             return Ok(None);
         };
         let class = edge.map_or(0, |(_, class, _)| class);
-        let label = self.delegate_label(store, (id, hash), plan, input, &bindings, class)?;
+        let label = self.delegate_label(
+            store,
+            (id, hash, lock),
+            plan,
+            input,
+            &bindings,
+            (class, &[]),
+        )?;
         Ok(label.map(|(label, follows)| {
             let next = edge.filter(|(.., known)| *known && follows);
             (label, next.map(|(instance, ..)| instance), follows)
@@ -267,11 +346,11 @@ impl PathReader<'_> {
     fn delegate_label(
         &self,
         store: &Store,
-        (id, hash): (Identifier, PlanHash),
+        (id, hash, lock): (Identifier, PlanHash, Option<&PlanLock>),
         plan: &ExecutablePlan,
         input: InputId,
         bindings: &BTreeMap<InputId, Binding>,
-        class: LabelClassId,
+        (class, staged): (LabelClassId, &[FactoredLabel]),
     ) -> HostResult<Option<(Label, bool)>> {
         use crate::{
             directory::application::{input_columns, inputs},
@@ -279,13 +358,21 @@ impl PathReader<'_> {
         };
         // Use the same lock for the protected column and the lists that name its
         // readers. A save and a release can have different locks for one plan.
+        let installed;
         let (policies, lock) = if plan.policies.is_empty() {
             (vec![], None)
         } else {
-            let Some(lock) = installed_lock(store, hash)? else {
-                return Ok(None);
+            let lock = match lock {
+                Some(lock) => lock,
+                None => {
+                    installed = installed_lock(store, hash)?;
+                    let Some(lock) = installed.as_ref() else {
+                        return Ok(None);
+                    };
+                    lock
+                }
             };
-            let columns = input_columns(plan, &lock, bindings);
+            let columns = input_columns(plan, lock, bindings);
             let column = columns.as_ref().and_then(|columns| columns.get(&input));
             let Some(policies) = inputs::policies(plan, column) else {
                 return Ok(None);
@@ -295,7 +382,10 @@ impl PathReader<'_> {
         if class == 0 && policies.is_empty() {
             return Ok(Some((Label::default(), true)));
         }
-        let mut labels = LabelStore::open(store)?;
+        let mut labels = store.read(|s| Ok(LabelStore::load(s)))??;
+        for label in staged {
+            labels.stage_class(label)?;
+        }
         let executable = plan;
         let roles = store.read(|s| {
             let plan = |hash| {
@@ -307,8 +397,7 @@ impl PathReader<'_> {
             };
             let id = Id::from_bytes(id);
             let lenders = inputs::lenders(executable, bindings);
-            let present =
-                inputs::Present::stored(s, executable, lock.as_ref(), id, bindings, &lenders)?;
+            let present = inputs::Present::stored(s, executable, lock, id, bindings, &lenders)?;
             inputs::policy_roles(s, &mut labels, &policies, bindings, &present, plan, |_| {})
         })?;
         Ok(self.input_label(&policies, &inputs::people(roles), class, &labels))

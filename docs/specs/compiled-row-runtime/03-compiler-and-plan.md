@@ -363,7 +363,10 @@ struct Plan {
   source (XSPACE-39).
 - **PLAN-19.** A plan refers to another plan only by hash, in a sub-plan
   use. Installing a plan installs the plans it uses. The same sub-plan used
-  at two sites is stored once.
+  at two sites is stored once. A handler's `createSpace` site marks its
+  sub-plan use as the root of a new space (SPACE-4). The verifier requires
+  a linked plan and no supplied bindings. The site cannot stand for a
+  pattern reference or a template application.
 - **PLAN-88.** A site that applies a pattern reference names no plan. It
   states the interface it asks for: the inputs it supplies and the exports
   it reads. The plan applied is the one the reference names when the site
@@ -817,8 +820,10 @@ error: this write to a field anyone in the space may read reveals whether
   | Decided at run time | Paths disagree, the final batch can change the verdict, or a term is `Dynamic` or depends on a row's label, a grant, the acting principal, the label of an argument, a time such as an expiry, or the recipient of a sink | The site compiles, the check runs at commit, and the site's influences are kept to explain a refusal (PLAN-82) |
 
   A write's reaching paths describe the assignment. Admission can also
-  depend on subsequent observations and the prior labels of other fields
-  overwritten in the same batch. An early return can commit the batch.
+  depend on subsequent observations. If the batch replaces a collaborative
+  text, its label contributes too. A write to a shared field whose readers
+  or list limit name the acting person can depend on the replaced value's label
+  at run time (LABEL-131). An early return can commit the batch.
   A fault abandons it. A static allowance must cover the observations at
   admission on every normal completion that includes the write.
 

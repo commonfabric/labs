@@ -574,7 +574,11 @@ fn provider_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBi
         Source::Query { query_id, .. } => {
             let id = QueryId(*query_id);
             let columns = edge.binding.fields.values().copied().map(FieldId).collect();
-            query_fits(old, id, new, id, &columns)
+            // The reader's own plan has the parameters of the query, also those that
+            // the core binds.
+            let parameters = old.queries.get(&id).zip(new.queries.get(&id));
+            parameters.is_some_and(|(a, b)| same_parameters(old, &a.parameters, new, &b.parameters))
+                && query_fits(old, id, new, id, &columns)
                 && old
                     .interface
                     .queries
@@ -671,7 +675,9 @@ fn own_scope(plan: &PlanSchema<'_>, relation: RelationId, field: FieldId) -> Opt
     plan.interface.field_scopes.get(&column).copied()
 }
 
+/// Compares two stored fields.
 fn field_fits(old: &PlanSchema<'_>, a: &FieldType, new: &PlanSchema<'_>, b: &FieldType) -> bool {
+    let (a, b) = (a.held(&old.types), b.held(&new.types));
     a.optional == b.optional && old.accepts_export(a.ty, new, b.ty)
 }
 
@@ -719,9 +725,11 @@ fn reference_fits(
             .get(id)
             .zip(relation.fields.get(&FieldId(column)))
             .is_some_and(|(local, actual)| {
-                accepts_field(reader, local, provider, &actual.ty)
+                let local = local.held(&reader.types);
+                let actual = actual.ty.held(&provider.types);
+                accepts_field(reader, &local, provider, &actual)
                     && (!(writable || writes.contains(id))
-                        || accepts_field(provider, &actual.ty, reader, local))
+                        || accepts_field(provider, &actual, reader, &local))
             })
     })
 }
@@ -938,9 +946,11 @@ fn handle_fits(
                     // child whose plan already differs does not stop other updates.
                     let scope = own_scope(provider, *id, field);
                     actual.fields.get(&field).is_some_and(|column| {
+                        let wanted = declared.ty.held(&reader.types);
+                        let given = column.ty.held(&provider.types);
                         declared.storage == column.storage
-                            && accepts_field(reader, &declared.ty, provider, &column.ty)
-                            && accepts_field(provider, &column.ty, reader, &declared.ty)
+                            && accepts_field(reader, &wanted, provider, &given)
+                            && accepts_field(provider, &given, reader, &wanted)
                     }) && (scope == own_scope(reader, *id, field)
                         || scope == own_scope(bound, *id, field))
                 });
@@ -1044,12 +1054,8 @@ fn minimum_fits(
             true
         };
     for field in minimum.outputs.values() {
+        let optional = field.ty.held(&reader.types).optional;
         if let Some(shape) = reader.field_result(field, provider) {
-            let optional = field.ty.optional
-                || matches!(
-                    reader.types[field.ty.ty.0 as usize],
-                    TypeDef::Optional { .. }
-                );
             if optional
                 && !bound
                     .interface
@@ -1070,7 +1076,11 @@ fn minimum_fits(
                 for (&column, f) in &output.fields {
                     if f.name.accepts(&field.name) {
                         contract.views.entry(view).or_default().insert(column);
-                        if copies {
+                        // A column that is copied whole can lack its value
+                        // only for a reader that expects this.
+                        let next = provider.interface.outputs.get(&view);
+                        let next = next.and_then(|output| output.fields.get(&column));
+                        if copies && (optional || next.is_some_and(|f| !f.ty.optional)) {
                             contract.read.insert((view, column));
                         }
                     }

@@ -266,16 +266,19 @@ pub trait SpaceCore {
         outcome: &[u8],
     ) -> HostResult<Outcome> {
         Ok(match log::EventOutcome::decode(outcome)? {
-            log::EventOutcome::Invocation { receipt, .. } => Outcome::Receipt(receipt),
+            log::EventOutcome::Invocation { receipt, .. } => Outcome::receipt(*receipt),
             log::EventOutcome::Accepted(allocations) => Outcome::Committed { allocations },
-            log::EventOutcome::Refused(reason) => Outcome::Receipt(Box::new(call::Outcome {
-                not_kept: vec![],
-                observation: None,
-                event: Some(event.client_event_id.clone()),
-                request: None,
-                generation: 0,
-                disposition: reason.disposition(),
-            })),
+            log::EventOutcome::Refused(reason) => Outcome::Receipt(Box::new(
+                call::Outcome {
+                    not_kept: vec![],
+                    observation: None,
+                    event: Some(event.client_event_id.clone()),
+                    request: None,
+                    generation: 0,
+                    disposition: reason.disposition(),
+                }
+                .into(),
+            )),
         })
     }
 }
@@ -488,6 +491,28 @@ impl Paused {
 }
 
 impl Running {
+    /// Reads the same durable cut as a new subscription.
+    pub(crate) fn check_file(
+        &mut self,
+        core: &mut ExecSpaceCore,
+        worlds: &mut crate::exec_core::Worlds,
+        actor: ActingSession,
+        at: &crate::directory::files::Location,
+        delivery: crate::directory::files::Delivery,
+    ) -> crate::directory::files::Rechecked {
+        let sequencer = Sequencer::resume(&mut self.store, &mut self.sequencing);
+        core.check_file(
+            CoreRead {
+                sequencer: &sequencer,
+                labels: &mut self.labels,
+                worlds,
+            },
+            actor,
+            at,
+            delivery,
+        )
+    }
+
     pub(crate) fn durable_batch(&mut self) -> HostResult<u64> {
         let sequencer = Sequencer::resume(&mut self.store, &mut self.sequencing);
         Ok(sequencer.durable().batch)

@@ -497,6 +497,12 @@ pub(super) fn project_with(
             }
             Json::Object(record)
         }
+        Value::Reason(reason) => {
+            return Err(format!(
+                "a value is unavailable ({})",
+                format!("{reason:?}").to_lowercase()
+            ));
+        }
         _ => return Err(format!("unsupported export {shape:?}")),
     })
 }
@@ -584,20 +590,18 @@ pub(super) fn normalize_fields(
                 if field.optional {
                     match &*v.value {
                         Value::Some(inner) => {
-                            let by = labels.observed(&v.label).map_err(|_| Refusal::Refused)?;
-                            let label = labels
-                                .passed_on(
-                                    &[&inner.label],
-                                    commonfabric_core_kernel::LedBy::Data(&by),
-                                )
-                                .map_err(|_| Refusal::Refused)?;
+                            let by = labels.observed(&v.label)?;
+                            let label = labels.passed_on(
+                                &[&inner.label],
+                                commonfabric_core_kernel::LedBy::Data(&by),
+                            )?;
                             *v = inner.clone();
                             v.label = label;
                         }
                         Value::Undefined => {
                             datum.label = labels
                                 .join_ids(&datum.label, &v.label)
-                                .map_err(|_| Refusal::Refused)?;
+                                .map_err(Refusal::from)?;
                             values.remove(&id);
                             continue;
                         }

@@ -80,6 +80,7 @@ pub(super) struct Occurrence<'a> {
     pub template: TemplateId,
     /// The list item that it shows.
     pub row: Option<&'a OutputRow>,
+    pub arm: Option<&'a Rc<()>>,
     pub owner: Owner<'a>,
 }
 
@@ -213,6 +214,38 @@ impl Trees {
 }
 
 impl Trees {
+    /// Checks the rows of embedded controls and the verbs supplied by parents.
+    pub fn changed(&self, id: u32, old: &Self) -> bool {
+        let Some(old) = old.trees.get(&id) else {
+            return self.trees.contains_key(&id);
+        };
+        let Some(tree) = self.trees.get(&id) else {
+            return true;
+        };
+        match (&tree.windows, &old.windows) {
+            (Some(new), Some(old)) => new.changed(old),
+            (None, None) => {
+                tree.active.len() != old.active.len()
+                    || tree
+                        .active
+                        .iter()
+                        .zip(&old.active)
+                        .any(|(a, b)| a.key != b.key || a.hash != b.hash || a.verbs != b.verbs)
+                    || tree
+                        .composition
+                        .children()
+                        .map(|(slot, _)| slot)
+                        .ne(old.composition.children().map(|(slot, _)| slot))
+                    || tree
+                        .composition
+                        .children()
+                        .zip(old.composition.children())
+                        .any(|((_, a), (_, b))| a.changed(b))
+            }
+            _ => true,
+        }
+    }
+
     pub fn contains(&self, id: u32) -> bool {
         self.trees.contains_key(&id)
     }
@@ -237,6 +270,59 @@ impl Trees {
             .iter()
             .find(|context| context.hash == event.plan && context.instance == event.instance)
             .map(|context| &context.world)
+    }
+
+    /// Returns the painted world of an instance that one of the subscriptions
+    /// which `within` admits draws.
+    pub(super) fn drawn(
+        &self,
+        plan: PlanHash,
+        instance: &[u8],
+        within: impl Fn(u32) -> bool,
+    ) -> Option<&World> {
+        self.trees
+            .iter()
+            .filter(|(id, _)| within(**id))
+            .flat_map(|(_, tree)| &tree.active)
+            .find(|context| context.hash == plan && context.instance == instance)
+            .map(|context| &context.world)
+    }
+
+    /// The instances in the slots of the subscriptions that `within` admits, each
+    /// with its plan. This browser or the server draws them.
+    pub(super) fn instances(
+        &self,
+        within: impl Fn(u32) -> bool,
+    ) -> impl Iterator<Item = (&[u8], PlanHash)> {
+        let trees = self.trees.iter().filter(move |(id, _)| within(**id));
+        trees.flat_map(|(_, tree)| {
+            let active = tree.active.iter();
+            let here = active.map(|context| (context.instance.as_slice(), context.hash));
+            here.chain(tree.windows.iter().flat_map(projected::Windows::instances))
+        })
+    }
+
+    /// Keeps what an earlier page showed in its parts, without the data behind it.
+    /// A gesture on that page uses the data that the part has now.
+    pub(super) fn painted(mut self) -> Self {
+        for tree in self.trees.values_mut() {
+            tree.windows
+                .iter_mut()
+                .for_each(projected::Windows::painted);
+            for context in &mut tree.active {
+                *context = Rc::new(Context {
+                    view: context.view,
+                    key: context.key.clone(),
+                    hash: context.hash,
+                    instance: context.instance.clone(),
+                    world: Default::default(),
+                    visible: None,
+                    arrays: Default::default(),
+                    verbs: context.verbs.clone(),
+                });
+            }
+        }
+        self
     }
 
     pub fn remove(&mut self, id: u32) {
@@ -299,6 +385,7 @@ impl Trees {
             plan,
             template: node.template,
             row: node.row.as_ref(),
+            arm: node.arm.as_ref(),
             owner: Owner::Child(context),
         })
     }
@@ -448,6 +535,7 @@ impl Trees {
                     Change::Refused { .. }
                     | Change::Ended { .. }
                     | Change::Unreturned { .. }
+                    | Change::Restated { .. }
                     | Change::ViewRefused { .. }
                     | Change::Baseline
                     | Change::TextLost
@@ -490,6 +578,7 @@ pub(super) struct Library<'a> {
     minimum: PlanTable<(InterfaceId, Id), (ExportFieldId, Datum)>,
     pages: Vec<Page>,
     count: Cell<usize>,
+    public: TimedLabel,
 }
 
 type MemberText = ((InterfaceId, Id), (ExportFieldId, Datum));
@@ -631,9 +720,7 @@ impl<'a> Library<'a> {
                 continue;
             }
             let membership = crate::cfc::row_membership(evaluator.world, key, labels)?;
-            let existence = labels
-                .join_ids(&membership, &row.existence)
-                .map_err(|_| Refusal::Refused)?;
+            let existence = labels.join_ids(&membership, &row.existence)?;
             let mut fields = PlanTable::new();
             for (&field, value) in &row.fields {
                 let ty = &parent.relations[&key.relation].fields[&field].ty;
@@ -665,9 +752,7 @@ impl<'a> Library<'a> {
                     continue;
                 };
                 for row in &output.rows {
-                    let label = labels
-                        .join_ids(&output.existence, &row.record.label)
-                        .map_err(|_| Refusal::Refused)?;
+                    let label = labels.join_ids(&output.existence, &row.record.label)?;
                     for (&id, value) in row.fields()? {
                         let ty = fields.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?.ty;
                         member_text(parent, labels, &mut minimum, &label, ty, value, &|id| {
@@ -691,6 +776,7 @@ impl<'a> Library<'a> {
             minimum: crate::table(minimum),
             pages: crate::map_vec(0..256, |_| OnceCell::new()),
             count: Cell::new(0),
+            public: labels.public(),
         })
     }
     fn into_contexts(self) -> Vec<Rc<Context>> {
@@ -717,7 +803,7 @@ impl<'a> Library<'a> {
         });
         let hash = *matches.next().ok_or(Refusal::Missing)?;
         if matches.next().is_some() {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         Ok(hash)
     }
@@ -790,6 +876,7 @@ impl render::Snapshot for Library<'_> {
                 site,
                 owner,
                 target,
+                ..
             } => {
                 let hash = match target {
                     SubPlanTarget::Plan { hash } => *hash,
@@ -836,7 +923,13 @@ impl render::Snapshot for Library<'_> {
                 })
             })
             .unwrap_or(ViewId(0));
-        let mut world = self.bases.get(&hash).ok_or(Refusal::Missing)?.clone()?;
+        let mut world = self
+            .bases
+            .get(&hash)
+            .ok_or(Refusal::Missing)?
+            .as_ref()
+            .map_err(Refusal::withheld)?
+            .clone();
         // Copy only reachable rows, never the whole parent window per mount.
         let mut pending = Vec::with_capacity(inputs.len());
         for value in inputs.values() {
@@ -934,9 +1027,10 @@ impl render::Snapshot for Library<'_> {
                 world.inputs.insert(input, (row, field.field));
             }
         }
-        if matches!(key, ChildKey::Application { .. }) {
+        if let ChildKey::Application { named, .. } = key {
+            world.own_created_instances(plan, collection, &self.public);
             let passed = |id: &InputId| inputs.contains_key(id) || world.inputs.contains_key(id);
-            let left_out = crate::eval::left_out(plan, passed).map(|id| (id, collection));
+            let left_out = crate::eval::left_out(plan, *named, passed).map(|id| (id, collection));
             world.left_out = left_out.collect();
         }
         apply_session(
@@ -1028,6 +1122,7 @@ impl render::Snapshot for Library<'_> {
         let mut visible = None;
         let mut failed = PlanSet::new();
         let replay = Replay {
+            through: u64::MAX,
             request: self.subscription,
             local: self.state,
             plan: &verified,

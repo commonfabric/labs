@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "ahash"
 version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -499,6 +505,7 @@ dependencies = [
  "commonfabric-core-oplib",
  "commonfabric-core-reference",
  "commonfabric-core-store",
+ "commonfabric-core-testgen",
  "commonfabric-core-verify",
  "rusqlite",
  "serde_json",
@@ -635,6 +642,7 @@ dependencies = [
  "commonfabric-core-protocol",
  "commonfabric-core-server",
  "commonfabric-core-store",
+ "commonfabric-core-testgen",
  "commonfabric-core-verify",
  "futures-util",
  "getrandom 0.4.4",
@@ -645,6 +653,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "mimalloc",
+ "miniz_oxide",
  "percent-encoding",
  "quinn",
  "rayon-core",
@@ -1795,6 +1804,15 @@ name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+
+[[package]]
+name = "miniz_oxide"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
+dependencies = [
+ "adler2",
+]
 
 [[package]]
 name = "mio"

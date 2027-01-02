@@ -463,6 +463,7 @@ export interface MountAddress {
 
 export type DeliveredMount =
   | number
+  | { parent: number; index: number }
   | MountAddress & {
     windows: ReturnType<typeof readWindows>;
   };
@@ -514,7 +515,7 @@ function mountedWindows(r: FrameReader): DeliveredMount[] {
     r.blob();
   });
   // Reserved input counts introduce the viewer role, space members,
-  // undrawn slots and mounted views, in that order.
+  // undrawn slots, removed rows and mounted views, in that order.
   let count = r.u32();
   if (count === 0xffff_fffe) {
     r.u8();
@@ -531,10 +532,15 @@ function mountedWindows(r: FrameReader): DeliveredMount[] {
     r.list(() => r.bytes(44));
     count = r.u32();
   }
+  if (count === 0xffff_fffb) {
+    r.list(() => r.bytes(32));
+    count = r.u32();
+  }
   const mounts = count === 0xffff_ffff
     ? r.list(() => {
       const parent = r.u32();
       if (parent === 0xffff_ffff) return r.u32();
+      if (parent === 0xffff_fffe) return { parent: r.u32(), index: r.u32() };
       const step = {
         template: r.u32(),
         row: r.bytes(32).toHex(),

@@ -23,6 +23,18 @@ use commonfabric_core_store::{
 };
 use std::collections::BTreeMap;
 
+pub(super) fn check_bound(
+    floor: Option<&commonfabric_core_kernel::Label>,
+    destination: &commonfabric_core_kernel::Label,
+) -> Result<()> {
+    if let Some(reason) = crate::protocol::Reason::check_bound(floor, destination)
+        .map_err(commonfabric_core_store::labels::Error::from)?
+    {
+        return Err(AdminError::Denied(reason));
+    }
+    Ok(())
+}
+
 type Result<T> = std::result::Result<T, AdminError>;
 fn invalid() -> AdminError {
     ReasonClass::Invalid.into()
@@ -187,11 +199,10 @@ impl Live {
         {
             let get = |id| record.get(&id).ok_or_else(invalid);
             let label = number(get(2)?)?;
-            let classes = commonfabric_core_store::labels::LabelStore::open(self.core.store())
-                .map_err(|_| invalid())?;
+            let classes = commonfabric_core_store::labels::LabelStore::open(self.core.store())?;
             // An unknown class and one that the caller may not read have the
             // same answer.
-            let shape = classes.class_shape(label).ok_or(ReasonClass::Policy)?;
+            let shape = classes.class_shape(label).ok_or(ReasonClass::NotFound)?;
             if !shape.exchange_units().is_empty()
                 || !crate::describe::clearance(
                     peer.session.principal,
@@ -200,7 +211,7 @@ impl Live {
                 )
                 .allows(shape)
             {
-                return Err(ReasonClass::Policy.into());
+                return Err(ReasonClass::NotFound.into());
             }
             let limits = Label {
                 confidentiality: shape.confidentiality().to_vec(),
@@ -310,12 +321,7 @@ impl Live {
             let (_, target) = self
                 .visible_instance(peer, Id::from_bytes(fixed(first)?), None)
                 .ok_or(ReasonClass::NotFound)?;
-            if floor
-                .as_ref()
-                .is_some_and(|l| !commonfabric_core_kernel::can_write(l, &target))
-            {
-                return Err(ReasonClass::Policy.into());
-            }
+            check_bound(floor.as_ref(), &target)?;
         }
         if let Some(id) = branch {
             let view = self.branch(peer, id).ok_or(ReasonClass::NotFound)?;
@@ -405,8 +411,8 @@ impl Live {
                 if *root && !peer.access(self).is_some_and(|r| r.is_owner()) {
                     return Err(peer.missing_role(self, Role::Owner).into());
                 }
-                if *root && floor.is_some() {
-                    return Err(ReasonClass::Policy.into());
+                if *root {
+                    check_bound(floor.as_ref(), &Default::default())?;
                 }
                 let lineage = LineageId(fixed(first)?);
                 let (hash, plan) = self.core.creation_plan(actor, lineage)?;
@@ -642,36 +648,31 @@ impl Live {
                     .directory
                     .upgrade()
                     .ok_or(ReasonClass::Guard)?;
-                let result = self.core.merge_branch_event(
-                    session,
-                    id,
-                    time,
-                    |report| merge_value(&report.outcomes),
-                    |input| match input {
-                        Replay::Apply(core, event) => directory.replay_apply(
-                            core,
-                            &mut releases,
-                            peer,
-                            event,
-                            self.instance,
-                            id,
-                        ),
-                        Replay::Save(save) => {
-                            super::source::replay(save, compiled, peer, &mut previous)
-                        }
-                        Replay::Event(store, e) => {
-                            let policy = &directory.policy;
-                            self.application.replay(
-                                &self.notes,
-                                store,
+                let result = (|| {
+                    let mut merge = self.core.begin_merge(session, id, time)?;
+                    while let Some(mut replay) = merge.next(self, |live| &mut live.core)? {
+                        let (live, step) = replay.parts();
+                        let result = match step.input(&mut live.core) {
+                            Ok(Replay::Apply(core, event)) => directory.replay_apply(
+                                core,
+                                &mut releases,
                                 peer,
-                                e,
-                                (id, self.generation),
-                                policy,
-                            )
-                        }
-                    },
-                );
+                                event,
+                                live.instance,
+                                id,
+                            ),
+                            Ok(Replay::Save(save)) => {
+                                super::source::replay(save, compiled, peer, &mut previous)
+                            }
+                            Ok(Replay::Removed) => Ok(EventOutcome::Accepted(vec![])),
+                            Ok(Replay::Event(..)) => live.replay(peer, step, id, &directory.policy),
+                            Err(error) => Err(error),
+                        };
+                        replay.record(result)?;
+                    }
+                    let value = merge_value(&merge.report().outcomes);
+                    merge.finish(&mut self.core, value)
+                })();
                 // Each replayed release commits independently of later steps.
                 // Checkpoint even a committed prefix before leaving the turn.
                 if !releases.is_empty() {

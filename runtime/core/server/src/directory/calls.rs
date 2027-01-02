@@ -138,12 +138,15 @@ impl Shared {
                 }
                 Ok(delivery)
             };
-            let Some(delivery) = self.call_turn(route, source, next).await? else {
+            let Some(mut delivery) = self.call_turn(route, source, next).await? else {
                 return Ok(());
             };
             let mut slot = admitted.take();
             let receive = move |shared: &Arc<Self>, turn: &mut Turn| {
-                let delivered = shared.receive_call(turn, &delivery, &mut slot)?;
+                let delivered = match delivery.create(shared, turn)? {
+                    Some(answer) => answer,
+                    None => shared.receive_call(turn, &delivery, &mut slot)?,
+                };
                 Ok((delivery, delivered, slot))
             };
             let (delivery, delivered, slot) = self.call_turn(route, destination, receive).await?;
@@ -273,7 +276,7 @@ impl Shared {
     }
 
     /// Runs a call in the space that has the turn.
-    fn receive_call(
+    pub(super) fn receive_call(
         self: &Arc<Self>,
         turn: &mut Turn,
         delivery: &Delivery,
@@ -332,6 +335,9 @@ impl Shared {
             self.publish_home(id, &mut turn.slot)?;
         }
         updated?;
+        if let Some(live) = &turn.slot.live {
+            self.deliver_calls(id, &live.application.calls.routes);
+        }
         delivered.ok_or_else(|| "Missing call answer".into())
     }
 }

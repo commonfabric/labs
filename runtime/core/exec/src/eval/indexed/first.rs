@@ -43,6 +43,9 @@ impl Evaluator<'_> {
             return Ok(None);
         };
         let relation = window.relation;
+        if self.plan.relations[&relation].scope != Scope::PerSpace {
+            return Ok(None);
+        }
         let key = access.source.relation();
         if key.lineage != self.plan.header.lineage || key.relation != relation {
             return Err(Refusal::InvalidInput);
@@ -65,16 +68,11 @@ impl Evaluator<'_> {
         let order_classes = access.source.classes(window.index, now)?;
         let mut observation = crate::cfc::membership(self.world, relation, labels)?;
         for class in classes.iter().chain(&order_classes) {
-            let label = access.classes.get(class).ok_or(Refusal::Refused)?;
-            if !labels
-                .can_access_id(self.session.clearance(), label)
-                .map_err(|_| Refusal::Refused)?
-            {
-                return Err(Refusal::Refused);
+            let label = access.classes.get(class).ok_or(Refusal::Unavailable)?;
+            if !labels.can_access_id(self.session.clearance(), label)? {
+                return Err(Refusal::Unavailable);
             }
-            observation = labels
-                .join_ids(&observation, label)
-                .map_err(|_| Refusal::Refused)?;
+            observation = labels.join_ids(&observation, label)?;
         }
         let count = count as usize;
         let mut order = WindowRead::new(window.index, 1);

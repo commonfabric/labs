@@ -1,9 +1,10 @@
 //! What a text index holds of one stored row.
 //!
-//! A search over a `filter` or a `map` reads the index of the collection
-//! beneath it (SEARCH-38, SEARCH-39). The functions of the search then run
-//! when a row is written, on that row alone. A change to the keys or to the
-//! classes that this module gives needs a new `search::FORMAT`.
+//! A search over a `filter` or a `map` normally reads the collection's index
+//! (SEARCH-38, SEARCH-39). Its functions run on each row when it is written.
+//! If a reference they read can be absent for this reader, the search scans
+//! the reader's rows instead. A change to the keys or to the classes that
+//! this module gives needs a new `search::FORMAT`.
 
 use super::*;
 use crate::{World, client};
@@ -27,6 +28,9 @@ pub(super) struct Functions {
     /// Each comparison of a filter: the row's side and the parameter.
     pub parts: Vec<(FunctionId, QueryArgument)>,
     pub project: Option<FunctionId>,
+    /// The relations whose rows the optional references that the functions
+    /// read can name.
+    targets: BTreeSet<RelationId>,
     /// Every column that decides the document of a row.
     reads: PlanKeys<FieldId>,
 }
@@ -93,6 +97,7 @@ impl Functions {
             return None;
         }
         let mut reads = PlanKeys::new();
+        let mut targets = BTreeSet::new();
         let functions = [key]
             .into_iter()
             .chain(filter)
@@ -110,14 +115,34 @@ impl Functions {
             ) {
                 return None;
             }
-            reads.extend(plan.row_fields(function, relation, |_| true)?);
+            let fields = plan.row_fields(function, relation, |_| true)?;
+            let columns = &plan.relations[&relation].fields;
+            let types = fields.iter().map(|id| &columns[id].ty);
+            targets.extend(types.flat_map(|ty| client::optional_field_targets(plan, ty)));
+            reads.extend(fields);
         }
         Some(Self {
             key,
             filter,
             parts: parts.into_iter().map(|(f, p)| (f, p.clone())).collect(),
             project,
+            targets,
             reads,
+        })
+    }
+
+    /// Whether a reference that the functions read can name a row that this
+    /// reader does not find. It reads as absent then (DATA-15), and the
+    /// documents still have it, since removing its target writes no row here.
+    /// A document is made from the stored row alone, so it has the reference
+    /// also if the row is written while the target is gone. The documents are
+    /// therefore right again as soon as the reader finds every target.
+    pub fn outdated(&self, world: &World) -> bool {
+        self.targets.iter().any(|&relation| {
+            let mut gone = world.tombstones.range(RowKey::start(relation)..);
+            world.partial
+                || world.withholds_any(relation)
+                || gone.next().is_some_and(|(key, _)| key.relation == relation)
         })
     }
 
@@ -273,7 +298,7 @@ impl<'a> RowRun<'a> {
         let session = cfc::Session::authenticated(
             "".into(),
             public,
-            cfc::Access::default().clearances(0, Default::default()).0,
+            cfc::Stored::default().clearances(0, Default::default()).0,
             vec![],
             vec![],
             0,
@@ -312,7 +337,7 @@ impl<'a> RowRun<'a> {
         self.budget = self.budget.saturating_sub(run.fuel_used);
         self.reads
             .extend(run.observations.fields.keys().map(|(_, field)| *field));
-        run.result.map_err(|_| Refusal::Refused)
+        run.result.map_err(|_| Refusal::Unavailable)
     }
 
     fn constant(&self, id: ConstantId) -> Result<Value, Refusal> {

@@ -2,6 +2,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+#[path = "support/emptied_fields.rs"]
+mod emptied_fields;
 #[allow(dead_code)]
 #[path = "support/first_drawing.rs"]
 mod first_drawing;
@@ -691,7 +693,7 @@ async fn home_names_the_lifetime_limit_for_each_kind_of_delegation() {
             None,
         );
         let reply = invoke(&mut owner, request.clone()).await;
-        let expected = call::Reason::detailed(call::Detail::Limit {
+        let expected = call::ReceivedReason::detailed(call::Detail::Limit {
             limit: call::Limit::DelegationLifetimeMs,
             value,
         });
@@ -4718,8 +4720,10 @@ async fn mixed_merge(interrupt_replay: bool) {
     assert!(space.branches(actor).unwrap().is_empty());
 }
 
+/// A write on a branch can need a label class that no row of the space has yet, here for the
+/// place of a row in an index. The branch then stores the same row as the main line.
 #[tokio::test]
-async fn branch_refuses_an_uninstalled_index_visibility_join() {
+async fn branch_stores_a_new_label_class_of_an_index() {
     use commonfabric_core_ir::plan::{LineageId, RelationId};
     use commonfabric_core_kernel::{Atom, Clearance, IntegrityAtom, Label, make_principal};
     use commonfabric_core_store::{
@@ -4834,19 +4838,12 @@ export const List = pattern((s: PatternState<State>) => ({
         panic!()
     };
     let branch = u64::from_le_bytes(bytes.as_slice().try_into().unwrap());
-    let request = ClientMessage::Event(edit.clone())
+    let request = ClientMessage::Event(edit)
         .encode_scoped(Some(branch))
         .unwrap();
     let (reply, _) = FrameMessage::decode_batch(&exchange(&mut owner, request).await).unwrap();
-    let Outcome::Receipt(receipt) = &reply.replies[0].kind else {
-        panic!("{reply:?}")
-    };
-    assert_eq!(
-        receipt.disposition,
-        Disposition::Refused {
-            reason: call::Reason::new(ReasonClass::Unsupported(Unsupported::Branch))
-        }
-    );
+    assert_eq!(result(&reply), &Value::Unit);
+    let edit = unit_event(&mut owner, app, "edit", 7).await;
     assert_eq!(result(&invoke(&mut owner, edit).await), &Value::Unit);
     server.stop().await;
 
@@ -4861,8 +4858,9 @@ export const List = pattern((s: PatternState<State>) => ({
         .get(&store, actor, &clearance, relation, &row.id)
         .unwrap()
         .unwrap();
-    assert_eq!(saved.visibility, row.visibility);
-    assert_eq!(saved.fields, row.fields);
+    assert_ne!(saved.fields, row.fields);
+    assert_eq!(saved.visibility, main.visibility);
+    assert_eq!(saved.fields, main.fields);
 }
 
 #[tokio::test]
@@ -6598,7 +6596,7 @@ async fn instance_arguments_check_each_provider_as_the_current_reader() {
         .call(&join, args.clone(), [27; 32], &mut confirm)
         .await
         .unwrap();
-    assert_eq!(denied["class"], "policy", "{denied}");
+    assert_eq!(denied["class"], "label", "{denied}");
     commit(
         &mut owner,
         other,
@@ -6853,7 +6851,7 @@ async fn instance_exports_protect_private_reads_and_public_writes() {
     ));
     let denied = invoke(&mut owner, book.call("copy", 5, book.external())).await;
     assert!(
-        matches!(&denied.outcomes[0].kind, Outcome::Refused{reason} if reason.class()==ReasonClass::Policy),
+        matches!(&denied.outcomes[0].kind, Outcome::Refused{reason} if reason.class()==ReasonClass::Label),
         "{denied:?}"
     );
     assert_value(
@@ -6990,7 +6988,7 @@ async fn instance_arguments_require_session_delivery_and_respect_the_acts_for_fl
     ));
     let denied = invoke(&mut agent, book.call("append", 8, book.external())).await;
     assert!(
-        matches!(&denied.outcomes[0].kind, Outcome::Refused{reason} if reason.class()==ReasonClass::Policy),
+        matches!(&denied.outcomes[0].kind, Outcome::Refused{reason} if reason.class()==ReasonClass::Label),
         "{denied:?}"
     );
     let kept = invoke(&mut agent, book.call("keep", 9, book.external())).await;
@@ -7279,12 +7277,16 @@ mod cross_space_verbs;
 mod absent_instances;
 #[path = "support/absent_lists.rs"]
 mod absent_lists;
+#[path = "support/branched_instances.rs"]
+mod branched_instances;
 #[path = "support/edited_roles.rs"]
 mod edited_roles;
 #[path = "support/editor_page_instances.rs"]
 mod editor_page_instances;
 #[path = "support/event_calls.rs"]
 mod event_calls;
+#[path = "support/failed_calls.rs"]
+mod failed_calls;
 #[path = "support/failed_parts.rs"]
 mod failed_parts;
 #[path = "support/given_records.rs"]
@@ -7293,6 +7295,8 @@ mod given_records;
 mod instance_bindings;
 #[path = "support/interface_changes.rs"]
 mod interface_changes;
+#[path = "support/left_out_inputs.rs"]
+mod left_out_inputs;
 #[path = "support/linked_notes.rs"]
 mod linked_notes;
 #[path = "support/list_orders.rs"]
@@ -7313,6 +7317,8 @@ mod older_fields;
 mod older_indexes;
 #[path = "support/open_again.rs"]
 mod open_again;
+#[path = "support/optional_fields.rs"]
+mod optional_fields;
 #[path = "support/page_limits.rs"]
 mod page_limits;
 #[path = "support/pages_of_others.rs"]
@@ -7327,6 +7333,8 @@ mod part_requirements;
 mod plan_loads;
 #[path = "support/prediction_rows.rs"]
 mod prediction_rows;
+#[path = "support/private_instances.rs"]
+mod private_instances;
 #[path = "support/recompiled_plans.rs"]
 mod recompiled_plans;
 #[path = "support/refused_plans.rs"]
@@ -8150,7 +8158,7 @@ async fn an_agent_of_an_owner_forbids_runtime_relaxations_unless_its_reads_are_b
         let reply = invoke(&mut agent, state).await;
         if refused {
             let refusal = cross_space_verbs::refused(&reply.replies[0].kind);
-            assert_eq!(refusal, Some(ReasonClass::Policy), "{reply:?}");
+            assert_eq!(refusal, Some(ReasonClass::Label), "{reply:?}");
         } else {
             assert_eq!(result(&reply), &Value::Unit);
         }
@@ -8497,7 +8505,7 @@ async fn a_value_written_back_before_the_runtime_opens_a_field_stays_closed() {
     assert!(
         matches!(
             &receipt.disposition,
-            Disposition::Refused { reason } if reason.class() == ReasonClass::Policy
+            Disposition::Refused { reason } if reason.class() == ReasonClass::Label
         ),
         "{receipt:?}"
     );
@@ -8560,6 +8568,8 @@ export const Requests = pattern((s: PatternState<State>) => {{
         )
     };
     let done = || Value::text(&"done".into());
+    // For a person who may not know that the request was sent (LANG-136).
+    let waits = || Value::text(&"waits".into());
     for (n, first, second, write) in [
         (10, secret, public, true),
         (11, public, secret, true),
@@ -8603,12 +8613,12 @@ export const Requests = pattern((s: PatternState<State>) => {{
                 _ => second.1.to_owned(),
             };
             let mut reader = server.connect(3).await;
-            // The old row keeps its readers. After the rename, the view
-            // also needs the current request's input, which only the
-            // writer can read once they have stored it. An untouched
-            // default has no writer.
-            if first == secret || (revision > 1 && second == secret && write) {
+            // A stored input can itself be private. Otherwise the reader
+            // sees a private call as pending, even after a rename.
+            if write && (if revision == 1 { first } else { second }) == secret {
                 assert_hidden(&mut reader, app, state).await;
+            } else if first == secret {
+                assert_value(&rows(&mut reader, app, state, None).await, waits());
             } else {
                 assert_value(&rows(&mut reader, app, state, None).await, done());
             }
@@ -8648,5 +8658,16 @@ export const Requests = pattern((s: PatternState<State>) => {{
     }
 }
 
+#[allow(dead_code)]
+#[path = "support/bundle.rs"]
+mod bundle;
+#[allow(dead_code)]
+#[path = "support/gesture.rs"]
+mod gesture;
+#[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
 #[path = "support/referenced_rows.rs"]
 mod referenced_rows;
+#[path = "../../exec/tests/support/wrapped_fields.rs"]
+mod wrapped_fields;

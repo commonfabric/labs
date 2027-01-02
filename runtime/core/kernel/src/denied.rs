@@ -13,6 +13,9 @@ pub enum Check {
     /// Somebody who can read the field may not read the value.
     FieldReaders,
 
+    /// No declared writer matches the handler making this change.
+    Writer,
+
     /// The value lacks the required evidence. After `check_read` this also means
     /// that the person could read the value without the requirement. After
     /// `check_evidence` it says nothing about readers.
@@ -22,7 +25,10 @@ pub enum Check {
 /// A decision of the kernel against one value. It has no public constructor and
 /// cannot be copied, so one decision gives one refusal.
 #[derive(Debug, Eq, PartialEq)]
-pub struct Denied {
+pub struct Denied(Box<Decision>);
+
+#[derive(Debug, Eq, PartialEq)]
+struct Decision {
     check: Check,
     value: TimedLabel,
     field: Option<TimedLabel>,
@@ -30,18 +36,18 @@ pub struct Denied {
 
 impl Denied {
     pub fn check(&self) -> Check {
-        self.check
+        self.0.check
     }
 
     /// The label of the value. It can name people, so it goes only to somebody
     /// who may read the value.
     pub fn value(&self) -> &TimedLabel {
-        &self.value
+        &self.0.value
     }
 
     /// The label that the field declares, for a write.
     pub fn field(&self) -> Option<&TimedLabel> {
-        self.field.as_ref()
+        self.0.field.as_ref()
     }
 }
 
@@ -71,6 +77,32 @@ impl Recipient {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn may_send(self, delivered: &crate::Label) -> bool {
         self.accepts(delivered.confidentiality.is_empty())
+    }
+
+    /// Checks one transfer of already delivered inputs. Only a command
+    /// selected for this transfer can lift its author's restrictions.
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/166
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn may_leave<'a>(
+        self,
+        known: Option<&crate::Label>,
+        changes: bool,
+        mut commands: impl Iterator<Item = &'a crate::PromptSlotInfluence>,
+        release: Option<usize>,
+    ) -> Result<(), Check> {
+        let known = known.ok_or(Check::Readers)?;
+        if !self.may_send(known) {
+            let command = release.and_then(|index| commands.nth(index));
+            if !command.is_some_and(|command| {
+                command.role == crate::PromptSlotRole::DirectCommand
+                    && crate::links::may_lift(known, &command.subject)
+            }) {
+                return Err(Check::Readers);
+            }
+        } else if changes && !commands.any(|c| c.role == crate::PromptSlotRole::DirectCommand) {
+            return Err(Check::Integrity);
+        }
+        Ok(())
     }
 }
 
@@ -128,6 +160,29 @@ impl LabelDictionary {
         Ok(refused(Check::FieldReaders, value, Some(field)))
     }
 
+    /// Checks one clause of declared writers. Each alternative pairs the writer
+    /// with whether its required review, if any, is present. A missing review
+    /// matters only when the handler matches that alternative.
+    pub fn check_writer(
+        &self,
+        handler: Option<&crate::ref_writes::Writer>,
+        alternatives: impl Iterator<Item = (crate::ref_writes::Writer, bool)>,
+        value: &TimedLabel,
+    ) -> Access {
+        let mut missing = Check::Writer;
+        if let Some(handler) = handler {
+            for (writer, reviewed) in alternatives {
+                if crate::decisions::authorize_write(handler, &[writer]) {
+                    if reviewed {
+                        return Access::Allowed;
+                    }
+                    missing = Check::Integrity;
+                }
+            }
+        }
+        refused(missing, value, None)
+    }
+
     /// Decides whether the value has the evidence that `floor` requires. It does
     /// not decide whether anybody may read the value.
     pub fn check_evidence(&self, floor: &Clearance, value: &TimedLabel) -> Checked {
@@ -139,11 +194,11 @@ impl LabelDictionary {
 }
 
 fn refused(check: Check, value: &TimedLabel, field: Option<&TimedLabel>) -> Access {
-    Access::Refused(Denied {
+    Access::Refused(Denied(Box::new(Decision {
         check,
         value: value.clone(),
         field: field.cloned(),
-    })
+    })))
 }
 
 #[cfg(test)]
@@ -172,6 +227,41 @@ mod tests {
             Access::Allowed => None,
             Access::Refused(denied) => Some(denied.check()),
         }
+    }
+
+    #[test]
+    fn a_writer_has_to_match_both_the_artifact_and_the_symbol() {
+        use crate::ref_writes::Writer;
+        let labels = LabelDictionary::new();
+        let handler = Writer {
+            artifact: [1; 32],
+            symbol: 2,
+        };
+        let check = |artifact, symbol, reviewed| {
+            labels.check_writer(
+                Some(&handler),
+                std::iter::once((
+                    Writer {
+                        artifact: [artifact; 32],
+                        symbol,
+                    },
+                    reviewed,
+                )),
+                &labels.public(),
+            )
+        };
+        assert_eq!(check(1, 2, true), Access::Allowed);
+        assert_eq!(check_of(Ok(check(1, 2, false))), Some(Check::Integrity));
+        assert_eq!(
+            labels.check_writer(
+                Some(&handler),
+                [(handler, false), (handler, true)].into_iter(),
+                &labels.public()
+            ),
+            Access::Allowed
+        );
+        assert_eq!(check_of(Ok(check(1, 3, false))), Some(Check::Writer));
+        assert_eq!(check_of(Ok(check(2, 2, true))), Some(Check::Writer));
     }
 
     #[test]

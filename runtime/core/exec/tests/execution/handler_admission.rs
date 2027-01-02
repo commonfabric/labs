@@ -25,6 +25,7 @@ enum Expected {
     ReturnAfterRead,
     WriteRefused,
     Throw,
+    Computation,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -186,6 +187,37 @@ const run = handler<void, State>((_, s) => { BODY });"#;
         let run = evaluator
             .trace_handler(handler, args.clone(), 1, &mut labels, 65_536)
             .unwrap();
+        use commonfabric_core_store::schema::outcome::{Disposition, ReasonClass};
+        let invoke = |name: &str, labels: &mut LabelDictionary| {
+            let display = session(labels, name, 0);
+            evaluator.invoke(
+                handler,
+                args.clone(),
+                1,
+                labels,
+                65_536,
+                display.clearance(),
+            )
+        };
+        match expected {
+            Throw | Computation => {
+                assert!(
+                    matches!(invoke("alice", &mut labels), Err(Disposition::Refused { reason })
+                    if reason.class() == ReasonClass::Handler)
+                );
+                if private {
+                    assert!(matches!(
+                        invoke("bob", &mut labels),
+                        Err(Disposition::Undisclosed)
+                    ));
+                }
+            }
+            WriteRefused => assert!(
+                matches!(invoke("alice", &mut labels), Err(Disposition::Refused { reason })
+                if reason.class() == ReasonClass::Label)
+            ),
+            _ => {}
+        }
         let admitted = evaluator.run_handler(handler, args, 1, &mut labels, 65_536);
         assert_eq!(
             run.branch_label,
@@ -202,8 +234,12 @@ const run = handler<void, State>((_, s) => { BODY });"#;
                 let count = if let PublicWrites(n) = expected { n } else { 0 };
                 assert_eq!(run.changes.len(), count, "{input:?}");
             }
+            Computation => {
+                assert_eq!(admitted, Err(Refusal::Handler));
+                assert!(run.changes.is_empty());
+            }
             Throw => {
-                assert_eq!(admitted, Err(Refusal::Refused), "{input:?}");
+                assert_eq!(admitted, Err(Refusal::Handler), "{input:?}");
                 assert_eq!(
                     run.result.unwrap_err().fault,
                     RunFault::FailedAssertion("stop".into())
@@ -211,7 +247,11 @@ const run = handler<void, State>((_, s) => { BODY });"#;
                 assert!(run.changes.is_empty());
             }
             WriteRefused => {
-                assert_eq!(admitted, Err(Refusal::Refused), "{input:?}");
+                assert!(
+                    matches!(admitted, Err(Refusal::Observed(reason))
+                    if reason.class() == ReasonClass::Label),
+                    "{input:?}"
+                );
                 let first = &self.flows[0];
                 let site = InstructionSite {
                     function: FunctionId(first.function),
@@ -323,6 +363,9 @@ fn creates(
     .unwrap();
     // An application through a pattern reference has a site of its own.
     let mut reference = oracle_world(&world);
+    let allocate = std::rc::Rc::new(|_, _| Some(Id::from_bytes([93; 32])));
+    world.new_space = Some(allocate.clone());
+    reference.new_space = Some(allocate);
     for &site in plan.sub_plans.keys() {
         let ceiling = labels.public();
         world.destinations.insert(
@@ -367,6 +410,41 @@ fn creates(
         .unwrap();
     assert_eq!(run.fuel_used, expected.fuel_used);
     (run, expected)
+}
+
+#[test]
+fn create_space_returns_the_host_address_in_both_interpreters() {
+    let source = r#"
+import { createSpace, type Default, handler, type InstanceRef, pattern, type PatternState }
+  from "@commonfabric/pattern-language";
+type State = { count: Default<number, 0> };
+export const Room = pattern((s: PatternState<State>) => ({ count: s.count }));
+const add = handler<{}, State>((_, _s) => {
+  const room: InstanceRef<{ count: number }> = createSpace(Room);
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let (run, expected) = creates(
+        source,
+        Value::Record(Default::default()),
+        &mut LabelDictionary::new(),
+    );
+    run.result.unwrap();
+    expected.result.unwrap();
+    let runtime::Change::CreateInstance { instance, .. } = &run.changes[0].change else {
+        panic!("Expected a space creation");
+    };
+    assert_eq!(instance.instance(), Some(Id::from_bytes([93; 32])));
+    let oracle::Change::CreateInstance {
+        instance: other, ..
+    } = &expected.changes[0].change
+    else {
+        panic!("Expected a space creation");
+    };
+    assert_eq!(
+        &*other.value,
+        &oracle::Value::Reference(oracle::Reference::Handle(Id::from_bytes([93; 32])))
+    );
+    assert_eq!(instance.label, other.label);
 }
 
 fn private_label(labels: &mut LabelDictionary) -> commonfabric_core_kernel::TimedLabel {
@@ -615,6 +693,13 @@ export const App = pattern((s: PatternState<State>) => ({
 }
 
 #[test]
+fn a_computation_failure_belongs_to_the_handler_and_keeps_its_readers() {
+    let handler = Handler::guarded("if (s.secret > 0) { s.visible = Number(BigInt('12a')); }");
+    handler.check(OPEN_ONE, false, Computation);
+    handler.check(OPEN_ONE, true, Computation);
+}
+
+#[test]
 fn an_early_return_can_skip_the_public_write() {
     let handler = Handler::guarded("if (s.gate) { if (read(s) > 0) return; } s.visible = 1;");
     assert_eq!(handler.flows[0].decision, Decision::DecidedAtRunTime);
@@ -635,11 +720,37 @@ fn a_late_observation_affects_a_write_staged_before_the_guard() {
 }
 
 #[test]
-fn admission_observes_the_previous_label_of_another_overwritten_field() {
-    let handler = Handler::guarded("s.visible = 1; s.secret = 2;");
-    handler.check(CLOSED, false, PublicWrites(2));
-    handler.check(CLOSED, true, WriteRefused);
-    assert_eq!(handler.flows[0].decision, Decision::DecidedAtRunTime);
+fn a_replaced_value_does_not_limit_the_other_writes() {
+    for policy in ["MaxConfidentiality", "Confidential"] {
+        for body in [
+            "s.visible = 1; s.secret = 2;",
+            "s.secret = 2; s.visible = 1;",
+        ] {
+            let handler = Handler::guarded_by(policy, body);
+            for private in [false, true] {
+                handler.check(CLOSED, private, PublicWrites(2));
+            }
+            for flow in &handler.flows {
+                assert_eq!(flow.decision, Decision::Allowed, "{policy} {body}");
+            }
+        }
+    }
+}
+
+/// Only the replacing itself is free. Whatever reads the private value, also
+/// to compute the next one, still limits both writes.
+#[test]
+fn a_read_of_the_replaced_value_limits_the_other_writes() {
+    for read in [
+        "if (s.secret > 0) { s.visible = 1; s.secret = 2; }",
+        "s.visible = 1; s.secret += 1;",
+        "s.secret += 1; s.visible = 1;",
+        "s.visible = 1; s.secret = s.secret + 1;",
+    ] {
+        let handler = Handler::guarded(&format!("if (s.gate) {{ {read} }}"));
+        handler.check(OPEN_ONE, false, PublicWrites(2));
+        handler.check(OPEN_ONE, true, WriteRefused);
+    }
 }
 
 #[test]

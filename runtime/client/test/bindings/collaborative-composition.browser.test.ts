@@ -201,8 +201,8 @@ describe("collaborative-composition", { ignore: unitOnly }, () => {
         fixture.compose(" an");
         fixture.editor.settle({
           kind: "refused",
-          clientEventId: "event1",
-          reason: { class: "policy" },
+          clientEventId: fixture.ids[0]!,
+          reason: { class: "label" },
           generation: 0n,
         });
       });
@@ -219,8 +219,8 @@ describe("collaborative-composition", { ignore: unitOnly }, () => {
         fixture.compose(" an");
         fixture.editor.settle({
           kind: "refused",
-          clientEventId: "event1",
-          reason: { class: "policy" },
+          clientEventId: fixture.ids[0]!,
+          reason: { class: "label" },
           generation: 0n,
         });
         fixture.input().dispatchEvent(new CompositionEvent("compositionend"));
@@ -235,7 +235,7 @@ describe("collaborative-composition", { ignore: unitOnly }, () => {
       await page.keyboard.type("!");
       await page.evaluate(async () => {
         fixture.compose(" an");
-        fixture.refused("event1");
+        fixture.refused(fixture.ids[0]!);
         const first = fixture.snapshot(4, "Bring cups");
         fixture.input().dispatchEvent(new CompositionEvent("compositionend"));
         await first;
@@ -252,7 +252,7 @@ describe("collaborative-composition", { ignore: unitOnly }, () => {
       await page.keyboard.press("ControlOrMeta+A");
       await page.keyboard.press("Delete");
       const value = await page.evaluate(async () => {
-        fixture.refused("event1");
+        fixture.refused(fixture.ids[0]!);
         fixture.insert(5, 10, " and tea");
         await fixture.snapshot(5, "Bring cups and tea");
         return fixture.input().value;
@@ -325,8 +325,8 @@ describe("collaborative-composition", { ignore: unitOnly }, () => {
         fixture.compose(" an");
         fixture.editor.settle({
           kind: "refused",
-          clientEventId: "event1",
-          reason: { class: "policy" },
+          clientEventId: fixture.ids[0]!,
+          reason: { class: "label" },
           generation: 0n,
         });
         fixture.connection.open = false;
@@ -346,7 +346,7 @@ describe("collaborative-composition", { ignore: unitOnly }, () => {
       await page.keyboard.type("!");
       await page.evaluate(() => {
         fixture.compose(" an");
-        fixture.insert(5, 10, "!", "event1");
+        fixture.insert(5, 10, "!", fixture.ids[0]!);
         fixture.insert(6, 0, "Hi! ");
         fixture.input().dispatchEvent(new CompositionEvent("compositionend"));
       });
@@ -382,7 +382,7 @@ describe("collaborative-composition", { ignore: unitOnly }, () => {
         fixture.insert(5, 0, "Please. ");
         const released = Promise.withResolvers<void>();
         fixture.editor.dispose(released.resolve);
-        fixture.insert(6, 18, " an", "event1");
+        fixture.insert(6, 18, " an", fixture.ids[0]!);
         await released.promise;
         return {
           unsaved: fixture.unsaved,

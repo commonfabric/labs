@@ -55,7 +55,7 @@ fn reviewed(outcome: Outcome) -> Result<(), ReviewError> {
     match outcome.disposition {
         Disposition::Committed { .. } => Ok(()),
         Disposition::Refused { reason } => Err(ReviewError::Refused(reason)),
-        _ => Err(ReviewError::Refused(Reason::new(ReasonClass::Unavailable))),
+        _ => Err(ReviewError::Refused(Reason::unavailable())),
     }
 }
 
@@ -144,22 +144,22 @@ impl SpaceInstance {
         &self,
         actor: PrincipalId,
         now_ms: i64,
-    ) -> Result<Vec<InvitationSummary>, ReasonClass> {
+    ) -> Result<Vec<InvitationSummary>, Reason> {
         self.invitation_owner(actor)?;
-        store::invitations(&self.store, actor, now_ms).map_err(|_| ReasonClass::Unavailable)
+        store::invitations(&self.store, actor, now_ms).map_err(|_| Reason::unavailable())
     }
 
     /// Returns the owner's redemption history in membership order.
-    pub fn redemptions(&self, actor: PrincipalId) -> Result<Vec<Redemption>, ReasonClass> {
+    pub fn redemptions(&self, actor: PrincipalId) -> Result<Vec<Redemption>, Reason> {
         self.invitation_owner(actor)?;
-        store::redemptions(&self.store, actor).map_err(|_| ReasonClass::Unavailable)
+        store::redemptions(&self.store, actor).map_err(|_| Reason::unavailable())
     }
 
-    fn invitation_owner(&self, actor: PrincipalId) -> Result<(), ReasonClass> {
+    fn invitation_owner(&self, actor: PrincipalId) -> Result<(), Reason> {
         if self.role(actor) == Some(Role::Owner) {
             Ok(())
         } else {
-            Err(ReasonClass::NotFound)
+            Err(Reason::not_found())
         }
     }
 
@@ -232,7 +232,7 @@ impl SpaceInstance {
         id: InvitationId,
     ) -> Result<(), ReviewError> {
         self.invitation_owner(session.principal)
-            .map_err(|c| ReviewError::Refused(Reason::new(c)))?;
+            .map_err(ReviewError::Refused)?;
         let call = self.invocation(
             session.principal,
             SpaceVerbId::Withdraw,
@@ -254,10 +254,10 @@ impl SpaceInstance {
         id: InvitationId,
         secret: Option<&[u8]>,
         now_ms: i64,
-    ) -> Result<Redeemed, ReasonClass> {
-        let miss = ReasonClass::NotFound;
+    ) -> Result<Redeemed, Reason> {
+        let miss = Reason::not_found;
         let presented = match secret {
-            Some(bytes) => Some(Presentation::new(self.space_id(), id, bytes).ok_or(miss)?),
+            Some(bytes) => Some(Presentation::new(self.space_id(), id, bytes).ok_or_else(miss)?),
             None => None,
         };
         let out = self
@@ -269,19 +269,19 @@ impl SpaceInstance {
                 SpaceVerb::Redeem(id, secret).args_digest(),
                 now_ms,
             )
-            .map_err(|_| miss)?;
+            .map_err(|_| miss())?;
         let Disposition::Committed {
             result: Shown::Value(Value::Record(fields)),
             ..
         } = out.disposition
         else {
-            return Err(miss);
+            return Err(miss());
         };
         let role = match fields.get(&1) {
             Some(Value::Enum(1)) => Role::Reader,
             Some(Value::Enum(2)) => Role::Writer,
             Some(Value::Enum(3)) => Role::Owner,
-            _ => return Err(miss),
+            _ => return Err(miss()),
         };
         Ok(Redeemed {
             role,

@@ -7,7 +7,7 @@ use commonfabric_core_exec::runtime::{Change as Edit, Run};
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::TimedLabel;
 use commonfabric_core_oplib::Fuel;
-use commonfabric_core_store::schema::outcome::{Detail, Disposition, Reason, ReasonClass};
+use commonfabric_core_store::schema::outcome::{Disposition, Reason, ReasonClass};
 use commonfabric_core_verify::InstalledPlan;
 
 const JSON_PAGE: &str = r#"
@@ -45,8 +45,15 @@ impl App {
         let installed =
             InstalledPlan::install(&compiled.plan_bytes, PlanHash(compiled.plan_hash)).unwrap();
         let plan = installed.verified().executable();
+        let lock = &compiled.updated_lock;
+        // The columns of a list are no state of the pattern.
+        let state = |relation: &&RelationId| {
+            let mut names = lock.fields[&relation.0].active.keys();
+            let path = |name| format!("state:{}.{name}", compiled.root);
+            names.all(|name| lock.exports.active.contains_key(&path(name)))
+        };
         let row = RowKey {
-            relation: *plan.relations.keys().next().unwrap(),
+            relation: *plan.relations.keys().find(state).unwrap(),
             id: Id::from_bytes([11; 32]),
         };
         let mut labels = LabelDictionary::new();
@@ -60,7 +67,6 @@ impl App {
             &mut world,
         )
         .unwrap();
-        let lock = &compiled.updated_lock;
         let mut fields = BTreeMap::new();
         for (name, &id) in &lock.fields[&row.relation.0].active {
             fields.insert(FieldId(id), Datum::new(text(""), public.clone()));
@@ -1085,12 +1091,13 @@ fn a_json_refusal_is_disclosed_only_to_a_reader_of_the_text() {
                 Disposition::Undisclosed
             } else if (owner, name) == ("bob", "reload") {
                 // Alice cannot read the field that her event names.
-                Disposition::Refused {
-                    reason: Reason::new(ReasonClass::NotFound),
-                }
+                assert!(
+                    matches!(outcome, Some(Disposition::Refused { reason }) if reason.class() == ReasonClass::Label)
+                );
+                continue;
             } else {
                 Disposition::Refused {
-                    reason: Reason::detailed(Detail::Handler(message.encode_utf16().collect())),
+                    reason: Reason::message(message.encode_utf16().collect()),
                 }
             };
             assert_eq!(outcome, Some(expected), "{owner} {viewer} {name}");

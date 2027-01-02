@@ -278,6 +278,9 @@ impl Subscription {
         peer: &Peer,
         parameters: &[u8],
     ) -> Option<Vec<Activation>> {
+        if self.window.plan.rules.is_empty() {
+            return None;
+        }
         Self::activation_for(
             live,
             self.instance(),
@@ -465,6 +468,7 @@ impl Activation {
             limit.as_ref(),
             true,
             reader.payer,
+            execution.event_labels,
         );
         notes.remote.borrow_mut().request = false;
         notes.blocked.replace(before.1);
@@ -479,14 +483,14 @@ impl Activation {
         reader: &Reader,
         labels: &mut LabelDictionary,
         fuel: &mut u64,
-    ) -> Result<Vec<Datum>, ReasonClass> {
+    ) -> Result<Vec<Datum>, super::event::Unprepared> {
         let verified = &self.installed.plan.verified();
         // A request waits like one over the rate if it reads a space that is in
         // use, or if its rows cannot be loaded meanwhile.
         let (viewer, busy) = self.rows(execution, reader);
         let missing = match busy {
             true => ReasonClass::Budget,
-            false => ReasonClass::Policy,
+            false => ReasonClass::Unavailable,
         };
         let mut viewer = viewer.ok_or(missing)?;
         let (session, _) = viewer.policy.session(&viewer.session, 0, &viewer.labels)?;
@@ -502,32 +506,35 @@ impl Activation {
         );
         let rule = &self.installed.plan.rules[&self.id];
         if session_binding(&self.installed.plan, &viewer.policy, rule.query) {
-            return Err(ReasonClass::Unsupported(Unsupported::TabValue));
+            return Err(ReasonClass::Unsupported(Unsupported::TabValue).into());
         }
         let whole = *fuel;
-        let mut compute = |params: &[Datum], labels: &mut LabelDictionary| {
+        let mut compute = |params: &[Datum],
+                           labels: &mut LabelDictionary|
+         -> Result<Datum, super::event::Unprepared> {
             let mut work = Default::default();
             viewer.world.withheld.take_read();
             let result = eval.query(rule.query, params, labels, *fuel, &mut work);
             let result = match result {
                 // The query can go on without a value that was not loaded.
                 _ if viewer.world.withheld.take_read().is_some() => {
-                    return Err(missing);
+                    return Err(super::event::Unprepared::from(missing));
                 }
                 Ok(result) => result,
                 // A request that alone needs more than all fuel never passes.
-                Err(Refusal::Limit) if *fuel == whole => return Err(ReasonClass::Invalid),
+                Err(Refusal::Limit) if *fuel == whole => return Err(ReasonClass::Invalid.into()),
                 Err(refusal) => return Err(refusal.into()),
             };
             *fuel = fuel.saturating_sub(work.fuel_used);
             let [row] = result.rows.as_slice() else {
-                return Err(ReasonClass::Invalid);
+                return Err(ReasonClass::Invalid.into());
             };
             let mut record = row.record.clone();
-            let disclosure = native::disclosure(&record, labels).ok_or(ReasonClass::Policy)?;
+            let disclosure = native::disclosure(&record, labels)
+                .ok_or_else(|| super::event::Unprepared::fault("request label"))?;
             record.label = labels
                 .join_ids(&result.existence, &disclosure)
-                .map_err(|_| ReasonClass::Policy)?;
+                .map_err(super::event::Unprepared::fault)?;
             Ok(record)
         };
         if self.asked.is_empty() {
@@ -537,9 +544,13 @@ impl Activation {
                 .map(|v| constant_datum(v, &viewer.labels.public()))
                 .collect::<Vec<_>>();
             let record = compute(&params, &mut viewer.labels)?;
-            if record.label != viewer.labels.public() {
-                return Err(ReasonClass::Policy);
-            }
+            let public = viewer.labels.public();
+            Refusal::checked(
+                viewer
+                    .labels
+                    .check_write(&record.label, &public)
+                    .map_err(super::event::Unprepared::fault)?,
+            )?;
             return Ok(vec![transfer(&record, &viewer.labels, labels)?]);
         }
         let requests = Requests::new(
@@ -553,13 +564,13 @@ impl Activation {
         self.waits.borrow_mut().clear();
         self.people.borrow_mut().clear();
         let mut arguments = vec![];
-        let mut refused = ReasonClass::Policy;
+        let mut refused = super::event::Unprepared::from(ReasonClass::Invalid);
         for asked in &self.asked {
             let mut accept = || {
                 let branch = viewer
                     .labels
                     .intern(asked.label.clone())
-                    .map_err(|_| ReasonClass::Policy)?;
+                    .map_err(super::event::Unprepared::fault)?;
                 let (params, embed) = if let Some(text) = &asked.embedding {
                     let binding = execution
                         .application
@@ -598,15 +609,15 @@ impl Activation {
                 record.label = viewer
                     .labels
                     .join_ids(&record.label, &branch)
-                    .map_err(|_| ReasonClass::Policy)?;
+                    .map_err(super::event::Unprepared::fault)?;
                 let Value::Record(fields) = &*record.value else {
-                    return Err(ReasonClass::Invalid);
+                    return Err(ReasonClass::Invalid.into());
                 };
                 let payload = fields.get(&0).ok_or(ReasonClass::Invalid)?;
                 let mut request = if let Some(request) = embed {
                     if !matches!(&*payload.value, Value::Text(t) if t.index_key() == request.bytes)
                     {
-                        return Err(ReasonClass::Invalid);
+                        return Err(ReasonClass::Invalid.into());
                     }
                     request
                 } else {
@@ -618,12 +629,10 @@ impl Activation {
                     .ok_or(ReasonClass::Invalid)?
                 };
                 if request_fuel(&request.bytes) > whole {
-                    return Err(ReasonClass::Invalid);
+                    return Err(ReasonClass::Invalid.into());
                 }
                 request.label = record.label.clone();
-                let (mut key, person) = requests
-                    .ask(self.id, &request, &mut viewer.labels)
-                    .map_err(|_| ReasonClass::Policy)?;
+                let (mut key, person) = requests.ask(self.id, &request, &mut viewer.labels)?;
                 requests
                     .reserve(&self.limits)
                     .map_err(|_| ReasonClass::Budget)?;
@@ -639,15 +648,22 @@ impl Activation {
                 Ok(argument) => arguments.push(argument),
                 // Only a request over the rate, over the fuel that the ones
                 // before it left, or that reads a space in use can pass later.
-                Err(ReasonClass::Budget) => {
+                Err(super::event::Unprepared::Refused(reason))
+                    if reason.class() == ReasonClass::Budget =>
+                {
                     self.waits.borrow_mut().insert(asked.response);
                 }
+                Err(
+                    fault @ super::event::Unprepared::Answer(
+                        crate::protocol::call::Disposition::Fault,
+                    ),
+                ) => return Err(fault),
                 Err(reason) => refused = reason,
             }
         }
         match (arguments.is_empty(), self.waits.borrow().is_empty()) {
             (false, _) => Ok(arguments),
-            (true, false) => Err(ReasonClass::Budget),
+            (true, false) => Err(ReasonClass::Budget.into()),
             (true, true) => Err(refused),
         }
     }
@@ -658,9 +674,9 @@ impl Activation {
         &self,
         payload: &Datum,
         labels: &LabelDictionary,
-    ) -> Result<(Vec<u8>, Vec<u8>), ReasonClass> {
+    ) -> Result<(Vec<u8>, Vec<u8>), super::event::Unprepared> {
         let Value::Record(fields) = &*payload.value else {
-            return Err(ReasonClass::Invalid);
+            return Err(ReasonClass::Invalid.into());
         };
         let field = |i| {
             fields
@@ -671,7 +687,7 @@ impl Activation {
         if fields.len() == 2 && self.installed.plan.reply(self.id).is_some() {
             let interval = self.site.freshness_interval_ms.map_or(0, NonZeroU64::get);
             if !matches!(field(1)?,Value::Int(v) if *v>=0 && *v as u64==interval) {
-                return Err(ReasonClass::Invalid);
+                return Err(ReasonClass::Invalid.into());
             }
             let data = fields.get(&0).ok_or(ReasonClass::Invalid)?;
             let request = native::Request::of_page(data, Some((&self.installed.plan, self.id)))
@@ -681,7 +697,7 @@ impl Activation {
         let bytes = match field(0)? {
             Value::Text(v) => v.index_key().to_vec(),
             Value::Bytes(v) => v.0.clone(),
-            _ => return Err(ReasonClass::Invalid),
+            _ => return Err(ReasonClass::Invalid.into()),
         };
         let digest = request_digest(self.binding.sink_id, &self.binding.parameters, &bytes);
         let interval = self.site.freshness_interval_ms.map_or(0, NonZeroU64::get);
@@ -691,13 +707,13 @@ impl Activation {
             && (payload.label != labels.public()
                 || fields.values().any(|v| !labels.is_public(&v.label)))
         {
-            return Err(ReasonClass::Policy);
+            return Err(ReasonClass::Unsupported(Unsupported::Argument).into());
         }
         if fields.len() != 3
             || !matches!(field(1)?, Value::Bytes(v) if v.0 == digest)
             || !matches!(field(2)?, Value::Int(v) if *v >= 0 && *v as u64 == interval)
         {
-            return Err(ReasonClass::Invalid);
+            return Err(ReasonClass::Invalid.into());
         }
         Ok((bytes, self.binding.parameters.clone()))
     }
@@ -896,7 +912,7 @@ impl Live {
         let mut changed = false;
         // A later interval has a new rate, and what could not be read can be
         // there by then. No other refusal ends by itself.
-        let all_wait = matches!(prepared, Err(ReasonClass::Budget));
+        let all_wait = matches!(&prepared, Err(reason) if reason.class() == ReasonClass::Budget);
         let mut waits = call.waits.take();
         if let Ok((overlay, requests, effects)) = prepared
             && overlay.commit_decision.applied()
@@ -1305,22 +1321,53 @@ impl Requests {
         rule: RuleId,
         request: &native::Request,
         labels: &mut LabelDictionary,
-    ) -> Result<(DerivedRequestKey, PrincipalId), &'static str> {
-        let route = self.route(rule)?;
+    ) -> Result<(DerivedRequestKey, PrincipalId), AskError> {
+        let route = self.route(rule).map_err(AskError::Route)?;
         // A removed service has no audience. A reader can still see a stored
         // answer, and absent refuses to send a new request.
         let recipient = route
             .sink
             .as_ref()
             .map_or(Recipient::Service, |sink| sink.recipient);
-        let mut may_send =
-            |asking| labels.may_send(asking, &request.label, recipient) == Ok(Access::Allowed);
-        let asker = self.askers.iter().find(|(_, asking)| may_send(asking));
-        let (person, _) = asker.ok_or("Denied")?;
-        let shape = labels.resolve(&request.label).map_err(|_| "Denied")?;
-        let class = self.classes.name(shape).ok_or("Denied")?;
-        let key = request.key(&route.site, route.service_id, class, self.time as u64);
-        Ok((key, *person))
+        let mut denied = None;
+        for (person, asking) in &self.askers {
+            match labels
+                .may_send(asking, &request.label, recipient)
+                .map_err(AskError::Fault)?
+            {
+                Access::Allowed => {
+                    let shape = labels.resolve(&request.label).map_err(AskError::Fault)?;
+                    let class = self.classes.name(shape).ok_or(AskError::NoClass)?;
+                    let key = request.key(&route.site, route.service_id, class, self.time as u64);
+                    return Ok((key, *person));
+                }
+                Access::Refused(decision) => {
+                    denied.get_or_insert(decision);
+                }
+            }
+        }
+        Err(denied.map_or(AskError::NoReader, AskError::Denied))
+    }
+}
+
+enum AskError {
+    Route(&'static str),
+    NoReader,
+    Denied(commonfabric_core_kernel::Denied),
+    Fault(commonfabric_core_kernel::KernelFault),
+    NoClass,
+}
+
+impl From<AskError> for super::event::Unprepared {
+    fn from(error: AskError) -> Self {
+        match error {
+            AskError::Route(_) => ReasonClass::Unsupported(Unsupported::Service).into(),
+            AskError::NoReader => ReasonClass::NotFound.into(),
+            AskError::Denied(denied) => Refusal::Denied(denied).into(),
+            AskError::Fault(fault) => Self::fault(fault),
+            // No new time interval can give this space another class number.
+            AskError::NoClass => crate::protocol::call::Reason::budget().into(),
+        }
     }
 }
 
@@ -1333,7 +1380,17 @@ impl Host for Requests {
         request: &native::Request,
         labels: &mut LabelDictionary,
     ) -> Result<DerivedRequestKey, &'static str> {
-        self.ask(rule, request, labels).map(|(key, _)| key)
+        self.ask(rule, request, labels)
+            .map(|(key, _)| key)
+            .map_err(|error| match error {
+                AskError::Route(message) => message,
+                AskError::NoReader | AskError::Denied(_) => "Denied",
+                AskError::Fault(fault) => {
+                    eprintln!("Cannot check the request label: {fault}");
+                    "Unavailable"
+                }
+                AskError::NoClass => "Denied",
+            })
     }
 
     fn previous_sink(&self, rule: RuleId) -> Option<[u8; 32]> {

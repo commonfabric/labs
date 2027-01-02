@@ -71,6 +71,8 @@ fn a_function_that_guards_its_argument_receives_a_failed_one() {
     for (value, good, bad) in [
         ("shown(first(t.text))", "f", Some("?")),
         ("nested(first(t.text), t.rank > 0)", "[f]", Some("[?]")),
+        // The arm that runs does not read the failed value.
+        ("nested(first(t.text), t.rank > 5)", "", Some("")),
         ("chosen(kind(t.rank), first(t.text))", "f!", Some("?")),
         (
             r#"repeated(["a", "b"], first(t.text))"#,
@@ -458,5 +460,106 @@ fn a_comparison_with_an_unavailable_value_fails() {
                 assert_eq!(answer, answers.then_some(Value::Bool(true)));
             }
         }
+    }
+}
+
+/// A row can hold a pattern that was not resolved where the row is read. A guard
+/// says so. What else uses the pattern is unavailable in a view (VIEW-79), and a
+/// rule fails, since a comparison would answer for the pattern (VIEW-84).
+#[test]
+fn only_a_guard_uses_a_pattern_that_is_not_resolved() {
+    for (test, view, rule) in [
+        ("isUnavailable(u.kind)", Some("1"), Some("1")),
+        ("!isUnavailable(u.kind)", Some("0"), Some("0")),
+        ("u.kind === u.kind", None, None),
+        ("u.kind === t.kind", None, None),
+    ] {
+        let mut tasks = Tasks::of(&format!(
+            r#"
+import {{isUnavailable, pattern, type Default, type PatternRef, type PatternState}} from "@commonfabric/pattern-language";
+interface Task {{ rank: number; kind: PatternRef<{{}}, {{ title: string }}> }}
+export const Work = pattern((s: PatternState<{{ tasks: Default<Task[], []> }}>) => ({{
+  counted: s.tasks.map((t) => s.tasks.filter((u) => {test}).length),
+}}));
+"#
+        ));
+        tasks.insert_unresolved(1, "kind");
+        let query = tasks.plan.views.values().next().unwrap().query;
+        let verified = verify_plan(&tasks.plan).unwrap();
+        let alice = session(&tasks.labels, "alice", 1);
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let (bindings, authority) = Default::default();
+        let world = &tasks.world;
+        let reader = Evaluator::new(&verified, world, &alice, &identity, &bindings, &authority);
+        let mut read = |reader: &Evaluator<'_>| {
+            let counts = &mut EvalCounters::default();
+            let output = reader.query(query, &[], &mut tasks.labels, 65536, counts)?;
+            let Value::Record(fields) = &*output.rows[0].record.value else {
+                panic!("{:?}", output.rows[0].record)
+            };
+            Ok::<_, Refusal>(shown(fields.values().next().unwrap()))
+        };
+        assert_eq!(read(&reader.as_view()).unwrap().as_deref(), view, "{test}");
+        let rule = rule.map(|count| Some(count.to_string()));
+        assert_eq!(read(&reader), rule.ok_or(Refusal::Unavailable), "{test}");
+    }
+}
+
+/// Only the place of a pattern that was not resolved goes without it. The rest of a
+/// list shows. The type of a `Writable` field contains `undefined` itself.
+#[test]
+fn a_list_shows_the_other_fields_of_a_row_whose_pattern_is_not_resolved() {
+    // An earlier compiler gave the last field a type that is optional itself.
+    for (ty, kind, older) in [
+        ("Kind", "t.kind", false),
+        ("Kind | undefined", "t.kind", false),
+        ("Writable<Kind | undefined>", "t.kind.get()", false),
+        ("Writable<Kind | undefined>", "t.kind.get()", true),
+    ] {
+        let mut tasks = Tasks::of(&format!(
+            r#"
+import {{isUnavailable, pattern, type Default, type PatternRef, type PatternState, type Writable}} from "@commonfabric/pattern-language";
+type Kind = PatternRef<{{}}, {{ title: string }}>;
+interface Task {{ rank: number; kind: {ty} }}
+export const Work = pattern((s: PatternState<{{ tasks: Default<Task[], []> }}>) => ({{
+  rows: s.tasks.map((t) => ({{ rank: t.rank, gone: isUnavailable({kind}), kind: {kind} }})),
+}}));
+"#
+        ));
+        if older {
+            assert_eq!(
+                wrapped_fields::wrap_fields(&mut tasks.plan, false, |_| true),
+                1
+            );
+        }
+        tasks.insert_unresolved(1, "kind");
+        let query = tasks.plan.views.values().next().unwrap().query;
+        let verified = verify_plan(&tasks.plan).unwrap();
+        let alice = session(&tasks.labels, "alice", 1);
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let (bindings, authority) = Default::default();
+        let world = &tasks.world;
+        let reader = Evaluator::new(&verified, world, &alice, &identity, &bindings, &authority);
+        let counts = &mut EvalCounters::default();
+        let output = reader
+            .as_view()
+            .query(query, &[], &mut tasks.labels, 65536, counts)
+            .unwrap_or_else(|refusal| panic!("{ty}: {refusal:?}"));
+        let Value::Record(outputs) = &*output.rows[0].record.value else {
+            panic!("{ty}: {:?}", output.rows[0].record)
+        };
+        let Value::Record(row) = &*outputs.values().next().unwrap().value else {
+            panic!("{ty}: {outputs:?}")
+        };
+        let values: Vec<_> = row.values().map(|field| &*field.value).collect();
+        let shows = matches!(
+            values[..],
+            [
+                Value::Bool(true),
+                Value::Reason(UnavailableReason::Error),
+                Value::Number(_)
+            ]
+        );
+        assert!(shows, "{ty}: {values:?}");
     }
 }

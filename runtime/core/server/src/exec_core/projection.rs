@@ -92,6 +92,7 @@ pub(super) struct Read<'a> {
     pub policy: &'a BrowserPolicy,
     pub identity: &'a SpaceIdentity,
     pub revisions: &'a revisions::Revisions,
+    pub reshaped: &'a BTreeMap<RelationKey, u64>,
     pub store: &'a Store,
 }
 
@@ -143,8 +144,12 @@ impl Read<'_> {
         &self,
         snapshot: &binding::Snapshot,
         k: RelationKey,
-        owner: &[u8; 32],
+        scope: binding::RowScope,
     ) -> binding::Result<usize> {
+        if scope.partition != 0 {
+            return snapshot.collection_len(k, scope);
+        }
+        let owner = &scope.owner;
         if !binding::is_unwanted()
             && let Some(page) = self.released_page(k, owner)
         {
@@ -234,6 +239,7 @@ impl Read<'_> {
             .selection
             .directory
             .as_ref()
+            .filter(|_| plan.relations[&source].scope == Scope::PerSpace)
             .and_then(|d| self.released_page(k, &d.collection_instance(source)));
         for id in ids {
             let Some(row) = pages.read_page(self.root, snapshot, shared, k, id.as_bytes())? else {
@@ -307,7 +313,10 @@ impl Read<'_> {
         for &relation in relations {
             let source = self.root.relation(key(plan, relation));
             let source = source.ok_or("Unloaded relation")?;
-            for row in source.slots().filter_map(|slot| source.row_header(slot)) {
+            for row in source
+                .slots()
+                .filter_map(|slot| calls::header(plan, relation, source, slot))
+            {
                 if let Some(end) = row.expiry.and_then(|end| u64::try_from(end).ok())
                     && end < self.policy.time
                     && scope.visible(plan, relation, &row)
@@ -362,14 +371,32 @@ impl Read<'_> {
         let selection = &self.host.installations[&self.policy.instance].selection;
         let scope = plan.relations[&relation].scope;
         let key = key(plan, relation);
-        self.revisions
-            .selected(key, selection, scope, self.actor.principal)
-            .max(self.host.loaded)
+        // A call in a list belongs to the row that made it. Its owner can
+        // differ from the owner of the collection.
+        let revision = if calls::caller(plan, relation).is_some() {
+            self.revisions.get(&key).copied().unwrap_or_default()
+        } else {
+            self.revisions
+                .selected(key, selection, scope, self.actor.principal)
+        };
+        revision.max(self.host.loaded)
     }
 
     fn positions(&self, plan: &ExecutablePlan, demand: &Demand, view: ViewId) -> Positions {
         let pos = self.root.positions();
-        let revision = |r| self.revision(plan, r);
+        // An optional reference depends on whether its row is there, and not on
+        // the fields of that row.
+        let reshaped = |targets: Option<&BTreeSet<RelationId>>| {
+            let batches = targets.into_iter().flatten().map(|&target| {
+                let changed = self.reshaped.get(&key(plan, target)).copied();
+                changed.unwrap_or(0).max(self.host.loaded)
+            });
+            batches.max().unwrap_or(0)
+        };
+        let revision = |r| {
+            self.revision(plan, r)
+                .max(reshaped(demand.optional_targets.get(&r)))
+        };
         let inputs = demand::dependencies(plan, plan.views[&view].inputs.iter().cloned())
             .iter()
             .map(|input| {
@@ -386,10 +413,11 @@ impl Read<'_> {
                     ViewInput::GrantPosition => self.policy.position.grants,
                     ViewInput::Binding { input } => {
                         self.policy.inputs.get(input).map_or(pos.batch, |field| {
-                            demand
+                            let own = demand
                                 .controls
                                 .get(field)
-                                .map_or_else(|| revision(field.relation), |v| v.0)
+                                .map_or_else(|| revision(field.relation), |v| v.0);
+                            own.max(reshaped(demand.optional_values.get(field)))
                         })
                     }
                     ViewInput::ThroughField { field, target } => {
@@ -407,6 +435,10 @@ impl Read<'_> {
             batch: pos.batch,
             inputs,
         };
+        for &relation in demand.calls.get(&view).into_iter().flatten() {
+            let input = ViewInput::Relation { relation };
+            result.inputs.insert(input, revision(relation));
+        }
         result.tick(self.policy.time);
         result
     }
@@ -461,6 +493,7 @@ impl Read<'_> {
             targets_read,
             // The basis has the positions of what these name, and the expiry.
             mounted: _,
+            calls: _,
             bindings: _,
             controls: _,
             prediction: _,
@@ -475,12 +508,24 @@ impl Read<'_> {
             withdrawn: _,
             cache: _,
             read: _,
-            // These follow from the plan and the subscription.
+            // These decide which rows the page is told are missing. The caller
+            // makes that list before it asks `unchanged`, and the list is a part
+            // of the policy.
+            chosen: _,
+            carried: _,
+            rights: _,
+            reference_expiry: _,
+            loaded: _,
+            // These follow from the plan and the subscription. The basis has the
+            // positions of the lists that the optional references name.
+            optional_targets: _,
+            optional_values: _,
             subscription: _,
             request_id: _,
             parameters: _,
             relations: _,
             targets: _,
+            tab_targets: _,
             deferred: _,
             optional: _,
             children: _,
@@ -500,6 +545,7 @@ impl Read<'_> {
             links: _,
             leaves: _,
             waiting: _,
+            members_changed: _,
         } = demand;
         let Read {
             roots,
@@ -507,6 +553,7 @@ impl Read<'_> {
             // The basis has the positions in these, and the policy.
             root: _,
             revisions: _,
+            reshaped: _,
             labels: _,
             policy: _,
             store: _,
@@ -832,7 +879,7 @@ impl Read<'_> {
                 .read_accounted(|s| projection.restore_text(plan, self.labels, s, edits))?;
         }
         self.roots
-            .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
+            .check_projection(self.actor, self.labels, projection)?;
         self.host.bind_local_roles(
             plan,
             self.roots.access(self.actor),
@@ -845,6 +892,8 @@ impl Read<'_> {
         )?;
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
+        let mut replaced = vec![];
+        let (loaded, activated) = (&projection.loaded, &projection.activated);
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
         let homes = self.roots.attach(self.actor, plan, world);
@@ -853,6 +902,7 @@ impl Read<'_> {
             demand.cache.park();
         }
         let result = (|| -> HostResult<world::Output> {
+            let (session, display) = checked(self.policy.session(self.session, 0, dictionary))?;
             for (field, (_, packed)) in &demand.controls {
                 let key = client::session_key(
                     self.policy.instance,
@@ -863,14 +913,20 @@ impl Read<'_> {
                 let value = packed.restore(plan, ty, dictionary).map_err(|e| {
                     Failure::new("restore_control", e).at("editor", demand.subscription.view)
                 })?;
-                let row = world
-                    .rows
-                    .get_mut(&key)
-                    .ok_or("Missing session singleton")?;
-                saved.entry(key).or_insert_with(|| row.clone());
-                row.fields.insert(field.field, value);
+                let row = world.rows.get(&key).ok_or("Missing session singleton")?;
+                saved.entry(key.clone()).or_insert_with(|| row.clone());
+                let value = checked(client::SessionValue::new(
+                    world,
+                    plan,
+                    ty,
+                    value,
+                    session.clearance(),
+                    &|relation| loaded.contains(&relation) || activated.contains(&relation),
+                    dictionary,
+                ))?;
+                let at = (plan, self.policy);
+                replaced.push(checked(value.store(world, at, &key, field.field))?);
             }
-            let (session, display) = checked(self.policy.session(self.session, 0, dictionary))?;
             let supplied = homes.bind_selected(
                 verified,
                 world,
@@ -954,7 +1010,12 @@ impl Read<'_> {
             let selection = &self.host.installations[&self.policy.instance].selection;
             let restrict_index = !plan.interface.field_scopes.is_empty() || selection.scoped();
             let mut counters = EvalCounters::default();
-            let walk = self.store.read_accounted(|snapshot| {
+            let share =
+                !historical
+                    && self.host.released_page.as_ref().is_some_and(|page| {
+                        page.prefix(verified.hash(), self.policy.time).is_some()
+                    });
+            let project = |snapshot: &binding::Snapshot| {
                 // Input singletons can have synthetic defaults or reference
                 // values that supersede the stored columns in this projection.
                 let stored_collection = |relation| {
@@ -1034,7 +1095,7 @@ impl Read<'_> {
                     self, &evaluator, demand, snapshot, dictionary,
                 ) {
                     Ok(provider) => provider,
-                    Err(_) => return Ok(Err(Refusal::Refused)),
+                    Err(error) => return Ok(Err(error)),
                 };
                 let scoped = provider.scope(evaluator.world);
                 evaluator.world = scoped.as_ref().unwrap_or(evaluator.world);
@@ -1083,7 +1144,10 @@ impl Read<'_> {
                         });
                         if let (Some(relation), Some(directory)) = (source, &selection.directory)
                             && mode == ProjectionMode::Live
-                            && plan.relations[&relation].scope == Scope::PerSpace
+                            && matches!(
+                                plan.relations[&relation].scope,
+                                Scope::PerSpace | Scope::PerUser
+                            )
                             && !self.host.has_instances(self.policy.instance)
                         {
                             scoped = if plan.interface.index_reads.contains_key(&view.query)
@@ -1092,8 +1156,20 @@ impl Read<'_> {
                                 index = indexed::InstanceIndex::new(
                                     snapshot,
                                     key(plan, relation),
-                                    directory.collection_instance(relation),
+                                    directory.collection_scope(
+                                        relation,
+                                        plan.relations[&relation].scope,
+                                        self.actor.principal,
+                                    ),
                                 );
+                                if let Some(page) = self.released_page(
+                                    key(plan, relation),
+                                    &directory.collection_instance(relation),
+                                ) && let Some(prefix) =
+                                    page.prefix(verified.hash(), self.policy.time)
+                                {
+                                    index.use_prefix(prefix, self.policy.time as i64);
+                                }
                                 evaluator.with_instance_prefix(
                                     view.query,
                                     &index,
@@ -1112,7 +1188,13 @@ impl Read<'_> {
                                             || missing_inputs.contains(&r))
                                             && stored_collection(r)
                                             && has_indexes(r))
-                                        .then(|| directory.collection_instance(r))
+                                        .then(|| {
+                                            directory.collection_scope(
+                                                r,
+                                                plan.relations[&r].scope,
+                                                self.actor.principal,
+                                            )
+                                        })
                                     },
                                 )
                             };
@@ -1147,6 +1229,11 @@ impl Read<'_> {
                                 needed.extend(&missing_inputs);
                                 return Err(Refusal::Missing);
                             };
+                            if let Some(relation) = source
+                                && let Some(proof) = &mut projection.prefix
+                            {
+                                proof.keep_prefix(key(plan, relation), reader);
+                            }
                             page = rows;
                             bounded = reader
                                 .with_instance_page(&page, bound)
@@ -1173,7 +1260,7 @@ impl Read<'_> {
                             access,
                             demand.projected_only,
                             demand.project_children,
-                            Refusal::Refused,
+                            Refusal::Unavailable,
                         );
                         // A list can fail for want of rows that are not loaded.
                         if attempt.as_ref().map_or(true, |(output, _)| output.is_err())
@@ -1244,7 +1331,9 @@ impl Read<'_> {
                                 ranges: vec![],
                                 bytes: 0,
                             })
-                            .clone()?
+                            .as_ref()
+                            .map_err(Refusal::withheld)?
+                            .clone()
                     } else {
                         evaluate()?
                     };
@@ -1260,7 +1349,7 @@ impl Read<'_> {
                     // Such a page may also compute the list itself, so it is
                     // not enough to look for the reason in what it gets.
                     if restored.is_err() && !self.list_reasons() {
-                        return Err(Refusal::Refused);
+                        return Err(Refusal::Unavailable);
                     }
                     Ok(restored.map(|output| output.rows))
                 });
@@ -1276,14 +1365,19 @@ impl Read<'_> {
                     );
                 }
                 if walk.is_ok() {
-                    let Ok(bindings) = provider.dependencies(&result) else {
-                        return Ok(Err(Refusal::Refused));
+                    applied = match provider.dependencies(&result) {
+                        Ok(bindings) => bindings,
+                        Err(error) => return Ok(Ok(Err(error))),
                     };
-                    applied = bindings;
                 }
-                Ok(walk)
-            })?;
-            if matches!(walk, Err(Refusal::Refused))
+                Ok(Ok(walk))
+            };
+            let walk = if share {
+                self.store.read_projection(project)?
+            } else {
+                self.store.read_accounted(project)?
+            }?;
+            if matches!(walk, Err(Refusal::Unavailable | Refusal::Denied(_)))
                 && demand.projected_only
                 && counters.clearance_denied
             {
@@ -1292,7 +1386,7 @@ impl Read<'_> {
             // A view that cannot be computed without its wish ends and leaves
             // the others of this session open. A view of an embedded instance
             // returns when the wish does.
-            if matches!(walk, Err(Refusal::Refused))
+            if matches!(walk, Err(Refusal::Unavailable | Refusal::Denied(_)))
                 && counters.refused_wish.is_some_and(|id| {
                     demand.projected_only && demand.wishes.contains(&id)
                         || supplied.get(&id).is_some_and(|value| {
@@ -1314,7 +1408,10 @@ impl Read<'_> {
             }
             if matches!(
                 walk,
-                Err(Refusal::Refused | Refusal::InvalidInput | Refusal::Missing)
+                Err(Refusal::Unavailable
+                    | Refusal::Denied(_)
+                    | Refusal::InvalidInput
+                    | Refusal::Missing)
             ) && ((self.host.has_instances(self.policy.instance) || demand.reads_members)
                 && world.lacks_member()
                 || provider::hides_instance_input(plan, world, session.clearance(), dictionary)?)
@@ -1338,8 +1435,8 @@ impl Read<'_> {
                 return Err(Box::new(UnavailableProjection));
             }
             if let Err(error) = walk {
-                let failure = Failure::new(step, error).at("projection", view_id);
                 let bound = counters.limit.filter(|_| error == Refusal::Limit);
+                let failure = Failure::new(step, error).at("projection", view_id);
                 // Which limit was reached depends on every row given to the
                 // evaluation, and on what its query read from elsewhere, such
                 // as an index or a wish. The label of the query covers that.
@@ -1497,6 +1594,9 @@ impl Read<'_> {
         // This viewer's requests must not enter a reusable projection.
         world.requests = None;
         world.rows.extend(saved);
+        for replaced in replaced {
+            replaced.unbury(world);
+        }
         if mode == ProjectionMode::Live && result.is_ok() {
             demand.read = self.basis(plan, demand, &projection.classes)?;
         }
@@ -1714,6 +1814,17 @@ impl ExecSpaceCore {
         requested: crate::protocol::Positions,
         held: Option<&[[u8; 32]]>,
     ) -> HostResult<crate::protocol::FrameMessage> {
+        diagnostics::report_withheld(|| self.resume_delivery(read, actor, sub, requested, held))
+    }
+
+    fn resume_delivery(
+        &self,
+        read: CoreRead,
+        actor: ActingSession,
+        sub: u32,
+        requested: crate::protocol::Positions,
+        held: Option<&[[u8; 32]]>,
+    ) -> HostResult<crate::protocol::FrameMessage> {
         let host = &self.bindings;
         let peer = host
             .peers
@@ -1801,12 +1912,34 @@ impl ExecSpaceCore {
             policy: &policy,
             identity: host.identity.as_ref().ok_or("Missing identity")?,
             revisions: &host.revisions,
+            reshaped: &host.reshaped,
             store: read.store(),
         };
         // An evaluation at the current time also hides the rows that expired
         // since then.
         if !demand.remote.is_empty() && read_old.lost_row(plan, &relations, since)? {
             return Err("A row expired since the retained position".into());
+        }
+        // It also hides, on both sides, what the reader may no longer read.
+        let calls = demand.calls.values().flatten().copied().collect();
+        let release = Release {
+            plan: &verified,
+            policy: &policy,
+            session: &peer.session,
+        };
+        if let Some(states) = host.call_states(release, actor, read.labels, &calls)? {
+            // The positions do not say which limits an earlier session had. What
+            // this session may not know of must not decide the answer.
+            let same_session = held.is_none();
+            if !same_session && host.roots.has_read_grant(actor) {
+                return Err("The page can hold states of calls outside a limit".into());
+            }
+            let reader = host.reader(actor.principal, policy.instance);
+            for state in world::rows(old.sequenced(), plan, reader, calls)? {
+                if !states.returns(&state.row, same_session)? {
+                    return Err("The page can hold another state of a call".into());
+                }
+            }
         }
         let (views, applied, mounts) = read_old.project_at(
             &verified,
@@ -1818,9 +1951,12 @@ impl ExecSpaceCore {
         let inputs = policy.inputs.clone();
         let mut rows = host.reader_rows(
             old.sequenced(),
-            plan,
-            &policy,
-            actor.principal,
+            Release {
+                plan: &verified,
+                policy: &policy,
+                session: &peer.session,
+            },
+            actor,
             read.labels,
             &demand.relations,
         )?;
@@ -1840,6 +1976,7 @@ impl ExecSpaceCore {
             old.sequenced(),
             plan,
             host.reader(actor.principal, policy.instance),
+            host.knows(actor, &peer.session, &policy, read.labels)?,
             &rows,
         )?;
         let mut classes = table(read.labels, &policy, &rows)?;
@@ -1901,14 +2038,14 @@ impl ExecSpaceCore {
         }
         policy.inputs = inputs;
         let root = host.root.as_ref().ok_or("Missing current image")?;
-        let mut rows = host.reader_rows(
-            root,
-            plan,
-            &policy,
-            actor.principal,
-            read.labels,
-            &current.relations,
-        )?;
+        let release = Release {
+            plan: &verified,
+            policy: &policy,
+            session: &peer.session,
+        };
+        let mut rows = with_release_reader(reader.clone(), || {
+            host.reader_rows(root, release, actor, read.labels, &current.relations)
+        })?;
         rows.extend(with_release_reader(reader.clone(), || {
             current.prediction_rows(
                 Release {
@@ -1955,6 +2092,7 @@ impl ExecSpaceCore {
         let shown = peer.recipient.policy(sub).ok_or("Missing current policy")?;
         policy.mounts = shown.mounts.clone();
         policy.undrawn = shown.undrawn.clone();
+        policy.removed = shown.removed.clone();
         host.bind_slots(&mut policy, current, &current.applied, &rows)?;
         let release = Release {
             plan: &verified,

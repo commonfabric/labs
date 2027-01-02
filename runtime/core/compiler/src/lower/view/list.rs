@@ -1556,7 +1556,7 @@ impl<'a> Lower<'a, '_> {
         // count has no row to export.
         let captures = !count
             && f.block.instructions.is_empty()
-            && (self.contains_request(f, e) || self.output_captures(f, e)?);
+            && (self.contains_request(f, e) || self.output_captures(f, e)? == Captures::Inputs);
         let collection = self
             .collection_rows(f, window, captures && map.is_some())?
             .filter(|source| {
@@ -1616,21 +1616,15 @@ impl<'a> Lower<'a, '_> {
         if !count && tail.is_none() {
             for &(relation, row) in pipe.scans.keys() {
                 if edge.row_type == hit || edge.row_type == row {
-                    let rel = &self.plan.relations[&relation];
-                    for (name, id) in &self.lock.fields[&relation.0].active {
-                        let column = &rel.fields[&FieldId(*id)];
-                        pipe.trace.insert(self.influence(
-                            f,
-                            name,
-                            e.span(),
-                            column.floor,
-                            column.write_ceiling.is_some(),
-                        ));
-                    }
+                    pipe.trace
+                        .extend(self.row_influences(f, relation, e.span()));
                 }
             }
         }
         self.pipeline_labels(query, &mut pipe);
+        if count {
+            self.notice_total(f, window, e.span());
+        }
         *f = Frame::empty(&f.file, f.id, true);
         let ty = if mapped {
             edge.row_type
@@ -2823,6 +2817,8 @@ impl<'a> Lower<'a, '_> {
         }
         self.sinks.push(Sink {
             write: false,
+            membership: false,
+            observes_replaced: false,
             direct: None,
             destination: Trace::new(),
             site: last.ok_or_else(|| f.fail("missing list projection"))?,
@@ -2832,6 +2828,7 @@ impl<'a> Lower<'a, '_> {
             branch: f.branch.clone(),
             earlier: f.earlier.clone(),
             ceiling: vec![],
+            writers: None,
             dynamic: true,
         });
         let from = pipe

@@ -37,6 +37,10 @@ pub struct Inputs {
     /// The inputs whose values the instance was created with, or gets from
     /// another instance.
     pub bound: BTreeSet<InputId>,
+    /// The session's fields that a verb wrote which another instance called, or
+    /// another handler of this one. The caller can have taken what it sent from
+    /// stored data.
+    pub given: BTreeSet<FieldUse>,
 }
 
 impl Inputs {
@@ -585,6 +589,7 @@ impl<'a> Analysis<'a> {
     fn stored_session(&self, called: &BTreeSet<InputId>) -> BTreeSet<FieldUse> {
         // Other tabs write the fields of a room.
         let mut stored = self.session_fields(|_, relation| relation.presence());
+        stored.extend(self.inputs.given.iter().cloned());
         for input in &self.inputs.bound {
             let session = |def: &InputDef| def.scope == Some(Scope::PerSession);
             match self.inputs.places.get(input) {

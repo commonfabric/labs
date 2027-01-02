@@ -204,7 +204,7 @@ describe("usage tile", () => {
     expect(queries[0].query).toContain("INTERVAL 72 HOUR");
     expect(queries[0].query).toContain("TO_JSON_STRING(labels)");
     expect(queries[0].query).toContain(
-      "'memory-router-(usage-hour|usage-ceiling|client-settings)'",
+      "'memory-router-(usage-(hour|ceiling|refusals|times|time-ranges)|client-settings)'",
     );
     expect(queries[0].query).toMatch(/ORDER BY timestamp$/);
 
@@ -419,7 +419,7 @@ describe("usage tile", () => {
       expect(queries.map(({ query }) => query).join()).not.toContain("DROP");
       const { html } = await pageOf(tile, "/usage-details");
       expect(html).toContain("The AI counter's lines cannot be read");
-      expect(html).toContain("have no hourly limit");
+      expect(html).toContain("name no hourly limit");
 
       answers.ai_usage = () => queryResult([soFar(120)]);
       const other = createUsage(() => NOW);

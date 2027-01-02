@@ -1,5 +1,6 @@
-//! Presses on a row that an earlier press of the same person creates, made
-//! before the answer to that press is there.
+//! Presses on a row that an earlier press of the same person creates, sent
+//! before the answer to that press is there. The page of an older build sends
+//! them like this. In a page of today such a press waits (CLIENT-141).
 
 use super::*;
 use commonfabric_core_server::protocol::{ClientMessage, EventMessage, ServerMessage};
@@ -60,6 +61,7 @@ enum List {
 /// Presses Add and then Strike without waiting, and settles both.
 async fn press_twice(scope: &str, add: &str, list: List) -> (Harness, Delivery) {
     let mut app = Harness::install(compile(&lines(scope, add)), &[1, 2]).await;
+    app.never_waits(1);
     let added = app.submit(1, click("Add"));
     let pressed = app.submit(1, click("Strike"));
     if list == List::Closed {
@@ -73,6 +75,31 @@ async fn press_twice(scope: &str, add: &str, list: List) -> (Harness, Delivery) 
     );
     let answer = app.settle(pressed).await;
     (app, answer)
+}
+
+/// The second press uses the choice that came back with the first answer.
+#[tokio::test]
+async fn a_press_that_waited_names_the_row_that_the_server_chose() {
+    let add = format!(r#"if (s.open) {{ put("mine"); {CHOOSE} }} else put("late");"#);
+    let source = lines("PerSpace", &add);
+    for (list, line) in [(List::Kept, "mine:struck"), (List::Closed, "late:")] {
+        let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        let added = app.submit(1, click("Add"));
+        let pressed = app.submit(1, click("Strike"));
+        assert!(pressed.event.is_none(), "{list:?}");
+        if list == List::Closed {
+            app.fire(0, click("Close")).await;
+        }
+        app.settle(added).await;
+        let answer = app.settle(pressed).await.outcome;
+        assert!(
+            matches!(answer, Some(Outcome::Committed { .. })),
+            "{list:?}: {answer:?}"
+        );
+        assert!(!app.view(1).refused, "{list:?}");
+        assert_eq!(texts(app.view(1), "p"), [line], "{list:?}");
+        app.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -90,6 +117,7 @@ async fn the_directory_resolves_a_new_row_only_for_the_tab_that_added_it() {
         ..Default::default()
     };
     let mut app = Harness::start_with_policy(dir, plan, &signers, Some(policy)).await;
+    app.never_waits(0);
     let added = app.submit(0, click("Add"));
     let pressed = app.submit(0, click("Strike"));
     let dependencies = pressed.event.as_ref().unwrap().dependencies.clone();
@@ -150,6 +178,63 @@ async fn a_press_on_a_new_row_reaches_no_other_row() {
             app.shutdown().await;
         }
     }
+}
+
+/// The browser can take a press later than the person made it. By then another
+/// person can have closed the list, and the server can have answered the first
+/// press. The held press is on a button that reads the row that the first press
+/// chose.
+#[tokio::test]
+async fn a_held_press_reaches_no_row_in_another_place() {
+    let mut found = vec![];
+    let mut expected = vec![];
+    for (late, rows) in [
+        (r#"put("late")"#, ["late:"].as_slice()),
+        // The page did not expect a second row.
+        (r#"{ put("other"); put("late"); }"#, &["other:", "late:"]),
+    ] {
+        let add = format!(r#"if (s.open) put("mine"); else {late}; s.chosen = s.lines.at(-1);"#);
+        let source = lines("PerSpace", &add);
+        for button in ["Strike", "Mark"] {
+            for list in [List::Kept, List::Closed] {
+                for answered in [false, true] {
+                    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+                    // Strike reads the tab's choice. Exercise immediate submission
+                    // here. A waiting press uses the answer under CLIENT-141.
+                    if button == "Strike" {
+                        app.never_waits(1);
+                    }
+                    let added = app.submit(1, click("Add"));
+                    let held = app.make(1, click(button));
+                    if list == List::Closed {
+                        app.fire(0, click("Close")).await;
+                    }
+                    let pressed = if answered {
+                        app.settle(added).await;
+                        app.submit_made(held)
+                    } else {
+                        let pressed = app.submit_made(held);
+                        app.settle(added).await;
+                        pressed
+                    };
+                    let refused = pressed.predicted.refused;
+                    app.settle(pressed).await;
+                    let view = app.view(1);
+                    let refused = refused || view.refused;
+                    let case = (late, button, list, answered);
+                    found.push((case, texts(view, "p"), refused));
+                    let rows: &[&str] = match list {
+                        List::Kept => &["mine:struck"],
+                        List::Closed => rows,
+                    };
+                    let rows = rows.iter().map(|row| (*row).to_owned()).collect::<Vec<_>>();
+                    expected.push((case, rows, list == List::Closed));
+                    app.shutdown().await;
+                }
+            }
+        }
+    }
+    assert_eq!(found, expected);
 }
 
 /// The name of a new row does not count the rows before it.
@@ -555,11 +640,22 @@ async fn a_waiting_press_strikes_no_row_that_it_did_not_choose() {
     let looped =
         r#"for (const text of ["other", "mine"]) if (s.open || text !== "other") put(text);"#;
     let skipped = r#"if (s.open) put("other"); put("mine");"#;
-    for add in [looped, skipped] {
+    for (add, immediate) in [
+        (looped, true),
+        (skipped, true),
+        (looped, false),
+        (skipped, false),
+    ] {
         let source = lines("PerSpace", &format!("{add} {CHOOSE}"));
         let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        if immediate {
+            app.never_waits(1);
+        }
         let added = app.submit(1, click("Add"));
         let pressed = app.submit(1, click("Strike"));
+        assert_eq!(pressed.event.is_some(), immediate);
+        let id = &added.event.as_ref().unwrap().client_event_id;
+        let session = id[..id.len() - 8].to_vec();
         app.lose_reply(&added).await;
         app.shows(0, "other:").await;
         app.fire(0, click("Close")).await;
@@ -568,7 +664,11 @@ async fn a_waiting_press_strikes_no_row_that_it_did_not_choose() {
         assert_eq!(other(&app).as_deref(), Some("other:"), "{add}");
         let answer = app.settle(pressed).await;
         assert_eq!(other(&app).as_deref(), Some("other:"), "{add}");
-        if add == looped {
+        if !immediate {
+            if let Some(event) = &answer.submission.event {
+                assert!(event.client_event_id.starts_with(&session));
+            }
+        } else if add == looped {
             refused(&app, &answer, ReasonClass::Evidence, add);
         }
         app.shutdown().await;
@@ -579,6 +679,7 @@ async fn a_waiting_press_strikes_no_row_that_it_did_not_choose() {
 async fn each_press_that_waits_for_a_refused_one_is_refused() {
     let add = format!(r#"if (!s.open) throw new Error("closed"); put("mine"); {CHOOSE}"#);
     let mut app = Harness::install(compile(&lines("PerSpace", &add)), &[1, 2]).await;
+    app.never_waits(1);
     let added = app.submit(1, click("Add"));
     let waiting = [(); 2].map(|()| app.submit(1, click("Strike")));
     app.fire(0, click("Close")).await;
@@ -587,7 +688,9 @@ async fn each_press_that_waits_for_a_refused_one_is_refused() {
     refused(&app, &answer, ReasonClass::Handler, "add");
     for pressed in waiting {
         let answer = app.settle(pressed).await;
-        let expected = Reason::new(ReasonClass::Dependency);
+        let expected = commonfabric_core_store::schema::outcome::ReceivedReason::plain(
+            ReasonClass::Dependency,
+        );
         assert_eq!(answer.outcome, Some(Outcome::Refused { reason: expected }));
     }
     assert!(texts(app.view(1), "p").is_empty());
@@ -601,6 +704,7 @@ async fn a_press_on_a_new_row_survives_a_new_connection() {
     let source = lines("PerSpace", &add);
     for (list, line) in [(List::Kept, "mine:struck"), (List::Closed, "late:")] {
         let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        app.never_waits(1);
         let added = app.submit(1, click("Add"));
         let pressed = app.submit(1, click("Strike"));
         if list == List::Closed {
@@ -681,6 +785,7 @@ async fn a_name_without_a_place_is_refused() {
     let source = lines("PerSpace", &add);
     for list in [List::Kept, List::Closed] {
         let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        app.never_waits(1);
         let added = app.submit(1, click("Add"));
         let mut pressed = app.submit(1, click("Strike"));
         let event = pressed.event.as_mut().unwrap();
@@ -706,6 +811,7 @@ async fn a_name_without_a_place_is_refused() {
 async fn a_stored_answer_without_places_admits_no_name() {
     let add = format!(r#"put("mine"); {CHOOSE}"#);
     let mut app = Harness::install(compile(&lines("PerSpace", &add)), &[1, 2]).await;
+    app.never_waits(1);
     let added = app.submit(1, click("Add"));
     let pressed = app.submit(1, click("Strike"));
     app.lose_reply(&added).await;
@@ -745,6 +851,7 @@ async fn a_press_after_an_edit_reaches_no_other_row() {
         // The edit is compared with the saved source.
         let (revision, lock) = socket::save_pattern(app.addr, space, &lock, 1, &source).await;
         let mut app = app.restart(compile(&source), &[1, 2]).await;
+        app.never_waits(1);
         let mut added = Some(app.submit(1, click("Add")));
         let event = added.as_ref().and_then(|added| added.event.clone());
         let event = event.unwrap();
@@ -752,6 +859,8 @@ async fn a_press_after_an_edit_reaches_no_other_row() {
             app.settle(added.take().unwrap()).await;
         }
         app.edit(&edited, lock, revision).await;
+        // The edit loaded the page again.
+        app.never_waits(1);
         if let Some(added) = added {
             app.settle(added).await;
         }
@@ -862,7 +971,9 @@ async fn a_name_does_not_tell_which_branch_ran() {
                 panic!("{answer:?}")
             };
             assert_eq!(answer.disposition, Disposition::Undisclosed);
-            let reason = Reason::new(ReasonClass::Dependency);
+            let reason = commonfabric_core_store::schema::outcome::ReceivedReason::plain(
+                ReasonClass::Dependency,
+            );
             let answer = send(&mut other, pressed).await;
             assert_eq!(answer, Outcome::Refused { reason });
         }
@@ -1003,6 +1114,109 @@ async fn a_missing_row_before_the_clock_read_still_sends_the_draft() {
         Some(Outcome::Committed { .. })
     ));
     assert_eq!(texts(app.view(0), "p"), ["markertyped"]);
+    app.shutdown().await;
+}
+
+/// A tab can put the name of any row into an event. The answer is the same for a
+/// row that its person may not know of and for one that is not there. A new
+/// connection takes no name of a row from the tab (CLIENT-7).
+#[tokio::test]
+async fn an_answer_does_not_tell_whether_a_named_row_exists() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, type PerSession, type PerUser, UI } from "@commonfabric/pattern-language";
+interface Row { name: string }
+interface State {
+  rows: PerUser<Default<Row[], []>>;
+  report: Default<string, "">;
+  chosen?: PerSession<Row>;
+  also?: PerSession<Row>;
+}
+const add = handler<void, State>((_, s) => { s.rows.push({ name: "row" }); });
+const choose = handler<void, State>((_, s) => {
+  const row = s.rows.at(0);
+  s.chosen = row;
+  s.also = row;
+});
+const report = handler<void, State>((_, s) => {
+  s.report = s.chosen === undefined ? "none" : s.also === undefined ? "one" : "both";
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button><button onClick={choose(s)}>Choose</button>
+  <button onClick={report(s)}>Report</button><p>{s.report}</p>
+  <b>{s.chosen === undefined ? "none" : s.also === undefined ? "one" : "both"}</b>
+</main> }));"#;
+    let compiled = compile(source);
+    let name = format!("{}.rows", compiled.root);
+    let list = compiled.updated_lock.relations.active[&name].to_le_bytes();
+    let mut app = Harness::install(compiled, &[1, 2]).await;
+    let hidden = created(&app.fire(0, click("Add")).await.outcome);
+    let own = created(&app.fire(1, click("Add")).await.outcome);
+    app.fire(1, click("Choose")).await;
+    // Puts two other rows in the places of the one that the tab chose.
+    let row = |id: [u8; 32]| [&list[..], &id[..]].concat();
+    let naming = |mut values: Vec<u8>, rows: [[u8; 32]; 2]| {
+        let own = row(own);
+        let places = values.windows(own.len()).enumerate();
+        let places = places.filter_map(|(at, part)| (part == own).then_some(at));
+        let places: Vec<_> = places.collect();
+        assert_eq!(places.len(), 2);
+        for (at, id) in places.into_iter().zip(rows) {
+            values[at..at + own.len()].copy_from_slice(&row(id));
+        }
+        values
+    };
+    // A run of 32 identical bytes can also match a window one byte
+    // earlier or later when the adjacent byte happens to match.
+    let absent_id = |start: u8| std::array::from_fn(|i| start + i as u8);
+    let (never, other) = (absent_id(32), absent_id(64));
+    // What the page gets: its size, and how often it names each row.
+    let told = |message: &ServerMessage, rows: [[u8; 32]; 2]| {
+        let bytes = message.encode().unwrap();
+        let times = |id: [u8; 32]| bytes.windows(32).filter(|part| *part == id).count();
+        (bytes.len(), rows.map(times))
+    };
+    // Each pair differs from the one before it, so each answer names its rows.
+    let absent = [
+        [other, never],
+        [hidden, never],
+        [other, hidden],
+        [never, other],
+    ];
+    let mut answers = vec![];
+    let mut sent = vec![];
+    // The first press changes the report, so its answer has another size.
+    for rows in std::iter::once([never, absent_id(96)]).chain(absent) {
+        let mut press = app.submit(1, click("Report"));
+        let values = &mut press.event.as_mut().unwrap().session_values;
+        *values = naming(std::mem::take(values), rows);
+        sent.push(values.clone());
+        let done = app.settle(press).await;
+        let committed = matches!(done.outcome, Some(Outcome::Committed { .. }));
+        let answer = told(&ServerMessage::Frame(done.answer.unwrap()), rows);
+        answers.push((committed, answer, app.view(0).one("p").text.clone()));
+    }
+    answers.remove(0);
+    sent.remove(0);
+    assert!(!answers[0].1.1.contains(&0), "{answers:?}");
+    assert!(
+        answers.iter().all(|answer| *answer == answers[0]),
+        "{answers:?}"
+    );
+    assert_eq!(app.view(0).one("p").text, "none");
+
+    let mut pages = vec![];
+    for (values, rows) in sent.into_iter().zip(absent) {
+        let page = app.reconnect_stating(1, values).await;
+        pages.push(told(&page, rows));
+    }
+    assert_eq!(pages[0].1, [0, 0], "{pages:?}");
+    assert!(pages.iter().all(|page| *page == pages[0]), "{pages:?}");
+
+    // The page still has the row that it chose, and says so with its own values.
+    app.reconnect(1).await;
+    assert_eq!(app.view(1).one("b").text, "both");
+    app.fire(1, click("Report")).await;
+    assert_eq!(app.view(0).one("p").text, "both");
     app.shutdown().await;
 }
 

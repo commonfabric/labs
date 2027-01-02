@@ -69,6 +69,9 @@ pub struct OpenRequest {
     pub credential_owner: Option<String>,
     /// The attribution the session's model requests carry (AGENT-24).
     pub attribution: Attribution,
+    /// How many firings of rules lead from an act of a person to the session's
+    /// request (VIEW-70), or zero for a session that has none.
+    pub hops: u32,
     /// The caller's record, which the loop stores and never reads (RUN-11).
     pub caller: Option<CallerRecord>,
     /// The directory on the host that the profile's working directory
@@ -160,6 +163,29 @@ pub(crate) struct Tool {
     /// tool with nothing to bound its change (AGENT-29), nor one whose
     /// schema the loop cannot check.
     pub(crate) offered: bool,
+}
+
+impl Tool {
+    /// The model and an offer preview see the same optional release.
+    /// Admission still checks the provider's own schema after stripping it.
+    fn offered_schema(&self) -> serde_json::Value {
+        let mut schema = self.descriptor.input_schema.clone();
+        if matches!(self.source, Source::Provider(_)) && self.descriptor.offers_release() {
+            if let Some(limit) = schema["maxProperties"].as_u64() {
+                schema["maxProperties"] = limit.saturating_add(1).into();
+            }
+            schema["properties"]["cf_release"] = serde_json::json!({
+                "type": "object", "additionalProperties": false,
+                "required": ["command", "reason"],
+                "properties": {
+                    "command": {"type": "integer", "minimum": 1},
+                    "reason": {"type": "string", "minLength": 1}
+                },
+                "description": "To share private information, give the number of the direct command asking for this, starting at 1 in this turn, and why it asks for this transfer."
+            });
+        }
+        schema
+    }
 }
 
 /// A provider of a session, opened.
@@ -273,7 +299,7 @@ impl Live {
             .map(|tool| OfferedTool {
                 name: tool.descriptor.name.clone(),
                 description: tool.descriptor.description.clone(),
-                input_schema: tool.descriptor.input_schema.clone(),
+                input_schema: tool.offered_schema(),
             })
             .collect()
     }
@@ -481,7 +507,7 @@ impl Harness {
                 &profile,
                 &digests,
                 &request.workspace,
-                parent,
+                (parent, request.hops),
                 request.credential_owner.as_deref(),
             )
             .await?;
@@ -514,7 +540,15 @@ impl Harness {
         let draft = self.draft(request, None).await?;
         let offer = Offer {
             profile: draft.digests.clone(),
-            tools: draft.offered().cloned().collect(),
+            tools: draft
+                .tools
+                .iter()
+                .filter(|t| t.offered)
+                .map(|tool| ToolDescriptor {
+                    input_schema: tool.offered_schema(),
+                    ..tool.descriptor.clone()
+                })
+                .collect(),
         };
         self.abandon(draft).await;
         Ok(offer)
@@ -613,6 +647,7 @@ impl Harness {
                 .collect(),
             reduced_assurance,
             attribution: request.attribution,
+            hops: request.hops,
             parent,
             caller: request.caller,
             profile: digests,
@@ -708,7 +743,7 @@ impl Harness {
         profile: &Profile,
         digests: &SnapshotProfile,
         workspace: &str,
-        parent: Option<&ParentRef>,
+        (parent, hops): (Option<&ParentRef>, u32),
         credential_owner: Option<&str>,
     ) -> Result<Assembled, Failure> {
         let setup = self.setup();
@@ -731,6 +766,7 @@ impl Harness {
                         entry: digest_entry,
                         workspace,
                         parent,
+                        hops,
                     };
                     match provider.open(opening).await {
                         Ok(described) => Ok((provider, described)),
@@ -907,7 +943,7 @@ impl Harness {
                 &profile,
                 &snapshot.profile,
                 &snapshot.workspace,
-                snapshot.parent.as_ref(),
+                (snapshot.parent.as_ref(), snapshot.hops),
                 Some(owner),
             )
             .await?;
@@ -1131,6 +1167,12 @@ impl Harness {
                 .find(|provider| provider.name == opened.name)
                 .map_or(&[][..], |provider| &provider.tools);
             for descriptor in described {
+                if !snapshot.profile.providers[opened.entry]
+                    .tools
+                    .contains(&descriptor.name)
+                {
+                    continue;
+                }
                 tools.push(Tool {
                     offered: snapshot.tools.contains(&descriptor.name),
                     descriptor: descriptor.clone(),
@@ -2445,6 +2487,7 @@ mod tests {
                 idempotency_key: None,
                 credential_owner: None,
                 attribution: Attribution::default(),
+                hops: 0,
                 caller: None,
                 workspace: "/workspace".into(),
                 salt: Some([1; 32]),

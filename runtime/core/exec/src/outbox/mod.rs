@@ -20,7 +20,7 @@ use commonfabric_core_store::{
     labels::LabelStore,
     log::RefusalReason,
     outbox::{Binding, Outbox, Request, bind},
-    schema::outcome::ReasonClass,
+    schema::outcome::{Reason, ReasonClass},
     sequencer::{
         BatchOptions, BatchReport, EventOverlay, OutboxEntry, OverlayView, QueuedEvent, Sequencer,
     },
@@ -111,12 +111,17 @@ impl<'a> Senders<'a> {
         person: PrincipalId,
         value: &TimedLabel,
         now_ms: i64,
-    ) -> bool {
+    ) -> Result<Access> {
         let facts = sender_facts(self.space, &self.roles, person);
         let now = u64::try_from(now_ms / 1000).unwrap_or(0);
         let person = make_principal(now, &facts);
         let asking = Clearance::new(&person, &[], self.labels.position(), None);
-        self.labels.may_send(&asking, value, sink.recipient) == Ok(Access::Allowed)
+        self.labels
+            .may_send(&asking, value, sink.recipient)
+            .map_err(|error| {
+                eprintln!("Cannot check the request label: {error}");
+                Error::Format("Request label")
+            })
     }
 }
 
@@ -231,33 +236,53 @@ impl OutboxCheck<'_> {
             .ok_or(Error::Format("Batch limit reached"))?;
         let bindings = RefCell::new(Vec::new());
         let staged = RefCell::new(Vec::new());
-        let invalid = std::cell::Cell::new(false);
+        let invalid = std::cell::Cell::new(None);
         let mut handler = |event: &QueuedEvent, view: &mut OverlayView<'_>| {
             staged.borrow_mut().clear();
             let (mut overlay, requests) = run(event, view)?;
-            invalid.set(!overlay.outbox.is_empty());
+            invalid.set((!overlay.outbox.is_empty()).then_some(RefusalReason::Fault));
             for request in requests {
                 let Some(sink) = senders.sink(&request.sink_id) else {
-                    invalid.set(true);
+                    invalid.set(Some(RefusalReason::from(ReasonClass::Unsupported(
+                        commonfabric_core_store::schema::outcome::Unsupported::Service,
+                    ))));
                     break;
                 };
                 let Some(value) = senders.labels.label(request.request_label).cloned() else {
-                    invalid.set(true);
+                    eprintln!("Missing label of an outgoing request");
+                    invalid.set(Some(RefusalReason::Fault));
                     break;
                 };
                 let of_page =
                     page_request(sink.repeatable, request.response_target.owning_row.as_ref());
-                if !senders.admits(
-                    request.person,
-                    required_role(of_page, request.response_role),
-                ) || !senders.may_send(sink, request.person, &value, event.admitted_at_ms)
-                {
-                    invalid.set(true);
+                let required = required_role(of_page, request.response_role);
+                if !senders.admits(request.person, required) {
+                    let class =
+                        ReasonClass::missing_role(role(request.person, &senders.roles), required);
+                    invalid.set(Some(RefusalReason::from(class)));
                     break;
                 }
-                let Ok(shape) = senders.labels.dictionary().resolve(&value) else {
-                    invalid.set(true);
-                    break;
+                match senders.may_send(sink, request.person, &value, event.admitted_at_ms) {
+                    Ok(Access::Allowed) => {}
+                    Ok(Access::Refused(denied)) => {
+                        invalid.set(Some(RefusalReason::Denied(
+                            commonfabric_core_store::schema::outcome::Reason::label(denied, None),
+                        )));
+                        break;
+                    }
+                    Err(error) => {
+                        eprintln!("Cannot check an outgoing request: {error:?}");
+                        invalid.set(Some(RefusalReason::Fault));
+                        break;
+                    }
+                }
+                let shape = match senders.labels.dictionary().resolve(&value) {
+                    Ok(shape) => shape,
+                    Err(error) => {
+                        eprintln!("Cannot resolve the outgoing request label: {error}");
+                        invalid.set(Some(RefusalReason::Fault));
+                        break;
+                    }
                 };
                 let key = idempotency_key(&identity, event.ingress, request.site, request.ordinal);
                 overlay.outbox.push(OutboxEntry {
@@ -289,8 +314,8 @@ impl OutboxCheck<'_> {
             Ok(overlay)
         };
         let mut check = |event: &QueuedEvent, view: &OverlayView<'_>, overlay: &EventOverlay| {
-            if invalid.get() {
-                return Err(RefusalReason::class(ReasonClass::Policy));
+            if let Some(reason) = invalid.take() {
+                return Err(reason);
             }
             if let Some(other) = options.check.as_deref_mut() {
                 other.check(event, view, overlay)?;
@@ -328,6 +353,7 @@ impl OutboxCheck<'_> {
                     }
                     Ok(())
                 })),
+                call: options.call,
                 coarse_time_ms: options.coarse_time_ms,
                 signer_keys: options.signer_keys,
                 signatures: options.signatures,
@@ -348,50 +374,87 @@ impl OutboxCheck<'_> {
         request: &Request,
         now_ms: i64,
     ) -> std::result::Result<&SinkSpec, Failure> {
+        match self.recheck(store, request, now_ms) {
+            Ok(Ok(sink)) => Ok(sink),
+            Ok(Err((failure, _))) => Err(failure),
+            Err(error) => {
+                eprintln!("Cannot check an outgoing request: {error}");
+                Err(Failure::Denied)
+            }
+        }
+    }
+
+    /// An event gets the reason. The dispatcher persists only its fixed
+    /// failure code, including the cancellation of an unreadable page.
+    pub fn verify_event(
+        &self,
+        store: &Store,
+        request: &Request,
+        now_ms: i64,
+    ) -> Result<std::result::Result<&SinkSpec, Reason>> {
+        Ok(self
+            .recheck(store, request, now_ms)?
+            .map_err(|(_, reason)| reason))
+    }
+
+    fn recheck(
+        &self,
+        store: &Store,
+        request: &Request,
+        now_ms: i64,
+    ) -> Result<std::result::Result<&SinkSpec, (Failure, Reason)>> {
         if request.canceled {
-            return Err(Failure::Canceled);
+            return Ok(Err((Failure::Canceled, Reason::guard())));
         }
         if now_ms >= request.expires_at_ms {
-            return Err(Failure::Expired);
+            return Ok(Err((Failure::Expired, Reason::guard())));
         }
         if !request.digest_matches() {
-            return Err(Failure::Digest);
+            return Ok(Err((Failure::Digest, Reason::invalid())));
         }
-        let mut senders = Senders::new(self.sinks, store).map_err(|_| Failure::Denied)?;
+        let mut senders = Senders::new(self.sinks, store)?;
         let of_page = page_request(request.repeatable, request.binding.owning_row.as_ref());
-        let admitted = senders.admits(
-            request.principal,
-            required_role(of_page, request.binding.response_role),
-        );
+        let required = required_role(of_page, request.binding.response_role);
+        let admitted = senders.admits(request.principal, required);
         if !of_page && !admitted {
-            return Err(Failure::Canceled);
+            let class =
+                ReasonClass::missing_role(role(request.principal, &senders.roles), required);
+            let reason = Reason::from_class(class).ok_or(Error::Format("Missing request role"))?;
+            return Ok(Err((Failure::Canceled, reason)));
         }
-        // The page of a request that was never sent finds the reason itself, and
-        // asks again if the service takes its requests later.
-        let gone = match request.attempt {
-            0 => Failure::Canceled,
-            _ => Failure::Destination,
+        let gone = if request.attempt == 0 {
+            Failure::Canceled
+        } else {
+            Failure::Destination
         };
-        let sink = senders.sink(&request.sink_id).ok_or(gone)?;
+        let Some(sink) = senders.sink(&request.sink_id) else {
+            return Ok(Err((gone, Reason::unavailable())));
+        };
         if of_page && !sink.repeatable {
-            return Err(gone);
+            return Ok(Err((gone, Reason::unavailable())));
         }
         // The service may have done what an earlier attempt asked for.
         if request.state == State::Pending && request.attempt > 0 && !sink.idempotent {
-            return Err(Failure::Destination);
+            return Ok(Err((Failure::Destination, Reason::unavailable())));
         }
-        let value = senders.labels.label(request.request_label).cloned();
-        let value = value.ok_or(Failure::Denied)?;
-        // The person can lose access while the request waits, and a limit in time
-        // can end. A page can then ask again for somebody else, because the row of
-        // its request goes with the canceled request.
-        if !admitted || !senders.may_send(sink, request.principal, &value, now_ms) {
-            return Err(match of_page {
-                true => Failure::Canceled,
-                false => Failure::Denied,
-            });
+        let value = senders
+            .labels
+            .label(request.request_label)
+            .cloned()
+            .ok_or(Error::Format("Missing request label"))?;
+        if !admitted {
+            return Ok(Err((Failure::Canceled, Reason::not_found())));
         }
-        Ok(sink)
+        let checked = senders.may_send(sink, request.principal, &value, now_ms)?;
+        if let Access::Refused(denied) = checked {
+            let failure = if of_page {
+                Failure::Canceled
+            } else {
+                Failure::Denied
+            };
+            return Ok(Err((failure, Reason::label(denied, None))));
+        }
+        Ok(Ok(sink))
     }
 }
 

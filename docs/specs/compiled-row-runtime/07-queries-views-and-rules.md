@@ -128,6 +128,16 @@ nothing more.
   faster form runs on the recomputing evaluator. No composition is accepted
   and then evaluated to something else, and none is accepted and then
   returns nothing.
+- **VIEW-114.** A filter of a loaded relation can run its function only for the
+  rows that can match. For this the evaluator builds a lookup from the rows'
+  values at the filter's first run. After an edit it reads only the edited
+  rows again. After a row is added, removed or moved it reads all rows again.
+  The lookup exists only in memory. It serves a filter whose function compares
+  fields of the row, or whether they are absent, with values that do not
+  depend on the row. The read charges the fuel of the full pass, and with too
+  little fuel it ends as the full pass does. Its result, labels, and refusal
+  are those of the full pass (VIEW-8). A reader therefore learns nothing from
+  the lookup about a row that they may not read.
 - **VIEW-10.** A read that is asked for once runs the query as one pass,
   over the memory image if the relation is loaded and through an index if it
   is not. It registers no subscription, writes nothing durable, and keeps no
@@ -139,7 +149,10 @@ nothing more.
 - **VIEW-11.** A query whose work grows with a relation's size, and that no
   index or derived relation bounds, is named in the plan's interface with
   the relation it scans. The compiler reports it to the author
-  ([Compiler and plan](03-compiler-and-plan.md)). Nothing falls back to a
+  ([Compiler and plan](03-compiler-and-plan.md)). A search with an index
+  can still have to read the rows when the index cannot reflect what this
+  reader sees through an optional reference
+  ([Search](15-search.md), SEARCH-39). No other query falls back to a
   scan without that entry.
 
 Before a query runs, its plan is reordered where the result is provably the
@@ -643,8 +656,14 @@ the positions it was computed at, and writes do not touch it.
 - **VIEW-58.** If a position differs, the view reads the change index for
   its registered key ranges from its recorded positions. That index is
   ordered by relation, index, label class, key, and position, so the view
-  finds the changes in its own ranges by seeks, and its work is proportional
-  to those changes and not to the commits made since. For large keys
+  finds its own ranges by seeks and visits the retained entries in them, also
+  those older than its position. A range without key bounds grows with every
+  change that the store retains. Where it holds many more entries than the
+  view missed batches, the engine reads those batches from the batch log
+  instead, at most 32 of them. A large batch counts as several. It tests each
+  row of the relation that they name, as it was before and after the batch,
+  against the range's partition and label class. The rows found are the
+  same. For large keys
   (STORE-76), a seek includes the shared prefix at each range boundary and
   compares the full values from `blobs` within that prefix. Changes outside
   the seek in the same relation are skipped. The keys of an index are
@@ -721,8 +740,9 @@ computation never receives an unavailable value as if it were data.
 - **VIEW-84.** A handler is not run while its event, or a state input that
   its code uses, is unavailable. Its event is refused, with the reason and
   the input named as LABEL-50 allows. An input that the handler's state type
-  lists and its code never uses decides nothing, except as LABEL-93 says for
-  required integrity. A derived relation stores no row for an unavailable
+  lists and its code never uses decides nothing. A handler reads a member of an
+  instance when its code gets there, and its event is refused then if the member
+  is unavailable. A derived relation stores no row for an unavailable
   result, except as VIEW-85 says for an interface relation, and keeps the
   reason beside the view, so a transient reason
   writes nothing durable.
@@ -810,11 +830,12 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   principal of the person whose event began the chain that made it due, because
   a run works for one person. For this the chain goes on through the events and
   the answers that an event leads to, also through those of the creator, while
-  VIEW-70 counts from each answer anew. Where a rule or one of its events waits
-  for a request, the host records who began the chain, so the answer makes
-  `agent` calls due for that person and not for the creator. An evaluation
-  starts every `agent` call that is due in the instance for one person, also a
-  call that somebody else's event made due and that has not started. Where
+  VIEW-70 counts from each model or service answer anew. A run of an agent
+  keeps the count when the harness records its result. Where a rule or one of
+  its events waits for a request, the host records who began the chain. The
+  answer makes `agent` calls due for that person and not for the creator.
+  An evaluation starts every `agent` call due in the instance for one person,
+  including calls somebody else's event made due that have yet to start. Where
   several people's chains wait for one answer, that person is the first of them
   who may write. If this person waits for the answer in several sessions, one
   without limits counts before one with limits. The answer to a request that
@@ -875,6 +896,10 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   was revoked, the firing waits, and the events that run as the creator do not.
   The person's own access is checked when the firing runs. A server that cannot
   read the stored limits sends nothing for that session.
+  A firing can read the exports of another instance after the tab closes.
+  For an act with no session limits the server uses a session of its own for
+  the person. It keeps no device link. Unlinking the device or letting the
+  link expire does not end this work.
 - **VIEW-75.** A rule's handler is a handler. It reads through indexes and
   the memory image as any handler does, and every row it writes or removes
   passes the commit check, the write admission, and the fuel bound that an
@@ -1006,13 +1031,26 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   runs as the writer of that commit.
 - **VIEW-70.** An event carries the number of rule firings between it and
   the gesture, response, or schedule that started the chain. The engine
-  sets that number when it creates the firing, and no caller supplies it. A
-  firing past a stated limit is refused and recorded. A change that wakes a
-  rule in another space passes its number on, so a chain through several
-  spaces has the same limit. An evaluation reads the last state of every space
-  that it watches. If changes of other spaces wait, it counts from the least
-  number among the change it runs for, the earlier ones of the same space that
-  this change replaced, and those that arrived after it.
+  sets that number when it creates the firing. A firing past 32 is refused
+  and recorded. Its error says when the count starts again. Each session of a
+  harness run or its children states the count of the request in `open`.
+  The server counts from there for the session's acts. It counts from zero
+  for a session without a count. The count limits unintended chains. A
+  caller can state a lower number, so the limit does not bound deliberate
+  work. A local act starts from its own count even if another space has a
+  change waiting. Recording the answer of
+  an `agent` run continues the chain from the firing that made the request.
+  The server keeps the request and the depth with the waiting evaluation,
+  including across a restart. A model or service response starts a new count.
+  A change that wakes a rule in another space passes its number on, so a
+  chain through several spaces has the same limit. A chain of calls between
+  spaces counts one step per crossing. The server records the count with the
+  call, so a restart cannot start the count over. A call past the limit
+  receives `budget`. An evaluation reads the
+  last state of every space that it watches. If changes of other spaces wait,
+  it counts from the least number among the change it runs for, the earlier
+  ones of the same space that this change replaced, and those that arrived
+  after it.
 - **VIEW-71.** A rule with a schedule records the time it is next due. When
   its space parks, that time and the spaces its trigger watches are written
   to the directory of parked spaces (STORE-60), so the rule fires in a space
@@ -1098,6 +1136,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 | A collection grows until its rule's trigger query passes a bound, the rule never fires again, and nothing reports it | VIEW-95 | T-VIEW-15 | |
 | A rule takes another space that is occupied for a moment for a refusal, and never fires for that change | VIEW-95 | T-VIEW-15 | |
 | A change in another space makes a long list send its events, and neither space answers anybody until the last one is sent | VIEW-112 | T-VIEW-32 | |
+| A filter that keeps few rows runs its function for every row of the relation, or a faster way shows by its fuel or its refusal whether a private row matches | VIEW-114, VIEW-8 | T-VIEW-34 | |
 | One row of a shared list that a writer may not read, that faults, or that is expensive stops the events of all rows, or shows in the event of another row | VIEW-110 | T-VIEW-30 | |
 | Storing the answer to each of many rows evaluates all of them again, so the work grows with the square of their number | VIEW-111 | T-VIEW-30 | |
 | Changes to one key coalesce only when they arrive in one call, and the depth of a chain is whatever the caller says | VIEW-64, VIEW-70 | T-VIEW-15 | C-139 |
@@ -1152,6 +1191,12 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   value. 10,000 rows with other key values are written to the same
   relation, and 50 rows with its key. Reading the view reads a number of
   rows proportional to 50. With no relevant change it reads none.
+  In a range of 20,000 rows without key bounds, random gaps of up to 12
+  batches give the rows that the change index holds, also where a row
+  enters, leaves, moves, or changes its class or partition. The work is less
+  than half of a read of the range. The rows are also the same for 32
+  batches, and where the view reads the index: for 33 batches, for one batch
+  of 2,000 rows, and after a trim of the log.
 - **T-VIEW-8. A new viewer.** A second viewer of a served class subscribes,
   as another principal on another session. No relation is scanned and no
   state is built. A commit that changes the view then evaluates it once
@@ -1406,6 +1451,16 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   finish. The server stops between two rounds. After its next start every row has
   sent its event once. A commit whose events take longer than the interval sends
   one allowance, and the events that it leaves are sent in rounds too.
+
+- **T-VIEW-34. A lookup gives the result of the full pass.** Filters over
+  text, identities, references, closed sets of texts, flags, and optional
+  fields run with the lookup and with a full pass. The rows, labels, refusal,
+  and fuel are the same after generated changes of rows and arguments, and with
+  a budget that ends the read before its last step. An edit of one of 100 rows
+  makes the lookup read one row. A reader who may not read
+  one row gets the same answer and spends the same fuel whether or not the row
+  matches. A filter that keeps 20 of 400 rows runs its function for at most 24
+  of them.
 
 ## Interfaces to other modules
 

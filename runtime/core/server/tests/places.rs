@@ -100,6 +100,31 @@ async fn a_verb_answers_alike_in_every_place() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_reference_argument_names_the_same_instance_in_every_place() {
+    let source = r#"
+import {handler,pattern,type PatternState,type InstanceRef,type Default}
+    from "@commonfabric/pattern-language";
+type Page = InstanceRef<{}>;
+type State = {saved?:Page; matches:Default<number,0>};
+const remember = handler<{page:Page},State>(({page},s)=>{
+    if (s.saved===page) s.matches+=1;
+    s.saved=page;
+});
+export const Book = pattern((s:PatternState<State>)=>({
+    remember:remember(s),matches:s.matches
+}));
+"#;
+    let remember = |person| far_call(call(person, "remember", json!({"page":"page"})));
+    let steps = [
+        scalar(Reader, "matches", json!(0)),
+        remember(Writer),
+        remember(Agent),
+        scalar(Reader, "matches", json!(1)),
+    ];
+    places(source, &[("matches", "number")], &steps).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_output_reads_alike_in_every_place() {
     let more = json!({ "notes": [{ "text": "two", "bold": true }, { "text": "three" }] });
     let steps = [
@@ -165,7 +190,7 @@ async fn a_stricter_label_closes_a_stored_value_in_every_place() {
 async fn a_rule_runs_alike_in_every_place() {
     let by = |by: u32| json!({ "by": by });
     let gaps = |step: Step| {
-        step.except(TwoSpaces, Refused(ReasonClass::Policy), "2.5")
+        step.except(TwoSpaces, Refused(ReasonClass::Label), "2.5")
             .except(TwoNodes, Shown(json!(null)), "9.8 and 9.9")
             .except(TwoServers, Shown(json!(null)), "9.8 and 9.9")
     };

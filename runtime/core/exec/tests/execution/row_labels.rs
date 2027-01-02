@@ -2,6 +2,7 @@
 use super::*;
 use commonfabric_core_exec::{
     Reference,
+    availability::Outcome,
     eval::{DerivationCounters, QueryOutput},
     runtime::{Limit, RepeatedCalls},
 };
@@ -23,7 +24,7 @@ pub(super) fn row_id(id: u16) -> Id {
 /// The first list of a pattern, evaluated for the user `alice`.
 pub(super) struct Tasks {
     pub plan: ExecutablePlan,
-    lock: commonfabric_core_compiler::PlanLock,
+    pub lock: commonfabric_core_compiler::PlanLock,
     pub world: World,
     pub labels: LabelDictionary,
 }
@@ -89,7 +90,7 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
     }
 
     /// The query of the list. A request in the list has views of its own.
-    fn query(&self) -> QueryId {
+    pub fn query(&self) -> QueryId {
         let views = self.lock.views.active.iter();
         let lists = views.filter(|(name, _)| name.starts_with("entry#Work."));
         let view = lists.map(|(_, &id)| id).min().unwrap();
@@ -127,6 +128,40 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         self.world.partitions.insert(key(id), vec![1]);
         self.world.row_order.insert(key(id), (id.into(), public));
         self.world.rows.insert(key(id), row);
+    }
+
+    /// Adds a task whose `field` holds a pattern that was not resolved.
+    pub(super) fn insert_unresolved(&mut self, id: u16, field: &str) {
+        let relation = self.relation();
+        let names = &self.lock.fields[&relation.0].active;
+        let public = self.labels.public();
+        let datum = |value| Datum::new(value, public.clone());
+        // The type of a `Writable` field is optional itself.
+        let ty = self.plan.relations[&relation].fields[&FieldId(names[field])]
+            .ty
+            .ty;
+        let mut kind = Value::Reason(UnavailableReason::Error);
+        if matches!(self.plan.types[ty.0 as usize], TypeDef::Optional { .. }) {
+            kind = Value::Some(datum(kind));
+        }
+        let fields = [
+            ("rank", Value::Number(Number::new(id.into()))),
+            (field, kind),
+        ];
+        let row = Row {
+            existence: public.clone(),
+            fields: fields
+                .into_iter()
+                .map(|(name, value)| (FieldId(names[name]), datum(value)))
+                .collect(),
+        };
+        let key = RowKey {
+            relation,
+            id: row_id(id),
+        };
+        let order = (id.into(), public.clone());
+        self.world.row_order.insert(key.clone(), order);
+        self.world.rows.insert(key, row);
     }
 
     /// Sets the state of the task `id`. Returns whether the plan holds a state by
@@ -266,6 +301,8 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         evaluator.repeated_calls = None;
         let expected = oracle_query(&evaluator, query, &[], &mut self.labels).result;
         match (&direct, expected) {
+            // The reference interpreter does not have every library operation.
+            (_, Err(failed)) if failed.fault == oracle::RunFault::UnknownLibraryOperation => {}
             (Ok(output), Ok(expected)) => {
                 let records = output.rows.iter().map(|row| row.record.clone()).collect();
                 let list =
@@ -290,17 +327,13 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
 
     /// Reads the list as a view does, where a failed row fails by itself. In a
     /// pattern with a user interface this is the list that it renders.
-    pub(super) fn view(&mut self) -> commonfabric_core_exec::availability::Outcome<QueryOutput> {
+    pub(super) fn view(&mut self) -> Outcome<QueryOutput> {
         self.measured_view().0
     }
 
-    /// Reads the view, and says how much fuel that used.
-    pub(super) fn measured_view(
-        &mut self,
-    ) -> (
-        commonfabric_core_exec::availability::Outcome<QueryOutput>,
-        u64,
-    ) {
+    /// As `view`, with what the evaluation cost.
+    pub(super) fn measured_view(&mut self) -> (Outcome<QueryOutput>, EvalCounters) {
+        let mut counts = EvalCounters::default();
         let verified = verify_plan(&self.plan).unwrap();
         let alice = session(&self.labels, "alice", 1);
         let identity = SpaceIdentity::new(&[8; 32]);
@@ -309,7 +342,6 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         let mut queries = self.plan.views.values().map(|view| view.query);
         let is_list = |query: &QueryId| self.plan.queries[query].parameters.is_empty();
         let query = queries.rfind(is_list).unwrap();
-        let mut counts = EvalCounters::default();
         let output = Evaluator::new(
             &verified,
             &self.world,
@@ -319,6 +351,12 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
             &authority,
         )
         .available_query(query, &[], &mut self.labels, 1_000_000, &mut counts);
+        (output, counts)
+    }
+
+    /// Reads the view and reports its fuel use.
+    pub(super) fn fuel_view(&mut self) -> (Outcome<QueryOutput>, u64) {
+        let (output, counts) = self.measured_view();
         (output, counts.fuel_used)
     }
 
@@ -380,7 +418,7 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
 
     /// Lists what a reader of public data learns from the rows. A value that
     /// the reader may not read is shown as `#`.
-    fn seen(&mut self) -> Vec<String> {
+    pub fn seen(&mut self) -> Vec<String> {
         let output = self.list().unwrap();
         let public = self.labels.public();
         let mut seen: Vec<_> = output
@@ -999,4 +1037,67 @@ fn a_list_that_skips_withheld_rows_labels_each_shown_row_on_its_own() {
     assert_eq!(labels, [&tasks.labels.public(), &own]);
     assert_eq!(output.existence, own);
     assert_eq!(skipped, [row_id(3)]);
+}
+
+/// An arm receives only the values that it uses. The result still has the
+/// labels of the condition and of every argument of the call, also of one that
+/// the chosen arm does not read.
+#[test]
+fn an_arm_that_takes_fewer_values_loses_no_label() {
+    let functions = r#"
+function pick(flag: boolean, plain: string, other: string): string {
+    return flag ? plain : other;
+}
+function outer(flag: boolean, other: string): string { return pick(flag, "plain", other); }
+"#;
+    let mut tasks = Tasks::with_functions(
+        functions,
+        "{ list: s.tasks.map((t) => ({ v: outer(t.rank > 5, t.text) })) }",
+    );
+    let outer = tasks.plan.functions.iter().position(|function| {
+        let TypeDef::Signature { parameters, .. } =
+            &tasks.plan.types[function.signature.0 as usize]
+        else {
+            return false;
+        };
+        let types = parameters.iter().map(|ty| &tasks.plan.types[ty.0 as usize]);
+        types.eq([&TypeDef::Bool, &TypeDef::String])
+    });
+    let outer = FunctionId(outer.unwrap() as u32);
+    let verified = verify_plan(&tasks.plan).unwrap();
+    let alice = session(&tasks.labels, "alice", 1);
+    let identity = SpaceIdentity::new(&[8; 32]);
+    let (bindings, authority) = Default::default();
+    let evaluator = Evaluator::new(
+        &verified,
+        &tasks.world,
+        &alice,
+        &identity,
+        &bindings,
+        &authority,
+    );
+    let public = tasks.labels.public();
+    let own = tasks.labels.intern(private()).unwrap();
+    let cases = [
+        (&public, &public, &public),
+        (&own, &public, &own),
+        (&public, &own, &own),
+    ];
+    for (flag, (flag_label, other_label, expected)) in [true, false]
+        .into_iter()
+        .flat_map(|flag| cases.map(|case| (flag, case)))
+    {
+        let args = vec![
+            Datum::new(Value::Bool(flag), flag_label.clone()),
+            Datum::new(Value::Text("b".into()), other_label.clone()),
+        ];
+        let run = evaluator
+            .function(outer, args, &mut tasks.labels, 1_000)
+            .unwrap();
+        let value = run.result.unwrap();
+        let text = if flag { "plain" } else { "b" };
+        assert_eq!(*value.value, Value::Text(text.into()));
+        assert_eq!(value.label, *expected, "{flag} {text}");
+        assert_eq!(run.fuel_label, *expected, "{flag} {text}");
+    }
 }

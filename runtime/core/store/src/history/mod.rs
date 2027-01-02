@@ -35,7 +35,7 @@ pub use branch::{
     Branch, BranchEvent, BranchPolicyOverrides, BranchReader, MergeReport, RecordedBranchEffect,
     merge_branch,
 };
-pub use policy::FloorFailure;
+pub use policy::{FloorFailure, is_checkable};
 pub use recovery::{RecoveryRefusalReport, RecoveryReport, recover, recover_event};
 pub use rewind::{HOST, RewindReport, rewind_to_timestamp_ms};
 pub use undo::{SkipReason, UndoReport, undo, undo_event};
@@ -76,6 +76,7 @@ pub enum Error {
     /// This build cannot decode a plan that declares the rows of the lineage.
     Undecoded(LineageId),
     WriteDenied(Location),
+    Label(Location, Box<crate::schema::outcome::Reason>),
     /// The row does not fit the fields that a later version gave its table.
     LayoutChanged(Location),
     /// No version that the space installed declares the column.
@@ -125,7 +126,7 @@ impl fmt::Display for Error {
                 )
             }
             Self::Undecoded(_) => f.write_str("A plan that declares the rows does not decode"),
-            Self::WriteDenied(at) => write!(f, "Write denied at {at}"),
+            Self::WriteDenied(at) | Self::Label(at, _) => write!(f, "Write denied at {at}"),
             Self::LayoutChanged(at) => write!(f, "The row no longer fits the fields at {at}"),
             Self::Undeclared(at) => write!(f, "No installed version declares {at}"),
             Self::Floors(failures)

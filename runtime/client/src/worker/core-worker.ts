@@ -64,7 +64,7 @@ async function run(core: CoreBridge, call: WorkerCall): Promise<void> {
       scope.postMessage({ id: call.id, bytes }, [bytes.buffer]);
       return;
     }
-    const tick = await core.tick(call.nowMs);
+    const tick = await core.tick(call.nowMs, call.behind);
     scope.postMessage({ id: call.id, bytes, tick }, [
       bytes.buffer,
       tick.buffer,
@@ -85,7 +85,7 @@ function execute(core: CoreBridge, call: WorkerCall) {
     case "submit":
       return core.submit(call.bytes, call.nowMs, call.mode);
     case "tick":
-      return core.tick(call.nowMs);
+      return core.tick(call.nowMs, call.behind);
     case "unsubscribe":
       return core.unsubscribe(call.target);
   }

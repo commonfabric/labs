@@ -74,7 +74,7 @@ pub(super) fn declared<'a>(world: &'a World, field: &FieldUse) -> Result<&'a Tim
     world
         .field_labels
         .get(&(field.relation, field.field))
-        .ok_or(Refusal::Refused)
+        .ok_or(Refusal::Unavailable)
 }
 
 /// Field reads in the mounted template tree, including nested lists.
@@ -245,8 +245,7 @@ impl BrowserCore {
                         == StorageClass::Presence
             })
             .ok_or(Refusal::Missing)?;
-        let policy = self.delivery_policy(sub)?;
-        let world = self.world(&request, &policy)?;
+        let world = self.page_world(sub)?;
         let declared = declared(&world, &field)?;
         let ty = &plan.relations[&field.relation].fields[&field.field].ty;
         let refs = world
@@ -282,7 +281,7 @@ mod tests {
         };
         assert!(matches!(
             declared(&World::default(), &field),
-            Err(Refusal::Refused)
+            Err(Refusal::Unavailable)
         ));
     }
 

@@ -168,6 +168,7 @@ impl Service {
             target: None,
             causes: Default::default(),
             session_values: Default::default(),
+            spare_values: Default::default(),
             created_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -204,7 +205,7 @@ impl Service {
         handler: HandlerId,
         id: Vec<u8>,
         payload: &str,
-    ) -> Box<wire::call::Outcome> {
+    ) -> Box<wire::call::ReceivedOutcome> {
         let frame = self.send(viewer, handler, id.clone(), payload).await;
         let outcome = frame.replies.into_iter().next().unwrap();
         let wire::Outcome::Receipt(receipt) = outcome.kind else {

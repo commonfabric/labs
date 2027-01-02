@@ -75,6 +75,7 @@ export const connection = { open: true };
 /** Text that the host shows after the page has removed the editor. */
 export const unsaved: string[] = [];
 export const edits: TextEdit[] = [];
+export const ids: string[] = [];
 
 /** Changes that the editor has taken, whether or not it shows them. */
 export const taken: string[] = [];
@@ -101,7 +102,10 @@ export const editor = new CollaborativeEditor(element, {
   },
   send: (message) => connection.open && !!sent.push(message),
   unsaved: (notice) => unsaved.push(notice.textContent ?? ""),
-  submit: (edit) => "event" + edits.push(edit),
+  submit(edit, id) {
+    ids.push(id);
+    edits.push(edit);
+  },
 });
 
 /**
@@ -128,7 +132,7 @@ export const refused = (clientEventId: string) =>
   editor.settle({
     kind: "refused",
     clientEventId,
-    reason: { class: "policy" },
+    reason: { class: "label" },
     generation: 0n,
   });
 

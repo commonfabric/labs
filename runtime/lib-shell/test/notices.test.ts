@@ -2,7 +2,12 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { LimitNotice, unsavedNotices } from "../src/row/notices.ts";
+import {
+  addReport,
+  LimitNotice,
+  showReportsOf,
+  unsavedNotices,
+} from "../src/row/notices.ts";
 
 /** An element with the few operations that the notices use. */
 class TestElement {
@@ -15,7 +20,14 @@ class TestElement {
     return this.#parent;
   }
 
-  setAttribute() {}
+  role = "";
+  setAttribute(name: string, value: string) {
+    if (name === "role") this.role = value;
+  }
+
+  get isConnected() {
+    return !!this.#parent;
+  }
 
   append(child: TestElement) {
     child.remove();
@@ -60,6 +72,21 @@ describe("unsavedNotices", () => {
     unsaved.show(notice as unknown as HTMLElement);
     notice.parentNode!.remove();
     unsaved.replaceView();
+    expect(page.texts).toEqual([]);
+  });
+
+  it("hands over only notices still on the page when the mount closes", () => {
+    const page = new TestElement();
+    const unsaved = unsavedNotices(page as unknown as HTMLElement);
+    const gone = new TestElement();
+    unsaved.show(gone as unknown as HTMLElement);
+    gone.parentNode!.remove();
+    const notice = new TestElement();
+    notice.textContent = "Milk";
+    unsaved.show(notice as unknown as HTMLElement);
+    const reports = new TestElement();
+    unsaved.close((alert) => reports.append(alert as unknown as TestElement));
+    expect(reports.texts).toEqual(["Milk"]);
     expect(page.texts).toEqual([]);
   });
 
@@ -133,5 +160,41 @@ describe("LimitNotice", () => {
     expect(limit.shown).toBe(true);
     limit.remove();
     expect(limit.shown).toBe(false);
+  });
+});
+
+describe("addReport", () => {
+  it("shows a report only while its person was the last to mount a view", () => {
+    const page = new TestElement();
+    const body = page as unknown as HTMLElement;
+    const lose = (text: string, owner: string) => {
+      const report = new TestElement();
+      report.textContent = text;
+      addReport(report as unknown as HTMLElement, owner, body);
+    };
+    showReportsOf("avery", body);
+    lose("Milk", "avery");
+    expect(page.texts).toEqual(["Milk"]);
+    showReportsOf("robin", body);
+    // The answer for this text came after the other person had mounted a view.
+    lose("Eggs", "avery");
+    expect(page.texts).toEqual([]);
+    showReportsOf("avery", body);
+    expect(page.texts).toEqual(["Milk", "Eggs"]);
+  });
+
+  it("forgets a report that the application has removed", () => {
+    const page = new TestElement();
+    const body = page as unknown as HTMLElement;
+    const report = new TestElement();
+    report.textContent = "Bread";
+    addReport(report as unknown as HTMLElement, "casey", body);
+    showReportsOf("casey", body);
+    expect(report.role).toBe("alert");
+    expect(page.texts).toEqual(["Bread"]);
+    report.remove();
+    showReportsOf("robin", body);
+    showReportsOf("casey", body);
+    expect(page.texts).toEqual([]);
   });
 });

@@ -45,6 +45,7 @@ async fn call(socket: &mut Socket, hash: PlanHash, id: u8, handle: Id) -> Outcom
         target: None,
         causes: Default::default(),
         session_values: Default::default(),
+        spare_values: Default::default(),
         owning_row: None,
         provenance: Default::default(),
         created_at: SystemTime::now()
@@ -269,14 +270,16 @@ async fn exercise(kind: Call) {
         fixture::VIEW.0,
     )
     .await;
-    assert!(matches!(
-        call(&mut sender, parent, 10, Id::from_bytes([10; 32])).await,
-        Outcome::Refused { .. }
-    ));
+    let unknown = call(&mut sender, parent, 10, Id::from_bytes([10; 32])).await;
+    assert!(
+        matches!(&unknown, Outcome::Refused { reason }
+        if reason.class() == ReasonClass::NotFound),
+        "{unknown:?}"
+    );
     let receipt = call(&mut sender, parent, 42, child_id).await;
     if kind != Call::Admitted {
         assert!(
-            matches!(&receipt, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+            matches!(&receipt, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence),
             "{receipt:?}"
         );
     } else {

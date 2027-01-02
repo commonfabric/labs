@@ -24,8 +24,95 @@ use commonfabric_core_kernel::{Label, LedBy, ReadLimit};
 use std::sync::Weak;
 
 type Space = [u8; 32];
+
+/// A publication often follows the same handles that acquired the leases.
+/// Use their addresses together only when one version check covers them all.
+fn leased_addresses(
+    store: &Store,
+    leases: &BTreeMap<crate::exec_core::Target, Lease>,
+    ids: &[Id],
+) -> Option<BTreeMap<Id, commonfabric_core_store::instances::ExternalInstance>> {
+    use crate::exec_core::Target;
+    use commonfabric_core_store::instances::ExternalInstance;
+    if ids.len() < 2 || ids.len() > leases.len() {
+        return None;
+    }
+    let mut version = None;
+    let mut found = BTreeMap::new();
+    for &id in ids {
+        let lease = leases.get(&Target::Handle(*id.as_bytes()))?;
+        let (instance, at) = lease.address?;
+        if *version.get_or_insert(at) != at {
+            return None;
+        }
+        found.insert(
+            id,
+            ExternalInstance {
+                space: lease.space,
+                instance,
+            },
+        );
+    }
+    (Lease::version(store)? == version?).then_some(found)
+}
+
+#[test]
+fn leased_addresses_survive_a_row_commit_but_not_a_change_by_another_writer() -> HostResult<()> {
+    use crate::exec_core::Target;
+    use commonfabric_core_store::instances::ExternalInstance;
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path().join("space.sqlite"))?;
+    store.prepare_instances()?;
+    let targets = [2, 3].map(|n| ExternalInstance {
+        space: [n; 32],
+        instance: Id::from_bytes([1; 32]),
+    });
+    store.write(|w| {
+        for at in targets {
+            w.bind_external_instance(at)?;
+        }
+        Ok(())
+    })?;
+    let ids = targets.map(|at| at.handle());
+    let version = Lease::version(&store).unwrap();
+    let leases = targets
+        .into_iter()
+        .map(|at| {
+            (
+                Target::Handle(*at.handle().as_bytes()),
+                Lease {
+                    space: at.space,
+                    address: Some((at.instance, version)),
+                },
+            )
+        })
+        .collect();
+    store.write(|w| {
+        w.bind_external_instance(ExternalInstance {
+            space: [4; 32],
+            ..targets[0]
+        })
+    })?;
+    let expected = store.read(|s| s.external_instances(&ids))?;
+    assert_eq!(leased_addresses(&store, &leases, &ids), Some(expected));
+    let mut partial = ids;
+    partial[1] = Id::from_bytes([4; 32]);
+    assert!(leased_addresses(&store, &leases, &partial).is_none());
+    let mut mixed = leases.clone();
+    let second = mixed.get_mut(&Target::Handle(*ids[1].as_bytes())).unwrap();
+    second.address = Some((targets[1].instance, (version.0, version.1 + 1)));
+    assert!(leased_addresses(&store, &mixed, &ids).is_none());
+    let other = rusqlite::Connection::open(store.path())?;
+    other.execute("DELETE FROM external_instances", [])?;
+    assert!(leased_addresses(&store, &leases, &ids).is_none());
+    assert!(store.read(|s| s.external_instances(&ids))?.is_empty());
+    Ok(())
+}
+
+/// What sessions read from instances of other spaces, by the session, the
+/// handle of the instance, and the plan and interface it was read for.
 pub(in crate::directory) type ForeignReads =
-    BTreeMap<(Space, Space, Id, PlanHash, InterfaceId), Foreign>;
+    BTreeMap<([u8; 32], Id, PlanHash, InterfaceId), Foreign>;
 
 /// A provider that could be read itself, but not the spaces behind it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -401,6 +488,7 @@ impl ReadNotes {
 /// Reader-specific bindings for one immutable source cut. A new source
 /// head invalidates both the authorization and the prepared inputs.
 pub(in crate::directory) struct Foreign {
+    pub(in crate::directory) space: Space,
     head: Weak<PublishedSpaceHead>,
     program: Program,
     identity: Arc<SpaceIdentity>,
@@ -408,6 +496,8 @@ pub(in crate::directory) struct Foreign {
     expiry: ProviderExpiry,
     exports: Option<PreparedExports>,
     rows: Vec<ProviderRow>,
+    /// The relations of which `rows` has every row that the reader can have.
+    complete: std::collections::BTreeSet<RelationId>,
     policy: BrowserPolicy,
     classes: BTreeMap<u32, Label>,
     members: Option<Vec<commonfabric_core_exec::runtime::SpaceMember>>,
@@ -469,6 +559,7 @@ impl PreparedExports {
                 worker
                     .directory
                     .upgrade()
+                    .filter(|directory| directory.admit_local(id).is_ok())
                     .and_then(|directory| directory.heads.get(id))
                     .is_some_and(|current| old.cut.is_head(&current))
             })
@@ -523,6 +614,12 @@ impl Foreign {
         })
     }
 
+    /// Whether it holds values, and not only what they depend on.
+    pub(in crate::directory) fn answers(&self) -> bool {
+        let exports = self.exports.as_ref();
+        exports.is_none_or(|exports| !exports.dependencies_only)
+    }
+
     pub(in crate::directory) fn current(&self, head: Option<&Arc<PublishedSpaceHead>>) -> bool {
         head.is_some_and(|head| self.head.ptr_eq(&Arc::downgrade(head)))
             && self.expiry.0.is_none_or(|end| end >= (now() / 1000) as i64)
@@ -544,17 +641,21 @@ impl Foreign {
             .iter()
             .map(|row| row.read(head))
             .collect::<Option<Vec<_>>>()?;
-        let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
-        let id = Id::from_bytes(policy.instance);
-        world.issue_instance = Some(id);
-        inputs::attach(plan, &policy, &mut world)?;
-        Frame::prepare(plan, &mut world, &mut labels).ok()?;
-        world.wishes.reset(head.space);
         let session = BrowserSession {
             principal: did(&peer.session.principal.0),
             id: peer.id.to_vec(),
         };
         let (caller, _) = policy.session(&session, 0, &labels).ok()?;
+        let missing = client::MissingTarget::Gone {
+            loaded: &|r| self.complete.contains(&r),
+            reader: caller.clearance(),
+        };
+        let mut world =
+            client::materialize_with(&policy, plan, rows, &mut labels, &classes, missing).ok()?;
+        let id = Id::from_bytes(policy.instance);
+        inputs::attach(plan, &policy, &mut world)?;
+        Frame::prepare(plan, &mut world, &mut labels).ok()?;
+        world.wishes.reset(head.space);
         Some((
             Frame::directory(
                 self.program.hash,
@@ -629,7 +730,7 @@ fn exported_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<&'a
     }) {
         return Some(root);
     }
-    lock.exports.active.iter().find_map(|(path, n)| {
+    let taken = lock.exports.active.iter().find_map(|(path, n)| {
         let rest = path
             .strip_prefix("verb:")
             .filter(|_| plan.interface.verbs.contains_key(&VerbId(*n)))
@@ -638,7 +739,14 @@ fn exported_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<&'a
                     .filter(|_| plan.inputs.contains_key(&InputId(*n)))
             })?;
         root_prefix(rest)
-    })
+    });
+    // A pattern can have no input and no verb. A plan has no view of another
+    // pattern that the lock names.
+    let drawn = |(path, n): (&'a String, &u32)| {
+        let has = plan.views.contains_key(&ViewId(*n));
+        has.then(|| root_prefix(path))?
+    };
+    taken.or_else(|| lock.views.active.iter().find_map(drawn))
 }
 
 fn declaration_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<&'a str> {
@@ -1133,13 +1241,7 @@ impl Live {
                 return ended();
             };
             notes.remote_dependencies.borrow_mut().insert(address.space);
-            let key = (
-                peer.id,
-                address.space,
-                address.instance,
-                reader.hash(),
-                interface,
-            );
+            let key = (peer.id, handle, reader.hash(), interface);
             let directory = worker.directory.upgrade()?;
             // The files of a space that left can still be open here.
             if directory.elsewhere(address.space) {
@@ -1157,11 +1259,12 @@ impl Live {
             if let Some(source) = notes.foreign.borrow().get(&key)
                 && let Some(head) = directory.heads.get(address.space)
                 && source.current(Some(&head))
-                && source.exports.as_ref().is_none_or(|exports| {
-                    !exports.dependencies_only
-                        && !exports.crosses(notes, trail)
-                        && exports.current(worker)
-                })
+                && source.answers()
+                && directory.admit_local(address.space).is_ok()
+                && source
+                    .exports
+                    .as_ref()
+                    .is_none_or(|exports| !exports.crosses(notes, trail) && exports.current(worker))
                 && (!reader.reads_space_members() || source.members.is_some())
             {
                 self.record_head(address.space, &head)?;
@@ -1275,7 +1378,7 @@ impl Live {
             let instance = *edge.0.as_bytes();
             let Some(trail) = trail.enter(instance) else {
                 // The reason tells that the instance exists, as a value would.
-                if let Some(target) = self.instance_plan(peer, instance, None) {
+                if let Some(target) = self.instance_plan(peer, instance, trail.branch) {
                     *edge.2 = labels.intern(target.existence.clone()).ok()?;
                 }
                 return ended();
@@ -1297,7 +1400,7 @@ impl Live {
     /// instance.
     pub(super) fn argument_image(
         &self,
-        directory: &crate::directory::Shared,
+        directory: &std::sync::Arc<crate::directory::Shared>,
         peer: &Peer,
         reader: &commonfabric_core_exec::VerifiedPlan,
         interface: InterfaceId,
@@ -1333,7 +1436,7 @@ impl Live {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn project_argument(
         &self,
-        directory: &crate::directory::Shared,
+        directory: &std::sync::Arc<crate::directory::Shared>,
         peer: &Peer,
         host: &mut Frame,
         reader: &commonfabric_core_exec::VerifiedPlan,
@@ -1341,7 +1444,7 @@ impl Live {
         target: commonfabric_core_store::instances::ExternalInstance,
         labels: &mut LabelDictionary,
     ) -> Result<(), crate::protocol::ReasonClass> {
-        use crate::protocol::ReasonClass::{Policy, Unavailable};
+        use crate::protocol::ReasonClass::Unavailable;
         let Some(image) = self.argument_image(directory, peer, reader, interface, target)? else {
             return Ok(());
         };
@@ -1358,7 +1461,10 @@ impl Live {
                 },
             )
             .ok_or(Unavailable)?;
-        let audience = labels.intern(image.audience.clone()).map_err(|_| Policy)?;
+        let audience = labels.intern(image.audience.clone()).map_err(|error| {
+            eprintln!("Cannot load the readers of a remote argument: {error:?}");
+            Unavailable
+        })?;
         let viewer = did(&peer.session.principal.0);
         host.world.instance_roles.insert(
             handle,
@@ -1378,7 +1484,7 @@ impl Live {
     #[allow(clippy::too_many_arguments)]
     fn project_remote(
         &self,
-        directory: &crate::directory::Shared,
+        directory: &std::sync::Arc<crate::directory::Shared>,
         peer: &Peer,
         host: &mut Frame,
         reader: &commonfabric_core_exec::VerifiedPlan,
@@ -1453,7 +1559,11 @@ impl Live {
         trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
         let contract = reader.interface.requires.get(&site.interface)?;
-        let person = self.path_reader(peer, None);
+        let person = self.path_reader(peer, trail.branch);
+        let member = |name: &ExportName| {
+            self.member_owner_with(peer, &person, instance, name, None, trail.branch)
+                .ok()
+        };
         world.member_queries.remove(&(site.handle, site.interface));
         let mut owners = BTreeMap::new();
         for (&query, required) in &contract.queries {
@@ -1463,9 +1573,7 @@ impl Live {
             ) {
                 continue;
             }
-            let passed = self
-                .member_owner(peer, &person, instance, &required.name)
-                .ok()?;
+            let passed = member(&required.name)?;
             wrapper.2.extend(&passed.path);
             let Some((owner, installed)) = passed.owner else {
                 let known = passed_on(labels, &site.audience, passed.label).ok()?;
@@ -1489,9 +1597,7 @@ impl Live {
                 .insert(query);
         }
         for (&field, required) in &contract.outputs {
-            let passed = self
-                .member_owner(peer, &person, instance, &required.name)
-                .ok()?;
+            let passed = member(&required.name)?;
             wrapper.2.extend(&passed.path);
             let Some((owner, installed)) = passed.owner else {
                 let slot = (site.handle, site.interface, Some(field));
@@ -1581,7 +1687,7 @@ impl Live {
             current: "[UI]".into(),
             former: Default::default(),
         };
-        let passed = self.member_owner(peer, &person, instance, &name).ok()?;
+        let passed = member(&name)?;
         wrapper.2.extend(&passed.path);
         let view = passed
             .owner
@@ -1740,7 +1846,7 @@ impl Live {
         } else {
             labels.public()
         };
-        let target = live.instance_plan(peer, *id.as_bytes(), None)?;
+        let target = live.instance_plan(peer, *id.as_bytes(), trail.branch)?;
         // The handle may not tell of a protected instance. The label of its
         // existence is this space's, and another space does not take it over.
         if target.existence != Default::default() {
@@ -1993,6 +2099,7 @@ impl Live {
                 .map(|entry| ProviderRow::pin(&head, target.plan.header.lineage, entry))
                 .collect();
             let cached = Foreign {
+                space: address.space,
                 head: Arc::downgrade(&head),
                 program: provider.clone(),
                 identity: identity.clone(),
@@ -2000,14 +2107,13 @@ impl Live {
                 expiry: nested.provider_expiry,
                 exports: prepared.then_some(exports),
                 rows,
+                complete: nested.complete.clone(),
                 policy: nested.policy.clone(),
                 classes,
                 members: entries,
             };
-            self.notes.foreign.borrow_mut().insert(
-                (peer.id, address.space, id, reader.hash(), interface),
-                cached,
-            );
+            let key = (peer.id, handle, reader.hash(), interface);
+            self.notes.foreign.borrow_mut().insert(key, cached);
         }
         if !spread
             && (!prepared || queried)
@@ -2165,12 +2271,17 @@ type Through = BTreeMap<(PlanHash, std::collections::BTreeSet<ViewId>), bool>;
 /// the same whether an instance is drawn or read, here or in another space.
 #[derive(Clone)]
 pub(crate) struct Trail {
+    /// A reference passed to a handler names the instance on the handler's branch.
+    branch: Option<u64>,
     /// The levels since the last start, for the instances that close a cycle.
     levels: Vec<[u8; 32]>,
     /// The levels of the windows and spaces around these.
     above: usize,
     /// Whether it came here from another space.
     crossed: bool,
+    /// The page of this session shows, reads or calls the last instance, which is
+    /// not the page's own. The server then holds its session fields.
+    shown: bool,
     /// Whether the reader of the last instance takes only values that do not
     /// read through a reference. The instances of this space that such an
     /// instance refers to are not composed for it. What it looks up and the
@@ -2203,9 +2314,11 @@ impl Trail {
     /// own page.
     pub fn outside() -> Self {
         Self {
+            branch: None,
             levels: vec![],
             above: 0,
             crossed: false,
+            shown: false,
             alone: false,
             root: Default::default(),
             used: Default::default(),
@@ -2214,10 +2327,18 @@ impl Trail {
         }
     }
 
+    pub(super) fn argument(installed: &InstancePlan) -> Self {
+        Self {
+            branch: installed.branch.as_ref().map(|(view, _)| view.branch_id),
+            ..Self::outside()
+        }
+    }
+
     /// Starts outside every instance, below this trail.
     pub fn detached(&self) -> Self {
         Self {
             above: self.total(),
+            branch: self.branch,
             root: self.root.clone(),
             used: self.used.clone(),
             kept: std::rc::Rc::new(Results::new(self.kept.total.clone())),
@@ -2229,6 +2350,14 @@ impl Trail {
         Self {
             levels: vec![root],
             ..Self::outside()
+        }
+    }
+
+    /// Starts at an instance whose verb the page calls.
+    pub fn called(instance: [u8; 32]) -> Self {
+        Self {
+            shown: true,
+            ..Self::new(instance)
         }
     }
 
@@ -2246,6 +2375,8 @@ impl Trail {
         Self {
             levels: vec![instance],
             above: self.above + self.depth(),
+            branch: self.branch,
+            shown: true,
             root: self.root.clone(),
             used: self.used.clone(),
             kept: std::rc::Rc::new(Results::new(self.kept.total.clone())),
@@ -2396,6 +2527,8 @@ impl Trail {
         self.fits().then(|| Self {
             levels: vec![instance],
             crossed: true,
+            branch: None,
+            shown: true,
             root: Default::default(),
             ..self.detached()
         })
@@ -2438,6 +2571,7 @@ impl Trail {
         let mut next = self.clone();
         next.alone = false;
         next.levels.push(instance);
+        next.shown = true;
         Some(next)
     }
 }
@@ -2446,7 +2580,7 @@ impl Trail {
 /// rows and reads as the person who sent the event (CALL-15).
 pub(super) enum ProjectionFor<'a> {
     View(Option<&'a ReadLimit>),
-    Handler(Option<[u8; 32]>),
+    Handler(PrincipalId, Option<[u8; 32]>),
 }
 
 impl Execution<'_> {
@@ -2535,14 +2669,14 @@ impl Execution<'_> {
         trail: &Trail,
         purpose: ProjectionFor<'_>,
     ) -> Option<Projection> {
-        let (skip, written, limit) = match purpose {
-            ProjectionFor::View(limit) => (true, None, limit),
-            ProjectionFor::Handler(written) => (false, written, None),
+        let (actor, skip, written, limit) = match purpose {
+            ProjectionFor::View(limit) => (peer.session.principal, true, None, limit),
+            ProjectionFor::Handler(actor, written) => (actor, false, written, None),
         };
         #[cfg(feature = "measure")]
         COMPOSITIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut current = self.project_with(
-            peer.session.principal,
+            actor,
             Some(peer),
             *trail.levels.last()?,
             installed,
@@ -2551,11 +2685,21 @@ impl Execution<'_> {
             None,
             limit,
         )?;
-        let live = self.live?;
-        live.attach_exports(peer, installed, written, &mut current, &trail.root, limit);
-        let composed = live
-            .compose_handles(peer, installed, skip, &mut current, trail)
-            .and_then(|()| live.compose_absent(installed, &mut current));
+        // A mounted member has its own template on this page. A read of a
+        // member's exports alone has no such view of the tab.
+        let mounted = matches!(self.capture, Some(Capture::Member)) && self.member_asset.is_some();
+        let restored = !trail.shown
+            || (self.capture.is_some() && !mounted)
+            || installed.branch.is_some()
+            || self.replaying
+            || self
+                .add_session_fields(peer, installed, &mut current)
+                .is_some();
+        let composed = self.live.filter(|_| restored).and_then(|live| {
+            live.attach_exports(peer, installed, written, &mut current, &trail.root, limit);
+            live.compose_handles(peer, installed, skip, &mut current, trail)?;
+            live.compose_absent(installed, &mut current)
+        });
         if composed.is_none() {
             *labels = current.labels;
             self.notes.failed(current.dependencies);
@@ -3365,11 +3509,14 @@ impl Live {
         )?;
         current.provider_expiry.include(expiry);
         let ids: Vec<_> = targets.keys().copied().collect();
-        let addresses = self
-            .reader
-            .borrow_mut()
-            .read(|s| s.external_instances(&ids))
-            .ok()?;
+        let addresses = match leased_addresses(self.core.store(), &self.application.leases, &ids) {
+            Some(addresses) => addresses,
+            None => self
+                .reader
+                .borrow_mut()
+                .read(|s| s.external_instances(&ids))
+                .ok()?,
+        };
         let mut reads = BTreeMap::new();
         for (id, edges) in &targets {
             let Some(address) = addresses
@@ -4068,17 +4215,23 @@ pub(super) struct Effects {
     pub writer: Option<commonfabric_core_store::space::Provenance>,
     /// Who created `children` for the person, if no session takes part.
     pub creator_delegate: Option<PrincipalId>,
+    /// Scans that continue a chain across a call or an agent's answer.
+    pub continuations: Vec<(u64, Vec<u8>)>,
     pub issue_result: Option<(
         Option<commonfabric_core_store::schema::Value>,
         commonfabric_core_kernel::FactoredLabel,
     )>,
-    pub issue_failure: Option<commonfabric_core_store::schema::outcome::ReasonClass>,
     pub external: BTreeMap<Id, commonfabric_core_store::instances::ExternalInstance>,
     pub basis: Vec<commonfabric_core_store::log::RemoteBasisEntry>,
     pub removed_owners: Vec<Id>,
     pub staged_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
-    pub session_columns: SessionColumns,
+    /// What the event leaves in the session of its caller.
+    pub session: SessionValues,
+    /// What the calls of a tab's event changed in it.
+    pub called: Vec<Called>,
     pub children: Vec<Child>,
+    /// Initial rows that a called verb replaced or removed in the same event.
+    pub changed_seeds: std::collections::BTreeSet<(RelationKey, [u8; 32])>,
     /// A browser edit has one permanent target and one checked value class.
     pub editor: Option<(Staged, commonfabric_core_store::sequencer::text::Field, u32)>,
     pub edits: Vec<commonfabric_core_exec::runtime::collaborative::durable::Write>,
@@ -4102,8 +4255,10 @@ pub(super) struct Effects {
         ),
         u32,
     >,
-    /// A call into another space, which is the event's only change.
-    pub call: Option<super::event::calls::Outgoing>,
+    /// Calls in handler order, before the host supplies the event and signer.
+    pub calls: Vec<super::event::calls::Outgoing>,
+    pub dispatch: Option<super::event::calls::Dispatch>,
+    pub received: bool,
     /// The call whose outcome this event's batch records.
     pub settles: Option<super::event::calls::Settled>,
     /// The first free position of each relation the event appended to and
@@ -4117,13 +4272,21 @@ pub(super) struct Effects {
     pub parts: Vec<(Id, SiteId, LineageId, [u8; 32], LineageId)>,
 }
 
+/// What the calls of an event changed in its tab for one called instance.
+#[derive(Debug, PartialEq)]
+pub(super) struct Called {
+    pub instance: [u8; 32],
+    pub plan: PlanHash,
+    pub changes: client::TabChanges,
+}
+
 /// A checked creation staged for the parent invocation's transaction.
 #[derive(PartialEq, Eq)]
 pub struct Child {
     label: u32,
     plan: ExecutablePlan,
     instance: Instance,
-    bindings: BTreeMap<InputId, Binding>,
+    pub(super) bindings: BTreeMap<InputId, Binding>,
     /// The first rows of the instance's own lists, by permanent column ID.
     /// Every value in them is public.
     rows: BTreeMap<RelationId, Vec<BTreeMap<u32, commonfabric_core_store::schema::Value>>>,
@@ -4197,8 +4360,10 @@ impl Effects {
             && self.left == other.left
             && self.removed_owners == other.removed_owners
             && self.staged_labels == other.staged_labels
-            && self.session_columns == other.session_columns
+            && self.session == other.session
+            && self.called == other.called
             && self.children == other.children
+            && self.changed_seeds == other.changed_seeds
             && editor(self) == editor(other)
             && self.edits == other.edits
             && self.part_text.len() == other.part_text.len()
@@ -4212,7 +4377,7 @@ impl Effects {
             && self.flags == other.flags
             && self.parts == other.parts
             && self.shared_state == other.shared_state
-            && self.call == other.call
+            && self.calls == other.calls
             && plans(&self.destinations).eq(plans(&other.destinations))
             && plans(&self.lenders).eq(plans(&other.lenders))
             && owners(self).eq(owners(other))
@@ -4251,28 +4416,41 @@ impl Effects {
             .chain(arguments)
     }
 
+    pub(super) fn changes_personal_state(&self) -> bool {
+        !self.flags.is_empty() || !self.shared_state.is_empty()
+    }
+
     pub(super) fn commit(
         &self,
         writer: &Writer<'_>,
         ingress: u64,
         actor: PrincipalId,
         delegate: Option<PrincipalId>,
-    ) -> binding::Result<()> {
-        if self.space_changes.is_empty()
+    ) -> binding::Result<Option<super::event::calls::Sent>> {
+        if self.dispatch.is_none()
+            && self.space_changes.is_empty()
             && self.external.is_empty()
-            && self.flags.is_empty()
-            && self.shared_state.is_empty()
+            && !self.changes_personal_state()
             && self.part_text.is_empty()
             && self.parts.is_empty()
             && self.removed_owners.is_empty()
             && self.children.is_empty()
             && self.patterns.is_empty()
+            && self.continuations.is_empty()
         {
-            return Ok(());
+            return Ok(None);
         }
         let Some(batch) = writer.applied_batch(ingress, actor)? else {
-            return Ok(());
+            return Ok(None);
         };
+        let sent = self
+            .dispatch
+            .as_ref()
+            .map(|calls| calls.commit(writer))
+            .transpose()?;
+        for (ingress, scan) in &self.continuations {
+            writer.keep_scan(*ingress, scan)?;
+        }
         writer.apply_membership(actor, batch, &self.space_changes)?;
         for &target in self.external.values() {
             writer.bind_external_instance(target)?;
@@ -4312,7 +4490,7 @@ impl Effects {
             }
             child.install(writer, batch, actor, delegate)?;
         }
-        Ok(())
+        Ok(sent)
     }
 }
 
@@ -4607,11 +4785,9 @@ impl Child {
     {
         let lineage = self.instance.lineage;
         let stored = store.read(|s| Ok(s.relations()))?;
-        if self
-            .rows
-            .keys()
-            .any(|&relation| !stored.contains(&RelationKey { lineage, relation }))
-        {
+        if self.plan.relations.iter().any(|(&relation, def)| {
+            def.scope != Scope::PerSession && !stored.contains(&RelationKey { lineage, relation })
+        }) {
             store.write(|writer| writer.install_child(&self.plan))?;
         }
         use commonfabric_core_exec::space_instance::AdminError;
@@ -4646,6 +4822,93 @@ impl Child {
             }
         }
         Ok(state.with_stored_labels(stored))
+    }
+
+    pub(super) fn id(&self) -> Id {
+        self.instance.id
+    }
+
+    /// Resolves the verified executable and the existence label of a staged instance.
+    pub(super) fn installed(
+        &self,
+        live: &Live,
+        peer: &Peer,
+        classes: &LabelStore,
+        staged: &[commonfabric_core_kernel::FactoredLabel],
+    ) -> Option<InstancePlan> {
+        let hash = self.instance.plan;
+        let assets = live.application.assets(live.core.store(), hash).ok()?;
+        let plan = assets.entries.get(&hash)?.clone();
+        let shape = classes.class_shape(self.label).or_else(|| {
+            let first = classes.next_class(0).ok()?;
+            staged.get(self.label.checked_sub(first)? as usize)
+        })?;
+        if !live.admits(
+            peer,
+            peer.access(live).is_some(),
+            shape,
+            classes,
+            peer.reader(live),
+        ) {
+            return None;
+        }
+        Some(InstancePlan {
+            existence: bindings::portable(shape)?,
+            ui: None,
+            hash,
+            plan,
+            lock: live.core.instance_lock(self.instance.lineage, hash).ok()?,
+            branch: None,
+        })
+    }
+
+    /// Supplies the projection with the values of the creation. Class numbers
+    /// allocated on this snapshot belong only to the read. The event numbers
+    /// each label it writes in its own dictionary.
+    pub(super) fn initial(
+        &self,
+        live: &Live,
+        actor: PrincipalId,
+        classes: &mut LabelStore,
+        staged: &[commonfabric_core_kernel::FactoredLabel],
+        rows: &mut Vec<client::ConfirmedRow>,
+    ) -> Option<BTreeMap<InputId, Binding>> {
+        for label in staged {
+            classes.stage_class(label).ok()?;
+        }
+        let mut bindings = self.bindings.clone();
+        inputs::bind_readers(
+            &self.plan,
+            &self.places,
+            &mut bindings,
+            actor,
+            classes,
+            |classes, label| classes.stage_class(label).map_err(Into::into),
+        )
+        .ok()?;
+        // DATA-32 admits first rows only in public lists with public fields.
+        for (&relation, seeds) in &self.rows {
+            if seeds.is_empty() {
+                continue;
+            }
+            let indexes = binding::Snapshot::creation_indexes(&self.plan, relation).ok()?;
+            for (index, values) in seeds.iter().enumerate() {
+                let row = commonfabric_core_exec::space_instance::initial_occurrence(
+                    &live.application.identity,
+                    self.instance,
+                    relation,
+                    index as u64,
+                    values.clone(),
+                    &indexes,
+                    0,
+                );
+                rows.push(client::ConfirmedRow {
+                    relation,
+                    row: row.into(),
+                });
+            }
+        }
+        Some(bindings)
     }
 
     /// Whether the creation writes rows that the whole space can read.
@@ -4696,19 +4959,24 @@ pub(super) fn capture(
     origins: &pattern::Origins,
     labels: &mut LabelDictionary,
     class: impl Fn(&commonfabric_core_kernel::FactoredLabel) -> Option<u32>,
-) -> HostResult<Child> {
+) -> Result<Child, pattern::CaptureError> {
+    use pattern::CaptureError;
     let Change::CreateInstance { target, instance } = &entry.change else {
-        return Err("Missing application".into());
+        return Err(CaptureError::fault("Missing application"));
     };
     let Value::Reference(Reference::Pattern { use_id, bindings }) = &*target.value else {
-        return Err("Missing configuration".into());
+        return Err(CaptureError::fault("Missing configuration"));
     };
     let commonfabric_core_exec::runtime::Destination::Instance(site) = entry.destination else {
-        return Err("Missing creation site".into());
+        return Err(CaptureError::fault("Missing creation site"));
     };
-    let site = installed.plan.sub_plans.get(&site).ok_or("Missing site")?;
+    let site = installed
+        .plan
+        .sub_plans
+        .get(&site)
+        .ok_or_else(|| CaptureError::fault("Missing site"))?;
     let SubPlanTarget::Reference { interface } = site.target else {
-        return Err("Static target".into());
+        return Err(CaptureError::fault("Static target"));
     };
     // The creator supplies the inputs of its contract. The reference has the others.
     let supplied = &installed.plan.interface.requires[&interface].inputs;
@@ -4716,11 +4984,10 @@ pub(super) fn capture(
     let bound = bound.filter(|(input, _)| !supplied.contains_key(&ExportFieldId(input.0)));
     let own = (&**installed.plan, frame.instance);
     let origin = origins.find(*use_id, &bound.collect(), own);
-    let origin = origin.ok_or("Unknown configuration")?;
-    let host = Program::load(live, installed).ok_or("Missing host")?;
+    let origin = origin.ok_or(CaptureError::Invalid)?;
+    let host = Program::read(live, installed).map_err(CaptureError::fault)?;
     let mut patterns = pattern::Patterns::default();
-    let child = patterns.find(live, peer, &origin);
-    let child = child.ok_or("Unavailable configuration")?;
+    let child = patterns.resolve(live, peer, &origin)?;
     let child = child.declaration();
     let mut endpoints = BTreeMap::new();
     for (&input, v) in bindings {
@@ -4734,18 +5001,18 @@ pub(super) fn capture(
         if entry.bound_verbs.contains_key(&id) {
             continue;
         }
-        // `find` has checked the instances that the reference itself binds.
-        if !origin.bindings.contains_key(&input) && !patterns.fits(live, peer, &child, input, v) {
-            return Err("Unusable instance".into());
+        // `resolve` has checked the instances that the reference itself binds.
+        if !origin.bindings.contains_key(&input) {
+            patterns.fits(live, peer, &child, input, v)?;
         }
         let provider = live.instance_plan(peer, *id.as_bytes(), None);
-        endpoints.insert(id, provider.ok_or("Missing provider")?.hash);
+        endpoints.insert(id, provider.ok_or(CaptureError::Gone)?.hash);
     }
     let class = |shape: &_| -> HostResult<u32> {
         class(shape).ok_or_else(|| "Missing capture label".into())
     };
     if target.label != entry.label || instance.label != entry.label {
-        return Err("Inconsistent instance label".into());
+        return Err(CaptureError::fault("Inconsistent instance label"));
     }
     let captured = frame.capture(
         &host.declaration(),
@@ -4759,11 +5026,12 @@ pub(super) fn capture(
         label: class(
             labels
                 .resolve(&instance.label)
-                .map_err(|_| "Missing instance label")?,
-        )?,
+                .map_err(CaptureError::fault)?,
+        )
+        .map_err(CaptureError::fault)?,
         plan: child.plan.executable().clone(),
         instance: captured.instance,
-        places: places(&child, &captured.inputs)?,
+        places: places(&child, &captured.inputs).map_err(pattern::CaptureError::Fault)?,
         bindings: captured.inputs,
         rows: Default::default(),
         paths: paths(&child),
@@ -5501,6 +5769,17 @@ fn advance_source(
     let mut writer = directory
         .available(write.space.as_slice().try_into()?)
         .unwrap();
+    advance(&mut writer, &directory, peer, write)
+}
+
+/// Commits and publishes a write in a space whose turn the caller holds.
+#[cfg(test)]
+fn advance(
+    writer: &mut crate::directory::create::Turn,
+    directory: &std::sync::Arc<crate::directory::Shared>,
+    peer: &Peer,
+    write: crate::protocol::EventMessage,
+) -> HostResult<()> {
     writer.slot.update(|live| {
         let effects = live.application.effects.clone();
         let (mut live, _, publication) =
@@ -5628,6 +5907,9 @@ enum Check {
     Press {
         rule: bool,
     },
+    /// A call into a third space, whose outcome arrives while the space of the
+    /// title is in use.
+    Call,
 }
 
 // The reader reaches the leaf through a page in a third space. Its last value
@@ -5652,7 +5934,15 @@ fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() {
     crate::directory::on_directory_stack(|| foreign_windows(RENAMED, Check::Press { rule: false }));
 }
 
-// The event of the rule reaches the page before the outcome of the press.
+// An event with a call reads every input of the page. While one is in use, the
+// server answers `busy`, and the call has left nothing yet.
+#[test]
+fn a_call_that_was_busy_leaves_its_values_when_it_is_sent_again() {
+    crate::directory::on_directory_stack(|| foreign_windows(RENAMED, Check::Call));
+}
+
+// The event of the rule reaches the page before the outcome of the press. It has
+// no tab, so its handler reads no value per tab and leaves none.
 #[tokio::test]
 async fn a_rule_does_not_separate_what_a_press_left_in_the_tab_from_its_outcome() -> HostResult<()>
 {
@@ -5907,19 +6197,21 @@ export const Profile=pattern((s:PatternState<{title:Default<string,"NAME">}>)=>(
         Ok(())
     }
 
-    /// Installs a page that is bound to `card`.
+    /// Installs a page whose inputs are bound to other instances.
     async fn install_bound(
         client: &mut Client,
         n: u8,
         text: &str,
-        card: &Address,
+        inputs: &[(&str, &Address)],
     ) -> HostResult<(Address, PlanLock)> {
         let (create, saved) = save_source(client, false, n, text).await?;
         let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
-        let input = lock.exports.active["input:entry#Page.card"].to_string();
-        let args = json!({
-            "lineage": saved["lineage"], "bindings": {(input): card.to_string()}, "root": false
-        });
+        let input = |name| lock.exports.active[&format!("input:entry#Page.{name}")].to_string();
+        let bindings: BTreeMap<_, _> = inputs
+            .iter()
+            .map(|(name, bound)| (input(name), bound.to_string()))
+            .collect();
+        let args = json!({"lineage": saved["lineage"], "bindings": bindings, "root": false});
         let reply = client
             .call(&create, args, [n + 2; 32], &mut |_| Ok(false))
             .await?;
@@ -6311,7 +6603,7 @@ export const Page=pattern((s:PatternState<State>)=>({shown:s.card?.title ?? "Non
         let ada = install_profile(&mut client, 20, "Ada").await?;
         let mut other = connect(2, "other").await?;
         install_profile(&mut other, 30, "Grace").await?;
-        let (page, _) = install_bound(&mut client, 40, PAGE, &note).await?;
+        let (page, _) = install_bound(&mut client, 40, PAGE, &[("card", &note)]).await?;
         for (n, base) in [(50, &note), (51, &page)] {
             admit(&mut client, base, Role::Writer, n).await?;
         }
@@ -6684,6 +6976,97 @@ export const Rooms = pattern((s:PatternState<State>)=>{
         server.await??;
         return Ok(());
     }
+    if matches!(check, Check::Call) {
+        let board = r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State={n:Default<number,0>};
+const add=handler<void,State>((_,s)=>{s.n+=1;});
+export const Note=pattern((s:PatternState<State>)=>({add:add(s),title:`${s.n}`}));
+"#;
+        let board = install(&mut client, 30, board).await?;
+        let code = r#"
+import {pattern, handler, type PatternState, type InstanceRef, type Verb, type Default, type PerSession, UI} from "@commonfabric/pattern-language";
+interface State {card?:InstanceRef<{title:string}>; board:InstanceRef<{add:Verb<void>}>; note?:PerSession<string>}
+const add=handler<void,Pick<State,"note"|"board">>((_,s)=>{s.note="Added";s.board.add();});
+export const Page=pattern((s:PatternState<State>)=>({
+[UI]: <div><p>{s.card?.title}</p><p>{s.note}</p><button onClick={add(s)}>Add</button></div>
+}));
+"#;
+        let (page, lock) =
+            install_bound(&mut client, 20, code, &[("card", &note), ("board", &board)]).await?;
+        let Some(Entity::Row(instance)) = page.entity() else {
+            panic!()
+        };
+        let id = space(&page)?;
+        let reader = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+        let view = lock.views.active["entry#Page.[UI]"];
+        let (mut reader, first) =
+            socket::subscription(reader, id.to_vec(), instance.to_vec(), false, view).await;
+        assert!(has_text(&first.rows, false, "Before"));
+        let hash = client.describe_labeled(&page).await?.plan_hash;
+        let press = event(id, *instance, lock.handlers.active["entry#add"], hash, 70);
+
+        // The title changes, and its space stays in use.
+        let Some(Entity::Row(title)) = note.entity() else {
+            panic!()
+        };
+        let description = client.describe_labeled(&note).await?;
+        let mut verbs = description.exports.iter();
+        let rename = verbs.find(|export| export.name == "rename").unwrap();
+        let leaf = space(&note)?;
+        let rename = event(leaf, *title, rename.id, description.plan_hash, 60);
+        let peer = {
+            let page = shared.turn(id).await.unwrap();
+            let subscribers = &page.slot.live.as_ref().unwrap().subscribers;
+            let peer = subscribers.values().find_map(|s| s.peer.upgrade());
+            peer.expect("a page that the directory delivers")
+        };
+        let mut leaf = shared.turn(leaf).await.unwrap();
+        advance(&mut leaf, &shared, &peer, rename)?;
+
+        let text =
+            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let holds = |frame: &crate::protocol::FrameMessage, bytes: &[u8]| {
+            let mut deltas = frame.deltas.iter();
+            deltas.any(|d| d.delta.windows(bytes.len()).any(|w| w == bytes))
+        };
+        let bytes = crate::protocol::ClientMessage::Event(press.clone()).encode()?;
+        let mut leaf = Some(leaf);
+        let (mut answers, mut title) = (0, false);
+        let settled = loop {
+            reader.send(Message::Binary(bytes.clone().into())).await?;
+            let answer = loop {
+                let ServerMessage::Frame(frame) = socket::receive(&mut reader).await else {
+                    panic!("Expected the outcome")
+                };
+                // Only a frame after the space is free shows that the title follows.
+                title |= answers > 0 && holds(&frame, &text("After"));
+                if !frame.replies.is_empty() {
+                    break frame;
+                }
+            };
+            if !matches!(answer.outcomes[0].kind, Outcome::Busy { .. }) {
+                break answer;
+            }
+            assert!(!holds(&answer, &text("Added")), "{answer:?}");
+            // The client sends the same event again once the space is free.
+            answers += 1;
+            leaf.take();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        assert!(answers > 0, "{settled:?}");
+        assert!(title, "{settled:?}");
+        assert!(
+            matches!(settled.outcomes[0].kind, Outcome::Committed { .. }),
+            "{settled:?}"
+        );
+        for bytes in [&press.client_event_id, &text("Added")] {
+            assert!(holds(&settled, bytes), "{settled:?}");
+        }
+        stop.cancel();
+        server.await??;
+        return Ok(());
+    }
     if matches!(
         check,
         Check::Between
@@ -6724,7 +7107,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
                     .replace("prompt:s.card.title", "prompt:\"Note alone\"")
                     .replace("title:answer", "title:s.card.title===\"\"?\"\":answer");
             }
-            let (page, lock) = install_bound(&mut client, 20, &code, &note).await?;
+            let (page, lock) = install_bound(&mut client, 20, &code, &[("card", &note)]).await?;
             let Some(Entity::Row(instance)) = page.entity() else {
                 panic!()
             };
@@ -6897,10 +7280,10 @@ export const Page=pattern((s:PatternState<State>)=>({
             if rule {
                 code = code
                     .replace("s.count=", "s.rows.push({name:\"Milk\"});s.count=")
-                    .replace("kept:Default", "marks:Default<{n:number}[],[]>; kept:Default")
+                    .replace("kept:Default", "marks:Default<{n:number}[],[]>; seen?:PerSession<number>; kept:Default")
                     .replace(
                         "export const",
-                        "const mark=handler<{n:number},Pick<State,\"marks\">>(({n},s)=>{s.marks.push({n});});\nexport const",
+                        "const mark=handler<{n:number},Pick<State,\"marks\"|\"seen\">>(({n},s)=>{s.marks.push({n:s.seen??n});s.seen=n;});\nexport const",
                     )
                     .replace(
                         "    [UI]:",
@@ -6910,7 +7293,7 @@ export const Page=pattern((s:PatternState<State>)=>({
                     // rule go out as soon as it has run.
                     .replace("<p>{s.card?.title}</p>", "<p>{`${s.marks.length} marks`}</p>");
             }
-            let (page, lock) = install_bound(&mut client, 20, &code, &note).await?;
+            let (page, lock) = install_bound(&mut client, 20, &code, &[("card", &note)]).await?;
             let Some(Entity::Row(instance)) = page.entity() else {
                 panic!()
             };
@@ -7110,7 +7493,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
 "#
                 }
             },
-            &note,
+            &[("card", &note)],
         )
         .await?;
         let mut code = r#"
@@ -7123,7 +7506,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
         if matches!(check, Check::Fenced { optional: true }) {
             code = code.replace("{card:", "{card?:").replace("card.", "card?.");
         }
-        let (page, lock) = install_bound(&mut client, 40, &code, &between).await?;
+        let (page, lock) = install_bound(&mut client, 40, &code, &[("card", &between)]).await?;
         let Some(Entity::Row(instance)) = page.entity() else {
             panic!()
         };
@@ -7902,13 +8285,7 @@ export default Page;
                     // after the first shelf contributes its cached position.
                     let (_, first) = cached
                         .iter()
-                        .min_by_key(|((_, space, instance, ..), _)| {
-                            commonfabric_core_store::instances::ExternalInstance {
-                                space: *space,
-                                instance: *instance,
-                            }
-                            .handle()
-                        })
+                        .min_by_key(|((_, handle, ..), _)| *handle)
                         .unwrap();
                     first
                         .exports
@@ -8101,7 +8478,9 @@ export const Label=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)
                 let mut turn = shared.turn(consumer).await.unwrap();
                 let live = turn.slot.live.as_mut().unwrap();
                 let leases = live.application.leases.clone();
-                live.application.leases.retain(|_, source| *source != shelf);
+                live.application
+                    .leases
+                    .retain(|_, lease| lease.space != shelf);
                 leases
             };
             refresh(&providers[..1]).await?;
@@ -8424,6 +8803,44 @@ export const App = pattern((s: PatternState<Counter>) => ({
     assert_eq!(
         declaration_name(&child_plan, &compiled.updated_lock),
         Some("entry#Button")
+    );
+    // 5. A pattern that has only the view it draws, chosen by a handler.
+    let chosen = r#"
+import {UI, pattern, handler, type Default, type JSX, type PatternRef, type PatternState} from "@commonfabric/pattern-language";
+type Fixed = PatternRef<{}, {[UI]: JSX.Element}>;
+interface State { kinds: Default<{ kind: Fixed }[], []> }
+const Rule = pattern((_: PatternState<{}>) => ({ [UI]: <i>a rule</i> }));
+const Help = pattern((_: PatternState<{}>) => ({ [UI]: <b>some help</b> }));
+const add = handler<void, State>((_, s) => {
+    s.kinds.push({ kind: Rule.bind({}) });
+    s.kinds.push({ kind: Help.bind({}) });
+});
+export const App = pattern((s: PatternState<State>) => ({
+    add: add(s),
+    [UI]: <p>{s.kinds.map((k) => <k.kind />)}</p>,
+}));
+"#;
+    let response = compile_in_process(&CompileRequest {
+        modules: [("main.tsx".into(), chosen.into())].into(),
+        ..writable_req
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("failed to compile chosen patterns: {response:?}");
+    };
+    let mut names: Vec<_> = compiled
+        .links
+        .iter()
+        .map(|link| commonfabric_core_ir::plan::decode_executable(&link.plan_bytes).unwrap())
+        .map(|plan| declaration_name(&plan, &compiled.updated_lock).map(str::to_owned))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["entry#Help", "entry#Rule"].map(|name| Some(name.to_owned()))
     );
     Ok(())
 }

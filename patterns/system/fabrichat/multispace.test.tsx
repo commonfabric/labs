@@ -43,7 +43,7 @@ export const review =
     const room = FabriChat({ attachments: [] });
     return [
       ada.sends(room.retitle, { detail: { value: "Hidden" } }).refused(
-        "policy",
+        "evidence",
       ),
       ada.sees(room.title, "Design studio"),
     ];

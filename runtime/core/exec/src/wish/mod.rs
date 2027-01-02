@@ -1,7 +1,8 @@
 //! Reads through an authenticated root snapshot without creating a binding.
 
 use crate::{
-    Datum, Refusal, Value, VerifiedPlan, World, cfc,
+    Datum, Refusal, Value, VerifiedPlan, World,
+    cfc::{self, Session},
     eval::{EvalCounters, Evaluator, QueryOutput, types},
 };
 pub use commonfabric_core_ir::identity::home_space;
@@ -10,7 +11,7 @@ use commonfabric_core_ir::{
     plan::*,
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
-use commonfabric_core_store::schema::outcome::{Detail, Disposition, Reason};
+use commonfabric_core_store::schema::outcome::{Disposition, Reason};
 use commonfabric_core_verify::MemberResult;
 use std::{
     cell::RefCell,
@@ -29,7 +30,9 @@ pub trait Root {
         false
     }
 
-    fn materialize(&self, time: u64, labels: &mut LabelDictionary) -> Result<World, Refusal>;
+    /// The rows as this reader finds them, at the time of the session.
+    fn materialize(&self, reader: &Session, labels: &mut LabelDictionary)
+    -> Result<World, Refusal>;
 
     /// The handle by which the space `reader` names the instance that this root
     /// names `id` (DATA-95).
@@ -204,8 +207,8 @@ fn resolve(
         let field = fields.next().ok_or(Unavailable::Shape)?;
         if fields.next().is_some()
             || (!optional && field.ty.optional)
-            || !(reader.accepts_export(ty, provider, field.ty.ty)
-                || reader.accepts_export(def.ty, provider, field.ty.ty))
+            || !(reader.accepts_wished_export(ty, provider, field.ty.ty)
+                || reader.accepts_wished_export(def.ty, provider, field.ty.ty))
         {
             return Err(Unavailable::Shape);
         }
@@ -356,7 +359,7 @@ impl Evaluator<'_> {
         let wish = self.plan.inputs.get(&id)?.wish.as_ref()?;
         let message = format!("The wish \"{}\" is not available.", name(wish));
         Some(Disposition::Refused {
-            reason: Reason::detailed(Detail::Handler(message.encode_utf16().collect())),
+            reason: Reason::message(message.encode_utf16().collect()),
         })
     }
 
@@ -367,12 +370,10 @@ impl Evaluator<'_> {
     ) -> Result<(Match, QueryOutput), Unavailable> {
         let (root, shape) = self.matched(id)?;
         let provider = root.plan();
-        let time = self.session.event_time();
-        let time: u64 = time.try_into().map_err(|_| Unavailable::Refused)?;
         // This prepares the labels of all that the root holds. The offer depends
         // only on those that its query reads.
         let world = labels
-            .untraced(|labels| root.materialize(time, labels))
+            .untraced(|labels| root.materialize(self.session, labels))
             .map_err(|_| Unavailable::Refused)?;
         let mut counters = EvalCounters::default();
         let output = Evaluator::new(
@@ -575,7 +576,7 @@ impl Evaluator<'_> {
             }),
         };
         let label = labels.met(&trace, self.session.clearance());
-        Ok(Datum::new(value, label.map_err(|_| Refusal::Refused)?))
+        Ok(Datum::new(value, label?))
     }
 
     /// Whether a read failed only because a space cannot be opened now. The host
@@ -618,11 +619,14 @@ impl Evaluator<'_> {
     ) -> Result<QueryOutput, Refusal> {
         let value = self.resolved(id, labels).map_err(|error| {
             self.waits_for(error);
-            Refusal::Refused
+            match error {
+                Unavailable::Integrity => Refusal::Evidence,
+                _ => Refusal::Unavailable,
+            }
         })?;
         let wish = self.plan.inputs[&id].wish.as_ref();
         let space = wish.and_then(|wish| self.world.wishes.space(wish, self.session));
-        let space = Id::from_bytes(space.ok_or(Refusal::Refused)?);
+        let space = Id::from_bytes(space.ok_or(Refusal::Unavailable)?);
         // Whether there is a list decides whether there can be rows.
         let list = match &*value.value {
             Value::Undefined => Datum::new(Value::Array(vec![]), value.label.clone()),
@@ -648,21 +652,17 @@ impl Evaluator<'_> {
         if !offered || self.world.inputs.contains_key(&id) {
             return self.wished_items(id, labels);
         }
-        let (_, output) = self.offer(id, labels).map_err(|_| Refusal::Refused)?;
+        let (_, output) = self.offer(id, labels).map_err(|_| Refusal::Unavailable)?;
         let existence = Datum::new(Value::Undefined, output.existence.clone());
-        if !cfc::readable(&existence, self.session.clearance(), labels).unwrap_or(false) {
-            return Err(Refusal::Refused);
-        }
+        cfc::require_read(&existence, self.session.clearance(), labels)?;
         self.wish_integrity(
             self.plan.inputs[&id].requires_integrity,
             std::iter::once(&output.existence).chain(output.rows.iter().map(|r| &r.record.label)),
             labels,
         )
-        .map_err(|_| Refusal::Refused)?;
+        .map_err(|_| Refusal::Evidence)?;
         for row in &output.rows {
-            if !cfc::readable(&row.record, self.session.clearance(), labels).unwrap_or(false) {
-                return Err(Refusal::Refused);
-            }
+            cfc::require_read(&row.record, self.session.clearance(), labels)?;
         }
         Ok(output)
     }

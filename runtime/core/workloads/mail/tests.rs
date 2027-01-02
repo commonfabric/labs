@@ -7,6 +7,7 @@ mod floor;
 #[path = "generate.rs"]
 mod generate;
 
+use commonfabric_core_store::binding::RowScope;
 use generate::{Generator, Message, Shape};
 
 #[test]
@@ -444,14 +445,14 @@ export default pattern((state:PatternState<State>)=>{
         let page = reader
             .read(|s| {
                 if !mixed {
-                    return window.seek(s, key, &[1; 32], 0, &[], |_| true);
+                    return window.seek(s, key, RowScope::space([1; 32]), 0, &[], |_| true);
                 }
                 let first = window.first.as_ref().unwrap();
                 first.readable(
                     s,
                     commonfabric_core_store::binding::groups::Groups {
                         relation: key,
-                        owner: &[1; 32],
+                        scope: RowScope::space([1; 32]),
                         time: 0,
                         ordered: window.index,
                         grouped: first.grouped,
@@ -576,9 +577,9 @@ export default pattern((s:PatternState<State>)=>({
                 expired: &Default::default(),
             };
             for (label, expected) in [
-                (public.clone(), Ok((0, public))),
-                (admitted.clone(), Ok((0, admitted))),
-                (withheld, Err(Refusal::Refused)),
+                (public.clone(), Some((0, public))),
+                (admitted.clone(), Some((0, admitted))),
+                (withheld, None),
             ] {
                 world.query_parameters.insert(
                     (id, query.parameters[0].id),
@@ -594,8 +595,13 @@ export default pattern((s:PatternState<State>)=>({
                     eval.query(id, &[], &mut labels, 100_000, &mut Default::default())
                         .map(|out| (out.rows.len(), out.existence))
                 };
-                assert_eq!(read(false), expected);
-                assert_eq!(read(true), expected);
+                for indexed in [false, true] {
+                    let result = read(indexed);
+                    match &expected {
+                        Some(value) => assert_eq!(&result.unwrap(), value),
+                        None => assert!(matches!(result, Err(Refusal::Denied(_)))),
+                    }
+                }
             }
             Ok(())
         })

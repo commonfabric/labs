@@ -430,13 +430,15 @@ source with the plan.
   that the core does not run, or that links such a plan (LIFE-98). An
   _outdated_ plan runs, but has a form that the compiler no longer gives and
   that a space serves only in part, or it links such a plan. The core names
-  each such form. There is one: a page that reads the response to a request
-  through an input, and so shows only the input's default. An _unfixed_ plan
-  runs too. Its compiler predates a fix listed for installed patterns. The
-  compiler lists what each fix does. A change belongs there only if installed
-  patterns show a wrong result without it, or if measurements on installed
-  patterns show that it saves enough work. No plan is replaced for its age
-  alone.
+  each such form. There are two. In one, a page reads the response to a
+  request through an input, and so shows only the input's default. In the
+  other, the type of a stored field contains `undefined` itself (LANG-96).
+  Where only that type says that the field is optional, no event can empty it.
+  An _unfixed_ plan runs too. Its compiler predates a fix listed for installed
+  patterns. The compiler lists what each fix does. A change belongs there only
+  if installed patterns show a wrong result without it, or if measurements on
+  installed patterns show that it saves enough work. No plan is replaced for
+  its age alone.
 
   The space is open meanwhile, and an outdated or unfixed plan runs until it
   is replaced. The server compiles only a plan whose source record names a
@@ -723,9 +725,16 @@ anything in this section.
   claim.
 - **LIFE-21.** A _branch_ is a copy-on-write overlay over a position, with
   its own log. A read on a branch sees the base at that position and the
-  overlay. Its effects are recorded and do not send. A page on a branch
+  overlay. The overlay has a row as the last event of the branch that wrote it
+  left it. That stays so if a version saved on the branch changes the
+  declarations of the row's relation, or if the main line writes the row later.
+  Its effects are recorded and do not send. A page on a branch
   receives only the fields its version of the plan declares, even when a row
-  at the base position has other fields.
+  at the base position has other fields. When an event calls other instances
+  in the space, each runs its version on the branch. The caller and its
+  receivers write to the overlay together.
+  The space stores a new label class before a branch records a row that
+  names it. Class numbers belong to the space and survive a merge or discard.
   If a branch cannot take what an event wrote, the branch records the event as
   refused, and the space goes on. A merge runs it again, as it does every event
   of the branch (LIFE-23).
@@ -733,9 +742,17 @@ anything in this section.
   to declared policy made on a branch stays on the branch until a merge.
 - **LIFE-23.** A merge replays the branch's events on the main line through
   the ordinary commit path, in order. Each may be refused, and the merge
-  reports each outcome. Row states are never merged. A merge has no
-  evidence of a reviewed press, so it refuses a verb that needs one, whether
-  a field or the deployment asks for it.
+  reports each outcome by the original event's ingress. A call within the
+  space runs the receiver on the main line. If it refuses, none of that
+  event's writes commit. A call to another space is recorded in the replayed
+  event's commit and runs separately (XSPACE-67). Earlier accepted events
+  stand. Row states are never merged.
+  Each event reads the page's rows, the members of the space and the creator
+  of the instance on the main line. A file upload must still be valid when
+  the event runs again. A read grant held by the session that merges the
+  branch does not extend to events by another person. A merge has no evidence
+  of a reviewed press, so it refuses a verb that needs one, whether a field or
+  the deployment asks for it.
 - **LIFE-24.** A recovery is an input authorized by the space's owner. It
   writes rows back to their values at an earlier position, leaves out rows
   whose expiry has passed, and leaves the plane of grants and revocations
@@ -1025,7 +1042,7 @@ and a case that shows it:
       ben.sends(tasting.vote, { flavor: "fig" }).refused("handler"),
       ada.sees(tasting.tally, [{ name: "plum", votes: 1 }]),
       wait({ hours: 25 }),
-      ben.sends(tasting.close, {}).refused("policy"),
+      ben.sends(tasting.close, {}).refused("label"),
     ];
   });
   ```
@@ -1291,7 +1308,10 @@ an outcome, a retry key, and a place in the batch log
   revocations in place, leaves out expired rows and keeps a raised floor in
   force. An undo and a branch work for the instances that a page creates,
   also when an update of the page gave the later ones another version, and
-  for values whose declared label names the current person.
+  for values whose declared label names the current person. An undo keeps
+  the recorded readers of a value whose declaration names people through an
+  input. A branch reports an unsupported creation, call or new pattern
+  reference as `unsupported`.
 - **T-LIFE-9. Parity.** For each workload pattern, a pattern test covers
   each behavior kept from the original, by a send and by an activation of
   the rendered control, with no browser. The cases include a person who has

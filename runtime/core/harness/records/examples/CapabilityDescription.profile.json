@@ -171,7 +171,7 @@
     },
     {
       "name": "Snapshot",
-      "revision": 9
+      "revision": 10
     },
     {
       "name": "TerminalReport",
@@ -183,7 +183,7 @@
     },
     {
       "name": "HandleTable",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "UsageLedger",

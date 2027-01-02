@@ -95,9 +95,8 @@ impl Evaluator<'_> {
                 continue;
             };
             if matches!(*value.value, Value::Text(_))
-                && (!cfc::readable(value, self.session.clearance(), labels)
-                    .map_err(|_| Refusal::Refused)?
-                    || !cfc::readable(value, display, labels).map_err(|_| Refusal::Refused)?)
+                && (!cfc::readable(value, self.session.clearance(), labels)?
+                    || !cfc::readable(value, display, labels)?)
             {
                 denied.insert(p.id, (key, field));
             }
@@ -211,7 +210,7 @@ impl Read<'_, '_> {
         }
         if !query.nodes[..end]
             .iter()
-            .all(|n| matches!(n.operator, Operator::Scan { .. }))
+            .all(|n| matches!(n.operator, Operator::Scan { .. } | Operator::PerRow { .. }))
         {
             return Ok(mask);
         }
@@ -229,18 +228,19 @@ impl Read<'_, '_> {
         let mut hidden = Vec::new();
         for source in sources {
             let index = source.node.0 as usize;
-            let Operator::Scan { relation } = query.nodes[index].operator else {
-                return Err(Refusal::InvalidInput);
+            let relation = match query.nodes[index].operator {
+                Operator::Scan { relation } => relation,
+                // An instance keeps its normal checks. The row that it belongs to
+                // has a scan of its own, which stays.
+                Operator::PerRow { .. } => {
+                    hidden.push(false);
+                    continue;
+                }
+                _ => return Err(Refusal::InvalidInput),
             };
             let label = cfc::membership(self.evaluator.world, relation, self.labels)?;
-            let denied = !self
-                .labels
-                .can_access_id(clearance, &label)
-                .map_err(|_| Refusal::Refused)?
-                || !self
-                    .labels
-                    .can_access_id(display, &label)
-                    .map_err(|_| Refusal::Refused)?;
+            let denied = !self.labels.can_access_id(clearance, &label)?
+                || !self.labels.can_access_id(display, &label)?;
             if denied {
                 mask.scans.push(index);
             }
@@ -248,8 +248,8 @@ impl Read<'_, '_> {
         }
         let mut denied = std::collections::BTreeSet::new();
         for (id, (param, datum)) in params {
-            if !cfc::readable(datum, clearance, self.labels).map_err(|_| Refusal::Refused)?
-                || !cfc::readable(datum, display, self.labels).map_err(|_| Refusal::Refused)?
+            if !cfc::readable(datum, clearance, self.labels)?
+                || !cfc::readable(datum, display, self.labels)?
             {
                 denied.insert(*id);
                 // These placeholders stay within the function. The checked
@@ -276,7 +276,7 @@ impl Read<'_, '_> {
                                 id: Id::from_bytes([0; 32]),
                             }))
                         }
-                        _ => return Err(Refusal::Refused),
+                        _ => return Err(Refusal::Unavailable),
                     },
                     self.labels.public(),
                 );
@@ -289,14 +289,14 @@ impl Read<'_, '_> {
             hidden.push(match arg {
                 QueryArgument::Parameter { id } => denied.contains(id),
                 QueryArgument::Constant { .. } => false,
-                _ => return Err(Refusal::Refused),
+                _ => return Err(Refusal::Unavailable),
             });
         }
         let body = &plan.functions[function.0 as usize].body;
         self.charge(body.instructions.len())?;
         mask.fields = masked_fields(body, hidden, false)?;
         if mask.fields.iter().any(|id| !holes.contains(id)) {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         Ok(mask)
     }
@@ -310,7 +310,7 @@ fn masked_fields(body: &Block, mut hidden: Vec<bool>, editors: bool) -> Result<V
         return Err(Refusal::InvalidInput);
     }
     let [prefix @ .., record, array] = body.instructions.as_slice() else {
-        return Err(Refusal::Refused);
+        return Err(Refusal::Unavailable);
     };
     mask_dependencies(prefix, &mut hidden, editors)?;
     if let RecordNew { fields } = &record.operation
@@ -324,7 +324,7 @@ fn masked_fields(body: &Block, mut hidden: Vec<bool>, editors: bool) -> Result<V
             .map(|e| e.field)
             .collect());
     }
-    Err(Refusal::Refused)
+    Err(Refusal::Unavailable)
 }
 
 /// A hidden value can supply an editor's text, but even inside a nested
@@ -339,20 +339,19 @@ fn mask_dependencies(
         let denied = |id: &ValueId| hidden.get(id.0 as usize).copied().unwrap_or(true);
         let affected = match &instr.operation {
             FieldGet { reference } if editors => denied(reference),
-            RecordGet { record, .. } if editors => denied(record),
-            RecordNew { fields } if editors => fields.iter().any(|field| denied(&field.value)),
             Constant { .. } | OptionalNone | Null => false,
             Library { arguments, .. } => arguments.iter().any(denied),
+            RecordNew { fields } => fields.iter().any(|entry| denied(&entry.value)),
             If { condition, yes, no } => {
                 if editors {
                     if denied(condition) {
-                        return Err(Refusal::Refused);
+                        return Err(Refusal::Unavailable);
                     }
                     for arm in [yes, no] {
                         let mut args: Vec<_> = arm.arguments.iter().map(denied).collect();
                         if args.contains(&true) {
                             if !matches!(arm.body.exit, Exit::Yield { .. } | Exit::Return { .. }) {
-                                return Err(Refusal::Refused);
+                                return Err(Refusal::Unavailable);
                             }
                             mask_dependencies(&arm.body.instructions, &mut args, true)?;
                         }
@@ -372,11 +371,12 @@ fn mask_dependencies(
             | OptionalIsSome { value }
             | Convert { value, .. }
             | ArrayLen { array: value }
+            | RecordGet { record: value, .. }
             | Not { value } => denied(value),
-            _ => return Err(Refusal::Refused),
+            _ => return Err(Refusal::Unavailable),
         };
         if instr.result.is_none() {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         hidden.push(affected);
     }
@@ -514,8 +514,8 @@ mod tests {
         };
         let mask = |choice| masked_fields(&page(choice), vec![false, true], true);
         assert_eq!(mask(choose(0, text.clone())), Ok(vec![0]));
-        assert_eq!(mask(choose(1, text.clone())), Err(Refusal::Refused));
-        assert_eq!(mask(choose(0, choose(1, text))), Err(Refusal::Refused));
+        assert_eq!(mask(choose(1, text.clone())), Err(Refusal::Unavailable));
+        assert_eq!(mask(choose(0, choose(1, text))), Err(Refusal::Unavailable));
     }
 
     #[test]

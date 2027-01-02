@@ -320,7 +320,7 @@ pub fn released_rows(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
                 r.take(36).ok()?;
             }
             3 => ids.views(&mut r).ok()?,
-            tag @ (4 | 5) => ids.0.extend(session_rows(tag, &mut r).ok()?),
+            tag @ (4..=6) => ids.0.extend(session_rows(tag, &mut r).ok()?),
             _ => return None,
         }
     }
@@ -335,8 +335,26 @@ pub fn released_rows(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
 
 /// Reads what an event left in its tab, and returns the rows that it names. The
 /// `tag` of the edit is 4 for fields and 5 for lists and for the fields whose
-/// values the tab does not get.
+/// values the tab does not get. With tag 6, an instance precedes such an edit, and
+/// names of fields follow it.
 pub fn session_rows(tag: u8, frame: &mut Reader<'_>) -> Result<Vec<[u8; 32]>> {
+    if tag == 6 {
+        let len = frame.u32()? as usize;
+        let mut called = Reader::payload(frame.take(len)?);
+        called.take(32)?;
+        let tag = called.byte()?;
+        if !matches!(tag, 4 | 5) {
+            return Err(Error::Encoding);
+        }
+        let rows = session_rows(tag, &mut called)?;
+        // The fields that called verbs wrote name no rows.
+        let mut last = None;
+        for _ in 0..called.count(65536, 8)? {
+            ascending(&mut last, (called.u32()?, called.u32()?))?;
+        }
+        called.finish()?;
+        return Ok(rows);
+    }
     let len = frame.u32()? as usize;
     let mut r = Reader::payload(frame.take(len)?);
     let mut ids = Identifiers::default();

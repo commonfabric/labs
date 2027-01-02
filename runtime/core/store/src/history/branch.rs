@@ -36,6 +36,8 @@ use super::{
 pub struct BranchEvent {
     pub logged: LoggedEvent,
     pub provenance: Option<Provenance>,
+    /// Keys of the store overlay changes, including removals.
+    pub written: Vec<(RelationKey, RowId)>,
 }
 
 impl std::ops::Deref for BranchEvent {
@@ -291,6 +293,7 @@ impl Branch {
             match entry {
                 Ok(Entry::Event {
                     mut event,
+                    changes,
                     external,
                     provenance,
                     ..
@@ -303,6 +306,7 @@ impl Branch {
                     }
                     events.push(BranchEvent {
                         logged: *event,
+                        written: changes.into_iter().map(|c| (c.relation, c.id)).collect(),
                         provenance,
                     });
                 }
@@ -380,6 +384,7 @@ impl Branch {
                 external,
                 provenance,
             } => {
+                let mut written = Vec::with_capacity(changes.len());
                 store.reader()?.read(|s| {
                     if external {
                         log::arguments::restore(
@@ -389,6 +394,7 @@ impl Branch {
                     }
                     for change in changes {
                         let (relation, id) = (change.relation, change.id);
+                        written.push((relation, id));
                         let mut rows = BTreeMap::new();
                         log::apply(s.db(), &mut rows, change)?;
                         self.overlay
@@ -400,6 +406,7 @@ impl Branch {
                 })?;
                 self.events.push(BranchEvent {
                     logged: *event,
+                    written,
                     provenance,
                 });
                 self.effects.extend(effects);
@@ -617,7 +624,7 @@ impl Branch {
                     if row.issuer.is_some_and(|issuer| issuer != actor.0) {
                         authorize(store, actor, Role::Owner)?;
                     }
-                    policy.delete(store, relation, row, &[])?;
+                    policy.delete(store, relation, row, None)?;
                 }
                 writes.insert((relation, id), None);
             }
@@ -625,14 +632,14 @@ impl Branch {
                 .iter()
                 .filter_map(|(&(relation, _), row)| Some((relation, row.as_ref()?)));
             let refusal = if !policy.failures.is_empty() {
-                Some(ReasonClass::Policy)
+                Some(ReasonClass::Evidence)
             } else if store.read(|s| s.holds_foreign_file(rows, []))? {
                 Some(ReasonClass::Unsupported(Unsupported::File))
             } else {
                 None
             };
             if let Some(class) = refusal {
-                overlay.commit_decision.refuse(RefusalReason::class(class));
+                overlay.commit_decision.refuse(RefusalReason::from(class));
                 writes.clear();
                 overlay.outbox.clear();
             }
@@ -693,12 +700,23 @@ impl<'b> BranchReader<'b, '_> {
     /// plan can still withhold it or one of its values, which a projection
     /// decides. Only policies that no projection knows are checked here.
     pub fn get(&mut self, relation: RelationKey, id: &RowId) -> Result<Option<&'b Row>> {
-        let row = self.branch.lookup(relation, id);
+        let row = self.stored(relation, id);
         if let Some(row) = row {
-            self.policy
-                .check_raised(self.store, relation, row, self.clearance, self.actor)?;
+            self.check(relation, row)?;
         }
         Ok(row)
+    }
+
+    /// Returns the row without the check of [`Self::check`].
+    pub fn stored(&self, relation: RelationKey, id: &RowId) -> Option<&'b Row> {
+        self.branch.lookup(relation, id)
+    }
+
+    /// Checks a row, which the caller can hold outside the store, against the
+    /// policies that no projection knows.
+    pub fn check(&mut self, relation: RelationKey, row: &Row) -> Result<()> {
+        self.policy
+            .check_raised(self.store, relation, row, self.clearance, self.actor)
     }
 }
 
@@ -764,7 +782,7 @@ pub fn merge_branch(
         let outcome = if role(store, PrincipalId(event.principal))?.is_some_and(Role::can_write) {
             execute(store, event)?
         } else {
-            EventOutcome::Refused(RefusalReason::class(ReasonClass::Role(Role::Writer)))
+            EventOutcome::Refused(RefusalReason::from(ReasonClass::Role(Role::Writer)))
         };
         report.outcomes.push((event.ingress, outcome));
     }

@@ -170,6 +170,7 @@ impl Reader {
                 entry: &profile.providers[0],
                 workspace: "/unused",
                 parent: None,
+                hops: 0,
             })
             .await
             .unwrap();
@@ -415,7 +416,7 @@ async fn expired_calls_and_cross_session_access_never_reach_the_host() {
 }
 
 #[tokio::test]
-async fn a_site_receives_no_private_input_even_with_a_private_ceiling() {
+async fn the_browser_keeps_released_inputs_and_withholds_a_blind_result() {
     let host = BrowserHost::start(SITE, |_| {
         Some(Reply::page(
             "https://bread.test/list",
@@ -426,19 +427,19 @@ async fn a_site_receives_no_private_input_even_with_a_private_ceiling() {
     let private: Label =
         serde_json::from_value(json!({"confidentiality":[[{"user":"baker"}]],"integrity":[]}))
             .unwrap();
-    for ceiling in [private.clone(), Label::default()] {
-        let mut reader = Reader::with_ceiling(&host, 0, ceiling).await;
-        reader.context.conversation = private.clone();
-        assert!(matches!(
-            reader.read("text").await.disposition,
-            Disposition::Refused { .. }
-        ));
-        assert_eq!(reader.provider.retained_inputs(), Some(Label::default()));
-    }
-    assert!(host.recorded().is_empty());
-    let reader = Reader::with_ceiling(&host, 0, private).await;
+    let mut reader = Reader::with_ceiling(&host, 0, private.clone()).await;
+    reader.context.conversation = private.clone();
     assert_eq!(reader.read("text").await.disposition, Disposition::Ok);
-    assert_eq!(host.recorded().len(), 1);
+    assert_eq!(reader.provider.retained_inputs(), Some(private.clone()));
+
+    let mut blind = Reader::open(&host, 0).await;
+    blind.context.conversation = private;
+    assert!(matches!(
+        blind.read("text").await.disposition,
+        Disposition::Withheld { .. }
+    ));
+    assert_eq!(blind.provider.retained_inputs(), Some(Label::default()));
+    assert_eq!(host.recorded().len(), 2);
 }
 
 #[tokio::test]

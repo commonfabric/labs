@@ -454,6 +454,7 @@ fn decode(
     if fields.len() == 1
         && let Some(written) = object(&text)
         && let Some(inner) = field(&written, "text")
+        && (written.len() == 1 || written.len() == 2 && field(&written, "calls").is_some())
     {
         text = string(inner)?;
         fields = written;
@@ -803,7 +804,8 @@ impl Turn<'_, '_> {
             && (!external || !sink.repeatable)
             && !sink.integrity.iter().any(IntegrityAtom::is_of_one_value)
             && senders.admits(self.dialog.principal, Role::Writer)
-            && senders.may_send(sink, self.dialog.principal, &value, now))
+            && senders.may_send(sink, self.dialog.principal, &value, now)?
+                == commonfabric_core_kernel::Access::Allowed)
     }
 
     fn enqueue(&mut self, dest: Destination, row: Id, payload: Vec<u8>, class: LabelClassId) {

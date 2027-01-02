@@ -6,7 +6,7 @@ use commonfabric_core_ir::plan::{LineageId, PlanHash, WorkCounts};
 use commonfabric_core_protocol::{
     describe::{Answer, Callable, Described, Export, Field, Type},
     interaction,
-    outcome::{Outcome as Receipt, Reason, ReasonClass, Response},
+    outcome::{ReasonClass, ReceivedOutcome as Receipt, ReceivedReason, Response},
     outcome_query::{Settled, SettledState},
     protocol::{
         DecodeError, EventOutcome, FrameMessage, Outcome, Refusal, RefusalMessage, ServerMessage,
@@ -103,7 +103,7 @@ fn an_unknown_reason_is_read_only_with_its_data_in_the_extension_fields() {
 fn an_unknown_class_is_not_read_as_a_known_one() {
     for reply in [
         Response::Rejected {
-            reason: Reason::new(ReasonClass::Invalid),
+            reason: ReceivedReason::plain(ReasonClass::Invalid),
         },
         Response::Settled(Receipt {
             not_kept: vec![],
@@ -112,7 +112,7 @@ fn an_unknown_class_is_not_read_as_a_known_one() {
             request: None,
             generation: 1,
             disposition: commonfabric_core_protocol::outcome::Disposition::Refused {
-                reason: Reason::new(ReasonClass::Invalid),
+                reason: ReceivedReason::plain(ReasonClass::Invalid),
             },
         }),
     ] {
@@ -151,7 +151,7 @@ fn an_unknown_class_with_data_has_the_label_of_a_detail_and_a_later_role_has_not
         request: None,
         generation: 1,
         disposition: Disposition::Refused {
-            reason: Reason::new(ReasonClass::ENDED),
+            reason: ReceivedReason::plain(ReasonClass::ENDED),
         },
     });
     let mut bytes = known.encode().unwrap();
@@ -568,7 +568,7 @@ fn a_description_with_an_unknown_kind_is_an_unknown_answer() {
 /// A class that is read is written again with its number.
 #[test]
 fn an_unknown_class_keeps_its_number() {
-    let reason = Reason::new(ReasonClass::Unknown(LATER));
+    let reason = ReceivedReason::plain(ReasonClass::Unknown(LATER));
     let bytes = Response::Rejected {
         reason: reason.clone(),
     }

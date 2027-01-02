@@ -709,6 +709,146 @@ fn a_value_for_the_current_person_keeps_the_label_that_it_has() {
     ));
 }
 
+fn for_readers(editor: Option<&str>) -> ExecutablePlan {
+    let mut version = plan();
+    let input_id = plan::InputId(1);
+    version.types.push(TypeDef::Principal);
+    version.types.push(TypeDef::Array { element: TypeId(3) });
+    let relation = version.relations.get_mut(&R.relation).unwrap();
+    relation.fields.get_mut(&FieldId(1)).unwrap().write_ceiling = Some(P.1);
+    version.inputs.insert(
+        input_id,
+        plan::InputDef {
+            ty: TypeId(4),
+            kind: plan::InputKind::Value,
+            default: None,
+            requires_integrity: None,
+            wish: None,
+            scope: None,
+        },
+    );
+    let readers = PolicyAtom {
+        kind: atom_kind::USER,
+        parameters: vec![AtomParameter::Input { input: input_id }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let mut private = declaration(editor.as_slice(), None);
+    let mut clause = private
+        .confidentiality
+        .clauses
+        .pop_first()
+        .unwrap_or_else(|| plan::PolicyClause {
+            alternatives: Default::default(),
+        });
+    clause.alternatives.insert(readers);
+    private.confidentiality.clauses.insert(clause);
+    version.policies.insert(P.1, private);
+    version
+}
+
+/// A change can replace both a value and the people of its input.
+#[test]
+fn an_undo_keeps_the_recorded_people_of_an_input() {
+    use commonfabric_core_kernel::{Clearance, make_principal};
+
+    let version = for_readers(Some("editor"));
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    store.install_plan(&version).unwrap();
+    store
+        .set_member(Subject::Principal(OWNER), Some(Role::Owner))
+        .unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let mut write = |n, people: &[&str]| {
+        let class = labels
+            .write(&mut store, |tx| {
+                tx.intern_class(Label {
+                    confidentiality: vec![people.iter().map(|s| Atom::User((*s).into())).collect()],
+                    integrity: vec![],
+                })
+            })
+            .unwrap();
+        let mut value = row(1, n);
+        value.field_labels.insert(1, class);
+        submit(&mut store, n as u64, writes(vec![value], &[]));
+        class
+    };
+    let first = write(1, &["editor", "anna", "ben"]);
+    write(2, &["editor", "charlie"]);
+
+    let report = undo(&mut store, 2, input(3)).unwrap();
+    assert!(report.skipped.is_empty());
+    let restored = get(&store, 1).unwrap();
+    assert_eq!(restored.fields[&1], Value::Int(1));
+    assert_eq!(restored.field_labels[&1], first);
+    let labels = LabelStore::open(&store).unwrap();
+    let shape = labels.class_shape(first).unwrap();
+    for person in ["anna", "ben", "editor", "charlie", "other"] {
+        let user = Atom::User(person.into());
+        let clearance = Clearance::new(&make_principal(10, &[user]), &[], Default::default(), None);
+        assert_eq!(
+            clearance.allows(shape),
+            matches!(person, "anna" | "ben" | "editor")
+        );
+    }
+    submit(&mut store, 4, writes(vec![], &[1]));
+    undo(&mut store, 4, input(5)).unwrap();
+    assert_eq!(get(&store, 1).unwrap().field_labels[&1], first);
+}
+
+/// A write ceiling alone leaves no record of the input's people. The
+/// earlier value can carry a different restriction with the same shape.
+#[test]
+fn an_undo_cannot_infer_an_input_of_a_ceiling_from_the_value() {
+    let mut version = for_readers(Some("editor"));
+    let relation = version.relations.get_mut(&R.relation).unwrap();
+    relation.fields.get_mut(&FieldId(1)).unwrap().floor = None;
+    unavailable_readers(
+        version,
+        vec![vec![Atom::User("editor".into()), Atom::User("anna".into())]],
+    );
+}
+
+/// Either clause could have come from the input. Their order is immaterial.
+#[test]
+fn an_undo_cannot_pick_the_first_of_two_possible_sets_of_readers() {
+    unavailable_readers(
+        for_readers(None),
+        vec![
+            vec![Atom::User("anna".into())],
+            vec![Atom::User("ben".into()), Atom::User("charlie".into())],
+        ],
+    );
+}
+
+fn unavailable_readers(version: ExecutablePlan, confidentiality: Vec<Vec<Atom>>) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    store.install_plan(&version).unwrap();
+    store
+        .set_member(Subject::Principal(OWNER), Some(Role::Owner))
+        .unwrap();
+    let mut value = row(1, 1);
+    let class = LabelStore::open(&store)
+        .unwrap()
+        .write(&mut store, |tx| {
+            tx.intern_class(Label {
+                confidentiality,
+                integrity: vec![],
+            })
+        })
+        .unwrap();
+    value.field_labels.insert(1, class);
+    submit(&mut store, 1, writes(vec![value], &[]));
+    submit(&mut store, 2, writes(vec![], &[1]));
+    assert!(matches!(
+        undo(&mut store, 2, input(3)),
+        Err(Error::PolicyUnavailable(P))
+    ));
+    assert!(get(&store, 1).is_none());
+}
+
 /// A projection of the branch withholds the value, as one of the main line.
 #[test]
 fn a_branch_reads_a_row_with_a_value_declared_for_somebody_else() {
@@ -977,7 +1117,7 @@ fn t_share_10_added_columns_charge_the_same_bytes_as_explicit_values() {
     };
     assert_eq!(
         submit(&mut s, 2, send(255)),
-        EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget))
+        EventOutcome::Refused(RefusalReason::from(ReasonClass::Budget))
     );
     assert!(submit(&mut s, 3, send(256)).applied());
 }
@@ -992,7 +1132,7 @@ fn t_share_10_recovery_and_undo_restore_the_original_sender_charge() {
         ..Default::default()
     };
     let send = |id| sender(writes(vec![row(id, 1)], &[]), limits);
-    let budget = EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
+    let budget = EventOutcome::Refused(RefusalReason::from(ReasonClass::Budget));
     assert!(submit(&mut s, 1, send(1)).applied());
     assert!(submit(&mut s, 2, writes(vec![], &[1])).applied());
     undo(&mut s, 2, input(3)).unwrap();
@@ -1027,7 +1167,7 @@ fn t_share_10_updates_charge_the_live_size_and_refusal_discards_the_entire_overl
         r
     };
     let send = |rows| sender(writes(rows, &[]), limits);
-    let budget = EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
+    let budget = EventOutcome::Refused(RefusalReason::from(ReasonClass::Budget));
     assert!(submit(&mut s, 1, send(vec![sized(1, 600)])).applied());
     assert!(submit(&mut s, 2, send(vec![sized(1, 1200)])).applied());
     assert_eq!(submit(&mut s, 3, send(vec![sized(1, 1500)])), budget);
@@ -1081,10 +1221,11 @@ fn t_share_10_accepted_prefix_counts_once_and_replay_keeps_sender_origins() {
             BatchOptions::default(),
         )
         .unwrap();
-    let budget = EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
+    let budget = EventOutcome::Refused(RefusalReason::from(ReasonClass::Budget));
     assert_eq!(batch.outcomes[1].1, budget);
     assert_eq!(batch.accepted, 3);
     assert_eq!(batch.changed, [(R, [4; 32])]);
+    assert_eq!(batch.reshaped, [R].into());
     let mut replay = setup(&dir.path().join("replay"));
     store
         .read(|source| {
@@ -1604,6 +1745,12 @@ fn branch_snapshot_and_live_authority() {
     );
     assert!(b.get(&s, WRITER, &private, R, &[2; 32]).unwrap().is_none());
     assert_eq!(b.events()[0].arguments, event(3).arguments);
+    assert_eq!(b.events()[0].written, [(R, [2; 32]), (R, [3; 32])]);
+    let receipts = s
+        .read(|snapshot| Branch::receipt_events(snapshot, OWNER, 7))
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipts[0].written, b.events()[0].written);
     assert_eq!(b.effects()[0].payload, effect().payload);
     assert!(get(&s, 3).is_none());
     assert!(get(&s, 2).is_some());
@@ -1647,7 +1794,7 @@ fn merge_replays_past_refusal() {
         .unwrap()
         .write(&mut s, |tx| tx.record_revocation(grant(3).id))
         .unwrap();
-    let denial = EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy));
+    let denial = EventOutcome::Refused(private_write());
     let result = merge_branch(&mut s, &b, input(5), |store, e| {
         assert_eq!(
             LabelStore::open(store).unwrap().policies()[&P],
@@ -2213,7 +2360,7 @@ fn a_branch_refuses_a_file_of_another_space() {
     assert!(branch.events()[0].outcome.applied());
     assert_eq!(
         branch.events()[1].outcome,
-        EventOutcome::Refused(RefusalReason::class(ReasonClass::Unsupported(
+        EventOutcome::Refused(RefusalReason::from(ReasonClass::Unsupported(
             Unsupported::File
         )))
     );
@@ -2431,7 +2578,10 @@ fn embedded_branch_steps_recover_without_a_source_blob() {
             })
             .unwrap();
         let restored = Branch::open(&dest, WRITER, 7).unwrap();
-        assert_eq!(restored.events(), branch.events());
+        // The embedded entry pairs the original input with the captured row.
+        let mut expected = branch.events()[0].clone();
+        expected.written = vec![(R, local.id)];
+        assert_eq!(restored.events(), &[expected]);
         let public = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
         let recovered = restored
             .get(&dest, WRITER, &public, R, &local.id)
@@ -2892,4 +3042,18 @@ fn the_text_of_an_error_names_places_by_number_only() {
         }
         assert!(text.contains(' '), "{text}");
     }
+}
+
+fn private_write() -> commonfabric_core_store::log::RefusalReason {
+    let private = commonfabric_core_kernel::Label {
+        confidentiality: vec![vec![]],
+        ..Default::default()
+    };
+    let reason = commonfabric_core_store::schema::outcome::Reason::check_bound(
+        Some(&private),
+        &Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    commonfabric_core_store::log::RefusalReason::Denied(reason)
 }

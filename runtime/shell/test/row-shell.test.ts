@@ -231,6 +231,8 @@ function browser(
       hasFocus: () => true,
       createElement: () => new Control(),
       defaultView: view,
+      addEventListener() {},
+      removeEventListener() {},
     },
     history: {
       get state() {
@@ -435,6 +437,7 @@ async function endedPage(
     },
     text: () => page.body.children.map((node) => node.textContent),
     step: () => time.nextAsync(),
+    runMicrotasks: () => time.runMicrotasks(),
     [Symbol.dispose]() {
       globalThis.dispatchEvent(new Event("pagehide"));
       restore();
@@ -1805,7 +1808,10 @@ describe("Row shell browser", () => {
       await run.step();
     }
     shown.delete("");
-    expect([...shown]).toEqual(["Connection interrupted. Reconnecting…"]);
+    expect([...shown]).toEqual([
+      "Connection interrupted. Reconnecting…",
+      "Connection interrupted. The server is busy or cannot open your Home. Trying again…",
+    ]);
     expect(run.text().slice(0, 2)).toEqual([
       "Session ended (authentication).",
       "Reconnect",
@@ -1833,7 +1839,11 @@ describe("Row shell browser", () => {
     ]);
     while (run.ended < 2) await run.step();
     await run.opening;
-    expect(run.text()).toEqual(["Connection interrupted. Reconnecting…"]);
+    // The socket closes before the page handles the refusal.
+    await run.runMicrotasks();
+    expect(run.text()).toEqual([
+      "Connection interrupted. The server is busy or cannot open your Home. Trying again…",
+    ]);
     globalThis.dispatchEvent(new Event("pagehide"));
     expect(await run.step()).toBe(false);
     expect([run.opened.length, run.discoveries]).toEqual([2, 2]);
@@ -2954,7 +2964,9 @@ describe("Row shell browser", () => {
       ]);
       expect(waits.every((ms) => ms! >= 1000 && ms! <= 2000)).toBe(true);
       expect(shown).toEqual(
-        Array(3).fill("The server is busy. Trying again…"),
+        Array(3).fill(
+          "The server is busy or cannot open your Home. Trying again…",
+        ),
       );
       expect(body.children).toEqual([]);
     } finally {
@@ -3005,7 +3017,9 @@ describe("Row shell browser", () => {
         }
         expect(attempts).toBe(3);
         expect(shown).toEqual(
-          Array(2).fill("The server is busy. Trying again…"),
+          Array(2).fill(
+            "The server is busy or cannot open your Home. Trying again…",
+          ),
         );
         expect(body.children).toEqual([]);
       } finally {

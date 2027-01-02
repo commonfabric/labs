@@ -112,7 +112,8 @@ pub mod other_compiler {
         BUILDS.lock().unwrap().remove(lineage);
     }
 
-    pub(super) fn apply(lineage: &str, mut compiled: Box<CompiledPlan>) -> Box<CompiledPlan> {
+    /// Returns what the selected build gives in place of `compiled`.
+    pub fn apply(lineage: &str, mut compiled: Box<CompiledPlan>) -> Box<CompiledPlan> {
         let Some(build) = BUILDS.lock().unwrap().get(lineage).cloned() else {
             return compiled;
         };

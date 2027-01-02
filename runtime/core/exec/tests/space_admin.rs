@@ -2129,9 +2129,53 @@ fn an_owner_cannot_replay_a_save_after_the_sender_loses_the_owner_role() {
     assert_eq!(report.outcomes.len(), 1);
     assert_eq!(
         report.outcomes[0].1,
-        EventOutcome::Refused(RefusalReason::class(ReasonClass::Role(Role::Owner)))
+        EventOutcome::Refused(RefusalReason::from(ReasonClass::Role(Role::Owner)))
     );
     assert_eq!(s.source(OTHER, LINEAGE).unwrap().0.revision, 1);
+}
+
+#[test]
+fn leaving_a_merge_step_restores_the_call_and_its_signer() {
+    use commonfabric_core_store::{log::LoggedSignature, signers};
+
+    let f = Fixture::new("merge-step");
+    let mut space = populated(&f);
+    let owner = session(OWNER);
+    let id = space.branch(owner, 5).unwrap();
+    space
+        .branch_event(owner, id, event(30, OWNER), edit(30))
+        .unwrap();
+    let call = Call {
+        instance: [9; 32],
+        key: vec![8; 16],
+        digest: [7; 32],
+        created: 111,
+        provenance: None,
+    };
+    let proof = signers::SignedBy {
+        key: [5; commonfabric_core_identity::PUBLIC_KEY_LEN],
+        signature: LoggedSignature::new(&[6; commonfabric_core_identity::SIGNATURE_LEN]).unwrap(),
+    };
+    space.set_authenticated_call(call, Some(proof.clone()));
+    let mut merge = space.begin_merge(owner, id, 111).unwrap();
+    let mut take = || {
+        let mut guard = merge.next(&mut space, |s| s).unwrap().unwrap();
+        guard.parts().1.event().ingress
+    };
+    assert_eq!(take(), take());
+    // A branch event takes a proof only from an authenticated call.
+    space
+        .branch_event(owner, id, event(31, OWNER), edit(31))
+        .unwrap();
+    let branch = history::Branch::open(space.store(), OWNER, id).unwrap();
+    let last = branch.events().last().unwrap();
+    let signed = space
+        .store()
+        .read(|s| signers::for_event(s, last))
+        .unwrap()
+        .unwrap();
+    assert_eq!(signed.key, proof.key);
+    assert_eq!(signed.signature, proof.signature);
 }
 
 #[test]
@@ -2217,11 +2261,11 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
     grant(&mut s, OTHER, Role::Owner);
     let report = s
         .merge_branch(session(OTHER), id, 111, |replay| match replay {
-            Replay::Apply(..) => panic!("Unexpected release"),
+            Replay::Removed | Replay::Apply(..) => panic!("Unexpected removal or release"),
             Replay::Event(store, event) => {
                 assert_eq!(main_value(store), Value::Int(20));
                 assert_eq!(event.target, b"edit");
-                Ok(EventOutcome::Refused(RefusalReason::class(
+                Ok(EventOutcome::Refused(RefusalReason::from(
                     ReasonClass::Guard,
                 )))
             }

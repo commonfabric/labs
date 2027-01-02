@@ -27,7 +27,7 @@ impl Common {
         let readers = labels.readers(shared.class_id());
         Ok(Self {
             shared: shared.clone(),
-            readers: readers.map_err(|_| Refusal::Refused)?,
+            readers: readers?,
             known: BTreeMap::new(),
         })
     }
@@ -42,7 +42,7 @@ impl Common {
         }
         let label = cfc::observe(labels, &self.shared, existence)?;
         let readers = labels.readers(label.class_id());
-        let common = readers.map_err(|_| Refusal::Refused)? == self.readers;
+        let common = readers? == self.readers;
         self.known.insert(existence.class_id(), common);
         Ok(common)
     }
@@ -178,7 +178,7 @@ impl<'a> Read<'a, '_> {
     ) -> Result<Vec<Step<'a>>, Refusal> {
         let query = &self.evaluator.plan().queries[&id];
         let (params, _) = self.parameters(id, query, &[])?;
-        let demand = node_uses(query);
+        let demand = node_uses(self.evaluator.plan(), query);
         self.scope_legacy_guards(query, &demand)?;
         let mut lists = vec![Vec::new(); query.nodes.len()];
         if !is_empty {
@@ -211,14 +211,14 @@ impl<'a> Read<'a, '_> {
                 ..
             } = operator
             {
-                (values, inputs) = self.query_arrays(*function, sources, &lists)?;
+                (values, inputs) = self.query_arrays(*function, sources, &lists, false)?;
                 let (fixed, shared) = QueryArgument::split_shared(arguments);
                 guarded = self.append_arguments(&mut values, fixed, &params)?;
                 if !is_empty {
                     self.append_shared(&mut values, shared, &mut guarded, &mut inputs)?;
                 }
             }
-            Ok(Step {
+            Ok::<_, Refusal>(Step {
                 operator,
                 arguments: values,
                 guarded,

@@ -20,7 +20,7 @@ use commonfabric_core_kernel::{
 };
 use commonfabric_core_store::{
     binding::{Row, Store},
-    events::{AdmissionConfig, EventAdmission, EventTarget, PrincipalId},
+    events::{AdmissionConfig, EventAdmission, EventTarget, PrincipalId, pending_internal},
     labels::LabelStore,
     members::{Role, Subject},
     outbox::{Egress, Outbox, Request},
@@ -286,10 +286,10 @@ impl Fixture {
     }
 
     fn receive(&mut self, id: RequestId, time: i64) {
-        self.receive_as(id, time, false);
+        self.receive_as(id, time, None);
     }
 
-    fn receive_as(&mut self, id: RequestId, time: i64, lost: bool) {
+    fn receive_as(&mut self, id: RequestId, time: i64, instead: Option<LostAnswer>) {
         let request = self.outbox.request(id).unwrap().unwrap();
         let mut event = self.event(time);
         event.ingress = self.outbox.response(id).unwrap().unwrap().ingress;
@@ -302,9 +302,25 @@ impl Fixture {
         .encode();
         let report = self
             .site
-            .receive(&mut self.outbox, event, &[], lost)
+            .receive(&mut self.outbox, event, &[], instead)
             .unwrap();
         assert_eq!(report.accepted, 1);
+        if let Some(error) = instead {
+            let mut answer = self.outbox.response(id).unwrap().unwrap();
+            if matches!(answer.response, OutboxResponse::Ok(_)) {
+                answer.response = error.response();
+            }
+            let head = report.durable;
+            let batch = self
+                .outbox
+                .store()
+                .read(|snapshot| {
+                    commonfabric_core_store::log::read_batch(snapshot, head.generation, head.batch)
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(batch.events[0].arguments, [answer.argument().unwrap()]);
+        }
     }
 }
 
@@ -483,22 +499,41 @@ fn pending_and_outbox_commit_together_and_deduplicate_across_reopen() {
 
 #[test]
 fn a_lost_answer_leaves_an_error_and_a_new_request_can_follow() {
-    let mut f = Fixture::new();
-    f.ask(1, 0, b"first", 1);
-    let id = f.fire(1).outbox[0].idempotency_key;
-    f.answer(id, OutboxResponse::Ok(b"done".to_vec()), 2, false);
-    f.receive_as(id, 3, true);
-    assert_eq!(
-        f.read(1, 0, 3),
-        Some(DerivedState::Failed {
-            failure: DerivedFailure::Sink(Failure::Expired),
-            received_at_ms: 3
-        })
-    );
-    // The row keeps its error for this request, and another payload asks again.
-    assert!(f.fire(4).outbox.is_empty());
-    f.ask(1, 0, b"second", 2000);
-    assert_eq!(f.fire(2000).outbox.len(), 1);
+    for (instead, failure) in [
+        (LostAnswer::Expired, DerivedFailure::Sink(Failure::Expired)),
+        (LostAnswer::Unknown, DerivedFailure::Unknown),
+    ] {
+        let mut f = Fixture::new();
+        f.ask(1, 0, b"first", 1);
+        let id = f.fire(1).outbox[0].idempotency_key;
+        f.answer(id, OutboxResponse::Ok(b"done".to_vec()), 2, false);
+        f.receive_as(id, 3, Some(instead));
+        assert_eq!(
+            f.read(1, 0, 3),
+            Some(DerivedState::Failed {
+                failure,
+                received_at_ms: 3
+            })
+        );
+        // The service can still finish. A second answer makes no second event,
+        // so it can run no handler again.
+        let request = f.outbox.request(id).unwrap().unwrap();
+        let late = OutboxResponse::Ok(b"late".to_vec());
+        let egress = Egress {
+            response: late.clone(),
+            recorded_at_ms: 4,
+            retry: false,
+        };
+        assert!(f.outbox.record(&request, egress).is_err());
+        assert!(f.outbox.settle(&request, late).is_err());
+        let events = f.outbox.store().read(pending_internal).unwrap();
+        assert!(events.is_empty());
+        assert!(matches!(f.read(1, 0, 4), Some(DerivedState::Failed { .. })));
+        // The row keeps its error for this request, and another payload asks again.
+        assert!(f.fire(4).outbox.is_empty());
+        f.ask(1, 0, b"second", 2000);
+        assert_eq!(f.fire(2000).outbox.len(), 1);
+    }
 }
 
 #[test]
@@ -515,7 +550,7 @@ fn a_lost_failure_stays_the_failure_it_is() {
         f.ask(1, 0, b"first", 1);
         let id = f.fire(1).outbox[0].idempotency_key;
         f.answer(id, response, 2, false);
-        f.receive_as(id, 3, true);
+        f.receive_as(id, 3, Some(LostAnswer::Expired));
         assert_eq!(
             f.read(1, 0, 3),
             Some(DerivedState::Failed {
@@ -640,6 +675,64 @@ fn debounces_ten_changes_and_never_displays_a_superseded_result() {
     assert!(
         matches!(f.read(1,0,4000),Some(DerivedState::Ready{payload_bytes,..}) if payload_bytes==b"old")
     );
+}
+
+#[test]
+fn a_class_without_its_deadline_does_not_stop_the_other_requests() {
+    let mut f = Fixture::new();
+    let queue = &mut f.outbox;
+    let class = LabelStore::open(queue.store())
+        .unwrap()
+        .write(queue.store_mut(), |tx| {
+            tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::Expires(60)]],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    assert!(
+        LabelStore::open(queue.store())
+            .unwrap()
+            .label(class)
+            .is_none()
+    );
+    f.ask(1, class, b"bound", 0);
+    f.ask(2, 0, b"public", 0);
+    let report = f.fire(0);
+    assert_eq!(report.outbox.len(), 1);
+    assert_eq!(report.outbox[0].payload, b"public");
+    assert_eq!(f.rows().len(), 1);
+}
+
+#[test]
+fn a_missing_policy_record_does_not_settle_a_request_as_denied() {
+    let mut f = Fixture::new();
+
+    let queue = &mut f.outbox;
+    let class = LabelStore::open(queue.store())
+        .unwrap()
+        .write(queue.store_mut(), |tx| {
+            let policy = commonfabric_core_kernel::PolicyRef {
+                module: [1; 32],
+                symbol: "readers".into(),
+                digest: [2; 32],
+                space: [3; 32],
+            };
+            tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::ModulePolicy(Box::new(policy))]],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    f.ask(1, class, b"x", 0);
+    f.ingress += 1;
+    let event = f.event(0);
+    assert!(
+        f.rule
+            .fire(&mut f.outbox, &OutboxCheck { sinks: &f.sinks }, event)
+            .is_err()
+    );
+    assert!(f.rows().is_empty());
 }
 
 #[test]

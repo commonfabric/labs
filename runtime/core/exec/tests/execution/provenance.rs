@@ -618,7 +618,7 @@ export const ListView = pattern((s: PatternState<State>) => ({
         };
         assert!(matches!(
             core.submit(drop_on_zone(row(3)), 2.),
-            Err(Refusal::Refused)
+            Err(Refusal::Unavailable)
         ));
         let event = core
             .submit(drop_on_zone(row(1)), 3.)

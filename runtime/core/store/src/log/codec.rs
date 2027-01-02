@@ -402,6 +402,24 @@ mod recorded_class_tests {
     };
 
     #[test]
+    fn a_label_class_alone_cannot_create_a_refusal() {
+        assert_eq!(Reason::from_class(ReasonClass::Label), None);
+        assert_eq!(
+            RefusalReason::from(ReasonClass::Label),
+            RefusalReason::Fault
+        );
+        let private = commonfabric_core_kernel::Label {
+            confidentiality: vec![vec![]],
+            ..Default::default()
+        };
+        let denied = Reason::check_bound(Some(&private), &Default::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(denied.class(), ReasonClass::Label);
+        assert_eq!(Reason::check_bound(Some(&private), &private), Ok(None));
+    }
+
+    #[test]
     fn a_daily_limit_keeps_its_value_in_the_log() {
         let detail = Detail::Limit {
             limit: Limit::DailyCalls,
@@ -416,17 +434,23 @@ mod recorded_class_tests {
 
     #[test]
     fn a_verdict_keeps_the_refusal_class_and_its_case() {
+        let old = rmp_serde::to_vec("Policy").unwrap();
+        assert_eq!(rmp_serde::to_vec(&ReasonClass::Label).unwrap(), old);
+        assert_eq!(
+            rmp_serde::from_slice::<ReasonClass>(&old).unwrap(),
+            ReasonClass::Label
+        );
         for class in [
-            ReasonClass::Policy,
+            ReasonClass::Label,
             ReasonClass::Guard,
             ReasonClass::Role(Role::Owner),
             ReasonClass::ENDED,
             ReasonClass::Unsupported(Unsupported::File),
         ] {
-            let told = EventOutcome::Refused(RefusalReason::class(class));
+            let told = EventOutcome::Refused(RefusalReason::Denied(Reason::restored(class)));
             assert_eq!(EventOutcome::decode(&told.encode().unwrap()).unwrap(), told);
         }
-        let unknown = EventOutcome::Refused(RefusalReason::class(ReasonClass::Unknown(200)));
+        let unknown = EventOutcome::Refused(ReasonClass::Unknown(200).into());
         assert!(unknown.encode().is_err());
     }
 }

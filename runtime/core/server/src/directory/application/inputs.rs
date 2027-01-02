@@ -2,7 +2,12 @@
 //! its compiler lock. Collection occurrences are minted inside the writer turn.
 
 use super::*;
-use crate::{exec_core, plans::verified::Declared, protocol::ReasonClass, resolve::Passed};
+use crate::{
+    exec_core::{self, columns},
+    plans::verified::Declared,
+    protocol::ReasonClass,
+    resolve::Passed,
+};
 use commonfabric_core_exec::space_instance::{
     AdminError, InitialState, PrincipalId, Role, following::plan_lock_in, initial_occurrence,
     stored_value,
@@ -580,9 +585,7 @@ impl Inputs {
                     .ok_or_else(invalid)?;
                 let mut label = floor.clone();
                 label.confidentiality.extend(shape.confidentiality);
-                let id = classes
-                    .write(store, |tx| tx.intern_class(label))
-                    .map_err(refusal(ReasonClass::Policy))?;
+                let id = classes.write(store, |tx| tx.intern_class(label))?;
                 raised.insert(class, id);
             }
         }
@@ -689,11 +692,33 @@ pub(super) fn keep_readers(
     bindings: &mut BTreeMap<InputId, Binding>,
     actor: PrincipalId,
 ) -> Result<()> {
+    if places.is_empty() {
+        return Ok(());
+    }
+    let mut classes = LabelStore::open(store).map_err(refusal(ReasonClass::Invalid))?;
+    bind_readers(
+        plan,
+        places,
+        bindings,
+        actor,
+        &mut classes,
+        |classes, label| stored_class(store, classes, label),
+    )
+}
+
+/// Applies the same readers while a creation is staged and when it commits.
+pub(super) fn bind_readers(
+    plan: &ExecutablePlan,
+    places: &BTreeMap<InputId, FieldUse>,
+    bindings: &mut BTreeMap<InputId, Binding>,
+    actor: PrincipalId,
+    classes: &mut LabelStore,
+    mut intern: impl FnMut(&mut LabelStore, &FactoredLabel) -> Result<u32>,
+) -> Result<()> {
     for (input, place) in places {
-        let mut classes = LabelStore::open(store).map_err(refusal(ReasonClass::Invalid))?;
         let field = Some(place.field);
         let readers = stored_readers(plan, None, place.relation, field, actor, || {
-            Ok(roles(plan, bindings, Some(&classes)))
+            Ok(roles(plan, bindings, Some(classes)))
         })?;
         let class = match bindings.get_mut(input).map(|binding| &mut binding.source) {
             Some(Source::Value(value)) => &mut value.label,
@@ -708,7 +733,7 @@ pub(super) fn keep_readers(
         };
         let label = FactoredLabel::new(label, given.exchange_units().to_vec());
         let label = label.map_err(|_| invalid())?;
-        *class = stored_class(store, &mut classes, &label)?;
+        *class = intern(classes, &label)?;
     }
     Ok(())
 }
@@ -718,9 +743,7 @@ fn stored_class(store: &mut Store, classes: &mut LabelStore, label: &FactoredLab
     if let Some(class) = classes.find_class(label) {
         return Ok(class);
     }
-    classes
-        .write(store, |tx| tx.intern_class_shape(label))
-        .map_err(refusal(ReasonClass::Policy))
+    Ok(classes.write(store, |tx| tx.intern_class_shape(label))?)
 }
 
 /// The readers that a value keeps in a field, or a row if there is no `field`,
@@ -1035,7 +1058,10 @@ fn people_in(
             continue;
         }
         // An instance has one shared row of a relation that holds inputs.
-        let rows = snapshot.collection_ids(key, instance.as_bytes())?;
+        let rows = snapshot.collection_ids(
+            key,
+            commonfabric_core_store::binding::RowScope::space(*instance.as_bytes()),
+        )?;
         let row = rows.first().map(|id| snapshot.get(key, id)).transpose()?;
         let row = row.flatten().map(commonfabric_core_store::image::Row::from);
         if let Some(found) = row.and_then(|row| stored_people(&row, place.field)) {
@@ -1490,8 +1516,6 @@ pub(crate) fn reference(
     {
         return Ok(None);
     }
-    // Each person or session has its own value of such a field, and a link has
-    // one value for every reader.
     let column = FieldUse {
         relation: key.relation,
         field: FieldId(edge.field),
@@ -1499,9 +1523,6 @@ pub(crate) fn reference(
     let Some(plan) = plan(src.plan)? else {
         return Ok(None);
     };
-    if plan.interface.field_scopes.contains_key(&column) {
-        return Ok(None);
-    }
     let Some(rules) = reader_rules(&plan, &column) else {
         return Ok(None);
     };
@@ -1526,18 +1547,32 @@ pub(crate) fn reference(
         };
     let instance = snapshot.instance_label(source)?.unwrap_or(0);
     Ok((|| {
-        let value = stored.fields.get(&edge.field)?;
-        if has_reference(value) {
+        let (value, own) = if plan.interface.field_scopes.contains_key(&column) {
+            // A link gives every reader the same value. A personal or session
+            // value belongs only to its owner, so the link reads the default.
+            let field = plan
+                .relations
+                .get(&column.relation)?
+                .fields
+                .get(&column.field)?;
+            (
+                columns::default(&plan, field).ok()?,
+                labels.dictionary().public(),
+            )
+        } else {
+            let field = if stored.field_labels.contains_key(&edge.field) {
+                LabelPosition::Field(edge.field)
+            } else {
+                LabelPosition::RowDerived
+            };
+            let own = labels.row_label(snapshot, key, &stored, field).ok()?;
+            (stored.fields.get(&edge.field)?.clone(), own)
+        };
+        if value == columns::ABSENT || has_reference(&value) {
             return None;
         }
         let link = labels.label(edge.label)?.clone();
         let mut label = labels.join(&link, &labels.label(instance)?.clone()).ok()?;
-        let field = if stored.field_labels.contains_key(&edge.field) {
-            LabelPosition::Field(edge.field)
-        } else {
-            LabelPosition::RowDerived
-        };
-        let own = labels.row_label(snapshot, key, &stored, field).ok()?;
         for position in [
             LabelPosition::RowDeclared,
             LabelPosition::RowExistence,
@@ -1563,7 +1598,7 @@ pub(crate) fn reference(
             None => None,
         };
         Some(Reference {
-            value: value.clone(),
+            value,
             stored: label,
             roles: people(current_roles(
                 policy_parameters(rules.iter()),
@@ -2011,8 +2046,23 @@ impl Live {
         &self,
         peer: &Peer,
         person: &crate::resolve::PathReader,
+        id: [u8; 32],
+        name: &ExportName,
+    ) -> Result<Passed<([u8; 32], InstancePlan)>> {
+        self.member_owner_with(peer, person, id, name, None, None)
+    }
+
+    /// The first instance can be a creation in this event. Its captured
+    /// endpoints already name retained instances. On a branch, follow each
+    /// wrapper through the inputs it had at the fork.
+    pub(super) fn member_owner_with(
+        &self,
+        peer: &Peer,
+        person: &crate::resolve::PathReader,
         mut id: [u8; 32],
         name: &ExportName,
+        mut creation: Option<(InstancePlan, &super::compose::Child, &[FactoredLabel])>,
+        branch: Option<u64>,
     ) -> Result<Passed<([u8; 32], InstancePlan)>> {
         let failure = |error: Box<dyn std::error::Error + Send + Sync>| {
             match error.downcast::<commonfabric_core_store::binding::Error>() {
@@ -2024,22 +2074,58 @@ impl Live {
         let mut path = crate::resolve::ExportPath::new(person);
         let mut hidden = None;
         let owner = loop {
-            let Some(owner) = self.instance_plan(peer, id, None) else {
+            let (owner, initial) = if let Some((plan, child, staged)) = creation.take() {
+                path.enter(plan.existence.clone());
+                (plan, Some((&child.bindings, staged)))
+            } else if let Some(plan) = self.instance_plan(peer, id, branch) {
+                (plan, None)
+            } else {
                 break None;
             };
             if owner.plan.interface.delegate.is_none() {
                 break Some((id, owner));
             }
-            let locks = crate::resolve::lock::retained(
-                self.core.store(),
-                owner.hash,
-                owner.plan.header.lineage,
-            )
-            .map_err(failure)?;
+            // A later release can reserve a name that was free at the fork.
+            let locks = match branch {
+                Some(_) if owner.lock.is_none() => Vec::new(),
+                Some(_) => owner
+                    .part_lock(self.core.store())
+                    .map_err(failure)?
+                    .into_iter()
+                    .collect(),
+                None => crate::resolve::lock::retained(
+                    self.core.store(),
+                    owner.hash,
+                    owner.plan.header.lineage,
+                )
+                .map_err(failure)?,
+            };
             if crate::resolve::lock::owns_member(&owner.plan, &locks, &token).map_err(failure)? {
                 break Some((id, owner));
             }
-            let next = path.next(self.core.store(), id, owner.hash, &owner.plan);
+            let next = if let Some((bindings, staged)) = initial {
+                path.created(
+                    self.core.store(),
+                    id,
+                    owner.hash,
+                    &owner.plan,
+                    bindings,
+                    staged,
+                )
+            } else if let Some((view, _)) = &owner.branch {
+                let bindings = self.core.bindings_at(
+                    peer.session.principal,
+                    Id::from_bytes(id),
+                    view.base_batch,
+                )?;
+                let inputs = crate::resolve::BranchInputs {
+                    bindings,
+                    lock: locks.first(),
+                };
+                path.next_at(self.core.store(), id, owner.hash, &owner.plan, Some(inputs))
+            } else {
+                path.next(self.core.store(), id, owner.hash, &owner.plan)
+            };
             let Some(next) = next.map_err(failure)? else {
                 hidden = path.hidden().then_some((id, owner));
                 break None;
@@ -2061,13 +2147,32 @@ fn readable_target(live: &Live, peer: &Peer, instance: [u8; 32]) -> Result<Insta
     if !peer.direct_read(live).is_some_and(|r| r.can_read()) {
         return Err(peer.missing_role(live, Role::Reader).into());
     }
-    if live
+    if let Some(class) = live
         .core
         .store()
         .read(|s| s.instance_label(Id::from_bytes(instance)))?
-        .is_some_and(|c| c != 0)
+        && class != 0
     {
-        return Err(ReasonClass::Policy.into());
+        let classes = commonfabric_core_store::labels::LabelStore::open(live.core.store())?;
+        let source =
+            classes
+                .class_shape(class)
+                .ok_or(commonfabric_core_store::binding::Error::Format(
+                    "Missing instance label",
+                ))?;
+        let mut labels = commonfabric_core_kernel::LabelDictionary::new();
+        let bound = labels
+            .intern(source.clone())
+            .map_err(commonfabric_core_store::labels::Error::from)?;
+        let public = labels.public();
+        if let commonfabric_core_kernel::Access::Refused(denied) = labels
+            .check_write(&bound, &public)
+            .map_err(commonfabric_core_store::labels::Error::from)?
+        {
+            return Err(AdminError::Denied(crate::protocol::Reason::label(
+                denied, None,
+            )));
+        }
     }
     Ok(target)
 }
@@ -2220,18 +2325,51 @@ pub(super) fn observe_instances(
     protected: &BTreeMap<Id, commonfabric_core_kernel::TimedLabel>,
     labels: &mut commonfabric_core_kernel::LabelDictionary,
 ) -> Option<()> {
-    use commonfabric_core_exec::{Reference, Value as V};
-    if let V::Reference(Reference::Handle(id)) = &*value.value {
-        if let Some(existence) = protected.get(id) {
+    use commonfabric_core_exec::{Reference, Value};
+    each_reference(value, &mut |value| {
+        if let Value::Reference(Reference::Handle(id)) = &*value.value
+            && let Some(existence) = protected.get(id)
+        {
             let by = labels.observed(existence).ok()?;
             value.label = labels
                 .passed_on(&[&value.label], commonfabric_core_kernel::LedBy::Data(&by))
                 .ok()?;
         }
-        return Some(());
+        Some(())
+    })
+}
+
+/// Replaces each qualified address of an instance in a value of the tab with the
+/// handle that this space stores for it, and notes the address.
+pub(super) fn store_handles(
+    value: &mut commonfabric_core_exec::Datum,
+    external: &mut BTreeMap<Id, commonfabric_core_store::instances::ExternalInstance>,
+) -> Option<()> {
+    use commonfabric_core_exec::{Reference, Value};
+    each_reference(value, &mut |value| {
+        if let Value::Reference(Reference::ExternalInstance(target)) = &*value.value {
+            let target = commonfabric_core_store::instances::ExternalInstance {
+                space: target.0,
+                instance: target.1,
+            };
+            let handle = target.handle();
+            external.insert(handle, target);
+            value.value = std::rc::Rc::new(Value::Reference(Reference::Handle(handle)));
+        }
+        Some(())
+    })
+}
+
+/// Visits each reference in a value, at any depth, until one has no answer.
+pub(super) fn each_reference(
+    value: &mut commonfabric_core_exec::Datum,
+    visit: &mut dyn FnMut(&mut commonfabric_core_exec::Datum) -> Option<()>,
+) -> Option<()> {
+    use commonfabric_core_exec::Value as V;
+    if matches!(&*value.value, V::Reference(_)) {
+        return visit(value);
     }
-    let mut child =
-        |item: &mut commonfabric_core_exec::Datum| observe_instances(item, protected, labels);
+    let mut child = |item: &mut commonfabric_core_exec::Datum| each_reference(item, visit);
     match std::rc::Rc::make_mut(&mut value.value) {
         V::Record(items) => items.values_mut().try_for_each(child),
         V::Array(items) | V::Set(items) => items.iter_mut().try_for_each(child),

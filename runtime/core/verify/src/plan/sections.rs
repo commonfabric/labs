@@ -130,6 +130,13 @@ impl Schema<'_> {
         for sub in self.plan.sub_plans.values() {
             let row = match sub.mode {
                 SubPlanMode::Once => None,
+                SubPlanMode::NewSpace => {
+                    require(
+                        matches!(sub.target, SubPlanTarget::Plan { .. }) && sub.bindings.is_empty(),
+                        InvalidBinding,
+                    )?;
+                    None
+                }
                 SubPlanMode::PerRow { query } => {
                     // Each row mounts a child of its own, also in a listing.
                     require(!self.reads_room(query)?, InvalidBinding)?;
@@ -1176,8 +1183,10 @@ impl Schema<'_> {
                         },
                     ) = (self.ty(actual)?, self.ty(expected.ty)?)
                     {
+                        // A contract states a handle's whole type in the field.
+                        let (a, b) = (self.row_field(*a, *x)?, self.row_field(*b, *y)?);
                         require(
-                            self.row_field(*a, *x)? == self.row_field(*b, *y)?,
+                            a.held(&self.plan.types) == b.held(&self.plan.types),
                             InvalidBinding,
                         )?;
                     } else {
@@ -1189,7 +1198,8 @@ impl Schema<'_> {
                 let remote = self.imported(hash)?;
                 // LANG-14 materializes starting rows only on entry creation.
                 require(
-                    remote.interface.collection_defaults.is_empty(),
+                    sub.mode == SubPlanMode::NewSpace
+                        || remote.interface.collection_defaults.is_empty(),
                     InvalidBinding,
                 )?;
                 for (&id, binding) in bindings {
@@ -2169,6 +2179,7 @@ impl Schema<'_> {
             }
             TemplateNode::Application { sub_plan, bindings } => {
                 let sub = self.sub_plan(*sub_plan)?;
+                require(sub.mode != SubPlanMode::NewSpace, InvalidBinding)?;
                 if let SubPlanTarget::Reference { interface } = sub.target {
                     if !self.plan.interface.ref_sites.contains_key(sub_plan) {
                         let SubPlanMode::PerRow { query } = sub.mode else {
@@ -2205,6 +2216,7 @@ impl Schema<'_> {
                                     query.nodes[query.output.node.0 as usize].operator,
                                     Operator::Project { .. }
                                 ),
+                                SubPlanMode::NewSpace => false,
                                 SubPlanMode::PerRow { query } => query == query_id,
                             },
                         InvalidReferenceOrigin,
@@ -3170,7 +3182,7 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         cf-principal-input cf-profile-badge cf-progress cf-render cf-resizable-handle
         cf-resizable-panel
         cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-submit-input
-        cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-url-param
+        cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-tones cf-url-param
         cf-vscroll cf-vstack
     ";
     let names = if native { HTML } else { COMPONENTS };

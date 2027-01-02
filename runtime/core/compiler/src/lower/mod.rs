@@ -45,10 +45,11 @@ use crate::types::matches::Group;
 use commonfabric_core_verify::{InstalledPlan, PlanRejection, VerifiedPlan};
 use composition::{Application, Pattern, declarations, entry, order};
 use first_rows::{Columns, FirstRows};
-use function::{Binding, Frame, Value};
+use function::{Binding, Captures, Frame, Value};
 
 // Input flows travel from callers to children. Hashes become available
 // in the other direction, after the child passes verification.
+#[derive(Clone)]
 struct PendingUse {
     site: SiteId,
     target: String,
@@ -60,6 +61,7 @@ struct PendingUse {
 }
 
 /// A field of a drawn pattern that a handler of it cannot use yet.
+#[derive(Clone)]
 struct StoredField {
     name: String,
     inputs: Vec<InputId>,
@@ -132,6 +134,9 @@ struct Lower<'a, 'b> {
     arguments: Map<InputId, Trace>,
     providers: schema::Providers,
     plan: ExecutablePlan,
+    /// Finds a constant of the plan. An entry can be out of date, because a loop
+    /// that is lowered again drops its constants from the plan.
+    constants: Map<Constant, ConstantId>,
     lock: PlanLock,
     operations: Map<FunctionId, (String, String)>,
     /// The functions of `dates.ts` in use, by name and types of arguments.
@@ -340,18 +345,18 @@ pub(crate) fn build(
     let file = &req.entry;
     let error = |rule: &str, msg: String| Error::error(file, rule, msg);
     let reachable = lock::reachable(graph.analysis, file);
-    if let Some((module, start)) = graph
+    if let Some(((module, start), policy)) = graph
         .facts
         .decorated_records
         .iter()
-        .find(|(module, _)| reachable.contains(module.as_str()))
+        .find(|((module, _), _)| reachable.contains(module.as_str()))
     {
         return Err(Error::at(
             module,
             &req.modules[module],
             *start as usize,
             "PLAN-50",
-            "apply policies and scope to individual fields",
+            crate::advice::unsupported(policy, "the whole record"),
         ));
     }
     let mut decl = Declarations::default();
@@ -492,8 +497,12 @@ pub(crate) fn build(
     }
     let mut lock = lock;
     let mut implemented = Map::<String, Vec<Ty>>::new();
+    // Starting rows belong to entries. A linked declaration can supply
+    // them only if every use makes it the root of a new space.
+    let mut space_roots = Map::new();
     for pattern in patterns.values() {
         for (key, app) in &pattern.applications {
+            *space_roots.entry(app.target.clone()).or_insert(true) &= app.new_space;
             if let Some(contract) = &app.contract {
                 implemented
                     .entry(app.target.clone())
@@ -523,6 +532,8 @@ pub(crate) fn build(
     let mut local_verbs = Map::new();
     let mut policies = Map::new();
     let mut providers = schema::Providers::default();
+    let mut drawn = Set::new();
+    let mut writers = Map::new();
     let mut style_work = view::STYLE_WORK;
     let mut share_work = view::SHARE_WORK;
     for root in sequence.into_iter().rev() {
@@ -556,6 +567,7 @@ pub(crate) fn build(
             arguments: Map::new(),
             providers,
             plan: emit::new_plan(LineageId(bytes)),
+            constants: Map::new(),
             lock,
             operations: Map::new(),
             dates: Map::new(),
@@ -616,7 +628,8 @@ pub(crate) fn build(
                 .insert(key.clone(), HandlerId(l.lock.handlers.active[name]));
         }
         let declared = Span::new(origin.1, origin.1);
-        l.schema(&root, rows)
+        let space_root = space_roots.get(&root).copied().unwrap_or(false);
+        l.schema(&root, rows, &origin.0, declared, space_root)
             .map_err(|error| l.locate(&origin.0, declared, error))?;
         if let Some(attr) = l.graph.facts.record_policies.get(&origin).cloned() {
             if !handlers.is_empty() {
@@ -662,6 +675,13 @@ pub(crate) fn build(
                 );
             }
             let writes = &l.sinks[start..];
+            if drawn.contains(&root)
+                && let Some(error) = writes
+                    .iter()
+                    .find_map(|sink| l.foreign_write(id, sink, &writers))
+            {
+                return Err(error);
+            }
             if !writes.is_empty() {
                 let report = handler.and_then(|h| h.body.as_ref().ok());
                 let batch = flow::Batch::new(report, &branch, writes, &inputs, l.graph.budget)?;
@@ -757,7 +777,8 @@ pub(crate) fn build(
         for contract in implemented.remove(&root).unwrap_or_default() {
             l.provide(&root, &contract)?;
         }
-        // A title projection can share an application with the child view.
+        // A title can share an application with the child view, and several
+        // uses of a library share one.
         l.drop_used_applications();
         if let Some(((file, start), _)) = l.applications.first_key_value() {
             return Err(l.graph.error(
@@ -769,6 +790,18 @@ pub(crate) fn build(
         }
         l.bind_operations()?;
         l.name_arguments(&root)?;
+        for child in l.pending.values().filter(|child| child.element.is_some()) {
+            drawn.insert(child.target.clone());
+        }
+        // A page is lowered before its children. Keep its writer names for
+        // diagnostics even when a child has no local writer for the field.
+        for (&id, policy) in &l.plan.policies {
+            if let Some(condition) = &policy.authorized_writers {
+                let atoms = condition.clauses.iter().flat_map(|c| &c.alternatives);
+                let handlers = atoms.filter_map(PolicyAtom::writer).map(|(id, _)| id);
+                writers.entry(id).or_insert_with(|| handlers.collect());
+            }
+        }
         policies.extend(l.plan.policies.clone());
         // A field setter has no instruction of its own in the view's SSA.
         // Check its flow separately from the debug entries keyed by instruction.
@@ -819,7 +852,7 @@ pub(crate) fn build(
         l.notices.sort();
         l.notices.dedup();
         let controls = (l.private_texts, l.undisclosed);
-        lowered.push((root, l.plan, l.pending, flows, l.notices, controls));
+        lowered.push((root, l.plan, l.pending, flows, l.notices, controls, origin));
     }
     // The plan of a parent holds its child's hash. Settle the indexes of every
     // plan before the first one is hashed.
@@ -834,7 +867,9 @@ pub(crate) fn build(
     let mut links = vec![];
     let mut installed = Map::<String, InstalledPlan>::new();
     let mut primary = None;
-    for (root, mut plan, pending, flows, mut diagnostics, controls) in lowered.into_iter().rev() {
+    for (root, mut plan, pending, flows, mut diagnostics, controls, origin) in
+        lowered.into_iter().rev()
+    {
         let (private_texts, mut undisclosed) = controls;
         let mut targets = Set::new();
         for (id, child) in pending {
@@ -922,7 +957,16 @@ pub(crate) fn build(
                 Some(control) => Error { message, ..control },
                 None => error("LANG-122", message),
             },
-            (e, _) => error("PLAN-7", format!("invalid executable: {e:?}")),
+            (emit::EmitError::Encoding(e), _) => error(
+                "PLAN-7",
+                format!("Cannot encode the plan for {root} ({e:?})"),
+            ),
+            (emit::EmitError::Invalid(e), _) => graph.error(
+                &origin.0,
+                Span::new(origin.1, origin.1),
+                "PLAN-7",
+                crate::advice::invalid(&root, e),
+            ),
         })?;
         if let Some(blank) = blank {
             return Err(blank);
@@ -1024,10 +1068,13 @@ impl Lower<'_, '_> {
     }
 
     fn intern_constant(&mut self, c: Constant) -> ConstantId {
-        if let Some(i) = self.plan.constants.iter().position(|x| *x == c) {
-            return ConstantId(i as u32);
+        if let Some(&id) = self.constants.get(&c)
+            && self.plan.constants.get(id.0 as usize) == Some(&c)
+        {
+            return id;
         }
         let id = ConstantId(self.plan.constants.len() as u32);
+        self.constants.insert(c.clone(), id);
         self.plan.constants.push(c);
         id
     }

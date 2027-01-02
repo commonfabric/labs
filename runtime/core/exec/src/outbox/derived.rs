@@ -101,6 +101,22 @@ impl DerivedRequestKey {
     }
 }
 
+/// Why a value from the service cannot settle the row.
+#[derive(Clone, Copy, Debug)]
+pub enum LostAnswer {
+    Expired,
+    Unknown,
+}
+
+impl LostAnswer {
+    pub fn response(self) -> OutboxResponse {
+        match self {
+            Self::Expired => OutboxResponse::Error(Failure::Expired),
+            Self::Unknown => OutboxResponse::Unknown,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DerivedFailure {
     Budget,
@@ -606,8 +622,11 @@ impl DerivedRequests {
                 {
                     OutboxResponse::Error(f) => DerivedFailure::Sink(f),
                     OutboxResponse::Unknown => DerivedFailure::Unknown,
-                    // The answer was lost before it could run.
-                    OutboxResponse::Ok(_) => DerivedFailure::Sink(Failure::Expired),
+                    // The row got an error in place of the value.
+                    OutboxResponse::Ok(_) => match row.fields.get(&10) {
+                        Some(Value::Bytes(error)) if error == b"Unknown" => DerivedFailure::Unknown,
+                        _ => DerivedFailure::Sink(Failure::Expired),
+                    },
                 };
                 DerivedState::Failed {
                     failure,
@@ -680,9 +699,11 @@ impl DerivedRequests {
             .map(|key| key.label_class)
             .collect::<BTreeSet<_>>()
         {
-            let Ok(source) = resolve(&senders.labels, class) else {
+            // A demand key carries no row deadline to bind an expiry slot.
+            if senders.labels.label(class).is_none() {
                 continue;
-            };
+            }
+            let source = resolve(&senders.labels, class)?;
             let Some(reader) = sole_reader(source) else {
                 partitions.insert(class, (0, None));
                 continue;
@@ -702,15 +723,20 @@ impl DerivedRequests {
         }
         // Several people can ask for the same request. Each of them may send it or not.
         for (key, asked) in &mut current {
-            let label = senders.labels.label(key.label_class).cloned();
-            asked.retain(|input| {
-                let allowed = sink.zip(label.as_ref());
-                allowed.is_some_and(|(sink, label)| {
-                    let person = input.asking.person;
-                    senders.admits(person, super::Role::Reader)
-                        && senders.may_send(sink, person, label, time)
-                })
-            });
+            let Some(label) = senders.labels.label(key.label_class).cloned() else {
+                asked.clear();
+                continue;
+            };
+            for input in std::mem::take(asked) {
+                let person = input.asking.person;
+                if let Some(sink) = sink
+                    && senders.admits(person, super::Role::Reader)
+                    && senders.may_send(sink, person, &label, time)?
+                        == commonfabric_core_kernel::Access::Allowed
+                {
+                    asked.push(input);
+                }
+            }
         }
         let mut seq = Sequencer::open(outbox.store_mut(), BatchLimits::default())?;
         let coarse_time_ms = time.max(seq.coarse_time_ms());
@@ -850,7 +876,7 @@ impl DerivedRequests {
         if request.is_none_or(|request| request.sink_id != self.binding.sink_id) {
             return Err(invalid_row());
         }
-        self.site.receive(outbox, event, &[], false)
+        self.site.receive(outbox, event, &[], None)
     }
 }
 
@@ -861,17 +887,17 @@ impl Site {
     /// request was sent has lost their role.
     ///
     /// Queue dependent rules in the response batch only when the request
-    /// still owns the pending row. A `lost` answer has no plan left to run
-    /// in, so its row shows the error of an expired request in place of a
-    /// value. A failure stays the failure it is.
+    /// still owns the pending row. If the host cannot use a value, it passes
+    /// the error that the row gets `instead`. A failure stays the failure it
+    /// is.
     pub fn receive(
         &self,
         outbox: &mut Outbox,
         mut event: QueuedEvent,
         firings: &[commonfabric_core_store::sequencer::RuleFiring],
-        lost: bool,
+        instead: Option<LostAnswer>,
     ) -> Result<BatchReport> {
-        let response = outbox
+        let mut response = outbox
             .response_for_ingress(event.ingress)?
             .ok_or_else(invalid_row)?;
         let request = outbox
@@ -891,12 +917,14 @@ impl Site {
         {
             return Err(invalid_row());
         }
+        // Replay needs the answer that settled the row, with the service's label.
+        if matches!(response.response, OutboxResponse::Ok(_))
+            && let Some(error) = instead
+        {
+            response.response = error.response();
+        }
         event.arguments = vec![response.argument()?];
-        let expired = OutboxResponse::Error(Failure::Expired);
-        let answer = match &response.response {
-            OutboxResponse::Ok(_) if lost => &expired,
-            answer => answer,
-        };
+        let answer = &response.response;
         let time = event.admitted_at_ms;
         let relation = self.relation;
         let mut seq = Sequencer::open(outbox.store_mut(), BatchLimits::default())?;

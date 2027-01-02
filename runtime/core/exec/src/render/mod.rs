@@ -91,7 +91,7 @@ pub enum Change {
     },
     Refused {
         event: Option<Vec<u8>>,
-        reason: commonfabric_core_store::schema::outcome::Reason,
+        reason: commonfabric_core_store::schema::outcome::ReceivedReason,
     },
     /// The server ended the subscription. Its reply gives the reason.
     Ended {
@@ -106,7 +106,12 @@ pub enum Change {
     Unreturned {
         event: Vec<u8>,
     },
-    /// The batch paints the new baseline of a view that the page already showed.
+    /// The server needs the values of an event that named earlier ones. The event
+    /// goes out again with them, in the place of the first message.
+    Restated {
+        event: Box<crate::client::Event>,
+    },
+    /// The batch replaces a view or changes what a control stands for.
     Baseline,
     /// The page shows a new version of its pattern, which has no place for a
     /// text that the person typed.
@@ -400,8 +405,8 @@ impl Node {
 
 type ReadView<'a> =
     dyn FnMut(ViewId, Option<&Window>) -> Result<Outcome<Vec<OutputRow>>, Refusal> + 'a;
-type ShowHole<'a> =
-    dyn FnMut(TemplateId, HoleId, Target, &Datum) -> Result<Option<Datum>, Refusal> + 'a;
+type ShowHole<'a> = dyn FnMut(TemplateId, HoleId, Target, &Datum, &[TimedLabel]) -> Result<Option<Datum>, Refusal>
+    + 'a;
 
 pub(crate) fn scene(
     plan: &ExecutablePlan,
@@ -420,6 +425,7 @@ pub(crate) fn scene(
         applications: PlanTable::new(),
         read,
         show_hole,
+        selected_by: Vec::new(),
         budget: 65_536,
     };
     let root = plan
@@ -451,6 +457,10 @@ struct Builder<'p, 'r, 's> {
     applications: PlanTable<(TemplateId, usize), Rc<PlanTable<InputId, Binding>>>,
     read: &'r mut ReadView<'s>,
     show_hole: &'r mut ShowHole<'s>,
+    /// The list rows and conditions that put the current template on the page.
+    /// The page's own row carries its contents, which can be private even
+    /// when the template is fixed.
+    selected_by: Vec<TimedLabel>,
     budget: usize,
 }
 
@@ -534,7 +544,7 @@ impl Builder<'_, '_, '_> {
                 let checked = match row.field(hole.field) {
                     // A position without a value shows nothing (LANG-92).
                     Ok(value) if value.reason().is_none() => {
-                        (self.show_hole)(id, *key, target, value)?
+                        (self.show_hole)(id, *key, target, value, &self.selected_by)?
                     }
                     _ => None,
                 };
@@ -634,9 +644,12 @@ impl Builder<'_, '_, '_> {
                 let template = value
                     .map_or(*default, |value| selected(value, arms, *default))
                     .filter(|_| !unavailable);
+                let outer = self.selected_by.len();
+                self.selected_by.extend(condition.map(|v| v.label.clone()));
                 let mut child = template
                     .map(|template| self.node(template, row, depth + 1, None))
                     .transpose()?;
+                self.selected_by.truncate(outer);
                 if let Some(child) = &mut child {
                     child.condition = condition.map(|value| value.label.clone());
                 }
@@ -667,7 +680,9 @@ impl Builder<'_, '_, '_> {
                         )
                         .map(|i| &items[i].1)
                     });
+                    self.selected_by.push(row.record.label.clone());
                     list.push((row.id, self.node(*item, Some(row), depth + 1, prior)?));
+                    self.selected_by.pop();
                 }
                 node.lists.push(list);
                 node.reasons.push(reason);
@@ -863,15 +878,36 @@ pub fn event_binding<'a>(
     node: &'a TemplateNode,
     index: &mut usize,
 ) -> Option<(&'a Text, &'a EventBinding)> {
+    event_control(node, index).map(|(name, binding, _)| (name, binding))
+}
+
+/// The type and the binding of an event, and the attributes of its control.
+type EventControl<'a> = (
+    &'a Text,
+    &'a EventBinding,
+    Option<&'a PlanTable<Text, Attribute>>,
+);
+
+/// As `event_binding`, with the attributes of the control. A guest has none.
+pub(crate) fn event_control<'a>(
+    node: &'a TemplateNode,
+    index: &mut usize,
+) -> Option<EventControl<'a>> {
     let children = match node {
         TemplateNode::Element {
-            events, children, ..
+            attributes,
+            events,
+            children,
+            ..
         }
         | TemplateNode::Component {
-            events, children, ..
+            properties: attributes,
+            events,
+            children,
+            ..
         } => {
-            if *index < events.len() {
-                return events.iter().nth(*index);
+            if let Some((name, binding)) = events.iter().nth(*index) {
+                return Some((name, binding, Some(attributes)));
             }
             *index -= events.len();
             children
@@ -879,14 +915,14 @@ pub fn event_binding<'a>(
         TemplateNode::Guest { events, .. } => {
             let result = events.iter().nth(*index);
             *index = index.saturating_sub(events.len());
-            return result;
+            return result.map(|(name, binding)| (name, binding, None));
         }
         TemplateNode::Fragment { children } => children,
         _ => return None,
     };
     children
         .iter()
-        .find_map(|child| event_binding(child, index))
+        .find_map(|child| event_control(child, index))
 }
 
 mod composition;
@@ -919,7 +955,7 @@ mod tests {
             &[],
             None,
             &mut |_, _| unreachable!(),
-            &mut |_, _, _, _| unreachable!(),
+            &mut |_, _, _, _, _| unreachable!(),
         )
         .unwrap();
         let mut visible = Vec::new();
@@ -977,7 +1013,7 @@ mod tests {
                 &[row],
                 None,
                 &mut |_, _| unreachable!(),
-                &mut |_, _, _, v| Ok(Some(v.clone())),
+                &mut |_, _, _, v, _| Ok(Some(v.clone())),
             )
             .unwrap()
         };
@@ -1044,7 +1080,7 @@ mod tests {
                 &[row],
                 None,
                 &mut |_, _| unreachable!(),
-                &mut |_, _, _, v| Ok(Some(v.clone())),
+                &mut |_, _, _, v, _| Ok(Some(v.clone())),
             )
             .unwrap()
         };
@@ -1123,7 +1159,7 @@ mod tests {
                 &[],
                 previous,
                 &mut |_, _| Ok(Ok(rows.clone())),
-                &mut |_, _, _, v| Ok(allowed.then(|| v.clone())),
+                &mut |_, _, _, v, _| Ok(allowed.then(|| v.clone())),
             )
             .unwrap();
             let mut batch = RenderBatch::default();
@@ -1200,7 +1236,7 @@ mod tests {
             &[row],
             None,
             &mut |_, _| Err(Refusal::Missing),
-            &mut |_, _, _, value| Ok(Some(value.clone())),
+            &mut |_, _, _, value, _| Ok(Some(value.clone())),
         );
         let scene = scene.unwrap();
         let mut at = scene.root.as_ref();

@@ -133,9 +133,7 @@ pub(super) fn declare_policies(path: &str, f: &Field, d: &mut Declarations) -> R
             "AllowListingSkip" | "Wish" | "Default" | "PerSpace" | "PerUser" | "PerSession"
             | "Presence" => {}
             _ => {
-                return Err(policy_error(&format!(
-                    "unsupported policy or wrapper {n} on {path}"
-                )));
+                return Err(policy_error(&crate::advice::unsupported(n, path)));
             }
         }
     }
@@ -444,7 +442,10 @@ pub(super) fn inventory(
                             || a.0 == "Confidential" && source.attributes.is_empty())
                     })
                 {
-                    return Err("incompatible collection policy or shape".into());
+                    return Err(format!(
+                        "The list supplied for `{name}` has different fields or policies. Give \
+                         this input the same row type and declarations as the supplied list."
+                    ));
                 }
                 if source.attributes.is_empty() && !f.attributes.is_empty() {
                     provider.collection = Some(f.clone());
@@ -1171,6 +1172,46 @@ impl Lower<'_, '_> {
         Ok(Some(self.install_policy(path, "authorizedWriters", policy)))
     }
 
+    /// Reports a write through a field that a page passes to a child when
+    /// the field's writer clause admits no handler of the child (LANG-120).
+    pub(super) fn foreign_write(
+        &self,
+        id: HandlerId,
+        sink: &Sink,
+        writers: &Map<PolicyId, Vec<HandlerId>>,
+    ) -> Option<Error> {
+        let policy = sink.writers?;
+        let condition = self
+            .plan
+            .policies
+            .get(&policy)?
+            .authorized_writers
+            .as_ref()?;
+        if !condition.clauses.iter().any(|c| c.alternatives.is_empty()) {
+            return None;
+        }
+        let writers = writers.get(&policy).filter(|ids| !ids.is_empty())?;
+        let name = |id: &HandlerId| {
+            let names = &self.lock.handlers.active;
+            let name = names.iter().find(|(_, number)| **number == id.0)?.0;
+            Some(format!("`{}`", name.rsplit('#').next()?))
+        };
+        let allowed = writers
+            .iter()
+            .map(name)
+            .collect::<Option<Vec<_>>>()?
+            .join(" or ");
+        let field = sink.name.strip_prefix("write to ").unwrap_or(&sink.name);
+        let mut error = sink.at.clone();
+        error.rule = "PLAN-50".into();
+        error.message = format!(
+            "{} may not write `{field}`. Only {allowed} may write this field. \
+             Take a verb of the page as an input and call it from the view.",
+            name(&id)?
+        );
+        Some(error)
+    }
+
     fn install_policy(&mut self, path: &str, role: &str, mut policy: PolicyDef) -> PolicyId {
         policy.integrity = canonical_integrity(policy.integrity);
         let id = PolicyId(self.lock.policies.active[&policy_path(Some(&self.lock), path, role)]);
@@ -1553,7 +1594,14 @@ impl Lower<'_, '_> {
         Ok(self.ty(definition))
     }
 
-    pub(super) fn schema(&mut self, root: &str, rows: Vec<Row>) -> Result<()> {
+    pub(super) fn schema(
+        &mut self,
+        root: &str,
+        rows: Vec<Row>,
+        file: &str,
+        declared: Span,
+        space_root: bool,
+    ) -> Result<()> {
         for row in &rows {
             if row.key.is_none() && row.collection.is_none() && row.scope == Scope::PerSpace {
                 for (name, f) in &row.fields {
@@ -1662,20 +1710,51 @@ impl Lower<'_, '_> {
                 } else {
                     StorageClass::Column
                 };
-                let ty = self.scalar(match &f.ty {
+                let held = match &f.ty {
                     Ty::Optional(t) if row.collection.is_some() => t,
                     Ty::Optional(t) => writable_input(&f.ty).unwrap_or(t),
                     Ty::Writable(t) => t,
                     other => other,
+                };
+                let optional = optional || matches!(held, Ty::Optional(_));
+                let ty = self.scalar(match held {
+                    Ty::Optional(t) => t,
+                    other => other,
                 })?;
                 if optional && !attribute_present(f) && attribute(f, "Default").is_some() {
                     return Err(policy_error("optional fields cannot also have defaults"));
+                }
+                let own = FieldUse { relation, field };
+                // The provider of a wished list stores its rows.
+                if self.plan.interface.field_scopes.contains_key(&own)
+                    && row.collection.as_ref().is_some_and(|f| wish(f).is_none())
+                    && !(optional || attribute_present(f))
+                    && attribute(f, "Default").is_none()
+                {
+                    let list = parent.rsplit('.').next().unwrap_or(parent);
+                    let message = format!(
+                        "Each person or session has its own value for `{name}` of the rows of \
+                         `{list}`, and the field has no `Default`. Whoever has no value yet sees \
+                         nothing in its place. An event that needs the value fails. Declare it \
+                         as `{name}?` to handle this case"
+                    );
+                    self.notice(file, declared, "DATA-23", &message);
                 }
                 let default = attribute(f, "Default")
                     .map(|value| self.default_value(ty, value))
                     .transpose()?
                     .map(|literal| self.constant(ty, literal));
                 let floor = self.policy(&path, f, "Confidential")?;
+                if !lent
+                    && row.scope == Scope::PerSpace
+                    && row.collection.is_none()
+                    && row.key.is_none()
+                    && floor.is_some_and(|id| {
+                        self.plan.policies[&id].confidentiality == viewer_policy().confidentiality
+                    })
+                {
+                    self.notice(file, declared, "D18", &crate::advice::shared(name));
+                }
                 let write_ceiling = self.policy(&path, f, "MaxConfidentiality")?;
                 let policy = if row.collection.is_some() || row.key.is_some() {
                     row_policy(f)
@@ -1763,10 +1842,10 @@ impl Lower<'_, '_> {
                     if let Some(Ty::Tuple(items)) = default
                         && !items.is_empty()
                     {
-                        if !self.entry {
+                        if !self.entry && !space_root {
                             let pattern = root.rsplit(['#', '/']).next().unwrap_or(root);
                             return Err(policy_error(&format!(
-                                "`{name}` of `{pattern}` declares starting rows, which only the entry pattern can do. Default it to `[]`, and write the rows where a handler creates the instance, as in `{pattern}({{ {name}: [{{ ... }}] }})`."
+                                "`{name}` of `{pattern}` declares starting rows, which only an entry pattern or the root of a new space can do. Default it to `[]`, and write the rows where a handler creates the instance, as in `{pattern}({{ {name}: [{{ ... }}] }})`."
                             )));
                         }
                         if row.scope != Scope::PerSpace

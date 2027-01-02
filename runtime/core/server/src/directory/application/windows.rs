@@ -210,6 +210,7 @@ impl mounts::Source for DirectoryWindows<'_> {
                 .columns
                 .lock()
                 .expect("session columns")
+                .columns
                 .get(&key)
                 .cloned()
         } else {
@@ -765,6 +766,8 @@ impl Live {
             &controls,
             plan,
             &projection.policy,
+            &projection.session,
+            &projection.complete,
             &mut projection.world,
             labels,
         )?;

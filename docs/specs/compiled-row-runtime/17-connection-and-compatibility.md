@@ -135,7 +135,8 @@ named features.
   new name, and this specification lists it. No message carries a number
   that the two sides compare to decide compatibility. The fixed header of a
   frame and the name of the transport's subprotocol identify the encoding of
-  CONN-2. They are the same for every feature and are not such a number.
+  CONN-2. Socket compression (SERVER-8) wraps that same encoding and is
+  independent of the features each session negotiates.
   Signed sessions list `d52` and require `d52-compact`. For a reviewed
   template action, the review path carries the subscription and view IDs
   followed by the UTF-8 JSON confirmation payload. The server confirms
@@ -157,14 +158,32 @@ named features.
   unchanged policy or reference unchanged child windows in the preceding
   confirmed policy on that socket. A parent ordinal of `0xffffffff` followed
   by a zero-based index copies that complete window, including its parent
-  and labels. Indices increase strictly. A first delivery establishes a new
+  and labels. Indices increase strictly. With `mount-moves` as well, a parent
+  ordinal of `0xfffffffe` followed by a new parent ordinal and an index copies
+  that window with the new parent, so that a row added to a list does not send
+  the parts inside the other rows again. A first delivery establishes a new
   baseline and carries no references. A receipt replay without its delta
   discards the policy table.
+  With `removed-rows`, a browser's policy can name the removed rows that
+  optional references of the page lead to (DATA-15). A page without it goes
+  on showing such a reference as present, and so does a page whose session
+  another server routes.
   With `failed-parts`, the policy of a browser delivery also names the places
   of sub-patterns that the server could not draw
   ([CLIENT-41](09-client-and-rendering.md#sub-patterns-in-lists)). For a
   session without it, those places stay empty except at the depth limit
   (XSPACE-59), where every session gets the same text.
+
+  With `called-values`, an event whose handler calls other instances names the
+  fields and lists per tab that the tab has changed in them, and its outcome
+  comes with those that the called verbs wrote (CLIENT-53, CLIENT-54). Without
+  it the call runs all the same, and the tab keeps the values of the called
+  instance that it has. The server of a client that comes through a router does not learn the
+  feature.
+  With `unanswered-events`, an event can name earlier events of the session that
+  the page has no answer to yet, and the server puts in the values per tab that
+  they left (CLIENT-53). Without it the page waits for those answers first. The
+  server offers it only to a session that also understands `called-values`.
   An engine client that lists `first-drawing` draws the change list of a
   `first` before its core has rendered
   ([CLIENT-59](09-client-and-rendering.md)). The server confirms it in
@@ -325,6 +344,11 @@ closes that connection without an `open`.
   2,048 UTF-8 bytes). This requests reads on the authenticated session.
   The address grants no authority and does not enter the signature or
   the session anchor.
+  A harness states the number of firings that led to its run in tag 18 of
+  `open` (VIEW-70), a positive four-byte little-endian unsigned integer.
+  The server counts at most 32 and uses zero if the field is absent. The
+  count carries no authority and is outside the signature. A router or
+  another server that omits this field starts a new count.
   When `challenge` offers `held-plans`, an engine client that lists it in
   `understands` may name in tag 17 of `open` the hashes of plans that it
   keeps ([REPLICA-59](30-client-replica.md#kept-plans)): 1 to 64 distinct
@@ -382,9 +406,9 @@ closes that connection without an `open`.
   [SERVER-24](11-server-host.md#the-sequencers-queue), and the bounds on
   presence of [SERVER-59](11-server-host.md#presence) and on unsealed
   micro-frame chains of [CLIENT-115 and CLIENT-116](09-client-and-rendering.md),
-  and, to a session that listed `replica`, the bounds on holding, on the
-  queue of unsent events, and the lifetime of an unconfirmed hold of
-  [REPLICA-26, REPLICA-34, and REPLICA-40](30-client-replica.md)),
+  and, to a session that listed `replica`, the bounds on holding and on
+  the queue of unsent events of
+  [REPLICA-26 and REPLICA-34](30-client-replica.md)),
   the session's key slot and transport key material for zero-round-trip
   signed interactions (CONN-26), a keyed token for
   requests outside the socket (CONN-13), and a signature by the
@@ -452,7 +476,11 @@ closes that connection without an `open`.
   | `unavailable` | The server cannot open a session now, or the answer to its `challenge` did not come in time (CONN-10) | Waits and connects again. The wait is at least the stated time, and at least an interval that grows with each refusal up to 10 seconds. A random part is added |
 
   A principal the deployment's configuration does not admit gets
-  `authentication`. Nothing in a `refused` depends on a space.
+  `authentication`. A delegation or read grant needs a check of the issuer's
+  revocations (IDENT-20). If the server holds the issuer's home space but
+  cannot read the revocations it needs, it refuses with `unavailable`. A
+  fenced home whose revocations are on record still answers the check.
+  A missing home that leaves the check unanswered gives `authentication`.
 - **CONN-12.** A session is with a deployment and names no space. Every
   later message names its space, and the principal's role there is
   checked for each message
@@ -776,6 +804,7 @@ the edits that wait in memory only, so they last as long as its program runs.
   | Which builds a tab loaded because a server asked for a newer one | The tab closes |
   | Which builds a page loaded because its core could not read a plan | The tab closes |
   | An unsettled event and its bytes | It settles or is rejected, or its person gives it up ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
+  | Text typed into an editor that the server has not confirmed, by principal, in one browser tab ([CLIENT-81](09-client-and-rendering.md#a-shared-editor)) | The server confirms or refuses it, it is a week old, or the tab closes. A tab keeps at most 1,048,576 characters |
 
   An engine client keeps these in its replica, which
   [Client replica](30-client-replica.md) specifies. A browser with no
@@ -1038,7 +1067,3 @@ the edits that wait in memory only, so they last as long as its program runs.
   that says nothing about whether the space exists.
 - **The lifetime of a session, of a build, and of the description** are
   configuration with no default.
-- **A client with no network at start.** An engine client that starts
-  from stored assets and rows shows them without a session
-  ([REPLICA-13, REPLICA-14](30-client-replica.md#starting-from-the-replica)).
-  How long it may go on doing so has no default (REPLICA-40).

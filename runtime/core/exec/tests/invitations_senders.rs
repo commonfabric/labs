@@ -34,7 +34,7 @@ use commonfabric_core_store::{
     schema::{
         Value,
         outcome::{
-            Disposition, Outcome,
+            Disposition, Outcome, Reason,
             ReasonClass::{self, *},
             Shown,
         },
@@ -401,8 +401,8 @@ fn t_share_1_owner_views_and_reviewed_terms() {
     );
     assert!(!format!("{views:?}").contains("digest"));
     for actor in [B, C, D] {
-        assert_eq!(s.invitations(actor, 10), Err(NotFound));
-        assert_eq!(s.redemptions(actor), Err(NotFound));
+        assert_eq!(s.invitations(actor, 10), Err(Reason::not_found()));
+        assert_eq!(s.redemptions(actor), Err(Reason::not_found()));
         assert!(s.withdraw(session(actor), &[8; 16], OPEN.id).is_err());
     }
     assert!(s.redemptions(A).unwrap().is_empty());
@@ -566,7 +566,7 @@ fn t_share_3_two_uses_in_every_serial_order() {
         assert_eq!(join(&mut s, first, 2, 12), result);
         assert_eq!(s.invitations(A, 12).unwrap()[0].remaining_uses, 1);
         assert_eq!(join(&mut s, second, 1, 13), result);
-        assert_eq!(join(&mut s, third, 1, 14), Err(NotFound));
+        assert_eq!(join(&mut s, third, 1, 14), Err(Reason::not_found()));
         assert_eq!(join(&mut s, first, 3, 15), result);
         assert_eq!(join(&mut s, first, 4, 100), result);
         assert_eq!(s.redemptions(A).unwrap().len(), 2);
@@ -623,7 +623,7 @@ fn t_share_3_revocation_and_root_redesignation_preserve_original_result() {
     assert_eq!(fields[&2], Value::Ref(*root.as_bytes()));
     assert_eq!(
         s.redeem(session(B), &[2; 16], NAMED.id, None, 21),
-        Err(NotFound)
+        Err(Reason::not_found())
     );
     s.withdraw(session(A), &[3; 16], OPEN.id).unwrap();
     committed(&reviewed(&mut s, A, 4, Revoke(Principal(B))));
@@ -803,7 +803,7 @@ fn t_share_6_issuer_demotion_withdraws_only_its_invitations_at_the_same_position
     issue(&mut s, OPEN);
     committed(&reviewed(&mut s, C, 2, SpaceVerb::Invite(NAMED)));
     committed(&reviewed(&mut s, C, 3, Grant(Principal(A), Writer)));
-    assert_eq!(s.invitations(A, 10), Err(NotFound));
+    assert_eq!(s.invitations(A, 10), Err(Reason::not_found()));
     committed(&reviewed(&mut s, C, 4, Grant(Principal(A), Owner)));
     park(s);
     let mut s = dir.open();
@@ -997,7 +997,7 @@ fn t_share_9_senders_see_only_their_own_outcomes_and_explicitly_named_rows() {
             )
         };
         assert_eq!(read(Some(&own)), Ok(()));
-        assert_eq!(read(Some(&hidden)), Err(NotFound));
+        assert_eq!(read(Some(&hidden)), Err(Reason::not_found()));
         assert_eq!(read(Some(&hidden)), read(None));
         assert_eq!(
             visible(std::slice::from_ref(&own)),
@@ -1031,7 +1031,7 @@ fn t_share_13_demoted_owner_is_refused_at_commit() {
     assert!(!s.admits_verb(C, Some(Owner)));
     assert_eq!(
         s.check_sender_commit(C, Some(Owner)),
-        Err(ReasonClass::Role(Owner))
+        Err(Reason::role(Owner))
     );
 }
 
@@ -1042,11 +1042,14 @@ fn a_sender_can_commit_only_a_verb_that_admits_senders() {
     committed(&reviewed(&mut s, A, 1, Grant(Principal(B), Sender)));
     assert_eq!(s.check_sender_commit(B, Some(Sender)), Ok(()));
     for declared in [None, Some(Owner)] {
-        assert_eq!(s.check_sender_commit(B, declared), Err(NotFound));
+        assert_eq!(s.check_sender_commit(B, declared), Err(Reason::not_found()));
     }
     assert_eq!(s.check_sender_commit(A, None), Ok(()));
     committed(&reviewed(&mut s, A, 2, Revoke(Principal(B))));
-    assert_eq!(s.check_sender_commit(B, Some(Sender)), Err(NotFound));
+    assert_eq!(
+        s.check_sender_commit(B, Some(Sender)),
+        Err(Reason::not_found())
+    );
 }
 
 #[test]

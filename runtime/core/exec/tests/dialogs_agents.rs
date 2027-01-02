@@ -650,6 +650,30 @@ fn only_the_dialog_principals_press_approves_the_call_and_its_limits_stay() {
 }
 
 #[test]
+fn a_missing_policy_record_does_not_commit_a_model_refusal() {
+    let mut f = Fixture::new();
+    f.run(Action::AddMessage("hello".into(), 0)).unwrap();
+    let queue = f.outbox.as_mut().unwrap();
+    let class = LabelStore::open(queue.store())
+        .unwrap()
+        .write(queue.store_mut(), |tx| {
+            let policy = commonfabric_core_kernel::PolicyRef {
+                module: [1; 32],
+                symbol: "readers".into(),
+                digest: [2; 32],
+                space: [3; 32],
+            };
+            tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::ModulePolicy(Box::new(policy))]],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    assert!(f.try_run(Action::Fire(vec![], class), None).is_err());
+    assert_eq!(f.rows().len(), 1);
+}
+
+#[test]
 fn read_checks_its_ceiling_and_the_next_request_checks_the_joined_label() {
     for allowed in [true, false] {
         let mut f = Fixture::new();
@@ -712,6 +736,12 @@ fn a_dialog_reads_the_calls_in_the_text_that_a_model_wrote() {
         (json!({"text":"Sent","calls":[call]}), "Sent", 1),
         (json!({"text":"Sent"}), "Sent", 0),
         (json!({"note":"Sent"}), r#"{"note":"Sent"}"#, 0),
+        // An object of another form is what the person asked for.
+        (
+            json!({"note":"b","text":"a"}),
+            r#"{"note":"b","text":"a"}"#,
+            0,
+        ),
     ] {
         let mut f = Fixture::new();
         f.start();

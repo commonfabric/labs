@@ -75,6 +75,24 @@ fn refused<T: std::fmt::Debug>(result: Result<T>, reason: &str) {
 }
 
 #[test]
+fn a_configured_collection_excludes_only_other_top_level_instances_of_its_lineage() -> Result<()> {
+    let (_dir, mut store) = space();
+    let root = provider();
+    let sibling = instance(30, PROVIDER, None);
+    let child = instance(40, PROVIDER, Some(root.id));
+    for row in [root, consumer(), sibling, child] {
+        store.write(|w| w.create_instance(row, &BTreeMap::new()))?;
+    }
+    let mut reader = store.reader()?;
+    reader.read(|_| Ok(()))?;
+    reader.take_work();
+    let others = reader.read(|s| s.other_instance_owners(root.lineage, *root.id.as_bytes()))?;
+    assert_eq!(others, [*sibling.id.as_bytes()].into());
+    assert_eq!(reader.take_work().rows_read, 1);
+    Ok(())
+}
+
+#[test]
 fn the_order_of_two_visits_to_a_page_does_not_change_its_instance_reads() -> Result<()> {
     let (dir, mut store) = space();
     let cards = [consumer(), provider(), instance(30, PROVIDER, None)];
@@ -92,8 +110,7 @@ fn the_order_of_two_visits_to_a_page_does_not_change_its_instance_reads() -> Res
             }
             Ok(())
         })?;
-        // One row of version numbers and one row per instance.
-        assert_eq!(reader.take_work().rows_read, 1 + cards.len() as u64);
+        assert_eq!(reader.take_work().rows_read, cards.len() as u64);
     }
     let mut reader = store.reader()?;
     reader.read(|s| {
@@ -140,7 +157,7 @@ fn a_reader_reuses_inputs_only_for_the_same_instance_and_snapshot() -> Result<()
     })?;
     // Only the version check reads SQLite.
     let work = reader.take_work();
-    assert_eq!(work.rows_read, 1);
+    assert_eq!(work.rows_read, 0);
     assert!(work.read_steps < 30, "{work:?}");
 
     store.write(|w| w.rebind(id, INPUT, &binding(input(3))[&INPUT]))?;
@@ -168,7 +185,7 @@ fn a_large_input_is_read_without_retaining_a_second_copy() -> Result<()> {
     store.read(read)?;
     let (inputs, work) = store.read_counted(read)?;
     assert_eq!(inputs, binding(source));
-    assert_eq!(work.rows_read, 2);
+    assert_eq!(work.rows_read, 1);
     Ok(())
 }
 

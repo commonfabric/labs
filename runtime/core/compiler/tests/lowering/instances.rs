@@ -334,3 +334,71 @@ export default pattern((s: PatternState<State>) => ({{ set: set(s) }}));"#
         "{found:?}"
     );
 }
+
+/// A field that may be absent takes a bound pattern where it is bound, as a
+/// required field does.
+#[test]
+fn a_handler_binds_a_pattern_into_an_optional_field() {
+    for body in [
+        "s.latest = Label.bind({ team: s.team });",
+        "s.latest = other ? Label.bind({ team: s.team }) : undefined;",
+        "s.rows.push({ label: Label.bind({ team: s.team }) });",
+        "const row = s.rows.at(0); if (row !== undefined) row.label = Label.bind({ team: s.team });",
+        "s.kept.push({ label: Label.bind({ team: s.team }) });",
+    ] {
+        let source = format!(
+            r#"import {{ type Default, handler, type InstanceRef, pattern, type PatternRef, type PatternState, UI }} from "@commonfabric/pattern-language";
+type Team = InstanceRef<{{ name: string }}>;
+type Shown = PatternRef<{{}}, {{ title: string }}>;
+const Label = pattern((s: PatternState<{{ team: Team }}>) => ({{ title: s.team.name, [UI]: <b>{{s.team.name}}</b> }}));
+type State = {{ team: Team; latest?: Shown; rows: Default<{{ label?: Shown }}[], []>; kept: Default<{{ label: Shown }}[], []> }};
+const run = handler<{{ other: boolean }}, State>(({{ other }}, s) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{ run: run(s), [UI]: <p>{{s.latest === undefined ? null : <s.latest />}}</p> }}));"#
+        );
+        linked(&request(&source));
+    }
+}
+
+#[test]
+fn create_space_links_the_root_separately_from_a_local_instance() {
+    use commonfabric_core_ir::plan::SubPlanMode;
+    let source = r#"
+import { createSpace, handler, pattern, type Default, type InstanceRef, type PatternState, type Verb } from "@commonfabric/pattern-language";
+type RoomState = { seats: Default<number, 0> };
+const invite = handler<{}, RoomState>((_, s) => { s.seats = s.seats + 1; });
+export const Room = pattern((s: PatternState<RoomState>) => ({ invite: invite(s) }));
+type RoomRef = InstanceRef<{ invite: Verb<{}> }>;
+type List = { rooms: Default<{ room: RoomRef }[], []> };
+const add = handler<void, List>((_, s) => {
+  const room = createSpace(Room);
+  room.invite({});
+  s.rooms.push({ room });
+  const local: RoomRef = Room({});
+  s.rooms.push({ room: local });
+});
+export default pattern((s: PatternState<List>) => ({ add: add(s) }));"#;
+    let seeded = source.replace(
+        "seats: Default<number, 0>",
+        "seats: Default<number, 0>; rows: Default<{ guest: string }[], [{ guest: \"Ada\" }]>",
+    );
+    refused_with(
+        &request(&seeded),
+        "declares starting rows",
+        "a local instance cannot have starting rows",
+    );
+    let seeded = seeded.replace(
+        "const local: RoomRef = Room({});",
+        "const local: RoomRef = createSpace(Room);",
+    );
+    linked(&request(&seeded));
+    let (_, plan) = linked(&request(source));
+    assert_eq!(plan.sub_plans.len(), 2);
+    for mode in [SubPlanMode::NewSpace, SubPlanMode::Once] {
+        assert!(plan.sub_plans.values().any(|sub| sub.mode == mode));
+    }
+    refused_with(
+        &request(&source.replace("createSpace(Room)", "createSpace(1)")),
+        "root pattern",
+        "a number cannot supply a plan",
+    );
+}

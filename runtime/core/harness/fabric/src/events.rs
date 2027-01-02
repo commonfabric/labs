@@ -658,7 +658,7 @@ mod tests {
         assert_eq!(out.referents.len(), 1);
         assert_eq!(out.view.unwrap().field_referents[0].pointer, "/result/0");
         let refused = LabeledOutcome {
-            json: json!({"status":"refused","class":"policy","detail":"denied"}),
+            json: json!({"status":"refused","class":"label","detail":"denied"}),
             detail_label: Some(Default::default()),
             ..Default::default()
         };
@@ -722,7 +722,7 @@ mod tests {
         }
         let refused = outcome(
             LabeledOutcome {
-                json: json!({"status":"refused","class":"policy"}),
+                json: json!({"status":"refused","class":"label"}),
                 detail_label: Some(joined.0),
                 ..Default::default()
             },
@@ -768,7 +768,7 @@ mod tests {
     fn a_rejected_call_says_whether_other_arguments_could_succeed() {
         let rejected =
             |class: &str| json!({"status":"rejected","class":class,"detail":"No such bread"});
-        for (class, expected) in [("invalid", true), ("not-found", true), ("policy", false)] {
+        for (class, expected) in [("invalid", true), ("not-found", true), ("label", false)] {
             let out = answered(rejected(class), false).unwrap();
             let Disposition::Failed { correctable, .. } = out.disposition else {
                 panic!("{class}: {:?}", out.disposition)

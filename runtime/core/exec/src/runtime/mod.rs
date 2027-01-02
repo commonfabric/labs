@@ -35,6 +35,10 @@ pub(crate) use commonfabric_core_kernel::index::Seen;
 pub(crate) use std::collections::BTreeSet as Seen;
 
 pub mod collaborative;
+#[cfg(not(target_arch = "wasm32"))]
+mod together;
+#[cfg(not(target_arch = "wasm32"))]
+pub use together::{Together, admit_calls, caused_by};
 mod value;
 mod withheld;
 mod world;
@@ -51,6 +55,7 @@ pub(crate) struct DisplayReads {
 pub use commonfabric_core_kernel::links::direct_event;
 pub(crate) use commonfabric_core_kernel::links::is_direct_event;
 pub(crate) use machine::{ExecutionOrigin, Handed, KnownWrites, Positions, QueryInputs, execute};
+pub(crate) use value::ScanRows;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use value::join_nested_labels;
 pub use value::{Datum, Reference, RowKey, Value, file_evidence};
@@ -197,10 +202,26 @@ pub struct Run {
 }
 
 /// A fault and the label governing its delivery.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct FaultObservation {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub reason: Option<commonfabric_core_store::schema::outcome::Reason>,
     pub fault: RunFault,
     pub label: TimedLabel,
+}
+
+impl std::fmt::Debug for FaultObservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut observation = f.debug_struct("FaultObservation");
+        observation
+            .field("fault", &self.fault)
+            .field("label", &self.label);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(reason) = &self.reason {
+            observation.field("reason", reason);
+        }
+        observation.finish()
+    }
 }
 
 /// A kernel lookup or join failed. The caller must refuse the entire run.

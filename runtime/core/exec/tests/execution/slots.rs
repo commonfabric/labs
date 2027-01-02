@@ -535,7 +535,10 @@ fn once_and_per_row_applications_bind_the_site_and_current_owner() {
         .iter()
         .filter_map(|command| match command {
             Command::MountSlot {
-                key: ChildKey::Application { owner, .. },
+                key:
+                    ChildKey::Application {
+                        owner, named: true, ..
+                    },
                 ..
             } => Some(*owner),
             _ => None,
@@ -701,7 +704,9 @@ fn per_row_reference_resolves_the_owners_installed_plan_and_captures() {
             Command::MountSlot {
                 key:
                     ChildKey::Application {
-                        owner: Some(owner), ..
+                        owner: Some(owner),
+                        named: false,
+                        ..
                     },
                 plan,
                 ..
@@ -884,7 +889,7 @@ fn local_child_gesture_checks_the_ancestor_selector_before_repaint() {
         core.submit_with(click(nested), 3000., |_| -> Result<(), Refusal> {
             panic!("published an expired gesture")
         }),
-        Err(Refusal::Refused)
+        Err(Refusal::Unavailable)
     ));
     let event = core.submit(click(sibling), 3000.).unwrap().event.unwrap();
     assert_eq!(event.plan, hash);
@@ -1148,7 +1153,7 @@ fn member_send_resolves_the_bound_provider_export_across_distinct_verb_ids() {
     ] {
         assert_eq!(
             wrong.resolve_send(&reader, &provider, &staged[0], &mut labels),
-            Err(Refusal::Refused)
+            Err(Refusal::InvalidInput)
         );
     }
 }
@@ -1728,7 +1733,7 @@ fn expired_list_owner_still_requires_the_application_plan() {
     mounts[1].plan = mounts[0].plan;
     let mut core = BrowserCore::default();
     core.first(first).unwrap();
-    assert_eq!(core.tick_composed(3000.).err(), Some(Refusal::Refused));
+    assert_eq!(core.tick_composed(3000.).err(), Some(Refusal::Unavailable));
 }
 
 #[test]
@@ -1746,7 +1751,7 @@ fn expired_list_owner_must_be_inside_the_list_window() {
     }
     let mut core = BrowserCore::default();
     core.first(first).unwrap();
-    assert_eq!(core.tick_composed(3000.).err(), Some(Refusal::Refused));
+    assert_eq!(core.tick_composed(3000.).err(), Some(Refusal::Unavailable));
 }
 
 #[test]
@@ -1836,7 +1841,7 @@ fn visible_explicit_window_respects_the_second_caller_argument() {
         )
     };
     assert_eq!(owners(2).unwrap().len(), 2);
-    assert_eq!(owners(1).err(), Some(Refusal::Refused));
+    assert_eq!(owners(1).err(), Some(Refusal::Unavailable));
 }
 
 #[test]
@@ -1848,7 +1853,7 @@ fn expired_list_owner_is_refused_in_an_oversized_explicit_window() {
     changes.get_mut(&(VIEW, 1)).unwrap().extend(subscription);
     let mut core = BrowserCore::default();
     core.first(first).unwrap();
-    assert_eq!(core.tick_composed(3000.).err(), Some(Refusal::Refused));
+    assert_eq!(core.tick_composed(3000.).err(), Some(Refusal::Unavailable));
 }
 
 #[test]
@@ -1856,7 +1861,7 @@ fn malformed_nested_mounts_are_refused() {
     for (selection, expected) in [
         (Selection::Region, Refusal::Missing),
         (Selection::RegionList, Refusal::Missing),
-        (Selection::Member, Refusal::Refused),
+        (Selection::Member, Refusal::Unavailable),
         (Selection::Forwarded, Refusal::Missing),
         (Selection::Dynamic, Refusal::Missing),
     ] {
@@ -1921,7 +1926,7 @@ fn check_nested_expiry(selection: Selection, first: First) {
     };
     assert_eq!(
         core.submit(click(nested), 3000.).err(),
-        Some(Refusal::Refused)
+        Some(Refusal::Unavailable)
     );
     let after = core.submit(click(sibling), 3000.).unwrap();
     assert_eq!(after.event.unwrap().subscription, 1);

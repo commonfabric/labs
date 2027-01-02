@@ -295,7 +295,7 @@ mod tracked {
         }
 
         pub fn remove(&mut self, key: &RowKey) -> Option<V> {
-            if self.usage.is_some() && !self.data.contains_key(key) {
+            if !self.data.contains_key(key) {
                 return None;
             }
             self.changed(key);
@@ -383,6 +383,43 @@ impl World {
     }
 }
 
+impl World {
+    /// Adds the rows that own the instances which a query of `plan` creates.
+    /// A part has no stored row of its own, so `owner` is the place that shows
+    /// the part. A relation without a declared label gets `public`.
+    pub fn own_created_instances(&mut self, plan: &ExecutablePlan, owner: Id, public: &TimedLabel) {
+        if plan.sub_plans.is_empty() {
+            return;
+        }
+        for query in plan.queries.values() {
+            for node in &query.nodes {
+                let Operator::PerRow { from, .. } = &node.operator else {
+                    continue;
+                };
+                let source = query.nodes.get(from.node.0 as usize);
+                let Some(&Operator::Scan { relation }) = source.map(|node| &node.operator) else {
+                    continue;
+                };
+                let label = self.existence.get(&relation).unwrap_or(public).clone();
+                self.existence.insert(relation, label.clone());
+                let key = RowKey {
+                    relation,
+                    id: owner,
+                };
+                // A change of the table clears what it has indexed.
+                let known = self.rows.contains_key(&key);
+                if !known {
+                    let row = Row {
+                        existence: label,
+                        fields: Default::default(),
+                    };
+                    self.rows.insert(key, row);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl World {
     /// Estimated size of the decoded rows, text history, indexes after evaluation,
@@ -398,6 +435,13 @@ impl World {
             + self.rows.cache.borrow().estimated_bytes()
             + self.rows.slices.borrow().bytes()
             + self.rows.keyed.borrow().estimated_bytes()
+    }
+
+    /// Drops the indexes of filters, which a later read builds again, and
+    /// returns their size. A host calls this before it gives up an image that
+    /// is too large with them.
+    pub fn forget_filters(&mut self) -> usize {
+        self.rows.cache.take().estimated_bytes()
     }
 }
 
@@ -514,13 +558,23 @@ pub enum ArraySource {
     Capture(Id, Datum),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type AllocateSpace = dyn Fn(SubPlanUseId, Id) -> Option<Id>;
+
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    /// Maps the event's allocation to a stable handle for a new space's root.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub new_space: Option<Rc<AllocateSpace>>,
     /// On a page, the stored lists delivered in full for handler predictions.
     /// The server reads its own snapshot.
     pub prediction_lists: Option<Rc<PlanKeys<RelationId>>>,
     pub issue_instance: Option<Id>,
+    /// The states of calls that the reader's session may not read. For `true` it
+    /// may know that there is a state, and only the result is out of its reach.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub unread_states: Rc<std::collections::BTreeMap<RowKey, bool>>,
     /// Set only on a writer's trigger evaluation. A normal read cannot schedule work.
     pub issues: Option<crate::issues::Candidates>,
     /// Without a host, evaluating a request in a derived value is refused.
@@ -594,8 +648,8 @@ pub struct World {
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub wishes: crate::wish::Sources,
     pub inputs: PlanTable<InputId, (RowKey, FieldId)>,
-    /// The inputs of a part that read as their declared default, because its
-    /// page leaves them out. The elements of a list get their identity from the ID.
+    /// Inputs the page leaves out. They read as their default or as absent.
+    /// The elements of a default list get their identity from the ID.
     pub left_out: PlanTable<InputId, Id>,
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub embeddings: PlanTable<String, EmbeddingBinding>,
@@ -604,9 +658,16 @@ pub struct World {
     pub policies: Versioned<PlanTable<PolicyId, TimedLabel>>,
     pub rows: SnapshotTable<Row>,
     pub tombstones: Versioned<RowTable<TimedLabel>>,
+    /// The fields of a tab in which a reference to a missing row reads as absent
+    /// (DATA-15), each with the value in `rows` and the one that the tab holds.
+    pub held: PlanTable<(RowKey, FieldId), (Datum, Datum)>,
+    /// The image has only the rows that a host sent. A view then shows what it
+    /// reads from any other row as unavailable.
+    pub partial: bool,
     /// The rows that the host left out because the reader of this snapshot may
-    /// not see them. A listing omits such a row. A read of the row itself, or of
-    /// the whole collection, is refused.
+    /// not see them. A listing omits such a row. A read of the row through a
+    /// reference and a lookup of the row find nothing, as if the row were gone. A
+    /// read of the whole collection is refused.
     pub omitted: Versioned<RowTable<()>>,
     /// Declared existence labels of the relations.
     pub existence: Versioned<PlanTable<RelationId, TimedLabel>>,
@@ -910,7 +971,7 @@ impl World {
             return Ok(None);
         };
         let label = labels.join_ids(&place, &value.label);
-        label.map(Some).map_err(|_| crate::Refusal::Refused)
+        label.map(Some).map_err(crate::Refusal::from)
     }
 
     /// The label of a field of a row, also where the field has no value. `None`
@@ -929,11 +990,17 @@ impl World {
         };
         let mut label = crate::cfc::row_membership(self, key, labels)?;
         for part in [&row.existence, declared] {
-            label = labels
-                .join_ids(&label, part)
-                .map_err(|_| crate::Refusal::Refused)?;
+            label = labels.join_ids(&label, part)?;
         }
         Ok(Some(label))
+    }
+
+    /// The row that a reference leads to. A row that this reader may not know of
+    /// reads as one that is gone, also if the world has it (DATA-15).
+    #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+    pub(crate) fn target(&self, key: &RowKey) -> Option<&Row> {
+        let row = self.rows.get(key)?;
+        (!self.tombstones.contains_key(key)).then_some(row)
     }
 
     /// Whether the host left out a row of this collection.
@@ -942,6 +1009,18 @@ impl World {
             .range(RowKey::start(relation)..)
             .next()
             .is_some_and(|(key, _)| key.relation == relation)
+    }
+
+    /// Puts back the reference that the tab holds in a field where `value` reads
+    /// as absent. An event carries the reference, so the server goes on telling
+    /// the tab that the row is missing.
+    pub(crate) fn restore_reference(&self, row: &RowKey, field: FieldId, value: &mut Datum) {
+        if let Some((shown, held)) = self.held.get(&(row.clone(), field))
+            // The tab can have written the field since.
+            && self.rows.get(row).and_then(|row| row.fields.get(&field)) == Some(shown)
+        {
+            *value = held.clone();
+        }
     }
 
     pub(crate) fn own_presence(&self, field: &FieldUse) -> Option<&Datum> {

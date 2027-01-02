@@ -869,7 +869,7 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// The type of the value beside absence and `null`.
-    fn payload(&self, ty: TypeId) -> TypeId {
+    pub(super) fn payload(&self, ty: TypeId) -> TypeId {
         let ty = match self.plan.types[ty.0 as usize] {
             TypeDef::Optional { value } => value,
             _ => ty,
@@ -1311,13 +1311,17 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Reference {
                 kind: RefKind::Instance { interface },
             } => {
+                // A handler reads the member when its code gets here, so that
+                // one it does not need cannot refuse the event.
                 let projection = self
                     .projections
                     .iter()
-                    .find_map(|((source, field), input)| {
-                        (field == name && f.slots.get(source).is_some_and(|slot| slot.id == v.id))
-                            .then_some((source, *input))
-                    });
+                    .find(|((source, field), _)| {
+                        f.pure
+                            && field == name
+                            && f.slots.get(source).is_some_and(|slot| slot.id == v.id)
+                    })
+                    .map(|((source, _), &input)| (source, input));
                 let Some((source, input)) = projection else {
                     let interface = *interface;
                     let (&field, def) = self.plan.interface.requires[&interface]
@@ -1937,11 +1941,6 @@ impl<'a> Lower<'a, '_> {
             return self.first_row(f, e, ty);
         }
         let e = e.get_inner_expression();
-        if let Expression::CallExpression(call) = e
-            && matches!(self.graph.operation(&f.file,call)?, Ty::Method(t,n) if n=="bind" && matches!(**t,Ty::Pattern(..)))
-        {
-            return self.instantiate(f, call, Some(ty));
-        }
         let payload = if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
             if self.undefined(f, e) {
                 return Ok(f.push(ty, Operation::OptionalNone, Trace::new()));
@@ -1957,6 +1956,14 @@ impl<'a> Lower<'a, '_> {
         } else {
             ty
         };
+        if let Expression::CallExpression(call) = e
+            && let Ty::Method(owner, method) = self.graph.operation(&f.file, call)?
+            && method == "bind"
+            && matches!(owner.as_ref(), Ty::Pattern(..))
+        {
+            let bound = self.instantiate(f, call, Some(payload))?;
+            return self.cast_value(f, bound, ty, e.span());
+        }
         if let Expression::ConditionalExpression(c) = e {
             let condition = self.expr(f, &c.test)?;
             let branches = [&c.consequent, &c.alternate];

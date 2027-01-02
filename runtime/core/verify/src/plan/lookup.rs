@@ -38,7 +38,8 @@ impl Lookup {
         if declared_lookup(plan, query).is_none() {
             // An older verifier refuses a declared read of these forms. The server
             // finds the index without the entry, but only for such a list.
-            let served = relation.scope == Scope::PerSpace && plain_columns(plan, relation);
+            let served = matches!(relation.scope, Scope::PerSpace | Scope::PerUser)
+                && plain_columns(plan, relation);
             return served.then_some(false);
         }
         // The same holds for a window whose rows are mapped before the view draws

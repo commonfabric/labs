@@ -96,8 +96,8 @@ function stretches(findings: readonly HourFinding[]): Stretch[] {
 
 function stretchEvent({ first, last }: Stretch, where: string): UsageEvent {
   const { kind, hour, written, what, always, number } = last;
-  const end = hour + HOUR_MS;
-  const count = (end - first) / HOUR_MS;
+  const end = last.until ?? hour + HOUR_MS;
+  const count = (hour - first) / HOUR_MS + 1;
   const time = dayOf(first) === dayOf(hour) ? clock : utc;
   const when = `from ${time(first)} to ${time(end)} UTC`;
   const text = count === 1

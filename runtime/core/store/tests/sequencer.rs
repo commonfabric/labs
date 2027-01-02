@@ -13,14 +13,14 @@ use commonfabric_core_ir::plan::{
 use commonfabric_core_store::schema::outcome::{ReasonClass, Unsupported};
 use commonfabric_core_store::{
     binding::{
-        Error, ReferenceLabels, Result, Row, RowLabels, SenderLimits, Store, WAL_BATCH_FRAMES,
+        self, Error, ReferenceLabels, Result, Row, RowLabels, SenderLimits, Store, WAL_BATCH_FRAMES,
     },
     events::PrincipalId,
     instances::Labeled,
     log::{
         BatchRecord, BlobKind, EventOutcome, LaterRights, LoggedArgument, LoggedOrigin,
         LoggedProvenance, PlaneRecord, PriorFieldValue, PriorRowState, RebuiltState, RefusalReason,
-        RemoteBasisEntry, last_time, read_batch, rebuild_at_batch,
+        RemoteBasisEntry, last_time, read_batch, rebuild_at_batch, trim_batch_log,
     },
     schema::{BlobRef, Index, RelationKey, Value},
     sequencer::{
@@ -426,7 +426,7 @@ fn dirty_refusal(ingress: u64, outcome: EventOutcome) -> EventOverlay {
 #[test]
 fn t_call_8_durable_not_found_rejects_row_detail() {
     use commonfabric_core_store::schema::outcome::{Detail, Reason};
-    let reason = Reason::new(ReasonClass::NotFound);
+    let reason = Reason::not_found();
     let encoded = rmp_serde::to_vec(&reason).unwrap();
     assert_eq!(rmp_serde::from_slice::<Reason>(&encoded).unwrap(), reason);
     let malformed =
@@ -436,7 +436,7 @@ fn t_call_8_durable_not_found_rejects_row_detail() {
 
 #[test]
 fn t_call_23_replay_skips_refused_invocations_and_retains_their_receipts() {
-    use commonfabric_core_store::schema::outcome::{Detail, Disposition, Outcome, Reason, Shown};
+    use commonfabric_core_store::schema::outcome::{Disposition, Outcome, Reason, Shown};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("source");
     let mut store = installed(&path);
@@ -452,7 +452,7 @@ fn t_call_23_replay_skips_refused_invocations_and_retains_their_receipts() {
         }),
         applied,
     };
-    let thrown = Reason::detailed(Detail::Handler(vec![0xd800, 58, 0]));
+    let thrown = Reason::message(vec![0xd800, 58, 0]);
     let refused = |reason| invocation(Disposition::Refused { reason }, false);
     let mut run = |event: &QueuedEvent, _: &mut OverlayView<'_>| {
         let mut overlay = dirty_refusal(event.ingress, refused(thrown.clone()));
@@ -486,7 +486,7 @@ fn t_call_23_replay_skips_refused_invocations_and_retains_their_receipts() {
         report.outcomes,
         [
             (1, refused(thrown)),
-            (2, refused(Reason::new(ReasonClass::Guard))),
+            (2, refused(Reason::guard())),
             (3, invocation(Disposition::Undisclosed, false)),
         ]
     );
@@ -577,7 +577,7 @@ fn mixed(event: &QueuedEvent, view: &mut OverlayView<'_>) -> Result<EventOverlay
         7 => {
             overlay = dirty_refusal(
                 7,
-                EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget)),
+                EventOutcome::Refused(RefusalReason::from(ReasonClass::Budget)),
             )
         }
         8 => {
@@ -604,7 +604,7 @@ fn batch_matches_sequential_effects_with_versions_assigned_per_partition_batch()
     let mut sequential_store = installed(&sequential_path);
     let mut check = |event: &QueuedEvent, _: &OverlayView<'_>, _: &EventOverlay| {
         if event.ingress == 5 {
-            Err(RefusalReason::class(ReasonClass::Policy))
+            Err(private_write())
         } else {
             Ok(())
         }
@@ -640,16 +640,13 @@ fn batch_matches_sequential_effects_with_versions_assigned_per_partition_batch()
         &[
             (
                 4,
-                EventOutcome::Refused(RefusalReason::class(ReasonClass::Guard))
+                EventOutcome::Refused(RefusalReason::from(ReasonClass::Guard))
             ),
-            (
-                5,
-                EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
-            ),
+            (5, EventOutcome::Refused(private_write())),
             (6, EventOutcome::Refused(RefusalReason::Fault)),
             (
                 7,
-                EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget))
+                EventOutcome::Refused(RefusalReason::from(ReasonClass::Budget))
             ),
         ]
     );
@@ -754,7 +751,7 @@ fn version_guards_require_an_unchanged_pre_batch_observation() {
             BatchOptions::default(),
         )
         .unwrap();
-    let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Guard));
+    let refused = EventOutcome::Refused(RefusalReason::from(ReasonClass::Guard));
     assert_eq!(
         report.outcomes[4..8],
         [8, 9, 10, 11].map(|n| (n, refused.clone()))
@@ -854,7 +851,7 @@ fn a_file_of_another_space_refuses_only_the_event_that_stores_it() -> Result<()>
         &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlays.next().unwrap()),
         BatchOptions::default(),
     )?;
-    let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Unsupported(
+    let refused = EventOutcome::Refused(RefusalReason::from(ReasonClass::Unsupported(
         Unsupported::File,
     )));
     let stored = EventOutcome::Accepted(vec![1]);
@@ -947,7 +944,7 @@ fn refuses_unfit_rows(plan: &ExecutablePlan, limits: Option<SenderLimits>) -> Re
         BatchOptions::default(),
     )?;
     let class = ReasonClass::Unsupported(Unsupported::Tables);
-    let refused = EventOutcome::Refused(RefusalReason::class(class));
+    let refused = EventOutcome::Refused(RefusalReason::from(class));
     let outcomes = (1..=8).map(|n| match n {
         1 | 8 => (n, EventOutcome::Accepted(vec![1])),
         _ => (n, refused.clone()),
@@ -993,7 +990,7 @@ fn version_guard_refuses_a_version_ahead_of_its_partition() {
         report.outcomes,
         [(
             2,
-            EventOutcome::Refused(RefusalReason::class(ReasonClass::Guard))
+            EventOutcome::Refused(RefusalReason::from(ReasonClass::Guard))
         )]
     );
     assert_eq!(rows(seq.store())[&RELATION][&id(1)], future);
@@ -1052,7 +1049,7 @@ fn one_hundred_events_commit_with_one_sync_before_and_after_park() {
     }
 
     let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
-    let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
+    let refused = EventOutcome::Refused(RefusalReason::from(ReasonClass::Budget));
     let report = sequencer
         .submit(
             vec![event(201)],
@@ -1984,7 +1981,7 @@ fn logged_evidence_replays_across_plan_hashes_with_canonical_errors() {
         }
         let mut check = |event: &QueuedEvent, _: &OverlayView<'_>, _: &EventOverlay| {
             if event.ingress == 3 {
-                Err(RefusalReason::class(ReasonClass::Policy))
+                Err(private_write())
             } else {
                 Ok(())
             }
@@ -2151,7 +2148,7 @@ fn logged_evidence_replays_across_plan_hashes_with_canonical_errors() {
     }
     assert_eq!(rows(chained.store()), rows(&store));
 
-    let mut verdict = EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget))
+    let mut verdict = EventOutcome::Refused(RefusalReason::from(ReasonClass::Budget))
         .encode()
         .unwrap();
     let tag = verdict
@@ -2714,7 +2711,7 @@ fn derived_reads_flush_predecessors_and_only_final_derivation_is_durable() {
                 }
                 if event.ingress == 3 {
                     overlay.commit_decision =
-                        EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
+                        EventOutcome::Refused(RefusalReason::from(ReasonClass::Budget));
                 }
                 Ok(overlay)
             },
@@ -3118,6 +3115,163 @@ fn change_index_seeks_shared_prefixes_with_bounded_small_field_writes() {
             present: false
         }]
     );
+}
+
+/// A reader that missed a few batches takes the changes from the log. They are
+/// the ones that the change index holds.
+#[test]
+fn a_short_gap_gives_the_changes_of_the_index_without_reading_its_range() {
+    const ROWS: u64 = 40_000;
+    // The space and one person, with the same number of rows each.
+    const PARTITIONS: [(u32, u64); 2] = [(0, 0), (7, 100_000)];
+    let mut seed = 7_u64;
+    let mut random = |below: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) % below
+    };
+    let written = |number, partition, key: u64, class| {
+        let mut row = row(number, partition, key as i64);
+        row.visibility.insert(ORDERED, class);
+        (RELATION, row)
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = installed(&dir.path().join("space.sqlite"));
+    let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    let mut ingress = 0;
+    let mut submit = |overlay: EventOverlay| {
+        ingress += 1;
+        let mut overlay = Some(overlay);
+        let mut handler =
+            |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.take().expect("one event"));
+        sequencer
+            .submit(vec![event(ingress)], &mut handler, BatchOptions::default())
+            .unwrap();
+        sequencer.store().reader().unwrap()
+    };
+    // Each window's changes, with the steps that the log and the index took.
+    // A row that moves inside a window leaves one key and arrives at another.
+    let compare = |reader: &mut binding::Reader, partition, visibility, after| {
+        let (all, lowest, highest) = ([], [Some(Value::Int(-1))], [Some(Value::Int(1 << 40))]);
+        let mut read = |lower: &[Option<Value>], upper: &[Option<Value>]| {
+            let window = ChangeWindow {
+                index: ORDERED,
+                partition,
+                visibility,
+                lower,
+                upper,
+                after,
+            };
+            reader.take_work();
+            let changes = reader
+                .read(|snapshot| read_change_range(snapshot, RELATION, window))
+                .unwrap();
+            let mut last = BTreeMap::new();
+            for change in changes {
+                *last.entry((change.id, change.position)).or_insert(false) |= change.present;
+            }
+            (last, reader.take_work().read_steps)
+        };
+        let ((found, log), (expected, index)) = (read(&all, &all), read(&lowest, &highest));
+        assert_eq!(found, expected, "{partition} {visibility} after {after}");
+        (log, index)
+    };
+    let positions = |reader: &mut binding::Reader| {
+        let positions = reader.read(|s| s.image_positions()).unwrap();
+        let person = positions.partitions.get(&7).copied().unwrap();
+        [positions.space_position, person]
+    };
+
+    let mut present = std::collections::BTreeSet::new();
+    for start in (0..ROWS).step_by(1_000) {
+        let mut overlay = accepted();
+        for (partition, first) in PARTITIONS {
+            for number in first + start..first + start + 1_000 {
+                present.insert(number);
+                let class = 8 + (number % 2) as u32;
+                overlay
+                    .upserts
+                    .push(written(number, partition, number, class));
+            }
+        }
+        submit(overlay);
+    }
+    // A range has 20,000 entries. The last batch names 2,000 rows, so the index
+    // is less work for it.
+    let mut reader = submit(accepted());
+    let [space, person] = positions(&mut reader);
+    for (partition, after) in [(0, space - 1), (7, person - 1)] {
+        let (log, index) = compare(&mut reader, partition, 8, after);
+        assert!(log >= index, "a large batch: {log} of {index} steps");
+    }
+
+    for round in 0..60 {
+        let before = positions(&mut reader);
+        for _ in 0..=random(12) {
+            let mut overlay = accepted();
+            let mut named = std::collections::BTreeSet::new();
+            for _ in 0..random(5) {
+                // Few rows, so that one often changes several times in a gap,
+                // and sometimes between the two partitions.
+                let number = random(16);
+                if !named.insert(number) {
+                    continue;
+                }
+                if random(4) == 0 && present.remove(&number) {
+                    overlay.deletes.push((RELATION, id(number)));
+                } else {
+                    present.insert(number);
+                    let (partition, _) = PARTITIONS[random(2) as usize];
+                    let class = 8 + random(2) as u32;
+                    overlay
+                        .upserts
+                        .push(written(number, partition, random(ROWS), class));
+                }
+            }
+            reader = submit(overlay);
+        }
+        let missed = positions(&mut reader);
+        for (at, (partition, _)) in PARTITIONS.into_iter().enumerate() {
+            for class in [8, 9] {
+                let (log, index) = compare(&mut reader, partition, class, before[at]);
+                if missed[at] != before[at] {
+                    assert!(log * 2 < index, "round {round}: {log} of {index} steps");
+                } else {
+                    assert!(log * 1_000 < index, "round {round}: {log} of {index} steps");
+                }
+            }
+        }
+    }
+
+    // Batches of one partition do not move the position of the other one.
+    let mut of_person = |key| {
+        let mut overlay = accepted();
+        overlay.upserts.push(written(100_000, 7, key, 8));
+        submit(overlay)
+    };
+    let [space, person] = positions(&mut reader);
+    for key in 0..32 {
+        reader = of_person(key);
+    }
+    let (log, index) = compare(&mut reader, 7, 8, person);
+    assert!(log * 2 < index, "32 batches: {log} of {index} steps");
+    let (log, index) = compare(&mut reader, 7, 8, person - 1);
+    assert!(log >= index, "33 batches: {log} of {index} steps");
+    // 32 batches of the person came after the last one of the space.
+    let (log, index) = compare(&mut reader, 0, 8, space - 1);
+    assert!(log >= index, "33 batches: {log} of {index} steps");
+
+    // The log still holds one missed batch, and then not all of them.
+    let head = reader.read(|s| Ok(s.image_positions()?.batch)).unwrap();
+    drop(reader);
+    drop(sequencer);
+    while trim_batch_log(&mut store, head - 1).unwrap() < head - 1 {}
+    let mut reader = store.reader().unwrap();
+    let [_, person] = positions(&mut reader);
+    let (log, index) = compare(&mut reader, 7, 8, person - 1);
+    assert!(log * 2 < index, "one batch: {log} of {index} steps");
+    let (log, index) = compare(&mut reader, 7, 8, person - 2);
+    assert!(log >= index, "trimmed: {log} of {index} steps");
 }
 
 #[test]
@@ -4305,7 +4459,7 @@ fn t_store_25_text_history_and_positions_share_the_commit_and_replay() {
                 BatchOptions {
                     check: Some(
                         &mut |_: &QueuedEvent, _: &OverlayView<'_>, _: &EventOverlay| {
-                            Err(RefusalReason::class(ReasonClass::Policy))
+                            Err(private_write())
                         },
                     ),
                     ..Default::default()
@@ -4500,3 +4654,17 @@ fn a_store_with_many_events_gets_the_index_of_waiting_events_when_it_opens() {
 
 #[path = "sequencer/bulk.rs"]
 mod bulk;
+
+fn private_write() -> commonfabric_core_store::log::RefusalReason {
+    let private = commonfabric_core_kernel::Label {
+        confidentiality: vec![vec![]],
+        ..Default::default()
+    };
+    let reason = commonfabric_core_store::schema::outcome::Reason::check_bound(
+        Some(&private),
+        &Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    commonfabric_core_store::log::RefusalReason::Denied(reason)
+}

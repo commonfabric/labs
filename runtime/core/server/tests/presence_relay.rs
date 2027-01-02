@@ -593,10 +593,7 @@ fn t_client_28_compiled_drag_publishes_only_confirmed_presence() {
     use commonfabric_core_ir::plan::{
         FieldId, FieldUse, InputId, RelationId, ViewId, decode_hashed_executable,
     };
-    use commonfabric_core_store::schema::{
-        Value,
-        outcome::{Reason, ReasonClass},
-    };
+    use commonfabric_core_store::schema::{Value, outcome::ReasonClass};
     let src = r#"
     import {handler,pattern,present,type Presence,type PatternState,type Default,UI} from '@commonfabric/pattern-language';
     interface State { pointer:Presence<number>; saved:Default<number,0> }
@@ -710,7 +707,9 @@ fn t_client_28_compiled_drag_publishes_only_confirmed_presence() {
             .iter()
             .any(|c| matches!(c,Change::ListInsert{key,..} if key.as_bytes()[31]==17))
     );
-    let denied = ResultKind::Refused(Reason::new(ReasonClass::Guard));
+    let denied = ResultKind::Refused(
+        commonfabric_core_store::schema::outcome::ReceivedReason::plain(ReasonClass::Guard),
+    );
     for (sequence, outcome) in [(2, denied), (3, ResultKind::Committed)] {
         let refused = matches!(outcome, ResultKind::Refused(_));
         let drop = core.submit(click(1), 3.).unwrap();

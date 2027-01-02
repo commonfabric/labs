@@ -55,6 +55,9 @@ fn everyone() -> Readers {
 
 /// The readers of each value that a handler stores.
 struct Stored {
+    /// The readers of the work that the receipt reports.
+    observed: Readers,
+
     /// Each field that the handler set, by its name in the pattern.
     fields: BTreeMap<String, Readers>,
 
@@ -219,7 +222,13 @@ fn run_with_rows(body: &str, earlier: Label, row: Option<Label>) -> Option<Store
         let mut names = names.filter(|(_, id)| **id == field.0);
         names.next().unwrap().0.clone()
     };
+    assert_eq!(
+        readers(&run.fuel_label),
+        readers(&expected.fuel_label),
+        "{body}"
+    );
     let mut stored = Stored {
+        observed: readers(&run.fuel_label),
         fields: BTreeMap::new(),
         rows: vec![],
     };
@@ -354,13 +363,26 @@ fn a_copy_belongs_to_whoever_writes_it_and_keeps_the_limits_of_the_original() {
     }
 }
 
-/// Each read adds a reader who is a constant. In a place of one person, whoever
-/// reads a value also stored it.
+/// The fixed readers of a shared field apply at each read.
 #[test]
-fn a_value_keeps_no_readers_that_each_read_adds() {
-    let stored = store("s.team = value; s.mine = value;", Label::default());
+fn a_shared_field_with_fixed_readers_needs_no_stored_clause() {
+    let stored = store("s.team = value;", Label::default());
     assert_eq!(stored.fields["team"], everyone());
-    assert_eq!(stored.fields["mine"], everyone());
+}
+
+/// A personal field can start with a public value. Writing it protects the
+/// new value and the receipt, independently of the order of the writes.
+#[test]
+fn a_personal_field_limits_the_value_and_receipt_but_leaves_other_writes_public() {
+    for body in [
+        "s.mine = value; s.open = value;",
+        "s.open = value; s.mine = value;",
+    ] {
+        let stored = store(body, Label::default());
+        assert_eq!(stored.fields["open"], everyone(), "{body}");
+        assert_eq!(stored.fields["mine"], only(ACTOR), "{body}");
+        assert_eq!(stored.observed, only(ACTOR), "{body}");
+    }
 }
 
 /// The readers of one place say nothing about the other values of the event.
