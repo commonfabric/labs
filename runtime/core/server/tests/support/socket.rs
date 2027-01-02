@@ -15,7 +15,10 @@ use commonfabric_core_exec::{Datum, Value, client::Event};
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::plan::{HandlerId, PlanHash};
 use commonfabric_core_kernel::LabelDictionary;
-use commonfabric_core_protocol::session::{TAB_LIST_CHANGES, UNANSWERED_EVENTS};
+use commonfabric_core_protocol::session::{
+    COMPUTED_FILES, COMPUTED_LINKS, COMPUTED_VIEWS, LOOKED_UP_VALUES, TAB_LIST_CHANGES,
+    UNANSWERED_EVENTS,
+};
 use commonfabric_core_server::{auth::PROTOCOL, protocol::*};
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
@@ -41,6 +44,23 @@ pub(super) fn paint(browser: &mut Core, message: &[u8]) -> Vec<u8> {
 pub(super) struct Socket {
     pub(super) inner: WebSocketStream<MaybeTlsStream<TcpStream>>,
     pub instance: [u8; 32],
+    /// The token of the session, and the space of its page.
+    #[allow(dead_code)]
+    pub token: [u8; 32],
+    #[allow(dead_code)]
+    pub space: Vec<u8>,
+}
+
+impl Socket {
+    /// A connection that has no session and no page yet.
+    pub fn new(inner: WebSocketStream<MaybeTlsStream<TcpStream>>) -> Self {
+        Self {
+            inner,
+            instance: [0; 32],
+            token: [0; 32],
+            space: vec![],
+        }
+    }
 }
 
 impl std::ops::Deref for Socket {
@@ -157,20 +177,32 @@ pub(super) async fn request(
     let auth = token
         .map(|token| format!("Authorization: Bearer {token}\r\n"))
         .unwrap_or_default();
+    let (status, _, body) = request_with(addr, method, path, &auth, &[]).await;
+    (status, body)
+}
+
+/// Sends a request with more header lines and a body. Returns the status, the
+/// header lines and the body of the answer.
+pub(super) async fn request_with(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &[u8],
+) -> (u16, String, Vec<u8>) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream
-        .write_all(
-            format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n")
-                .as_bytes(),
-        )
-        .await
-        .unwrap();
+    let head =
+        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{headers}Connection: close\r\n\r\n");
+    let request = [head.as_bytes(), body].concat();
+    stream.write_all(&request).await.unwrap();
     let mut bytes = Vec::new();
     stream.read_to_end(&mut bytes).await.unwrap();
     let end = bytes.windows(4).position(|p| p == b"\r\n\r\n").unwrap() + 4;
+    let body = bytes.split_off(end);
     (
         std::str::from_utf8(&bytes[9..12]).unwrap().parse().unwrap(),
-        bytes.split_off(end),
+        String::from_utf8(bytes).unwrap(),
+        body,
     )
 }
 
@@ -215,6 +247,10 @@ fn browser_features() -> Vec<String> {
         "removed-rows",
         "list-reason",
         TAB_LIST_CHANGES,
+        COMPUTED_VIEWS,
+        COMPUTED_LINKS,
+        LOOKED_UP_VALUES,
+        COMPUTED_FILES,
         UNANSWERED_EVENTS,
     ]
     .map(String::from)
@@ -360,8 +396,8 @@ async fn open_session(
     };
     (
         Socket {
-            inner: socket,
-            instance: [0; 32],
+            token,
+            ..Socket::new(socket)
         },
         token,
         commonfabric_core_protocol::interaction::Session::decode(&reply).ok(),
@@ -526,6 +562,7 @@ pub(super) async fn subscription(
     paint: bool,
     view: u32,
 ) -> (Socket, FirstMessage) {
+    socket.space = space.clone();
     let request = subscribe(space, instance, paint, view);
     let mut attempts = 0..100;
     let first = loop {

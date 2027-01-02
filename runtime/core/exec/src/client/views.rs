@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::*;
+use super::{arms::Arms, *};
 use crate::{
     Reference, RowKey,
     availability::{Outcome, Unavailable},
@@ -10,8 +10,7 @@ use crate::{
     runtime::QueryOrder,
 };
 use commonfabric_core_kernel::Label;
-#[cfg(not(target_arch = "wasm32"))]
-use commonfabric_core_kernel::links::may_follow;
+use commonfabric_core_kernel::links::{may_follow, outside_url};
 use commonfabric_core_store::schema::Value as Stored;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -62,7 +61,7 @@ pub type Changes = PlanTable<Slot, Vec<Edit>>;
 pub type Delivered = PlanTable<(QueryId, u32), Outcome<QueryOutput>>;
 
 /// Visits regions and lists in slot order, rightmost child first.
-fn regions_and_lists(root: &TemplateNode) -> impl Iterator<Item = &TemplateNode> {
+pub(super) fn regions_and_lists(root: &TemplateNode) -> impl Iterator<Item = &TemplateNode> {
     let mut nodes = vec![root];
     std::iter::from_fn(move || {
         while let Some(node) = nodes.pop() {
@@ -475,7 +474,8 @@ fn withheld() -> Field {
     }
 }
 
-/// A root that scans rows to build a single summary needs no window.
+/// Whether the function of a view makes one row. A root that scans rows for it
+/// needs no window.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn single_summary(plan: &ExecutablePlan, view: ViewId) -> bool {
     let query = &plan.queries[&plan.views[&view].query];
@@ -491,7 +491,6 @@ pub fn single_summary(plan: &ExecutablePlan, view: ViewId) -> bool {
     single_record(body, root).is_some() && !has_nested_return(body)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn constant_column(plan: &ExecutablePlan, view: ViewId, field: FieldId) -> bool {
     let query = &plan.queries[&plan.views[&view].query];
     let function = match query.nodes[query.output.node.0 as usize].operator {
@@ -519,7 +518,6 @@ fn constant_column(plan: &ExecutablePlan, view: ViewId, field: FieldId) -> bool 
         .any(|e| e.field == field.0 && matches!(op(e.value), Some(Operation::Constant { .. })))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn has_nested_return(body: &Block) -> bool {
     fn push_nested<'a>(block: &'a Block, pending: &mut Vec<&'a Block>) {
         for instruction in &block.instructions {
@@ -549,6 +547,90 @@ fn has_nested_return(body: &Block) -> bool {
     false
 }
 
+/// The addresses of the rows and instances that the links of a page lead to. In
+/// a change, an empty text says that a link to the row no longer opens.
+pub type Links = PlanTable<Id, String>;
+
+/// What changes `old` into `new`.
+pub(super) fn link_changes(old: &Links, new: &Links) -> Links {
+    let gone = old.keys().filter(|id| !new.contains_key(id));
+    let gone = gone.map(|id| (*id, String::new()));
+    let changed = new.iter().filter(|(id, to)| old.get(id) != Some(to));
+    gone.chain(changed.map(|(id, to)| (*id, to.clone())))
+        .collect()
+}
+
+/// Applies the changes that [`link_changes`] gave.
+pub(super) fn change_links(links: &mut Links, changes: Links) {
+    for (id, to) in changes {
+        if to.is_empty() {
+            links.remove(&id);
+        } else {
+            links.insert(id, to);
+        }
+    }
+}
+
+/// The address of a link with this value, for `viewer`. `None` if the link does
+/// not open. `labels` are those of the value and of each wrapper around it, its
+/// own label last. `constant` says whether the value is a constant of the plan.
+fn destination(
+    sink: &SinkClass,
+    value: &Stored,
+    labels: &[Label],
+    viewer: &str,
+    constant: bool,
+    address: impl FnOnce([u8; 32]) -> Option<String>,
+) -> Option<String> {
+    match (sink, value) {
+        (SinkClass::InsideLink, Stored::Ref(id)) => address(*id),
+        (SinkClass::OutsideLink, Stored::Text(bytes)) => {
+            // A browser also ignores spaces around an address.
+            let url = std::str::from_utf8(bytes).ok()?.trim_ascii();
+            let opens = outside_url(url) && may_follow(url, labels, viewer, constant);
+            opens.then(|| url.to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// Replaces the value of a link in a view that the browser computes by the
+/// address that [`release_links`] would send. The given links have the
+/// addresses that only the server knows.
+pub(crate) fn follow(
+    evaluator: &Evaluator,
+    view: ViewId,
+    hole: &Hole,
+    datum: &Datum,
+    links: &Links,
+    labels: &mut LabelDictionary,
+) -> Result<Datum, Refusal> {
+    let plan = evaluator.plan();
+    let (mut ty, mut value) = (hole.ty, datum);
+    let mut label = datum.label.clone();
+    let mut found = vec![portable(labels, &label)?];
+    while let TypeDef::Optional { value: inner } = plan.types[ty.0 as usize] {
+        ty = inner;
+    }
+    while let Value::Some(inner) = &*value.value {
+        value = inner;
+        found.push(portable(labels, &value.label)?);
+        let joined = labels.join_ids(&label, &value.label);
+        label = joined.map_err(|_| Refusal::Refused)?;
+    }
+    if matches!(*value.value, Value::Opaque(_)) {
+        return Ok(datum.clone());
+    }
+    let viewer = std::str::from_utf8(evaluator.session.principal_key()).unwrap_or_default();
+    let constant = constant_column(plan, view, hole.field);
+    let shown = encode_field(plan, ty, value).ok().and_then(|value| {
+        let address = |id| links.get(&Id::from_bytes(id)).cloned();
+        destination(&hole.sink, &value, &found, viewer, constant, address)
+    });
+    let shown = shown.map_or(Value::Undefined, |to| Value::Opaque(Bytes(to.into_bytes())));
+    Ok(Datum::new(shown, label))
+}
+
 /// Replaces link columns with the checked display values before diffing.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn release_links(
@@ -556,7 +638,6 @@ pub fn release_links(
     viewer: &str,
     image: &mut Image,
     mut address: impl FnMut([u8; 32]) -> Option<String>,
-    valid: impl Fn(&str) -> bool,
 ) {
     for (&(view, _), output) in image {
         let mut released = PlanSet::new();
@@ -580,20 +661,16 @@ pub fn release_links(
                 if field.reason.is_some() {
                     continue;
                 }
-                let value = match (&hole.sink, &field.value) {
-                    (SinkClass::InsideLink, Some(Stored::Ref(id))) => address(*id),
-                    (SinkClass::OutsideLink, Some(Stored::Text(bytes))) => {
-                        // A browser also ignores spaces around an address.
-                        std::str::from_utf8(bytes)
-                            .ok()
-                            .map(str::trim_ascii)
-                            .filter(|url| {
-                                valid(url) && may_follow(url, &field.labels, viewer, constant)
-                            })
-                            .map(str::to_owned)
-                    }
-                    _ => None,
-                };
+                let value = field.value.as_ref().and_then(|value| {
+                    destination(
+                        &hole.sink,
+                        value,
+                        &field.labels,
+                        viewer,
+                        constant,
+                        &mut address,
+                    )
+                });
                 if let Some(value) = value {
                     field.show(value.into_bytes());
                 } else {
@@ -1697,6 +1774,19 @@ pub fn walk(
     Ok(())
 }
 
+/// Drops the finished views that the page computes from now on.
+pub fn drop_computed(image: &mut Image, computed: &PlanKeys<ViewId>) {
+    image.retain(|(view, _), _| !computed.contains(view));
+}
+
+/// Returns the changes of the finished views of a page. They say nothing of the
+/// `computed` views, which both sides drop.
+pub fn diff_finished(old: &Image, next: &Image, computed: &PlanKeys<ViewId>) -> Changes {
+    let mut changes = diff(old, next);
+    changes.retain(|(view, _), _| !computed.contains(view));
+    changes
+}
+
 /// Emits positions only for rows that enter or move. An insertion at the
 /// front leaves the whole common suffix implicit.
 pub fn diff(old: &Image, next: &Image) -> Changes {
@@ -2006,7 +2096,7 @@ pub(super) fn held_lists(
         for input in &plan.views[&view].inputs {
             if let ViewInput::Relation { relation } | ViewInput::NextExpiry { relation } = input
                 && !policy.inputs.values().any(|f| f.relation == *relation)
-                && plan.relations[relation].scope == Scope::PerSpace
+                && plan.relations[relation].scope != Scope::PerSession
                 && plan.relations[relation].source == RelationSource::Stored
             {
                 held.insert(*relation);
@@ -2378,12 +2468,16 @@ pub(super) fn projected_rooms(
 
 /// A projection can copy a session input directly into both a hole and a
 /// captured event argument. Keep those copies in sync between keystrokes
-/// and the next confirmed window. Computed values remain server-owned.
+/// and the next confirmed window, also with what a handler is predicted to
+/// write. A region that an edit opens also gets the values that follow from
+/// constants and the tab's inputs. Every other computed value remains
+/// server-owned.
 pub(super) fn overlay(
     evaluator: &Evaluator,
     policy: &BrowserPolicy,
     request: &BrowserSubscription,
     local: &[SessionOverlay],
+    predicted: &[Staged],
     outputs: &mut Delivered,
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
@@ -2394,6 +2488,7 @@ pub(super) fn overlay(
         .iter()
         .filter(|state| state.belongs(&request.space, &request.instance, plan.header.lineage))
         .flat_map(|state| &state.edits)
+        .chain(predicted)
         .filter_map(|edit| match &edit.change {
             RowChange::Set(key, field, _) => Some((key.relation, *field)),
             _ => None,
@@ -2441,6 +2536,7 @@ pub(super) fn overlay(
             copies: PlanMap::new(),
             shared: PlanMap::new(),
         };
+        let mut own = PlanMap::new();
         for (i, arg) in arguments.iter().enumerate() {
             if let QueryArgument::Shared { field, .. } = arg
                 && let Some(body) = shared
@@ -2458,17 +2554,25 @@ pub(super) fn overlay(
                 }) = query.parameters.iter().find(|p| p.id == *id)
                 && let Some(field) = policy.inputs.get(input)
                 && plan.relations[&field.relation].scope == Scope::PerSession
-                && edited.contains(&(field.relation, field.field))
             {
-                drafts.copies.insert(
-                    ValueId((sources.len() + i) as u32),
-                    evaluator.input(*input, labels)?,
-                );
+                let slot = ValueId((sources.len() + i) as u32);
+                if edited.contains(&(field.relation, field.field)) {
+                    let value = evaluator.input(*input, labels)?;
+                    drafts.copies.insert(slot, value.clone());
+                    own.insert(slot, value);
+                } else if !plan.relations[&field.relation].presence()
+                    && let Ok(value) = evaluator.input(*input, labels)
+                {
+                    own.insert(slot, value);
+                }
             }
         }
         if !drafts.copies.is_empty() {
+            let arms = Arms::new(&drafts, &own, *id, body, root, labels);
             for row in output.iter_mut().flat_map(|o| &mut o.rows) {
+                let kept = arms.keep(&row.record);
                 replace(&drafts, body, root, &mut row.record, labels)?;
+                arms.fill(&mut row.record, kept, labels)?;
             }
         }
     }
@@ -2476,17 +2580,42 @@ pub(super) fn overlay(
 }
 
 /// The session inputs a projection copies, by the parameter that holds each.
-struct Drafts<'a> {
-    plan: &'a ExecutablePlan,
-    copies: PlanMap<ValueId, Datum>,
+pub(super) struct Drafts<'a> {
+    pub plan: &'a ExecutablePlan,
+    pub copies: PlanMap<ValueId, Datum>,
     /// Where another function made each value that the rows share. Its
     /// parameters are the leading parameters of the row's function.
     shared: PlanMap<ValueId, (&'a Block, ValueId)>,
 }
 
-fn replace(
-    drafts: &Drafts<'_>,
-    body: &Block,
+impl<'a> Drafts<'a> {
+    /// Where a value of a row is made, which can be in the function that makes
+    /// the values of all rows.
+    pub fn origin(&self, body: &'a Block, slot: ValueId) -> (&'a Block, ValueId) {
+        match producer(body, slot) {
+            None => self.shared.get(&slot).copied().unwrap_or((body, slot)),
+            // A field of a record that the rows share. The compiler makes such a
+            // record for the values that exceed the parameters of a row's function.
+            Some((_, Operation::RecordGet { record, field }))
+                if producer(body, *record).is_none() =>
+            {
+                let shared = self.shared.get(record).and_then(|&(body, record)| {
+                    let (_, Operation::RecordNew { fields }) = producer(body, record)? else {
+                        return None;
+                    };
+                    let entry = fields.iter().find(|entry| entry.field == *field)?;
+                    Some((body, entry.value))
+                });
+                shared.unwrap_or((body, slot))
+            }
+            Some(_) => (body, slot),
+        }
+    }
+}
+
+fn replace<'a>(
+    drafts: &Drafts<'a>,
+    body: &'a Block,
     slot: ValueId,
     datum: &mut Datum,
     labels: &mut LabelDictionary,
@@ -2512,22 +2641,13 @@ fn replace(
         *datum = Datum::new((*input.value).clone(), label);
         return Ok(());
     }
-    let Some((at, operation)) = producer(body, slot) else {
-        return match drafts.shared.get(&slot) {
-            Some(&(body, slot)) => replace(drafts, body, slot, datum, labels),
-            None => Ok(()),
-        };
-    };
-    // A field of a record that the rows share. The compiler makes such a record
-    // for the values that exceed the parameters of a row's function.
-    if let Operation::RecordGet { record, field } = operation
-        && producer(body, *record).is_none()
-        && let Some(&(body, record)) = drafts.shared.get(record)
-        && let Some((_, Operation::RecordNew { fields })) = producer(body, record)
-        && let Some(entry) = fields.iter().find(|entry| entry.field == *field)
-    {
-        return replace(drafts, body, entry.value, datum, labels);
+    let (made, origin) = drafts.origin(body, slot);
+    if !std::ptr::eq(made, body) {
+        return replace(drafts, made, origin, datum, labels);
     }
+    let Some((at, operation)) = producer(body, slot) else {
+        return Ok(());
+    };
     match (operation, Rc::make_mut(&mut datum.value)) {
         (Operation::RecordGet { record, field }, Value::Array(items)) if !items.is_empty() => {
             // A conditional region can capture an array of records in a
@@ -3172,6 +3292,23 @@ mod tests {
         apply(&mut image, &edits).unwrap();
         assert_eq!(image, after);
         assert!(diff(&image, &after).is_empty());
+    }
+
+    #[test]
+    fn a_page_keeps_its_links_by_the_changes_alone() {
+        let links = |links: &[(u8, &str)]| -> Links {
+            let links = links.iter();
+            links
+                .map(|&(n, to)| (Id::from_bytes([n; 32]), to.to_owned()))
+                .collect()
+        };
+        let old = links(&[(1, "stays"), (2, "moves"), (3, "closes")]);
+        let new = links(&[(1, "stays"), (2, "moved"), (4, "opens")]);
+        let changes = link_changes(&old, &new);
+        assert_eq!(changes, links(&[(2, "moved"), (3, ""), (4, "opens")]));
+        let mut shown = old;
+        change_links(&mut shown, changes);
+        assert_eq!(shown, new);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

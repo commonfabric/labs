@@ -1,0 +1,1 @@
+The browser can predict a write to a field that limits only who may read it.

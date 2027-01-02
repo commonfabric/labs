@@ -670,16 +670,17 @@ enum Change {
 ```
 
 - **CLIENT-33.** `ListMove` moves the existing element. `Rekey` changes the
-  key of an existing element. Neither removes an element and creates another,
-  so focus, selection, scroll position, and text being composed stay with the
-  item. `ListReason` says why a list has no rows (VIEW-79), and without a
-  reason that it can be computed again. The host shows a text for a failed
-  list and nothing for one that is pending or syncing. `ViewRefused` (browser
-  tag 16) withholds one subscription's drawing. Its place shows the refusal
-  until the server gives it a fresh drawing. `Ended` (tag 17) names a
-  subscription the server refused. The host shows the reason in the reply.
-  A refused window keeps the confirmed rows. Neither emits `Refused` (tag 8),
-  which carries the reason for an action and its identifier if it was sent.
+  key of an existing element, also in the places of the sub-patterns in it.
+  Neither removes an element and creates another, so focus, selection, scroll
+  position, and text being composed stay with the item. `ListReason` says why
+  a list has no rows (VIEW-79), and without a reason that it can be computed
+  again. The host shows a text for a failed list and nothing for one that is
+  pending or syncing. `ViewRefused` (browser tag 16) withholds one
+  subscription's drawing. Its place shows the refusal until the server gives
+  it a fresh drawing. `Ended` (tag 17) names a subscription the server
+  refused. The host shows the reason in the reply. A refused window keeps the
+  confirmed rows. Neither emits `Refused` (tag 8), which carries the reason
+  for an action and its identifier if it was sent.
 
 ### Lists and windows
 
@@ -903,10 +904,64 @@ the only source of confirmed state.
     that the page's inputs are bound to. The client cannot decode the page
     without them, so the page is refused if the person may not read one.
   - A connected page can hold the complete rows of a short list
-    ([REPLICA-10](30-client-replica.md#holds)). If one row or field
-    becomes unreadable, that same frame removes the rows and supplies the
-    finished window. The page keeps using that window for the rest of the
-    subscription.
+    ([REPLICA-10](30-client-replica.md#holds)). Of a list that each person has,
+    these are the rows of this person, and only they count toward its length.
+    The server decides this for each view. A view with a value that only the
+    server checks, such as a shared text, or with a reviewed control comes
+    finished, and the views beside it do not. A value that an input was given
+    goes with the row of the instance, under its own label. The row stays on the
+    server if an input in it is a link or a reference, because the server checks
+    those again at each read. If one row or field becomes unreadable, that same
+    frame removes the rows and supplies the finished windows of the views that
+    read them. A list goes with every list that its rows refer to. Its optional
+    references can still name removed rows, and the server names these rows to a
+    session with the feature `removed-rows`, so that the reference reads as
+    absent in the browser too (DATA-15).
+  - To a session that names the feature `computed-views`, the server states which
+    views the page computes. The page keeps sending the session-scope fields that
+    these views read, as it does for a finished view, so that the server draws a
+    view from the present choice of the tab if the rows go. To a session without
+    the feature the server sends a view finished if the page would not send a
+    field that the view reads.
+  - To a session that also names the feature `computed-links`, a view with links
+    can go as rows. The page then decides with the kernel of the server whether
+    a link opens (CLIENT-110). Only the server knows the address of a row or an
+    instance, so it sends with these views each such address that the person may
+    open. A later frame has only the addresses that changed. Until the page has
+    the address, for example of a row that it just added, it draws the link as
+    its children.
+  - To a session that also names the feature `looked-up-values`, a view that
+    reads a wish or the fields of another instance can go as rows. The server
+    sends the result of the lookup with its label as one more input
+    ([REPLICA-60](30-client-replica.md#holds)). It sends the field of an instance
+    only if one of the rows of the view, or another looked-up value, refers to
+    that instance, and only if the person and the display may read it. The value
+    says whether the person may read the field at all, as the view can ask. A
+    later frame has only the values that changed. The items of a list among the
+    values count as rows of the page. The view comes finished if one of these
+    values cannot go to the page. Every such view comes finished if a lookup of
+    the page depends on the instance that the page shows, because a press can
+    change that instance before the server looks up again. A press waits for the
+    server if it puts an instance into a row whose fields the page lacks.
+  - To a session that also names the feature `computed-files`, a view with files
+    can go as rows, unless a guest gets one of the files. The page then names
+    the file when it asks for the bytes (EFFECT-59).
+  - To a session with the feature `looked-up-values`, a view that came finished
+    can go back to the page with its inputs, once the page may have all of them
+    again. Both sides then drop the finished window. On another page, a view that
+    once came finished stays so for the rest of the subscription.
+  - A view that shows a sub-pattern can go as rows if the browser draws the
+    sub-pattern. The sub-pattern then gets its values, each with its label, from
+    the view that the page computed, so it also shows a prediction. It keeps its
+    elements and the values of the tab when the server saves the row that shows
+    it. The view comes finished if it shows an instance, if a value chooses the
+    sub-pattern, or if the server draws the sub-patterns of the page because one
+    of them needs it. It does, for example, if it writes to a list that the page
+    gives it, or reads a field of another instance.
+  - Such a page also gets the stored inputs of the handlers of its controls if no
+    view that it computes reads them. The server checks these rows in the same
+    way. If the person may not read a field of such a row, the page does not get
+    the row, and an event that needs it waits for the server.
   - A view stage whose inputs the client holds is computed again by the
     recomputing evaluator.
   - A view stage the server evaluates, such as a count over rows the client
@@ -933,15 +988,14 @@ the only source of confirmed state.
   can use the rows that replace a finished view (CLIENT-49), including
   a complete empty list. A window or support rows alone do not suffice.
   If any list is missing, the client shows none of the handler's writes.
-  When a part repeated in a list receives values from its row and a verb
-  that scans or looks up rows in that list, the server sends the mounted
-  window. It can then reuse the unchanged parts in the next frame. A
-  separate button that receives a verb can still predict the press when
-  the page holds the rows it needs.
   A prediction uses the browser time at the press in whole seconds,
   including on replay. The server uses its own clock (SERVER-16).
   Its confirmed row can have a different time and change places in a
   sorted list. A handler that draws a random number waits for the server.
+  A write to a field whose policy limits only its readers is predicted, and the
+  client checks the label of the value against the policy as the server does
+  (CLIENT-48). The client has no evidence of who wrote or approved a value, so a
+  write to a field that asks for it waits for the server.
   The client draws the affected lists, summaries and embedded patterns
   from the same copy of the rows with pending writes applied in order.
 - **CLIENT-51.** A view inside a trusted surface is drawn from confirmed rows
@@ -970,14 +1024,20 @@ an old one: a second press on "File" would file the same topic twice.
     The handler must also be unable to create instances, draw random numbers or
     use the session key (CLIENT-144).
 
+  A sub-pattern can handle a press or typed text itself. The event then waits for
+  the outcome of an earlier event that made the row with the sub-pattern, or a
+  row that the event names. The server evaluates the page to find the
+  sub-pattern, and its row there has the identifier that the outcome states
+  (CLIENT-46).
+
   A press that calls a verb can also wait for an earlier event that has changed
   what the verb reads, in the cases that CLIENT-53 lists. This applies to
   reviewed controls and to handlers that typing calls too.
 
   An edit between the two presses that gives the field a value ends the
   dependency, because the event before the edit no longer decides the value. A
-  press on a reviewed control follows CLIENT-65 and not this rule. Typing never
-  waits.
+  press on a reviewed control follows CLIENT-65 and not this rule. Typing waits
+  for no field of the tab.
   - _Order._ A later press waits for one that waits if it would wait for its
     event, if it can write a session-scope field which that one uses, or if one
     handler can change a stored value that the other one uses. If one of the two
@@ -1752,6 +1812,10 @@ the server and in the browser.
   Other holes that may show it keep the value. A failed check still refuses
   the release for a guest input or when a private condition or list decides
   whether the component appears (LABEL-30).
+  In a view that the page computes (CLIENT-49), the server checks the rows for
+  the viewer and the display. The core in the page then checks each value
+  against the sink class of its hole, with the same kernel, and leaves out the
+  same values.
   A component property that stays in the viewer's page is a display sink,
   whose audience is the viewer (CFC
   section 8.10.6). Every other property takes public data only, except the
@@ -2356,8 +2420,10 @@ LANG-140](02-pattern-language.md#views)).
   instance or to a row (CLIENT-27). Where the viewer may not read the
   reference, or the existence of its target, the hole is refused, the client
   is sent no address, and the link is drawn as its children (DATA-61,
-  ADDR-15). The host acts on the person's own activation of the element and on
-  nothing else: a pointer or keyboard event that the browser marks as trusted.
+  ADDR-15). For a view that the page computes, the server sends the addresses
+  beside the rows, by the same rule (CLIENT-49). The host acts on the person's
+  own activation of the element and on nothing else: a pointer or keyboard
+  event that the browser marks as trusted.
   The shell then shows the address as [ADDR-21](18-addresses.md#resolution)
   places it in a location, in a new tab where the person asked the browser for
   one, and by a session with the deployment the address names where that is
@@ -2374,7 +2440,13 @@ LANG-140](02-pattern-language.md#views)).
   also names a host and holds no user name and no password. The server sends the
   value only where [LABEL-109](08-labels-and-policy.md#observations) admits its
   release to the destination, and the host decides nothing about it (CLIENT-2).
-  A refused link is drawn as its children, and the client is sent no URL for it.
+  In a view that the page computes, the core makes this decision from the labels
+  of the value, with the same kernel.
+  A refused link is drawn as its children, and the view that has the link
+  contains no URL for it. The client can still hold the row that has the
+  address, for another view or to compute this one (REPLICA-10). The person and
+  the display may read every field of that row. A refusal is about leading the
+  person to the address.
   The anchor has the URL as its `href`, with `rel="noopener noreferrer"` and
   `target="_blank"`, so that the browser can show, copy and open it. A link in
   Markdown text has the same two attributes and no title, because a title could
@@ -2761,6 +2833,10 @@ run in a native application in place of a browser.
   the edit is refused and changes no row. The same holds for a handler that
   creates a row in one of two places, where another row has the ordinal of
   the predicted one, and for a row that a loop creates.
+  A list shows each row with a sub-pattern. A person adds a row, and opens the
+  sub-pattern of the row, types in it, and presses its button before the outcome.
+  The sub-pattern stays open and keeps its elements, and the text and the press
+  change the new row.
 - **T-CLIENT-6. Two browsers.** In two separate browser sessions, one person
   adds another to a new room. The second person's open screen shows the room
   without a refresh. Every action in a workload's acceptance test names what

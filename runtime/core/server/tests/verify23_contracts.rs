@@ -246,10 +246,7 @@ async fn challenge(addr: SocketAddr) -> (Socket, Open) {
         .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
     let (inner, response) = connect_async(req).await.unwrap();
     assert_eq!(response.headers()["sec-websocket-protocol"], PROTOCOL);
-    let mut s = Socket {
-        inner,
-        instance: [0; 32],
-    };
+    let mut s = Socket::new(inner);
     let open = signed_open(addr, &receive(&mut s).await, vec![]);
     (s, open)
 }

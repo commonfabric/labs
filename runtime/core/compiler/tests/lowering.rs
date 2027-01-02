@@ -867,23 +867,44 @@ export default pattern((s: PatternState<State>) => {
         )
         .replace("CHANGE", "item.count = s.items.length;");
     let (_, plan) = accepted(&request(&personal));
-    assert_eq!(predictions(&plan), [Prediction::ConfirmedOnly]);
+    assert!(matches!(
+        predictions(&plan)[..],
+        [Prediction::Predict { .. }]
+    ));
 }
 
 #[test]
 fn a_write_through_a_bound_input_respects_the_columns_policy() {
     let source = r#"
-import {handler, pattern, type Confidential, type Default, type MaxConfidentiality, type PatternState, UI} from '@commonfabric/pattern-language';
+import {handler, pattern, type AuthoredByCurrentUser, type Confidential, type Default, type MaxConfidentiality, type PatternState, UI} from '@commonfabric/pattern-language';
 type Alice = readonly [{type:'https://commonfabric.org/cfc/atom/User'; subject:'alice'}];
-type State = { size: POLICY<Default<number, 1>, Alice> };
+type State = { size: TYPE };
 const change = handler<void, State>((_, s) => { s.size = 2; });
 export default pattern((s: PatternState<State>) => ({
   [UI]: <button onClick={change(s)}>{s.size}</button>
 }));
 "#;
-    for policy in ["Confidential", "MaxConfidentiality"] {
-        let (_, plan) = accepted(&request(&source.replace("POLICY", policy)));
-        assert_eq!(predictions(&plan), [Prediction::ConfirmedOnly], "{policy}");
+    // The browser can check who may read the value, and the server must check
+    // who wrote it.
+    for (ty, local) in [
+        ("Confidential<Default<number, 1>, Alice>", true),
+        ("MaxConfidentiality<Default<number, 1>, Alice>", true),
+        ("AuthoredByCurrentUser<Default<number, 1>>", false),
+        (
+            "MaxConfidentiality<AuthoredByCurrentUser<Default<number, 1>>, Alice>",
+            false,
+        ),
+        (
+            "Confidential<AuthoredByCurrentUser<Default<number, 1>>, Alice>",
+            false,
+        ),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("TYPE", ty)));
+        let [prediction] = &predictions(&plan)[..] else {
+            panic!("{ty}")
+        };
+        let predicted = matches!(prediction, Prediction::Predict { .. });
+        assert_eq!(predicted, local, "{ty}");
     }
 }
 

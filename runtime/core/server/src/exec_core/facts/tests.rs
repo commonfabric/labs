@@ -9,8 +9,10 @@ fn page_of(body: &str) -> Page {
     let source = r#"
 import {type Default, type BlobRef, handler, type InstanceRef, members, pattern, type PatternState, type PerSession, UI} from "@commonfabric/pattern-language";
 interface Item { title: string; done: Default<boolean, false>; counter?: InstanceRef<{ value: number }>; }
+interface Note { text: string; photo: BlobRef }
 interface State {
   items: Default<Item[], []>;
+  notes: Default<Note[], []>;
   address: Default<string, "">;
   draft: PerSession<Default<string, "">>;
 }
@@ -23,6 +25,7 @@ const copy = handler<{ item: Item }, State>(({ item }, s) => {
 const clear = handler<void, State>((_, s) => {
   for (const item of s.items.filter((item) => item.done)) s.items.remove(item);
 });
+const forget = handler<void, State>((_, s) => { for (const note of s.notes) s.notes.remove(note); });
 const name = handler<{ title: string }, State>(({ title }, s) => {
   if (!s.items.some((item) => item.title === title)) s.address = title;
 });
@@ -40,9 +43,17 @@ export const Entry = pattern((s: PatternState<State>) => {
 }
 
 fn page_from(source: String) -> Page {
+    page_with([("main.tsx", source.as_str())].into())
+}
+
+/// Returns the page of `main.tsx` in `modules`.
+fn page_with(modules: BTreeMap<&str, &str>) -> Page {
+    let modules = modules.into_iter();
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), source)].into(),
+        modules: modules
+            .map(|(name, text)| (name.into(), text.into()))
+            .collect(),
         lock: None,
         edits: Default::default(),
         lock_mode: LockMode::Init,
@@ -121,28 +132,110 @@ fn only_slices_with_literals_bound_a_list() {
 }
 
 #[test]
-fn a_link_finishes_the_page_but_only_its_own_view_needs_that() {
-    let page = page_of("<a href={s.address}>Open</a>{s.items.map((item) => <p>{item.title}</p>)}");
+fn a_picture_finishes_the_page_but_no_view_needs_that() {
+    let page = page_of("{s.notes.map((note) => <img src={note.photo} alt={note.text} />)}");
     assert_eq!(page.finished, [Finished::Destination].into());
     let list = &page.views[&page.lists[0].view];
     assert!(list.reads_rows && list.follows_from_rows());
-    let linked = page.views.values().filter(|view| !view.follows_from_rows());
-    assert_eq!(
-        linked.map(|view| view.needs.clone()).collect::<Vec<_>>(),
-        [BTreeSet::from([Need::Destination])]
+}
+
+/// A guest asks for a file by its place in the view, and the server finds the
+/// place in the finished view that it sent.
+#[test]
+fn a_guest_that_gets_a_file_finishes_its_view() {
+    let source = r#"
+import {guest, pattern, type BlobRef, type PatternState, type Default, UI} from "@commonfabric/pattern-language";
+import type {Contract} from "./contract.ts";
+interface State { title: Default<string, "">; photo?: BlobRef }
+const Board = guest<Contract>({document: "./index.html", script: "./guest.js"});
+export const Entry = pattern((s: PatternState<State>) => ({
+  [UI]: <main><Board title="Board" card={CARD} /></main>,
+}));"#;
+    let contract = r#"import type {BlobRef} from "@commonfabric/pattern-language";
+export interface Contract { inputs: {card: CARD}; verbs: {} }"#;
+    for (card, shape, needs) in [
+        ("{ title: s.title }", "{title: string}", BTreeSet::new()),
+        (
+            "{ title: s.title, photo: s.photo }",
+            "{title: string; photo?: BlobRef}",
+            [Need::File].into(),
+        ),
+    ] {
+        let page = page_with(
+            [
+                ("main.tsx", source.replace("CARD", card).as_str()),
+                ("contract.ts", &contract.replace("CARD", shape)),
+                ("index.html", "<main></main>"),
+                ("guest.js", "// guest"),
+            ]
+            .into(),
+        );
+        let local = needs.is_empty();
+        assert!(
+            page.views.values().all(|view| view.local == local),
+            "{card}"
+        );
+        assert!(
+            page.views.values().all(|view| view.needs == needs),
+            "{card}"
+        );
+    }
+}
+
+/// The server finishes the list with the instances. The list beside it goes to
+/// the browser as rows.
+#[test]
+fn a_view_that_needs_the_server_keeps_no_other_view_there() {
+    let page = page_of(
+        "{s.items.map((item) => <p>{item.counter}</p>)}\
+         {s.items.map((item) => <p>{item.title}</p>)}\
+         <button onClick={clear(s)}>Clear</button>",
     );
+    let (local, finished): (Vec<_>, Vec<_>) = page.views.values().partition(|view| view.local);
+    assert!(local.iter().any(|view| view.reads_rows));
+    assert!(local.iter().all(|view| view.follows_from_rows()));
+    assert!(!finished.is_empty());
+    assert_ne!(page.controls[0].local, Shown::None);
 }
 
 #[test]
-fn a_link_holds_back_what_a_control_changes_in_the_same_view() {
-    let page = page_of(
-        r#"<a href={s.address}>{s.draft}</a><input value={s.draft} onChange={draft(s)} />"#,
-    );
-    let [control] = page.controls.as_slice() else {
-        panic!("{:?}", page.controls)
+fn a_picture_or_a_link_holds_nothing_back() {
+    for beside in [
+        "<img src={note.photo} alt={note.text} />",
+        "<a href={note.text}>Open</a>",
+    ] {
+        let page = page_of(&format!(
+            "{{s.notes.map((note) => <p>{{note.text}}{beside}</p>)}}\
+             <button onClick={{forget(s)}}>Forget</button>"
+        ));
+        assert_eq!(page.controls[0].shown, Shown::All, "{beside}");
+        assert!(page.controls[0].held_by.is_empty(), "{beside}");
+    }
+}
+
+#[test]
+fn a_control_has_a_preview_if_it_says_where_and_what() {
+    let previews = |output: &str, attributes: &str| {
+        let list = r#"{s.items.map((item) => <div>
+          <span OUTPUT>{item.done ? "Done" : "Open"}</span>
+          <button ATTRIBUTES onClick={() => press({ item })}>Finish</button>
+          <input value={s.draft} onChange={draft(s)} />
+        </div>)}"#;
+        let page = page_of(
+            &list
+                .replace("OUTPUT", output)
+                .replace("ATTRIBUTES", attributes),
+        );
+        let controls = page.controls.iter();
+        let previews = controls.filter(|control| control.preview);
+        previews.map(|control| control.tab).collect::<Vec<_>>()
     };
-    assert_eq!(control.shown, Shown::None);
-    assert_eq!(control.held_by, [Need::Destination].into());
+    let output = "data-pending-output={item.title}";
+    let group = "data-pending-group={item.title}";
+    let both = r#"data-pending-group={item.title} data-pending-text="Done""#;
+    assert_eq!(previews(output, both), [false]);
+    assert!(previews(output, group).is_empty());
+    assert!(previews("", both).is_empty());
 }
 
 #[test]

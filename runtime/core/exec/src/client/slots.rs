@@ -246,8 +246,27 @@ impl Trees {
         }
     }
 
-    pub fn contains(&self, id: u32) -> bool {
-        self.trees.contains_key(&id)
+    /// Whether the server draws the children of a subscription.
+    pub fn server_draws(&self, id: u32) -> bool {
+        self.trees
+            .get(&id)
+            .is_some_and(|tree| tree.windows.is_some())
+    }
+
+    /// Gives a row another identifier in the children that the browser draws.
+    pub fn rekey(&mut self, id: u32, from: Id, to: Id, changes: &mut Vec<Change>) {
+        let Some(tree) = self.trees.get_mut(&id) else {
+            return;
+        };
+        let mut local = Vec::new();
+        tree.composition.rekey(from, to, &mut local);
+        for mut change in local {
+            if let Change::Rekey { list, .. } = &mut change {
+                let list = explicit(&mut list.instance);
+                *list = tree.ids[list];
+            }
+            changes.push(change);
+        }
     }
 
     /// Child plans needed to interpret gestures on this paint.
@@ -569,6 +588,7 @@ pub(super) struct Library<'a> {
     policy: &'a BrowserPolicy,
     request: &'a Subscription,
     identity: &'a SpaceIdentity,
+    first_ids: &'a PlanMap<Id, Id>,
     state: &'a [SessionOverlay],
     pending: &'a [Pending],
     subscription: &'a BrowserSubscription,
@@ -773,6 +793,7 @@ impl<'a> Library<'a> {
             policy,
             request,
             identity: evaluator.identity,
+            first_ids: &core.first_ids,
             state: &core.session_local,
             pending: &core.pending,
             subscription: &snapshot.request,
@@ -814,6 +835,10 @@ impl<'a> Library<'a> {
 }
 
 impl render::Snapshot for Library<'_> {
+    fn first_id(&self, row: Id) -> Id {
+        self.first_ids.get(&row).copied().unwrap_or(row)
+    }
+
     fn has_member(&self, instance: Id) -> bool {
         self.policy.members.contains_key(&instance)
     }
@@ -1119,11 +1144,14 @@ impl render::Snapshot for Library<'_> {
         // a following gesture that needs to track its dependencies.
         let mut visible = None;
         let mut failed = PlanSet::new();
+        // The server computes the views of a part that the page draws inside it.
+        let computed = PlanKeys::new();
         let replay = Replay {
             through: u64::MAX,
             request: self.subscription,
             local: self.state,
             plan: &verified,
+            computed: &computed,
             identity: self.identity,
             session: &self.request.session,
         };

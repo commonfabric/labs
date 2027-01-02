@@ -72,10 +72,7 @@ async fn delegated_socket(
         .headers_mut()
         .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
     let (inner, _) = connect_async(request).await.unwrap();
-    let mut s = Socket {
-        inner,
-        instance: [0; 32],
-    };
+    let mut s = Socket::new(inner);
     let challenge = receive(&mut s).await;
     let a = authenticate(&mut s, addr, &challenge, 0, signer, live, chain).await;
     (s, a)

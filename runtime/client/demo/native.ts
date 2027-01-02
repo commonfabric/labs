@@ -27,17 +27,27 @@ const worker = openWorkerCore(
   new URL("/commonfabric_core_wasm.wasm", location.href),
   new URL("/main.js", location.href),
 );
-const { frame, planHash, sub, request, sessionId, socket, viewers, token } =
-  await openSession(
-    origin,
-    viewer,
-    { root: editors, index: Number(url.searchParams.get("instance")) },
-    signers,
-    [...pageFeatures, "first-drawing"],
-  ).catch((error) => {
-    worker.close();
-    throw error;
-  });
+const {
+  frame,
+  planHash,
+  sub,
+  request,
+  sessionId,
+  socket,
+  viewers,
+  token,
+  offers,
+} = await openSession(
+  origin,
+  viewer,
+  { root: editors, index: Number(url.searchParams.get("instance")) },
+  signers,
+  [...pageFeatures, "first-drawing"],
+).catch((error) => {
+  worker.close();
+  throw error;
+});
+const takesNames = () => offers?.includes("computed-files") === true;
 const root = document.getElementById("app")!;
 registerComponents();
 selectViewer(root, viewers, viewer, sub);
@@ -64,7 +74,13 @@ const host = new RowClientHost({
   onSubscriptionRefused: () => console.error("View refused"),
   files: (sub) =>
     sub.instance && sub.branch === undefined
-      ? fileSession(new URL(origin), () => token, sub.space, sub.instance)
+      ? fileSession(
+        new URL(origin),
+        () => token,
+        sub.space,
+        sub.instance,
+        takesNames,
+      )
       : undefined,
   renderer: {
     components: componentBindings,

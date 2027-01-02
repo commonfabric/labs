@@ -202,6 +202,28 @@ named features.
   ([CLIENT-143](09-client-and-rendering.md)). A page that does not list it
   keeps what its own run of the handler did. A server that does not offer it
   states no such changes, and the page does the same.
+  With `computed-views`, the policy of a browser delivery names the views that
+  the page computes from rows ([CLIENT-49](09-client-and-rendering.md)). A page
+  that does not list it gets more views finished. A server that does not offer
+  it names none, and the page sends the fields of the tab only for the views
+  that it can tell are finished.
+  With `computed-links`, these views can have links to rows, to instances and to
+  outside locations, and the title of the page. The policy then has the
+  addresses of the rows and instances
+  ([CLIENT-49](09-client-and-rendering.md)). A page that does not list it gets
+  the views with such links or a title finished. A server that does not offer
+  it does the same for every page.
+  With `looked-up-values`, these views can read wishes and the fields of other
+  instances. The policy then has the results of these lookups
+  ([CLIENT-49](09-client-and-rendering.md)). A page that does not list it gets
+  such views finished. A server that does not offer it does the same for every
+  page. A page that lists it also drops a finished window once the policy names
+  its view.
+  With `computed-files`, these views can have files. The page then names the
+  file in the request for its bytes
+  ([EFFECT-59](10-effects-and-agents.md)). A page that does not list it gets
+  the views with files finished. A server that does not offer it does the same
+  for every page, and refuses a request that names a file.
   With `compact-views`, a browser reads an update that names the row just
   placed by its position in the edit sequence. A field with one label and
   no references can carry that label directly and its text as UTF-8.

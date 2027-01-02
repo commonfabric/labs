@@ -14,6 +14,7 @@ Choose the suite by what the change exercises. Run from the checkout root.
 | What a compiler change does to the plans of unchanged patterns | `deno task compare-row-plans` |
 | Whether a server can update its own Home, Proposals and Profile patterns | `deno task check-system-patterns` |
 | Authored scenarios | `bin/cf test patterns/` |
+| Whether the browser shows the right result of a press before the answer | `(cd runtime/core && cargo test --locked --workspace --test paired-run)` |
 | Browser and deployment integration | `deno task integration` |
 
 A focused Rust run selects the whole workspace and names its targets, as in

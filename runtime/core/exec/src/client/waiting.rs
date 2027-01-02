@@ -96,6 +96,12 @@ impl Waiting {
                 rewrite_reference(value, old, new);
             }
         }
+        if let Some(control) = &mut self.provenance.control {
+            let around = control.path.iter_mut().map(|step| &mut step.row);
+            for row in around.chain(&mut control.row) {
+                *row = rekeys.get(row).copied().unwrap_or(*row);
+            }
+        }
     }
 
     /// A saved press can name a row that only the prediction made. Apply
@@ -445,6 +451,18 @@ impl BrowserCore {
                 }
         });
         others.map(|other| other.id.clone()).collect()
+    }
+
+    /// The pending events that made one of `rows`. An event for a pattern inside
+    /// of the page names the rows around the pattern, and only the answers to
+    /// these events tell which rows they are for the server.
+    pub(super) fn creators(&self, press: &Waiting, rows: &PlanSet<Id>) -> Vec<Vec<u8>> {
+        let made = self.pending.iter().filter(|event| {
+            event.space == press.space
+                && event.ordinal < u64::from(press.number)
+                && event.allocations.iter().any(|(id, _)| rows.contains(id))
+        });
+        made.map(|event| event.id.clone()).collect()
     }
 
     /// The earlier presses that can still change what `press` uses, and the

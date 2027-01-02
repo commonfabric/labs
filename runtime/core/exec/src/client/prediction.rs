@@ -20,6 +20,22 @@ pub enum Target {
     Field(RowKey, FieldId),
 }
 
+/// Why the browser did not compute the last press of a page.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unpredicted {
+    /// The server draws the part of the page that has the control.
+    Part,
+    /// The page did not get the rows behind all inputs of the handler.
+    Inputs,
+    /// The press calls a verb of an instance.
+    Verb,
+    /// The handler does something that only the server does.
+    Server,
+    /// The page has not got every row and label that the handler needs.
+    Rows,
+}
+
 /// What the page shows where a gesture took place.
 pub(super) struct Place<'a> {
     pub template: TemplateId,
@@ -538,10 +554,19 @@ pub(super) fn dependencies(
     (dependencies, causes)
 }
 
-/// A tombstone records a known removal. A window can otherwise show
-/// the handle of a row without supplying the row to this recipient.
-pub(super) fn missing(run: &crate::runtime::Run, world: &World) -> bool {
-    run.observations.missing_list
+/// Whether the page lacks something that the run reads, or that the views in
+/// `computed` read in its changes. A tombstone records a known removal. A window
+/// can otherwise show the handle of a row without supplying the row to this
+/// recipient.
+pub(super) fn missing(
+    run: &crate::runtime::Run,
+    plan: &ExecutablePlan,
+    computed: &PlanKeys<ViewId>,
+    world: &World,
+) -> bool {
+    let changes = run.changes.iter().map(|edit| &edit.change);
+    lookups::lacks_field(changes, plan, computed, world)
+        || run.observations.missing_list
         || run.observations.rows.iter().any(|key| {
             !world.rows.contains_key(key)
                 && !world.tombstones.contains_key(key)
@@ -597,13 +622,13 @@ impl Pending {
             failed.insert(self.id.clone());
             return None;
         };
-        if missing(&run, &stated) {
-            failed.insert(self.id.clone());
-            return None;
-        }
         // Filter both runs even on the first replay after a new local edit.
         run.changes
             .retain(|edit| !self.superseded(edit, replay.local, replay.through));
+        if missing(&run, replay.plan.executable(), replay.computed, &stated) {
+            failed.insert(self.id.clone());
+            return None;
+        }
         if self.shifted(&run, replay.local, replay.through) {
             failed.insert(self.id.clone());
             return Some(Replayed::Shifted(run));

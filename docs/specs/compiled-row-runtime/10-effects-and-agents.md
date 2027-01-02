@@ -910,7 +910,13 @@ to them.
   session's principal at that moment (DATA-11), resolving the reader's
   wishes and using the controls of the subscription that sent the
   reference. If it still holds that reference, the server returns its
-  bytes, whole or as a range. Where the value was read
+  bytes, whole or as a range.
+  The server does not have a view that the page computes (CLIENT-49), and
+  the page can have minted its rows. So the client names the reference as
+  well if the server offers the feature `computed-files`. The server then
+  looks for this reference in the finished views, the rows and the looked-up
+  values that the subscription was sent, and again in what it would send at
+  that moment. Where the value was read
   from another space (XSPACE-56), the bytes come from the store of the
   space the reference belongs to (EFFECT-56), and the principal needs a
   role that reads in that space at that same moment. If the server
@@ -918,7 +924,9 @@ to them.
   unavailable, it asks the client to repeat the request. For a value the
   principal may not read, a value that holds no reference, and bytes the
   store no longer has, it returns the refusal of DATA-61 in equal bytes.
-  No request names a hash, and no location holds a token. The response
+  Naming a reference gives no access: the answer for one that the
+  subscription was not sent is this same refusal, whether or not the space
+  holds such bytes. No location holds a token. The response
   states the stored media type and tells the browser to infer no other.
   This is how EFFECT-51 serves a large result too.
 - **EFFECT-60.** The space's store counts the fields that hold each blob

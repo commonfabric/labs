@@ -7,6 +7,7 @@ import {
   type EventArgument,
   type RenderEvent,
 } from "../../src/mod.ts";
+import type { TemplateNode } from "../../src/render/ir.ts";
 import type { ReviewTarget } from "../../src/render/renderer.ts";
 import {
   binding,
@@ -418,6 +419,70 @@ describe("ReviewTarget", () => {
         },
       ]);
       expect(target.owningRow).toBe("stored");
+    });
+  });
+
+  describe(".path", () => {
+    it("follows each row to the identifier that replaces its own", () => {
+      const targets: ReviewTarget[] = [];
+      const { root, renderer } = fixture({
+        onReview(target) {
+          targets.push(target);
+          return undefined;
+        },
+      });
+      const part: TemplateNode = {
+        kind: "Application",
+        sub_plan: 0,
+        bindings: new Map(),
+      };
+      const constant = { kind: "Constant", value: 0 } as const;
+      const button = element("button", [], [
+        ["data-ui-pattern", constant],
+        ["data-ui-event-integrity", constant],
+        ["data-ui-action", constant],
+      ], [["click", {
+        ...binding(),
+        target: {
+          kind: "Reviewed",
+          handler: 1,
+          node: 1,
+          templateHash: "review",
+          discloses: [],
+        },
+      }]]);
+      const nodes: TemplateNode[] = [
+        listNode,
+        part,
+        { kind: "Fragment", children: [button, part] },
+      ];
+      for (const [index, node] of nodes.entries()) {
+        const constants = new Map([[0, "Letter"]]);
+        renderer.registerTemplate(key(index + 1), template(node), constants);
+      }
+      const list = { instance: 1, list: 0 };
+      const slot = (instance: number, row: string) =>
+        ({
+          kind: "slot",
+          instance,
+          slot: 0,
+          step: { template: instance, row, slot: 0 },
+        }) as const;
+      expect(renderer.apply([
+        mount(1, 1),
+        ...insert(list, 2, "draft"),
+        mount(3, 3, slot(2, "draft")),
+        mount(4, 3, slot(3, "inner")),
+        ...insert(list, 5, "other"),
+        mount(6, 3, slot(5, "other")),
+      ])).toEqual([]);
+      for (const button of root.elements("button")) {
+        button.dispatch(new Event("focusin"));
+      }
+      const rows = () => targets.map(({ path }) => path.map(({ row }) => row));
+      expect(rows()).toEqual([["draft"], ["draft", "inner"], ["other"]]);
+      renderer.apply([{ kind: "Rekey", list, from: "draft", to: "stored" }]);
+      expect(rows()).toEqual([["stored"], ["stored", "inner"], ["other"]]);
     });
   });
 

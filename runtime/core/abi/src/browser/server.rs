@@ -1,6 +1,9 @@
 //! Encodes authoritative first deliveries and release frames for the row host.
 
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use commonfabric_core_exec::client::{
     BrowserPolicy, ConfirmedRow, First, Frame, Outcome, PlanBytes, RowEdit,
@@ -11,7 +14,12 @@ use commonfabric_core_store::schema::Value;
 
 use super::{MAX_ITEMS, Writer, blob_out};
 use crate::{Error, Result};
-use commonfabric_core_exec::client::views::{Changes, Frames, diff};
+use commonfabric_core_exec::client::{
+    lookups::{Found, LookedUp, Lookup},
+    release::Changed,
+    views::{Changes, Frames, Links, diff},
+};
+use commonfabric_core_ir::identity::Id;
 
 fn count(write: &mut Writer, count: usize) -> Result<()> {
     if count > MAX_ITEMS {
@@ -107,9 +115,108 @@ pub enum ViewEncoding {
     Compact,
 }
 
+/// Writes each address once for all links that lead to it. An address that ends
+/// in its row leaves the row out, as [`super::read_links`] expects.
+fn links(write: &mut Writer, links: &Links) -> Result<()> {
+    let mut places = BTreeMap::<&str, Vec<&Id>>::new();
+    for (id, to) in links {
+        let row = id.to_string();
+        let digits = row.strip_prefix(super::ROW_ADDRESS).unwrap_or(&row);
+        let place = to.strip_suffix(digits);
+        let place = place.filter(|place| place.ends_with(super::ROW_ADDRESS));
+        let to = place.unwrap_or(to);
+        places.entry(to).or_default().push(id);
+    }
+    count(write, places.len())?;
+    for (to, rows) in places {
+        blob_out(write, to.as_bytes())?;
+        count(write, rows.len())?;
+        for id in rows {
+            write.bytes(id.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes the looked-up values, those of an instance together. Each label is
+/// written once, where a value first has it.
+fn looked_up(
+    write: &mut Writer,
+    values: &LookedUp,
+    expose: &dyn Fn(&Label) -> Label,
+) -> Result<()> {
+    let mut wishes = vec![];
+    let mut instances = BTreeMap::<_, Vec<_>>::new();
+    for (lookup, found) in values {
+        match *lookup {
+            Lookup::Wish(input) => wishes.push((input.0, found)),
+            Lookup::Member(id, interface, field) => {
+                let fields = instances.entry((id, interface)).or_default();
+                fields.push((field.0, found));
+            }
+        }
+    }
+    let mut out = Writer::payload();
+    let mut classes = BTreeMap::new();
+    let mut fields = |out: &mut Writer, entries: &[(u32, &Option<Arc<Found>>)]| {
+        count(out, entries.len())?;
+        for &(id, found) in entries {
+            out.u32(id)?;
+            let Some(found) = found else {
+                out.byte(0)?;
+                continue;
+            };
+            if !found.value.references.is_empty() {
+                return Err(Error::Arguments);
+            }
+            out.byte(if found.readable.is_some() { 2 } else { 1 })?;
+            super::views::field_value(out, &found.value)?;
+            count(out, found.labels().count())?;
+            for label in found.labels() {
+                super::views::class(out, &mut classes, expose(label))?;
+            }
+        }
+        Ok(())
+    };
+    fields(&mut out, &wishes)?;
+    count(&mut out, instances.len())?;
+    for ((id, interface), entries) in &instances {
+        out.bytes(id.as_bytes())?;
+        out.u32(interface.0)?;
+        fields(&mut out, entries)?;
+    }
+    blob_out(write, &out.finish())
+}
+
+/// The parts of a policy of which a frame has only the changes.
+#[derive(Clone, Copy)]
+struct Kept<'a> {
+    links: &'a Links,
+    looked_up: &'a LookedUp,
+}
+
+impl<'a> Kept<'a> {
+    fn all(p: &'a BrowserPolicy) -> Self {
+        Self {
+            links: &p.links,
+            looked_up: &p.looked_up,
+        }
+    }
+
+    fn changed(changed: &'a Changed) -> Self {
+        Self {
+            links: &changed.links,
+            looked_up: &changed.looked_up,
+        }
+    }
+}
+
+/// Writes a policy. `kept` has the parts of which the browser keeps what does not
+/// change: all of them, or what changes in them.
 fn policy(
     write: &mut Writer,
     p: &BrowserPolicy,
+    kept: Kept,
     expose: &dyn Fn(&Label) -> Label,
     encoding: ViewEncoding,
 ) -> Result<()> {
@@ -170,6 +277,21 @@ fn policy(
         for row in &p.removed {
             write.bytes(row.as_bytes())?;
         }
+    }
+    if !p.computed.is_empty() {
+        write.u32(u32::MAX - 5)?;
+        count(write, p.computed.len())?;
+        for view in &p.computed {
+            write.u32(view.0)?;
+        }
+    }
+    if !kept.links.is_empty() {
+        write.u32(u32::MAX - 6)?;
+        links(write, kept.links)?;
+    }
+    if !kept.looked_up.is_empty() {
+        write.u32(u32::MAX - 7)?;
+        looked_up(write, kept.looked_up, expose)?;
     }
     if let Some(mounts) = &p.mounts {
         write.u32(u32::MAX)?;
@@ -319,7 +441,8 @@ impl ViewEncoding {
         expose: &dyn Fn(&Label) -> Label,
     ) -> Option<Vec<u8>> {
         let (message, labels) = delivery.parts();
-        frame(message, labels, delivery.views(), expose, self).ok()
+        let changed = delivery.changed();
+        frame(message, labels, delivery.views(), changed, expose, self).ok()
     }
 }
 
@@ -356,8 +479,8 @@ fn first(
     if let Some(count) = subscription.window.count {
         meta.u32(count)?;
     }
-    policy(&mut meta, &message.policy, expose, encoding)?;
     let p = &message.policy;
+    policy(&mut meta, p, Kept::all(p), expose, encoding)?;
     if !p.children.is_empty() || !p.members.is_empty() || !p.targets.is_empty() {
         slots(&mut meta, p)?;
         if !p.targets.is_empty() {
@@ -484,7 +607,7 @@ impl ViewEncoding {
             }
             let mut entry = Writer::payload();
             entry.u32(id).ok()?;
-            policy(&mut entry, p, &Label::clone, self).ok()?;
+            policy(&mut entry, p, Kept::all(p), &Label::clone, self).ok()?;
             let bytes = entry.finish();
             table.bytes(&bytes).ok()?;
             ranges.push(start..start + bytes.len());
@@ -499,6 +622,7 @@ fn frame(
     message: &Frame,
     labels: &[(u32, Label)],
     views: &Frames,
+    changed: &BTreeMap<u32, Changed>,
     expose: &dyn Fn(&Label) -> Label,
     encoding: ViewEncoding,
 ) -> Result<Vec<u8>> {
@@ -513,11 +637,13 @@ fn frame(
         .iter()
         .filter_map(|d| d.policy.as_ref().map(|p| (d.subscription, p)))
         .collect::<Vec<_>>();
+    let unchanged = Changed::default();
     if !policies.is_empty() {
         count(&mut table, policies.len())?;
         for &(id, p) in &policies {
             table.u32(id)?;
-            policy(&mut table, p, expose, encoding)?;
+            let changes = changed.get(&id).unwrap_or(&unchanged);
+            policy(&mut table, p, Kept::changed(changes), expose, encoding)?;
         }
         extensions(&mut table, &policies)?;
     }
@@ -712,6 +838,7 @@ mod tests {
             },
             &[],
             &Default::default(),
+            &Default::default(),
             &Clone::clone,
             ViewEncoding::Base,
         )
@@ -760,7 +887,8 @@ mod tests {
                 ..Default::default()
             };
             let mut write = Writer::payload();
-            policy(&mut write, &given, &Clone::clone, ViewEncoding::Base).unwrap();
+            let kept = Kept::all(&given);
+            policy(&mut write, &given, kept, &Clone::clone, ViewEncoding::Base).unwrap();
             let bytes = write.finish();
             let mut read = Reader::payload(&bytes);
             assert!(matches!(
@@ -801,13 +929,32 @@ mod tests {
                 slot: 6,
             }],
             removed: vec![id_from_bytes(&[6; 32]), id_from_bytes(&[7; 32])],
+            computed: [ViewId(7), ViewId(8)].into(),
+            links: [
+                (1, "cf://host/space/cfrow1:".to_owned() + &"01".repeat(32)),
+                (2, "cf://host/space/cfrow1:".to_owned() + &"02".repeat(32)),
+                // Another row, and a link that no longer opens.
+                (3, "cf://host/space/cfrow1:".to_owned() + &"02".repeat(32)),
+                (4, String::new()),
+            ]
+            .into_iter()
+            .map(|(n, to)| (id_from_bytes(&[n; 32]), to))
+            .collect(),
+            looked_up: looked_up_values(),
             viewer_role: Some(commonfabric_core_store::schema::Role::Reader),
             ..Default::default()
         };
         let mut write = Writer::payload();
         write.u32(1).unwrap();
         write.u32(5).unwrap();
-        policy(&mut write, &expected, &Clone::clone, ViewEncoding::Base).unwrap();
+        policy(
+            &mut write,
+            &expected,
+            Kept::all(&expected),
+            &Clone::clone,
+            ViewEncoding::Base,
+        )
+        .unwrap();
         let table = write.finish();
         let ranges = mount_delivery(&table, true).unwrap().windows;
         assert_eq!(ranges.len(), 3);
@@ -853,6 +1000,126 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&third.changes, &prior[1].changes));
     }
 
+    /// What two wishes and the fields of two instances gave. Some values are
+    /// absent, and the browser no longer has two of them.
+    #[cfg(feature = "tooling")]
+    fn looked_up_values() -> LookedUp {
+        use super::super::id_from_bytes;
+        use commonfabric_core_exec::client::views::Field;
+        use commonfabric_core_ir::plan::{ExportFieldId, InputId, InterfaceId};
+        let label = |name: &str| Label {
+            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(name.into())]],
+            ..Default::default()
+        };
+        let found = |value: Option<&str>, labels: &[&str], readable: Option<&str>| {
+            Some(Arc::new(Found {
+                value: Field {
+                    wrapped: value.is_some(),
+                    reason: None,
+                    value: value.map(|text| Value::text(&text.into())),
+                    labels: labels.iter().map(|name| label(name)).collect(),
+                    references: Default::default(),
+                },
+                readable: readable.map(label),
+            }))
+        };
+        let member = |id, field| {
+            Lookup::Member(
+                id_from_bytes(&[id; 32]),
+                InterfaceId(6),
+                ExportFieldId(field),
+            )
+        };
+        [
+            (Lookup::Wish(InputId(1)), found(Some("Ada"), &["ada"], None)),
+            (Lookup::Wish(InputId(2)), None),
+            (member(1, 3), found(None, &["bea"], Some("ada"))),
+            (member(1, 4), None),
+            (member(2, 3), found(Some("Cy"), &["ada", "bea"], Some("cy"))),
+        ]
+        .into()
+    }
+
+    #[cfg(feature = "tooling")]
+    #[test]
+    fn malformed_looked_up_values_are_refused() {
+        use super::super::{Reader, blob, read_looked_up};
+        use commonfabric_core_exec::client::views::Field;
+        use commonfabric_core_ir::plan::{InputId, UnavailableReason};
+        let decode = |payload: &[u8]| {
+            let mut write = Writer::payload();
+            blob_out(&mut write, payload).unwrap();
+            let bytes = write.finish();
+            let mut read = Reader::payload(&bytes);
+            read_looked_up(&mut read)
+        };
+        let encode = |values: &LookedUp| {
+            let mut write = Writer::payload();
+            looked_up(&mut write, values, &Clone::clone).unwrap();
+            blob(&mut Reader::payload(&write.finish()))
+                .unwrap()
+                .to_vec()
+        };
+        let values = looked_up_values();
+        let whole = encode(&values);
+        assert!(decode(&whole).unwrap() == values);
+        for length in 0..whole.len() {
+            assert!(decode(&whole[..length]).is_err(), "{length}");
+        }
+        assert!(decode(&[&whole[..], &[0]].concat()).is_err());
+
+        // Before the entry of a wish is the number of wishes, and after it that of
+        // the instances.
+        let wish = |found| encode(&[(Lookup::Wish(InputId(1)), found)].into());
+        let count = encode(&LookedUp::new()).len() / 2;
+        let form = count + 4;
+        let with_form = |mut payload: Vec<u8>, byte| {
+            payload[form] = byte;
+            payload
+        };
+        let gone = wish(None);
+        assert!(decode(&gone).is_ok());
+        assert!(decode(&with_form(gone.clone(), 3)).is_err());
+        // The label of the fact that the person may read the value is missing.
+        let unlabeled = Found {
+            value: Field {
+                wrapped: false,
+                reason: None,
+                value: None,
+                labels: vec![],
+                references: Default::default(),
+            },
+            readable: None,
+        };
+        let unlabeled = wish(Some(Arc::new(unlabeled)));
+        assert!(decode(&unlabeled).is_ok());
+        assert!(decode(&with_form(unlabeled, 2)).is_err());
+        // A reason has one label, and the fact that the person may read the value
+        // has its own.
+        for labels in [0, 1, 2] {
+            let refused = |readable: bool| Found {
+                value: Field {
+                    wrapped: false,
+                    reason: Some(UnavailableReason::Refused),
+                    value: None,
+                    labels: vec![Label::default(); labels],
+                    references: Default::default(),
+                },
+                readable: readable.then(Label::default),
+            };
+            for readable in [false, true] {
+                let decoded = decode(&wish(Some(Arc::new(refused(readable)))));
+                assert_eq!(decoded.is_ok(), labels == 1, "{labels} {readable}");
+            }
+        }
+        // The same wish twice.
+        let entry = &gone[count..gone.len() - count];
+        let mut twice = gone[..count].to_vec();
+        twice[0] = 2;
+        twice.extend([entry, entry, &gone[gone.len() - count..]].concat());
+        assert!(decode(&twice).is_err());
+    }
+
     #[test]
     fn frame_targets_stay_with_their_subscription_in_wire_order() {
         use super::super::{Reader, blob, frame_policies, id_from_bytes};
@@ -890,6 +1157,7 @@ mod tests {
             let bytes = frame(
                 message,
                 &[],
+                &Default::default(),
                 &Default::default(),
                 &Clone::clone,
                 ViewEncoding::Base,
@@ -967,6 +1235,7 @@ mod tests {
             &message,
             &[],
             &Default::default(),
+            &Default::default(),
             &Clone::clone,
             ViewEncoding::Base,
         )
@@ -986,6 +1255,7 @@ mod tests {
         let bytes = frame(
             &duplicate,
             &[],
+            &Default::default(),
             &Default::default(),
             &Clone::clone,
             ViewEncoding::Base,
@@ -1054,7 +1324,15 @@ mod tests {
             rows(&mut table, &[], &changes, &Label::clone, encoding).unwrap();
             let first = table.finish();
             let body = blob(&mut Reader::payload(&first)).unwrap();
-            let bytes = frame(&message, &[], &windows, &Label::clone, encoding).unwrap();
+            let bytes = frame(
+                &message,
+                &[],
+                &windows,
+                &Default::default(),
+                &Label::clone,
+                encoding,
+            )
+            .unwrap();
             let ServerMessage::Frame(decoded) = ServerMessage::decode(&bytes).unwrap() else {
                 panic!("Expected a frame")
             };
@@ -1095,6 +1373,7 @@ mod tests {
         let bytes = frame(
             &message,
             &[],
+            &Default::default(),
             &Default::default(),
             &Label::clone,
             ViewEncoding::Base,
@@ -1160,6 +1439,7 @@ mod tests {
             frame(
                 &message,
                 &[],
+                &Default::default(),
                 &Default::default(),
                 &Label::clone,
                 ViewEncoding::Base,

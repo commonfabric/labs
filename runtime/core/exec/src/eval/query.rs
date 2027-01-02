@@ -586,6 +586,7 @@ impl Read<'_, '_> {
             let lacking = self.evaluator.partial
                 && matches!(&parameter.source, ParameterSource::Input { input }
                     if !self.evaluator.world.inputs.contains_key(input)
+                    && !self.evaluator.world.looked_up.contains_key(input)
                     && !self.evaluator.world.query_parameters.contains_key(&(id, parameter.id)));
             let value = if lacking {
                 let reason = Value::Reason(UnavailableReason::Error);
@@ -3679,6 +3680,10 @@ impl Evaluator<'_> {
         self.world.withheld.read_parameter(&(id, parameter.id));
         Ok(match parameter.source {
             ParameterSource::Caller => caller.next().cloned(),
+            ParameterSource::Input { input } if self.world.looked_up.contains_key(&input) => {
+                let value = self.input(input, labels)?;
+                Some(super::with_presence(self.plan, parameter.ty, value))
+            }
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             ParameterSource::Input { input } if self.goes_without(input).is_some() => self
                 .goes_without(input)

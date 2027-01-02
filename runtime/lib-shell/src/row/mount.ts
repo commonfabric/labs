@@ -32,6 +32,7 @@ import {
   type RefusalMessage,
   type ResolvedMessage,
   viewRefusalMessage,
+  type Welcome,
   withheldViewMessage,
 } from "@commonfabric/client/protocol";
 
@@ -235,17 +236,23 @@ export function holderLocation({ guestHolder }: PatternAssets) {
     : new URL(guestHolder, location.origin);
 }
 
-/** Reads the current connection token on each request for this view. */
+/** Reads the current connection's welcome on each request for this view. */
 export function filesForView(
   base: URL,
-  token: () => string,
+  welcome: () => Pick<Welcome, "token" | "offers">,
   { space, instance, branch }: Pick<
     ViewSubscription,
     "space" | "instance" | "branch"
   >,
 ) {
   if (!instance || branch !== undefined) return;
-  return fileSession(base, token, space, instance);
+  return fileSession(
+    base,
+    () => welcome().token.toHex(),
+    space,
+    instance,
+    () => welcome().offers?.includes("computed-files") === true,
+  );
 }
 
 /**
@@ -393,8 +400,7 @@ export async function mountPattern(
         device.reviewPattern(() => Promise.resolve(review)),
       onSpaceAct: onSpaceAct &&
         ((input, plan, origin) => onSpaceAct(input, plan, origin, sub.subId)),
-      files: (view) =>
-        filesForView(server.base, () => current.welcome.token.toHex(), view),
+      files: (view) => filesForView(server.base, () => current.welcome, view),
       renderer: {
         onOpenAddress(address, newTab) {
           if (!left && root.isConnected) {

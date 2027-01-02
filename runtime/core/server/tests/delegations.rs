@@ -703,10 +703,7 @@ impl Server {
             .headers_mut()
             .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
         let (inner, _) = connect_async(request).await.unwrap();
-        let mut socket = Socket {
-            inner,
-            instance: [0; 32],
-        };
+        let mut socket = Socket::new(inner);
         let Control::Challenge {
             nonce, identity, ..
         } = receive(&mut socket).await

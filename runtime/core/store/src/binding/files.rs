@@ -4,25 +4,8 @@
 //! a writer refuse one event before its batch reaches the transaction.
 
 use super::{Database, Result, Row, Snapshot, Store};
-use crate::schema::{BlobRef, RelationKey, Value};
+use crate::schema::{RelationKey, Value};
 use std::collections::BTreeMap;
-
-/// Yields each file reference the values hold, at any depth.
-fn files<'a>(values: impl IntoIterator<Item = &'a Value>) -> impl Iterator<Item = &'a BlobRef> {
-    let mut pending: Vec<_> = values.into_iter().collect();
-    std::iter::from_fn(move || {
-        while let Some(value) = pending.pop() {
-            match value {
-                Value::Blob(file) => return Some(&**file),
-                Value::Record(fields) => pending.extend(fields.values()),
-                Value::Array(items) => pending.extend(items.iter().flatten()),
-                Value::Union(_, Some(v)) => pending.push(v),
-                _ => {}
-            }
-        }
-        None
-    })
-}
 
 pub(super) fn change(db: &Database, before: Option<&Row>, after: Option<&Row>) -> Result<()> {
     change_values(
@@ -39,9 +22,9 @@ pub(crate) fn change_values<'a>(
 ) -> Result<()> {
     let mut claims = BTreeMap::<[u8; 32], i64>::new();
     let mut delta = BTreeMap::<[u8; 32], i64>::new();
-    for (file, sign) in files(before)
+    for (file, sign) in Value::files(before)
         .map(|file| (file, -1))
-        .chain(files(after).map(|file| (file, 1)))
+        .chain(Value::files(after).map(|file| (file, 1)))
     {
         if sign > 0 {
             crate::space::genesis::check_space(db, file.space)?;
@@ -91,7 +74,7 @@ impl Snapshot<'_> {
             }
         }
         candidates.extend(values);
-        let mut files = files(candidates).peekable();
+        let mut files = Value::files(candidates).peekable();
         if files.peek().is_none() {
             return Ok(false);
         }

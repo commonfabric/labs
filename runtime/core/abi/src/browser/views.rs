@@ -26,18 +26,7 @@ pub(super) fn write_views(
     compact: bool,
 ) -> Result<()> {
     let mut classes = std::collections::BTreeMap::<Label, u32>::new();
-    let mut label = |out: &mut Writer, value: &Label| {
-        let exposed = expose(value);
-        if let Some(&index) = classes.get(&exposed) {
-            return out.u32(index);
-        }
-        if classes.len() >= MAX_ITEMS {
-            return Err(Error::Limit);
-        }
-        count(out, classes.len())?;
-        classes.insert(exposed.clone(), classes.len() as u32);
-        evidence::encode(out, &exposed)
-    };
+    let mut label = |out: &mut Writer, value: &Label| class(out, &mut classes, expose(value));
     count(out, views.len())?;
     for ((view, slot), edits) in views {
         out.u32(view.0)?;
@@ -114,6 +103,25 @@ pub(super) fn write_views(
             }
         }
     }
+    Ok(())
+}
+
+/// Writes the number of a label, and the label itself where it is used first.
+pub(super) fn class(
+    out: &mut Writer,
+    classes: &mut std::collections::BTreeMap<Label, u32>,
+    label: Label,
+) -> Result<()> {
+    if let Some(&index) = classes.get(&label) {
+        return out.u32(index);
+    }
+    if classes.len() >= MAX_ITEMS {
+        return Err(Error::Limit);
+    }
+    let index = classes.len() as u32;
+    out.u32(index)?;
+    evidence::encode(out, &label)?;
+    classes.insert(label, index);
     Ok(())
 }
 
