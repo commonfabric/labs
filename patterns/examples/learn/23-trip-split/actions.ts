@@ -1,0 +1,139 @@
+/** What the page stores, and the handlers that change it. */
+
+import {
+  type Default,
+  handler,
+  type PerSession,
+} from "@commonfabric/pattern-language";
+
+import type { People } from "../people.ts";
+import { centsIn } from "./money.ts";
+import {
+  type Absence,
+  type Debt,
+  type Expense,
+  owed,
+  type Payment,
+  settle,
+  type Transfer,
+} from "./settle.ts";
+
+/** Everything that the page stores, and the drafts of each tab. */
+export interface State extends People {
+  expenses: Default<Expense[], [
+    { title: "Cabin by the lake, two nights"; icon: "🛖"; cents: 31800 },
+    { title: "Groceries for the weekend"; icon: "🧺"; cents: 8645 },
+    { title: "Gas for the car"; icon: "⛽"; cents: 5230 },
+    { title: "Rowing boat, three hours"; icon: "🛶"; cents: 4500 },
+  ]>;
+  payments: Default<Payment[], []>;
+  absences: Default<Absence[], []>;
+  transfers: Default<Transfer[], []>;
+  newTitle: PerSession<Default<string, "">>;
+  newAmount: PerSession<Default<string, "">>;
+}
+
+/** "I paid this." Nobody can say it for somebody else. */
+export const claim = handler<{ expense: Expense }, State>(
+  ({ expense }, s, { issuer }) => {
+    const me = s.people.find((p) => p.principal === issuer);
+    if (me === undefined) throw new Error("Join the trip first.");
+    if (s.payments.some((p) => p.expense === expense)) {
+      throw new Error("Somebody has already paid this.");
+    }
+    s.payments.push({ expense, by: me });
+  },
+);
+
+export const unclaim = handler<{ expense: Expense }, State>(
+  ({ expense }, s, { issuer }) => {
+    const payment = s.payments.find((p) => p.expense === expense);
+    if (payment === undefined) return;
+    if (payment.by.principal !== issuer) {
+      throw new Error("Somebody else paid this.");
+    }
+    s.payments.remove(payment);
+  },
+);
+
+/** Only what nobody has paid can go, so no balance changes. */
+export const removeExpense = handler<{ expense: Expense }, State>(
+  ({ expense }, s) => {
+    if (s.payments.some((p) => p.expense === expense)) {
+      throw new Error("Somebody has paid this.");
+    }
+    for (const a of s.absences.filter((a) => a.expense === expense)) {
+      s.absences.remove(a);
+    }
+    s.expenses.remove(expense);
+  },
+);
+
+/** Says whether the sender takes a share of an expense. */
+export const takePart = handler<{ expense: Expense; part: boolean }, State>(
+  ({ expense, part }, s, { issuer }) => {
+    const me = s.people.find((p) => p.principal === issuer);
+    if (me === undefined) throw new Error("Join the trip first.");
+    const absence = s.absences.find((a) =>
+      a.expense === expense && a.person === me
+    );
+    if (part && absence !== undefined) s.absences.remove(absence);
+    if (!part && absence === undefined) {
+      s.absences.push({ expense, person: me });
+    }
+  },
+);
+
+export const editTitle = handler<{ detail: { value: string } }, State>(
+  ({ detail }, s) => {
+    s.newTitle = detail.value;
+  },
+);
+
+export const editAmount = handler<{ detail: { value: string } }, State>(
+  ({ detail }, s) => {
+    s.newAmount = detail.value;
+  },
+);
+
+/** Adds something that the sender paid. */
+export const add = handler<{ title: string; amount: string }, State>(
+  ({ title, amount }, s, { issuer }) => {
+    const me = s.people.find((p) => p.principal === issuer);
+    if (me === undefined) throw new Error("Join the trip first.");
+    const name = title.trim();
+    const cents = centsIn(amount);
+    if (name === "") throw new Error("What did you pay for?");
+    if (cents === 0) throw new Error("Write the amount like 12.50.");
+    s.expenses.push({ title: name, icon: "🧾", cents });
+    const expense = s.expenses.at(-1);
+    if (expense !== undefined) s.payments.push({ expense, by: me });
+    s.newTitle = "";
+    s.newAmount = "";
+  },
+);
+
+/** Records a payment between two people. Either of the two may do it. */
+export const record = handler<Debt, State>(
+  ({ from, to, cents }, s, { issuer }) => {
+    if (from.principal !== issuer && to.principal !== issuer) {
+      throw new Error("Only the two people themselves can say this.");
+    }
+    // A second press, or the other person, may have been quicker.
+    if (cents <= 0 || owed(settle(s), from, to) < cents) {
+      throw new Error("This has changed. Look at the page again.");
+    }
+    s.transfers.push({ from, to, cents });
+  },
+);
+
+export const takeBack = handler<{ transfer: Transfer }, State>(
+  ({ transfer }, s, { issuer }) => {
+    if (
+      transfer.from.principal !== issuer && transfer.to.principal !== issuer
+    ) {
+      throw new Error("Only the two people themselves can take this back.");
+    }
+    s.transfers.remove(transfer);
+  },
+);
