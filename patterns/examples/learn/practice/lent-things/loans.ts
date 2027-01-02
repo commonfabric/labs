@@ -74,3 +74,7 @@ export const partStyle =
 /** The gap to fill in. */
 export const gapStyle =
   "flex:1 1 9rem;min-width:0;padding:0.25rem;border:0;border-bottom:2px solid var(--cf-theme-color-primary);border-radius:0;background:transparent;color:inherit;font-size:1.125rem";
+
+/** The colors of a cf-button, for the button that sends the form. */
+export const submitStyle =
+  "padding:0.5rem 0.5625rem;border:0;border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-primary);color:var(--cf-theme-color-primary-foreground);font-family:inherit;font-size:0.8125rem;font-weight:500;cursor:pointer";

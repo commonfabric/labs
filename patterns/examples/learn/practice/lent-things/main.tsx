@@ -29,6 +29,7 @@ import {
   stampStyle,
   stampText,
   type StartingLoans,
+  submitStyle,
   wrapStyle,
 } from "./loans.ts";
 
@@ -137,6 +138,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
               </p>
             )}
           </header>
+          {/* With two fields, Enter needs a submit button. A cf-button is none. */}
           <form
             role="form"
             aria-label="Lend something"
@@ -163,7 +165,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                 onInput={typeTo(s)}
               />
             </div>
-            <cf-button onClick={lend(s)}>Make a card</cf-button>
+            <button type="submit" style={submitStyle}>Make a card</button>
           </form>
           <section
             aria-label="Away"

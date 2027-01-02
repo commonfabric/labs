@@ -19,7 +19,7 @@ export const lends = test("counts the days from the day of lending", (t) => {
     ada.presses(control("form", "Lend something")),
     ada.sees(page.away, [{ what: "Long ladder", to: "Tom", days: 0 }]),
     // The sentence is empty again, so a second press adds nothing.
-    ada.presses(button("Make a card")),
+    ada.presses(control("form", "Lend something")),
     wait({ days: 3 }),
     ada.sees(page.away, [{ what: "Long ladder", to: "Tom", days: 3 }]),
   ];
@@ -43,6 +43,11 @@ export const corrects = test("takes another day for a loan", (t) => {
     }]),
     // The browser sends this date while a person types the year 2023.
     ada.fills(field("Day when Tent left"), "0202-10-31"),
+    // And this while the day does not exist yet.
+    ada.sends(page.setSince, ({ read }) => ({
+      loan: read(page.loans)[1],
+      date: "",
+    })),
     ada.sends(page.setSince, ({ read }) => ({
       loan: read(page.loans)[0],
       date: "2023-11-16",
