@@ -39,7 +39,8 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import { join, nameIn, nameOf } from "../people.ts";
+import { Join } from "../join.tsx";
+import { join, nameOf } from "../people.ts";
 import {
   addChild,
   keepAtTop,
@@ -79,7 +80,6 @@ const LINE =
 
 export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   const me = s.people.find((person) => person.principal === viewer);
-  const ownName = nameIn(s.profile, viewer);
   const role = myRole();
   const isOwner = role === "owner";
   const canWrite = role === "owner" || role === "writer";
@@ -167,34 +167,12 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
           {!canWrite && (
             <p style={QUIET}>You can read this page, but not write on it.</p>
           )}
-          {canWrite && me === undefined && (
-            <section aria-label="Join" style={SECTION}>
-              <p style="margin:0">
-                Join to write notes. The others see your name beside them.
-              </p>
-              {ownName === ""
-                ? (
-                  <cf-message-input
-                    aria-label="Your name"
-                    placeholder="Your name"
-                    buttonText="Join"
-                    oncf-send={(e) => join(s)({ name: e.message })}
-                  />
-                )
-                : (
-                  <div>
-                    <cf-button
-                      color="primary"
-                      variant="solid"
-                      size="lg"
-                      onClick={() => join(s)({})}
-                    >
-                      Join as {ownName}
-                    </cf-button>
-                  </div>
-                )}
-            </section>
-          )}
+          <Join
+            why="Join to write notes. The others see your name beside them."
+            people={s.people}
+            profile={s.profile}
+            join={join(s)}
+          />
 
           <div style="display:flex;flex-wrap:wrap;align-items:flex-start;gap:1.25rem">
             <section

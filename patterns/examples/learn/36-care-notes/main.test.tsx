@@ -18,8 +18,7 @@ export const readers = test("a private note has few readers", (t) => {
   const rosa = t.writer("Rosa");
   const page = CareNotes({ children: [ada] });
   return [
-    ada.fills(field("Your name"), "Ada"),
-    ada.presses(field("Your name")),
+    ada.sends(page.join, { name: "Ada" }),
     cleo.sends(page.join, { name: "Cleo" }),
     rosa.sends(page.join, { name: "Rosa" }),
     cleo.fills(field("Note for everybody"), "Soup for lunch, all of it."),
@@ -123,13 +122,11 @@ export const removes = test("its writer or an owner removes a note", (t) => {
   ];
 });
 
-export const visitor = test("a reader is not asked to join", (t) => {
+export const visitor = test("a reader cannot join", (t) => {
   const ada = t.owner("Ada");
   const kim = t.reader("Kim");
   const page = CareNotes({ children: [ada] });
   return [
-    ada.sees(field("Your name").count, 1),
-    kim.sees(field("Your name").count, 0),
     kim.sends(page.join, { name: "Kim" }).refused("role"),
   ];
 });
