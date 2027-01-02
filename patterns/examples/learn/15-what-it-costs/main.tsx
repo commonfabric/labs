@@ -296,7 +296,7 @@ export default pattern((s: PatternState<State>) => {
                     onInput={typePrice(s)}
                     style={FIELD}
                   />
-                  {/* A cf-button that appears under a condition needs a label. */}
+                  {/* A cf-button inside a condition needs an aria-label. */}
                   <div role="group" aria-label="How often" style={CHOICES}>
                     {rhythms.map((every) => (
                       <cf-button
