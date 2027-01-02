@@ -55,6 +55,9 @@ interface State {
 
   /** The category for a line that is written by hand. */
   category: PerSession<Default<Category, "food">>;
+
+  /** How many lines of the book this tab shows. */
+  shown: PerSession<Default<number, 50>>;
 }
 
 const edit = handler<{ value: string }, State>(({ value }, s) => {
@@ -124,6 +127,16 @@ const strike = handler<{ purchase: Purchase }, State>(({ purchase }, s) => {
   s.book.remove(purchase);
 });
 
+/**
+ * The book grows for years, and a page that has too much to do is refused. So it
+ * sorts and shows only the lines that were written last.
+ */
+const MOST = 500;
+
+const showMore = handler<void, State>((_, s) => {
+  s.shown = Math.min(s.shown + 50, MOST);
+});
+
 /** Draws the share of a category in everything that was spent. */
 function barStyle(cents: number, total: number): string {
   const share = total > 0 ? Math.max(0, Math.round(100 * cents / total)) : 0;
@@ -141,8 +154,12 @@ export default pattern((s: PatternState<State>) => {
   const difference = reading !== undefined ? reading.totalCents - sum : 0;
 
   const categories: Category[] = ["food", "home", "health", "treats", "other"];
-  const total = s.book.reduce((all, purchase) => all + purchase.cents, 0);
-  const latestFirst = s.book.toSorted((a, b) =>
+  const spending = categories.map((category) => ({
+    category,
+    cents: spentOn(s.book, category),
+  }));
+  const total = spending.reduce((sum, one) => sum + one.cents, 0);
+  const latestFirst = s.book.slice(-MOST).toSorted((a, b) =>
     a.day < b.day ? 1 : a.day > b.day ? -1 : 0
   );
 
@@ -240,18 +257,18 @@ export default pattern((s: PatternState<State>) => {
           <section style="display:grid;gap:1.5rem">
             <h1 style="margin:0;font-size:1.25rem">What we bought</h1>
             <div style="display:grid;gap:0.5rem">
-              {categories.map((category) => (
+              {spending.map(({ category, cents }) => (
                 <div style="display:grid;grid-template-columns:4rem 1fr 4rem;align-items:center;gap:0.75rem">
                   <span>{category}</span>
-                  <div style={barStyle(spentOn(s.book, category), total)} />
+                  <div style={barStyle(cents, total)} />
                   <span style="text-align:right;font-variant-numeric:tabular-nums">
-                    {money(spentOn(s.book, category))}
+                    {money(cents)}
                   </span>
                 </div>
               ))}
             </div>
             <ul style="display:grid;margin:0;padding:0">
-              {latestFirst.map((purchase) => (
+              {latestFirst.slice(0, s.shown).map((purchase) => (
                 <li style="display:flex;align-items:center;gap:0.75rem;padding:0.5rem 0;border-top:1px solid var(--cf-theme-color-border)">
                   <span style="display:grid;flex:1">
                     <span>{purchase.item}</span>
@@ -274,6 +291,16 @@ export default pattern((s: PatternState<State>) => {
                 </li>
               ))}
             </ul>
+            {s.book.length > s.shown && (
+              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem">
+                <span>The latest {s.shown} of {s.book.length}</span>
+                {s.shown < MOST && (
+                  <cf-button variant="ghost" size="sm" onClick={showMore(s)}>
+                    Show more
+                  </cf-button>
+                )}
+              </div>
+            )}
             <div style="display:grid;gap:0.5rem">
               <h2 style="margin:0;font-size:1rem">Without a receipt</h2>
               <div style="display:flex;flex-wrap:wrap;gap:0.25rem">
