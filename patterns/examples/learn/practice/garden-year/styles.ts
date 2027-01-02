@@ -78,3 +78,5 @@ export const mutedStyle = "color:var(--cf-theme-color-text-muted)";
 export const choicesStyle =
   "display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem";
 export const numberStyle = "width:4.5rem;box-sizing:border-box";
+export const submitStyle =
+  "min-height:2.25rem;padding:0 1rem;border:none;border-radius:var(--cf-theme-border-radius);font-weight:600;cursor:pointer;background-color:var(--cf-theme-color-accent);color:var(--cf-theme-color-accent-foreground)";

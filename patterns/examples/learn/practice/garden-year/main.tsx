@@ -64,6 +64,7 @@ import {
   pictureStyle,
   seedPath,
   soilStyle,
+  submitStyle,
 } from "./styles.ts";
 
 export default pattern((s: PatternState<State>, { utcDay }) => {
@@ -377,7 +378,9 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
             >
               Start it in pots indoors
             </cf-checkbox>
-            <cf-button onClick={add(s)}>Add it to the beds</cf-button>
+            <button type="submit" style={submitStyle}>
+              Add it to the beds
+            </button>
           </form>
         </div>
       </cf-theme>
