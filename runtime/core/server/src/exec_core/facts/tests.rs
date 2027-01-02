@@ -315,8 +315,8 @@ fn a_control_belongs_to_the_step_that_its_handler_needs() {
 }
 
 #[test]
-fn a_control_that_copies_an_export_needs_the_server() {
+fn the_browser_runs_a_control_that_copies_an_export() {
     let page =
         page_of("{s.items.map(item => <button onClick={() => read({ item })}>Copy</button>)}");
-    assert_eq!(page.controls[0].step, Step::Server);
+    assert_eq!(page.controls[0].step, Step::Predicted);
 }
