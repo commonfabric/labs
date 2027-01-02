@@ -77,7 +77,7 @@ export const profiles = test("the name comes from the own profile", (t) => {
     ada.sends(home.join, { name: "Mom" }),
     ada.sends(profile.rename, { displayName: "Ada" }),
     ada.sees(home.people, [{ name: "Mom" }]),
-    ada.presses(button("Use the name in my profile, Ada", home)),
+    ada.sends(home.join, {}),
     ada.sees(home.people, [{ name: "Ada" }]),
     // A new name in the profile shows without another event here.
     ada.sends(profile.rename, { displayName: "Ada L." }),

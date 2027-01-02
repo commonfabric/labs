@@ -6,9 +6,9 @@
  * chore, it passes on to the next person.
  *
  * New here: the server says who sent an event and who looks at the page, each
- * person appears with the name from their own profile (see `../people.ts`), and
- * the role of a person decides what they may change. What the page stores and its
- * handlers are in `chores.ts`.
+ * person appears with the name from their own profile, and the role of a person
+ * decides what they may change. `../people.ts` stores the people, `../join.tsx`
+ * lets somebody join, and `chores.ts` has the chores and their handlers.
  */
 
 import {
@@ -19,7 +19,8 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import { join, nameIn, nameOf, pictureOf } from "../people.ts";
+import { Join } from "../join.tsx";
+import { join, nameOf, type Person, pictureOf } from "../people.ts";
 import {
   addChore,
   chooseEvery,
@@ -39,10 +40,14 @@ import {
   whoseTurn,
 } from "./turns.ts";
 
+/** Empty while nobody has joined. */
+function nameOfNext(next: Person | undefined): string {
+  return next === undefined ? "" : nameOf(next);
+}
+
 // `viewer` is the principal of whoever looks at the page.
 export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   const me = s.people.find((p) => p.principal === viewer);
-  const ownName = nameIn(s.profile, viewer);
 
   const list = s.chores.map((chore) => {
     const turns = s.turns.filter((t) => t.chore === chore);
@@ -51,7 +56,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
     return {
       chore,
       left: daysLeft(chore, turns, utcDay),
-      who: next === undefined ? "" : nameOf(next),
+      next,
       mine: next !== undefined && next.principal === viewer,
       undoable: last !== undefined && last.by === viewer &&
         dayOf(last) === utcDay,
@@ -67,7 +72,13 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   const isOwner = role === "owner";
   const canHelp = role === "owner" || role === "writer";
 
+  // A profile can be private, and all that a page computes after it has looked at
+  // a private value counts as private too. A button refuses such values, and then
+  // the page does not open. So this page does not read the viewer's profile. It
+  // hands it to `Join`, a part that shows the button "Join as Ben" or a field for
+  // a name. 26 shows how to write such parts.
   const joinHere = join(s);
+
   const done = finish(s);
   const takeBack = undo(s);
   const add = addChore(s);
@@ -79,7 +90,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
     chores: list.map((c) => ({
       chore: c.chore,
       title: c.chore.title,
-      who: c.who,
+      who: nameOfNext(c.next),
       left: c.left,
     })),
     join: joinHere,
@@ -114,79 +125,67 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
           </div>
 
           {!canHelp && <p style={quiet}>You can look, but not take turns.</p>}
-          {canHelp && me === undefined && (
-            <div style="display:grid;gap:0.5rem">
-              {ownName !== "" && (
-                <cf-button
-                  color="primary"
-                  variant="solid"
-                  size="lg"
-                  onClick={() => joinHere({})}
-                >
-                  Take turns as {ownName}
-                </cf-button>
-              )}
-              <cf-message-input
-                aria-label="Your name"
-                placeholder={ownName === ""
-                  ? "What does your family call you?"
-                  : "Or under another name"}
-                buttonText="Join"
-                oncf-send={(e) => joinHere({ name: e.message })}
-              />
-            </div>
-          )}
-          {me !== undefined && me.profile === undefined && ownName !== "" && (
-            <cf-button variant="ghost" size="sm" onClick={() => joinHere({})}>
-              Use the name in my profile, {ownName}
-            </cf-button>
-          )}
+          <Join
+            why="Join to take turns. Your family sees your name beside each chore."
+            people={s.people}
+            profile={s.profile}
+            join={joinHere}
+          />
 
           <h2 style={heading}>Today</h2>
           {due.length === 0 && (
             <p style="margin:0">Everything is done. Enjoy your day! 🎉</p>
           )}
-          {due.map((c) => (
-            <div style={cardStyle(c.mine)}>
-              <span style={big}>{c.chore.icon}</span>
-              <div style={grow}>
-                <strong>{c.chore.title}</strong>
-                <div style="font-size:0.875rem">{turnText(c.who, c.mine)}</div>
+          {due.map((c) => {
+            // The names of others can be private too, so the label comes first.
+            const label = `Done: ${c.chore.title}`;
+            return (
+              <div style={cardStyle(c.mine)}>
+                <span style={big}>{c.chore.icon}</span>
+                <div style={grow}>
+                  <strong>{c.chore.title}</strong>
+                  <div style="font-size:0.875rem">
+                    {turnText(nameOfNext(c.next), c.mine)}
+                  </div>
+                </div>
+                {me !== undefined && (
+                  <cf-button
+                    aria-label={label}
+                    color="primary"
+                    variant={c.mine ? "solid" : "outline"}
+                    onClick={() => done({ chore: c.chore })}
+                  >
+                    {c.mine ? "Done" : "I did it"}
+                  </cf-button>
+                )}
               </div>
-              {me !== undefined && (
-                <cf-button
-                  aria-label={`Done: ${c.chore.title}`}
-                  color="primary"
-                  variant={c.mine ? "solid" : "outline"}
-                  onClick={() => done({ chore: c.chore })}
-                >
-                  {c.mine ? "Done" : "I did it"}
-                </cf-button>
-              )}
-            </div>
-          ))}
+            );
+          })}
 
           {later.length > 0 && <h2 style={heading}>Later</h2>}
-          {later.map((c) => (
-            <div style="display:flex;align-items:center;gap:0.75rem;padding:0 1rem;min-height:2.5rem">
-              <span>{c.chore.icon}</span>
-              <div style={grow}>
-                {c.chore.title}
-                <div style={quiet}>
-                  {turnText(c.who, c.mine)} {inDays(c.left)}
+          {later.map((c) => {
+            const label = `Undo: ${c.chore.title}`;
+            return (
+              <div style="display:flex;align-items:center;gap:0.75rem;padding:0 1rem;min-height:2.5rem">
+                <span>{c.chore.icon}</span>
+                <div style={grow}>
+                  {c.chore.title}
+                  <div style={quiet}>
+                    {turnText(nameOfNext(c.next), c.mine)} {inDays(c.left)}
+                  </div>
                 </div>
+                {c.undoable && (
+                  <cf-button
+                    aria-label={label}
+                    variant="ghost"
+                    onClick={() => takeBack({ chore: c.chore })}
+                  >
+                    Undo
+                  </cf-button>
+                )}
               </div>
-              {c.undoable && (
-                <cf-button
-                  aria-label={`Undo: ${c.chore.title}`}
-                  variant="ghost"
-                  onClick={() => takeBack({ chore: c.chore })}
-                >
-                  Undo
-                </cf-button>
-              )}
-            </div>
-          ))}
+            );
+          })}
 
           {isOwner && (
             <details style="margin-top:1rem">

@@ -2,8 +2,9 @@
 /** @jsxImportSourceTypes @commonfabric/pattern-language */
 
 /**
- * The controls with which somebody joins a page, as an element for the pages
- * that use `People`. It shows nothing to a person who can only read.
+ * The controls with which somebody joins a page, under the name from their
+ * profile or under one that they type. 21 and the later examples with `People`
+ * use it as an element. It shows nothing to a person who can only read.
  *
  * It is a pattern of its own because a profile can be private. Everything that
  * a pattern computes after it has looked at a private value counts as private
