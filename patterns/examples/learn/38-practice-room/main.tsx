@@ -1,0 +1,397 @@
+/** @jsxImportSource @commonfabric/pattern-language */
+/** @jsxImportSourceTypes @commonfabric/pattern-language */
+
+/**
+ * A practice room for people who learn the same pieces. A metronome keeps the
+ * beat and measures the time, a log keeps what each person practiced, and each
+ * piece shows how far everybody is on the way to its tempo.
+ *
+ * New here: a guest frame, which is a small web page inside this one. It does
+ * the one thing that a native view cannot, a sound at an exact time. A contract
+ * names all that the two tell each other.
+ */
+
+import {
+  guest,
+  pattern,
+  type PatternState,
+  TITLE,
+  UI,
+} from "@commonfabric/pattern-language";
+
+import { join, nameIn, nameOf, type Person } from "../people.ts";
+import type { MetronomeContract } from "./contract.ts";
+import {
+  addPiece,
+  choose,
+  closeForm,
+  forget,
+  openForm,
+  pickBeats,
+  save,
+  setTempo,
+  slide,
+  type State,
+  stopped,
+  typeGoal,
+  typeMinutes,
+  typeNote,
+  typeTitle,
+} from "./handlers.ts";
+import {
+  ahead,
+  dayName,
+  duration,
+  FASTEST,
+  minutesBetween,
+  type Piece,
+  type Practice,
+  progress,
+  reached,
+  SLOWEST,
+  tempoName,
+} from "./practice.ts";
+
+/**
+ * The frame gets `tempo` and `beats` and can send `stopped`. It can read
+ * nothing else of this page, and it has no network.
+ */
+const Metronome = guest<MetronomeContract>({
+  document: "./index.html",
+  script: "./guest.js",
+});
+
+const CARD =
+  "display:grid;gap:0.9rem;padding:1.25rem;border:1px solid var(--cf-theme-color-border);border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-surface)";
+const COLUMN = "display:grid;gap:1rem;flex:1 1 20rem;min-width:0";
+const H2 = "margin:0;font-size:1.05rem;font-weight:600";
+const QUIET = "margin:0;color:var(--cf-theme-color-text-muted)";
+const ROW = "display:flex;flex-wrap:wrap;gap:0.6rem;align-items:center";
+
+/** People at the same tempo stand beside each other. */
+function markerStyle(percent: number, place: number): string {
+  return `position:absolute;top:0;margin-left:${
+    place * 0.9 - 0.75
+  }rem;transition:left 0.4s;left:${percent}%`;
+}
+
+/** Where everybody is on the way from the start of a piece to its goal. */
+const Track = pattern(
+  (s: PatternState<{ piece: Piece; people: Person[]; log: Practice[] }>) => ({
+    [UI]: (
+      <div style="position:relative;height:1.5rem;margin:0 1.4rem">
+        <div style="position:absolute;left:0;right:0;top:0.65rem;height:0.2rem;background-color:var(--cf-theme-color-border)" />
+        {s.people.map((person) => (
+          <div
+            style={markerStyle(
+              progress(s.piece, reached(s.log, s.piece, person)),
+              ahead(s.log, s.piece, s.people, person),
+            )}
+          >
+            <cf-avatar size="sm" name={nameOf(person)} />
+          </div>
+        ))}
+      </div>
+    ),
+  }),
+);
+
+/** One pixel for each minute of a day, up to half an hour. */
+function barStyle(minutes: number): string {
+  const height = Math.max(3, Math.min(32, minutes));
+  const color = minutes > 0 ? "primary" : "border";
+  return `width:0.55rem;border-radius:2px;height:${height}px;background-color:var(--cf-theme-color-${color})`;
+}
+
+function pieceStyle(chosen: boolean): string {
+  const line = chosen ? "var(--cf-theme-color-primary)" : "transparent";
+  const fill = chosen ? "var(--cf-theme-color-primary-subtle)" : "transparent";
+  return `display:flex;justify-content:space-between;gap:0.75rem;padding:0.5rem 0.7rem;text-align:left;color:inherit;cursor:pointer;border-radius:var(--cf-theme-border-radius);border:1px solid ${line};background-color:${fill}`;
+}
+
+export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
+  const own = nameIn(s.profile, viewer);
+  const me = s.people.find((p) => p.principal === viewer);
+  const piece = s.pieces.find((p) => p === s.chosen) ?? s.pieces.at(0);
+  // A tab that has not moved the metronome begins where its person left off.
+  const tempo = s.tempo ??
+    (piece === undefined ? 60 : reached(s.log, piece, me));
+  const beats = piece === undefined ? 4 : piece.beats;
+
+  const pick = choose(s);
+  const set = setTempo(s);
+  const store = save(s);
+  const drop = forget(s);
+  const add = addPiece(s);
+
+  return {
+    tempo,
+    beats,
+    pieces: s.pieces,
+    log: s.log,
+    minutes: s.minutes,
+    join: join(s),
+    choose: pick,
+    setTempo: set,
+    stopped: stopped(s),
+    save: store,
+    forget: drop,
+    [TITLE]: "Practice room",
+    [UI]: (
+      <cf-theme theme={{ accentColor: { light: "#8a4b1f", dark: "#eab07c" } }}>
+        <main style="display:grid;gap:1rem;max-width:62rem;margin:0 auto;padding:1.25rem 1rem 3rem">
+          <header style="display:flex;flex-wrap:wrap;gap:0.75rem;align-items:center;justify-content:space-between">
+            <h1 style="margin:0;font-size:1.6rem">Practice room</h1>
+            {me === undefined && own !== "" && (
+              <cf-button
+                variant="outline"
+                onClick={() => join(s)({})}
+              >
+                Join as {own}
+              </cf-button>
+            )}
+            {me === undefined && own === "" && (
+              <cf-input
+                aria-label="Your name"
+                placeholder="Your name, then Enter"
+                oncf-submit={(e) => join(s)({ name: e.value })}
+              />
+            )}
+          </header>
+
+          <div style="display:flex;flex-wrap:wrap;gap:1rem;align-items:flex-start">
+            <div style={COLUMN}>
+              <section style={CARD} aria-label="Metronome">
+                <h2 style={H2}>{piece?.title ?? "Metronome"}</h2>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem">
+                  <cf-button
+                    size="lg"
+                    variant="outline"
+                    aria-label="Slower"
+                    onClick={() =>
+                      set({ tempo: tempo - 4 })}
+                  >
+                    −4
+                  </cf-button>
+                  <p
+                    role="status"
+                    aria-label="Tempo"
+                    style="margin:0;text-align:center"
+                  >
+                    <strong style="display:block;font-size:3.25rem;line-height:1">
+                      {tempo}
+                    </strong>
+                    <span style={QUIET}>{tempoName(tempo)}</span>
+                  </p>
+                  <cf-button
+                    size="lg"
+                    variant="outline"
+                    aria-label="Faster"
+                    onClick={() => set({ tempo: tempo + 4 })}
+                  >
+                    +4
+                  </cf-button>
+                </div>
+                <cf-input
+                  type="range"
+                  aria-label="Beats in a minute"
+                  min={`${SLOWEST}`}
+                  max={`${FASTEST}`}
+                  value={`${tempo}`}
+                  oncf-input={(e) => slide(s)({ value: e.value })}
+                />
+                {
+                  /* A frame has no height of its own. The element around it
+                    gives it one. */
+                }
+                <div style="height:176px">
+                  <Metronome
+                    title="Metronome"
+                    tempo={tempo}
+                    beats={beats}
+                    onStopped={stopped(s)}
+                  />
+                </div>
+              </section>
+
+              <section style={CARD} aria-label="Log your practice">
+                <h2 style={H2}>Log your practice</h2>
+                <p style={QUIET}>
+                  {s.seconds > 0
+                    ? `The metronome ran for ${duration(s.seconds)}.`
+                    : "The metronome fills in the minutes when you stop it."}
+                  {" "}
+                  Your tempo is {tempo}.
+                </p>
+                <div style={ROW}>
+                  <cf-input
+                    type="number"
+                    aria-label="Minutes"
+                    placeholder="Minutes"
+                    value={s.minutes}
+                    oncf-input={(e) => typeMinutes(s)({ value: e.value })}
+                    style="width:7rem"
+                  />
+                  <cf-input
+                    aria-label="Note"
+                    placeholder="What to work on next"
+                    value={s.note}
+                    oncf-input={(e) => typeNote(s)({ value: e.value })}
+                    style="flex:1 1 12rem"
+                  />
+                </div>
+                {piece !== undefined && me !== undefined && (
+                  <cf-button
+                    color="primary"
+                    variant="solid"
+                    onClick={() => store({ piece, tempo })}
+                  >
+                    Save practice
+                  </cf-button>
+                )}
+                {me === undefined && (
+                  <p style={QUIET}>Join the room to keep a log.</p>
+                )}
+              </section>
+            </div>
+
+            <div style={COLUMN}>
+              <section style={CARD} aria-label="Pieces">
+                <h2 style={H2}>Pieces</h2>
+                {s.pieces.map((p) => (
+                  <div style="display:grid;gap:0.5rem">
+                    <button
+                      type="button"
+                      aria-label={`${p.title}, ${
+                        reached(s.log, p, me)
+                      } of ${p.goal}`}
+                      aria-pressed={p === piece}
+                      onClick={() => pick({ piece: p })}
+                      style={pieceStyle(p === piece)}
+                    >
+                      <strong>{p.title}</strong>
+                      <span style="white-space:nowrap">
+                        {reached(s.log, p, me)} of {p.goal}
+                      </span>
+                    </button>
+                    <Track piece={p} people={s.people} log={s.log} />
+                  </div>
+                ))}
+                {!s.adding && (
+                  <cf-button variant="ghost" onClick={openForm(s)}>
+                    Add a piece
+                  </cf-button>
+                )}
+                {s.adding && (
+                  <div style={ROW}>
+                    <cf-input
+                      aria-label="Title"
+                      placeholder="Title and composer"
+                      value={s.newTitle}
+                      oncf-input={(e) => typeTitle(s)({ value: e.value })}
+                      style="flex:1 1 100%"
+                    />
+                    <cf-input
+                      type="number"
+                      aria-label="Goal"
+                      placeholder="Goal tempo"
+                      value={s.newGoal}
+                      oncf-input={(e) => typeGoal(s)({ value: e.value })}
+                      style="width:8rem"
+                    />
+                    <select
+                      aria-label="Beats in a bar"
+                      value={s.newBeats}
+                      onChange={(e) => pickBeats(s)({ value: e.value })}
+                    >
+                      <option value="2">2 beats</option>
+                      <option value="3">3 beats</option>
+                      <option value="4">4 beats</option>
+                      <option value="6">6 beats</option>
+                    </select>
+                    <cf-button
+                      variant="outline"
+                      onClick={() => add({ start: tempo })}
+                    >
+                      Add
+                    </cf-button>
+                    <cf-button variant="ghost" onClick={closeForm(s)}>
+                      Cancel
+                    </cf-button>
+                    <p style={QUIET}>
+                      Everybody starts at {tempo}, the tempo of the metronome.
+                    </p>
+                  </div>
+                )}
+              </section>
+
+              {s.people.length > 0 && (
+                <section style={CARD} aria-label="The last seven days">
+                  <h2 style={H2}>The last seven days</h2>
+                  {s.people.map((person) => (
+                    <div style="display:flex;align-items:center;gap:0.6rem">
+                      <cf-avatar size="sm" name={nameOf(person)} />
+                      <span style="flex:1">{nameOf(person)}</span>
+                      <div
+                        aria-hidden="true"
+                        style="display:flex;align-items:flex-end;gap:3px;height:2rem"
+                      >
+                        {[6, 5, 4, 3, 2, 1, 0].map((ago) => (
+                          <span
+                            style={barStyle(
+                              minutesBetween(
+                                s.log,
+                                person,
+                                utcDay - ago,
+                                utcDay - ago,
+                              ),
+                            )}
+                          />
+                        ))}
+                      </div>
+                      <span style="min-width:4.5rem;text-align:right">
+                        {minutesBetween(s.log, person, utcDay - 6, utcDay)} min
+                      </span>
+                    </div>
+                  ))}
+                </section>
+              )}
+
+              {s.log.length > 0 && (
+                <section style={CARD} aria-label="Log">
+                  <h2 style={H2}>Log</h2>
+                  {s.log.toReversed().slice(0, 20).map((entry) => (
+                    <div style="display:flex;gap:0.6rem;align-items:flex-start">
+                      <cf-avatar size="sm" name={nameOf(entry.by)} />
+                      <div style="flex:1">
+                        <div>
+                          {nameOf(entry.by)}: {entry.piece.title}
+                        </div>
+                        <div style={QUIET}>
+                          {dayName(entry.day, utcDay)}, {entry.minutes} min at
+                          {" "}
+                          {entry.tempo}
+                        </div>
+                        {entry.note !== "" && <div>{entry.note}</div>}
+                      </div>
+                      {entry.by.principal === viewer && (
+                        <cf-button
+                          size="sm"
+                          variant="ghost"
+                          aria-label={`Remove ${entry.piece.title}`}
+                          onClick={() => drop({ entry })}
+                        >
+                          Remove
+                        </cf-button>
+                      )}
+                    </div>
+                  ))}
+                </section>
+              )}
+            </div>
+          </div>
+        </main>
+      </cf-theme>
+    ),
+  };
+});

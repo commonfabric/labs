@@ -1,0 +1,130 @@
+/** The state of the practice room and everything that changes it. */
+
+import {
+  type Default,
+  handler,
+  type PerSession,
+} from "@commonfabric/pattern-language";
+
+import type { People } from "../people.ts";
+import { FASTEST, type Piece, type Practice, SLOWEST } from "./practice.ts";
+
+export interface State extends People {
+  pieces: Default<Piece[], [
+    { title: "Minuet in G, Petzold"; beats: 3; start: 72; goal: 116 },
+    { title: "Prelude in C, Bach"; beats: 4; start: 48; goal: 69 },
+    { title: "Gymnopédie No. 1, Satie"; beats: 3; start: 54; goal: 72 },
+  ]>;
+  log: Default<Practice[], []>;
+
+  /** What this tab practices, and how fast. */
+  chosen: PerSession<Piece | undefined>;
+  tempo: PerSession<number | undefined>;
+
+  /** The entry that this tab is about to add to the log. */
+  seconds: PerSession<Default<number, 0>>;
+  minutes: PerSession<Default<string, "">>;
+  note: PerSession<Default<string, "">>;
+
+  /** The form for another piece. */
+  adding: PerSession<Default<boolean, false>>;
+  newTitle: PerSession<Default<string, "">>;
+  newGoal: PerSession<Default<string, "">>;
+  newBeats: PerSession<Default<string, "4">>;
+}
+
+export const choose = handler<{ piece: Piece }, State>(({ piece }, s) => {
+  s.chosen = piece;
+  s.tempo = undefined;
+});
+
+export const setTempo = handler<{ tempo: number }, State>(({ tempo }, s) => {
+  s.tempo = Math.max(SLOWEST, Math.min(FASTEST, Math.round(tempo)));
+});
+
+export const slide = handler<{ value: string }, State>(({ value }, s) => {
+  s.tempo = Number(value);
+});
+
+/**
+ * Takes the time from the frame. What a frame sends is input like any other, so
+ * the handler checks it.
+ */
+export const stopped = handler<{ seconds: number }, State>(({ seconds }, s) => {
+  if (!(seconds >= 0 && seconds <= 6 * 3600)) {
+    throw new Error("That is not the length of a practice.");
+  }
+  s.seconds = s.seconds + seconds;
+  s.minutes = `${Math.max(1, Math.round(s.seconds / 60))}`;
+});
+
+export const typeMinutes = handler<{ value: string }, State>(({ value }, s) => {
+  s.minutes = value;
+});
+
+export const typeNote = handler<{ value: string }, State>(({ value }, s) => {
+  s.note = value;
+});
+
+export const save = handler<{ piece: Piece; tempo: number }, State>(
+  ({ piece, tempo }, s, { issuer, utcDay }) => {
+    const me = s.people.find((p) => p.principal === issuer);
+    if (me === undefined) throw new Error("Join the room first.");
+    const minutes = Math.round(Number(s.minutes));
+    if (!(minutes >= 1 && minutes <= 600)) {
+      throw new Error("Enter how many minutes you practiced, such as 15.");
+    }
+    const note = s.note.trim();
+    s.log.push({ piece, by: me, minutes, tempo, note, day: utcDay });
+    s.seconds = 0;
+    s.minutes = "";
+    s.note = "";
+  },
+);
+
+export const forget = handler<{ entry: Practice }, State>(
+  ({ entry }, s, { issuer }) => {
+    if (entry.by.principal !== issuer) {
+      throw new Error("Only the person who practiced can remove this.");
+    }
+    s.log.remove(entry);
+  },
+);
+
+export const openForm = handler<void, State>((_, s) => {
+  s.adding = true;
+});
+
+export const closeForm = handler<void, State>((_, s) => {
+  s.adding = false;
+});
+
+export const typeTitle = handler<{ value: string }, State>(({ value }, s) => {
+  s.newTitle = value;
+});
+
+export const typeGoal = handler<{ value: string }, State>(({ value }, s) => {
+  s.newGoal = value;
+});
+
+export const pickBeats = handler<{ value: string }, State>(({ value }, s) => {
+  s.newBeats = value;
+});
+
+export const addPiece = handler<{ start: number }, State>(({ start }, s) => {
+  const title = s.newTitle.trim();
+  const goal = Math.round(Number(s.newGoal));
+  if (title === "") throw new Error("Enter the title of the piece.");
+  if (!(goal >= SLOWEST && goal <= FASTEST)) {
+    throw new Error("Enter a goal from 30 to 240 beats in a minute.");
+  }
+  s.pieces.push({
+    title,
+    beats: Number(s.newBeats),
+    start: Math.min(start, goal),
+    goal,
+  });
+  s.adding = false;
+  s.newTitle = "";
+  s.newGoal = "";
+});
