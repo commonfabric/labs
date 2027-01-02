@@ -17,19 +17,18 @@ const inputs = [
   "Cargo.lock",
   "Cargo.toml",
   "rust-toolchain.toml",
-  "wasm/build-browser.sh",
-  "wasm/layout.py",
-  "wasm/panics.py",
+  "wasm",
   ...[
     "abi",
+    "cose",
     "exec",
     "identity",
     "ir",
     "kernel",
     "oplib",
+    "protocol",
     "store",
     "verify",
-    "wasm",
   ]
     .flatMap((name) => [name + "/src", name + "/Cargo.toml"]),
 ].map((name) => join(core, name));

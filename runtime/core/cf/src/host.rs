@@ -232,7 +232,8 @@ fn stale(root: &Path, assets: &Path) -> Result<bool> {
         }
     }
     for package in [
-        "abi", "exec", "ir", "kernel", "oplib", "store", "verify", "wasm",
+        "abi", "cose", "exec", "identity", "ir", "kernel", "oplib", "protocol", "store", "verify",
+        "wasm",
     ] {
         let dir = core.join(package);
         if newer(&dir.join("src"), stamp)? || newer(&dir.join("Cargo.toml"), stamp)? {
