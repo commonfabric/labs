@@ -192,6 +192,6 @@ read.
 | 34 and 35 | yes | yes |
 | 36 and 37 | yes | yes |
 | 38 and 39 | yes | yes |
-| 40 | yes | |
+| 40 | yes | yes |
 | Practice, levels 1 to 4 | yes | |
 | Practice, levels 5 to 8 | | |
