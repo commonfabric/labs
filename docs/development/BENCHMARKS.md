@@ -370,7 +370,7 @@ trip and 15 Mbit/s, which also limits the download of the site's files.
 | Home | The click on "Create identity & sign in" | The tabs of the new Home |
 | Profile | The click that asks for a profile, and the one that confirms it | What each click leads to: the question, and the field for the name |
 | Name | The click on "Save name" | The name in the list of profiles |
-| Room | The clicks that prepare, ask for and confirm a FabriChat room | What each click leads to, the last being the link to the room |
+| Room | The clicks that prepare and ask for a FabriChat room, and the one that confirms it in a version that asks | What each click leads to, the last being the link to the room |
 | Enter | The navigation to the room | The field for a message |
 
 A step with several clicks has the sum of its waits. The time that a person needs
