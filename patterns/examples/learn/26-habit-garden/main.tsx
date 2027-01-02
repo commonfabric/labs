@@ -48,7 +48,7 @@ interface State {
   waterings: Default<Watering[], []>;
   profile?: Wish<InstanceRef<ProfileView>, "home", "profile">;
 
-  /** The seeds that this tab has in hand. */
+  /** The seeds that this person has chosen in this tab. */
   seeds: PerSession<Default<Kind, "sunflower">>;
   tidying: PerSession<Default<boolean, false>>;
 }
@@ -172,11 +172,13 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
             </p>
           </header>
           {s.habits.length === 0 && (
-            <p>The bed is empty. Sow the first habit.</p>
+            <p>The bed is empty. Each habit that you sow becomes a plant.</p>
           )}
           <ul style="margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));row-gap:2rem">
             {s.habits.map((habit) => {
-              const all = s.waterings.filter((one) => one.habit === habit);
+              const all = s.waterings.filter((one) =>
+                one.habit === habit
+              );
               const today = all.filter((one) => one.day === utcDay);
               return (
                 <li style="display:block">

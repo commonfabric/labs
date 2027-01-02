@@ -25,7 +25,7 @@ export const grows =
         ({ read }) => ({ habit: read(garden.habits)[0] }),
       ),
       ada.sees(garden.summary, "1 of 1 in bloom"),
-      // A second press on the same day takes only the own water back.
+      // A second press on the same day takes back only what Ben gave.
       ben.sends(
         garden.water,
         ({ read }) => ({ habit: read(garden.habits)[0] }),
@@ -37,7 +37,7 @@ export const grows =
 export const droops = test("a plant is thirsty after three dry days", (t) => {
   const ada = t.owner("Ada");
   const garden = HabitGarden({
-    habits: [{ name: "Floss", kind: "tulip", earlier: 0 }],
+    habits: [{ name: "Floss", kind: "tulip", earlier: 12 }],
   });
   return [
     ada.sends(garden.water, ({ read }) => ({ habit: read(garden.habits)[0] })),
@@ -46,7 +46,8 @@ export const droops = test("a plant is thirsty after three dry days", (t) => {
     wait({ days: 1 }),
     ada.sees(garden.summary, "0 of 1 in bloom, 1 thirsty"),
     ada.sends(garden.water, ({ read }) => ({ habit: read(garden.habits)[0] })),
-    ada.sees(garden.summary, "0 of 1 in bloom"),
+    // Watering on another day adds to the first time.
+    ada.sees(garden.summary, "1 of 1 in bloom"),
   ];
 });
 
