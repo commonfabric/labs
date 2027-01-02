@@ -7,12 +7,13 @@ export const writes = test("files the open page under its day", (t) => {
   const ada = t.owner("Ada");
   const journal = PocketJournal({ entries: [] });
   return [
-    ada.sends(journal.closePage, undefined).refused("handler"),
     ada.sends(journal.write, { text: "Baked bread." }),
     ada.sends(journal.write, { text: " It was flat." }),
     ada.sees(journal.page, "Baked bread. It was flat."),
     ada.presses(button("Close the page")),
     ada.sees(journal.page, ""),
+    // The second of two quick presses adds nothing.
+    ada.sends(journal.closePage, undefined),
     ada.sees(journal.entries, [{ text: "Baked bread. It was flat." }]),
 
     // A second page on the same day continues the first one.

@@ -56,16 +56,17 @@ interface State {
 }
 
 /**
- * How many of the entries that a search found the page shows. Marking the words
- * takes much work, and a common word is in hundreds of entries after two years.
- * Without a limit, such a search would need more work than a page may do.
+ * The page shows only this many of the entries that a search found. After two
+ * years, a common word is in hundreds of them, and marking it in all would be
+ * more work than a page may do.
  */
 const MOST = 20;
 
 /** Moves the open page into the journal. A day has only one entry. */
 const closePage = handler<void, State>((_, s, ctx) => {
   const text = s.page.trim();
-  if (text === "") throw new Error("The page is still empty.");
+  // The second of two quick presses finds the page empty.
+  if (text === "") return;
   const day = s.pageDay === "" ? dayFrom(ctx.utcDay) : s.pageDay;
   const entry = s.entries.find((one) => one.day === day);
   if (entry === undefined) {
@@ -104,10 +105,9 @@ const write = handler<{ text: string }, State>(({ text }, s) => {
 });
 
 /**
- * What to search for. Nearly every word of a journal begins with one of a few
- * letters. So somebody who types the first letters of "garden" would ask for more
- * work than a page may do. One or two letters from A to Z search for nothing yet.
- * In Chinese and Japanese, a word can be that short.
+ * What to search for. One or two letters from A to Z search for nothing yet,
+ * because so many words begin with them that the page would have to mark nearly
+ * every entry. In Chinese and Japanese, a word can be that short.
  */
 function searchable(query: string): string {
   const words = query.trim();
@@ -151,7 +151,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
           fontFamily: "Iowan Old Style, Palatino, Georgia, serif",
         }}
       >
-        <main style="box-sizing:border-box;display:flex;flex-wrap:wrap;align-items:flex-start;gap:2rem 3rem;width:100%;max-width:68rem;margin:0 auto;padding:1.5rem 1rem 3rem">
+        <div style="box-sizing:border-box;display:flex;flex-wrap:wrap;align-items:flex-start;gap:2rem 3rem;width:100%;max-width:68rem;margin:0 auto;padding:1.5rem 1rem 3rem">
           <section
             aria-label="Open page"
             style="box-sizing:border-box;flex:1 1 20rem;min-width:0;padding:1.25rem;background-color:var(--cf-theme-color-primary-subtle);border-radius:var(--cf-theme-border-radius)"
@@ -172,11 +172,11 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
               </div>
             </cf-theme>
             <div style="display:flex;flex-wrap:wrap;gap:0.75rem;align-items:center;justify-content:space-between;margin:0.75rem 0 0">
-              <cf-input
+              <input
                 type="date"
                 aria-label="Day of the page"
                 value={today}
-                oncf-change={(e) => setDay(s)({ day: e.value })}
+                onInput={(e) => setDay(s)({ day: e.value })}
               />
               <cf-button
                 color="primary"
@@ -245,7 +245,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                 </div>
               )}
           </section>
-        </main>
+        </div>
       </cf-theme>
     ),
   };
