@@ -939,10 +939,23 @@ impl Frame {
         counters: &mut EvalCounters,
     ) -> HostResult<MemberOutcome<Projection>> {
         let outcome = self.compute_member(decl, identity, labels, name, shape, counters);
-        match self.world.withheld.read() {
-            Some(source) => Ok(Err(Unreadable::Withheld(source))),
-            None => outcome,
+        if let Some(source) = self.world.withheld.read() {
+            return Ok(Err(Unreadable::Withheld(source)));
         }
+        let reason = match outcome? {
+            Err(Unreadable::Refused(reason)) => reason,
+            outcome => return Ok(outcome),
+        };
+        // Values that the reader may read can have decided the refusal, so its label
+        // covers them too (VIEW-83). Recording the labels of a computation doubles
+        // its cost, so only a refused one runs again for them.
+        let counters = &mut EvalCounters::default();
+        let (again, trace) = labels
+            .traced(|labels| self.compute_member(decl, identity, labels, name, shape, counters));
+        let _ = again?;
+        let decided = labels.met(&trace, self.session.clearance())?;
+        let reason = labels.join_ids(&reason, &decided)?;
+        Ok(Err(Unreadable::Refused(reason)))
     }
 
     /// Adds the rows that an export names. A reader in this space can already

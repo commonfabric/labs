@@ -9793,6 +9793,60 @@ export const Page=pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
+/// VIEW-83. Only the owner can read the switch, which decides whether `note` is
+/// the text that only another person can read. A handler of the owner asks for
+/// what it can have and stores an answer for everyone.
+#[tokio::test]
+async fn an_answer_about_a_member_keeps_the_readers_of_what_decided_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let board = r#"
+import {pattern,handler,type Confidential,type Default,type PatternState} from "@commonfabric/pattern-language";
+type Only<P>=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:P}];
+type State={hide:Confidential<Default<boolean,false>,Only<"OWNER">>;
+    text:Confidential<Default<string,"open">,Only<"OTHER">>};
+const turn=handler<{},State>((_,s)=>{s.hide=true;});
+export const Page=pattern((s:PatternState<State>)=>{
+    const note=s.hide ? s.text : "none";
+    return {turn:turn(s), note, loud:`${note}!`, text:s.text};
+});
+"#
+    .replace("OWNER", &did(&id(1)))
+    .replace("OTHER", &did(&id(2)));
+    let reader = r#"
+import {pattern,handler,isUnavailable,type Default,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type State={board:InstanceRef<{note:string;loud:string;text:string}>;count:Default<number,0>};
+const note=handler<{},State>((_,s)=>{if(isUnavailable(s.board.note)) s.count+=1; else s.count+=2;});
+const loud=handler<{},State>((_,s)=>{
+    const note=isUnavailable(s.board.note);
+    s.count+=note===isUnavailable(s.board.loud) ? 3 : 4;
+});
+const text=handler<{},State>((_,s)=>{if(isUnavailable(s.board.text)) s.count+=10;});
+export const Page=pattern((s:PatternState<State>)=>({
+    note:note(s), loud:loud(s), text:text(s), [UI]:<p>{`${s.count}`}</p>
+}));
+"#;
+    let lock = pattern(&mut owner, space, &board, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let page = pattern(&mut owner, space, reader, 3).await;
+    let inputs = [("board", Value::Ref(board.1))];
+    let app = instance(&mut owner, space, &page, 4, &inputs).await;
+    for (n, count) in [(5, "10"), (10, "20")] {
+        for (n, verb) in (n..).zip(["note", "loud"]) {
+            let event = unit_event(&mut owner, app, verb, n).await;
+            let reply = invoke(&mut owner, event).await;
+            let class = refusal_reason(&reply).class();
+            assert_eq!(class, ReasonClass::Policy, "{verb} {n}");
+        }
+        // No value that the owner can read decides about the text itself.
+        invoke_unit(&mut owner, app, "text", n + 2).await;
+        shows(open(&server, 1, app, &page).await, count);
+        invoke_unit(&mut owner, board, "turn", n + 3).await;
+    }
+    server.stop().await;
+}
+
 /// Shows what a handler can do with a value of another space on the same
 /// server, whose audience is the members of that space. It can use the value
 /// and return it, but not store it where the members of its own space read it.
