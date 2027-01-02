@@ -137,7 +137,7 @@ export const readsQuotes = test("reads fields in quotation marks", (t) => {
   return [
     ada.fills(
       field("Statement"),
-      '\ufeffDate,Payee,Amount\r\n2026-12-03,"Ferro, Pizza ""& Wine""","-1,037.50"\r\n\r\n2026-12-04,"Two\nlines",-3\r\n2026-12-05,Too,many,fields\r\n2026-12-06,"Never closed,-5',
+      '\ufeffDate,Payee,Amount\r\n2026-12-03,"Ferro, Pizza ""& Wine""","-1,037.50"\r\n\r\n2026-12-04,"Two\nlines",-3\r\n2026-12-05,Too,many,fields\r\nTotal\r\n2026-12-06,"Never closed,-5',
     ),
     ada.presses(button("Read it")),
     ada.sees(bank.found, [
@@ -151,8 +151,9 @@ export const readsQuotes = test("reads fields in quotation marks", (t) => {
     ]),
     ada.sees(bank.problems, [
       { place: "Line 6", reason: "It has 4 fields instead of 3." },
+      { place: "Line 7", reason: "It has 1 field instead of 3." },
       {
-        place: "Line 7",
+        place: "Line 8",
         reason: "A quotation mark opens here and never closes.",
       },
     ]),

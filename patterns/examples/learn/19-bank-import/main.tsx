@@ -353,6 +353,7 @@ export default pattern((s: PatternState<State>) => {
                     <cf-button
                       color="primary"
                       variant="solid"
+                      aria-label={`Save ${plural(s.found.length, "payment")}`}
                       onClick={save(s)}
                     >
                       Save {plural(s.found.length, "payment")}

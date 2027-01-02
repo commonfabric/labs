@@ -1,5 +1,6 @@
 import { decode } from "@commonfabric/pattern-language";
 import { readCsv } from "./csv.ts";
+import { plural } from "./format.ts";
 
 export type Category =
   | "Groceries"
@@ -143,7 +144,9 @@ function fromCsv(text: string): Entries {
     } else if (fields.length !== names.length) {
       mistakes.push({
         place,
-        reason: `It has ${fields.length} fields instead of ${names.length}.`,
+        reason: `It has ${
+          plural(fields.length, "field")
+        } instead of ${names.length}.`,
       });
     } else {
       entries.push({
