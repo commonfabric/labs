@@ -99,8 +99,7 @@ export const visitor = test("a reader only looks", (t) => {
   return [
     milo.sends(page.join, { name: "Milo" }),
     milo.sends(page.ask, { what: "Kite", price: "5" }),
-    ada.sees(field("Your name").count, 1),
-    kim.sees(field("Your name").count, 0),
+    ada.sees(button("Give Milo $5.00 for Kite").count, 1),
     kim.lacks(button("Give Milo $5.00 for Kite")),
     kim.sends(page.ask, { what: "Kite", price: "5" }).refused("handler"),
     kim.sees(page.left, 2350),

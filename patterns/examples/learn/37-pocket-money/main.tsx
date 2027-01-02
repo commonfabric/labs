@@ -23,7 +23,7 @@
  *   that works for a parent can do it.
  * - An owner can install a version with other words on the button, or one that
  *   keeps its purchases in a new list without the condition.
- * - Somebody without a profile types their own name, and could type another
+ * - Anybody can join under a name that they type, and could type another
  *   person's.
  * - The server believes what the parent's browser reports about the button and
  *   the press. It cannot know who sat in front of it.
@@ -43,7 +43,8 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import { join, nameIn, nameOf, type People } from "../people.ts";
+import { Join } from "../join.tsx";
+import { join, nameOf, type People } from "../people.ts";
 import { Jar } from "./jar.tsx";
 import { centsIn, dollars } from "./money.ts";
 
@@ -191,7 +192,6 @@ const LINE = "display:flex;justify-content:space-between;gap:1rem";
 
 export default pattern((s: PatternState<State>, { viewer }) => {
   const me = s.people.find((person) => person.principal === viewer);
-  const ownName = nameIn(s.profile, viewer);
   const role = myRole();
   const isParent = role === "owner";
   const canWrite = role === "owner" || role === "writer";
@@ -217,34 +217,12 @@ export default pattern((s: PatternState<State>, { viewer }) => {
           {!canWrite && (
             <p style={QUIET}>You can look at the jar, but not ask.</p>
           )}
-          {canWrite && me === undefined && (
-            <section aria-label="Join" style={CARD}>
-              <p style="margin:0">
-                Join first, so that the others see who asks and who approves.
-              </p>
-              {ownName === ""
-                ? (
-                  <cf-message-input
-                    aria-label="Your name"
-                    placeholder="Your name"
-                    buttonText="Join"
-                    oncf-send={(e) => join(s)({ name: e.message })}
-                  />
-                )
-                : (
-                  <div>
-                    <cf-button
-                      color="primary"
-                      variant="solid"
-                      size="lg"
-                      onClick={() => join(s)({})}
-                    >
-                      Join as {ownName}
-                    </cf-button>
-                  </div>
-                )}
-            </section>
-          )}
+          <Join
+            why="Join first, so that the others see who asks and who approves."
+            people={s.people}
+            profile={s.profile}
+            join={join(s)}
+          />
 
           <div style="display:flex;flex-wrap:wrap;align-items:flex-start;gap:1.25rem">
             <section
