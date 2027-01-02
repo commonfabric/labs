@@ -64,11 +64,18 @@ interface Entry {
   awake: string;
 }
 
+/**
+ * The event has what the page showed. That can lack the last key if somebody
+ * presses right after typing it, so what the fields hold comes first.
+ */
 const save = handler<Entry, State>((e, s, { utcDay }) => {
-  if (e.morning === "" || e.asleep === "" || e.awake === "") {
+  const day = s.morning ?? e.morning;
+  const from = s.asleep ?? e.asleep;
+  const to = s.awake ?? e.awake;
+  if (day === "" || from === "" || to === "") {
     throw new Error("Enter the day and both times.");
   }
-  const date = Temporal.PlainDate.from(e.morning);
+  const date = Temporal.PlainDate.from(day);
   // `utcDay` is the day in UTC. When somebody in Sydney gets up, the day there
   // is often one day ahead of it, so the handler takes that day as well.
   if (Temporal.PlainDate.compare(date, dateOf(utcDay + 1)) > 0) {
@@ -78,8 +85,8 @@ const save = handler<Entry, State>((e, s, { utcDay }) => {
   if (date.year < 1900) {
     throw new Error("Write all four digits of the year.");
   }
-  const awake = minutesOf(e.awake);
-  const time = minutesOf(e.asleep);
+  const awake = minutesOf(to);
+  const time = minutesOf(from);
   // Somebody who woke up at 6:45 and fell asleep at 22:45 did so the day before.
   const asleep = time > awake ? time - 1440 : time;
   const hours = (awake - asleep) / 60;
