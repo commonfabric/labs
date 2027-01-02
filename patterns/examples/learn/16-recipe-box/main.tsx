@@ -42,6 +42,9 @@ interface Recipe {
 interface State {
   recipes: Default<Recipe[], Starters>;
 
+  /** The text of the recipe that was thrown away last, so that it can come back. */
+  thrownAway?: string;
+
   /** The recipe on the page. Without one, the page shows the whole box. */
   open: PerSession<Recipe | undefined>;
 
@@ -95,9 +98,16 @@ const save = handler<{ text: string }, State>(({ text }, s) => {
 });
 
 const removeRecipe = handler<{ recipe: Recipe }, State>(({ recipe }, s) => {
+  s.thrownAway = recipe.text;
   s.recipes.remove(recipe);
   s.open = undefined;
   s.draft = undefined;
+});
+
+const putBack = handler<void, State>((_, s) => {
+  if (s.thrownAway === undefined) return;
+  s.recipes.push({ text: s.thrownAway });
+  s.thrownAway = undefined;
 });
 
 export default pattern((s: PatternState<State>) => {
@@ -118,7 +128,7 @@ export default pattern((s: PatternState<State>) => {
     [TITLE]: open === undefined ? "Recipe box" : titleOf(text),
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#a63d1c", dark: "#f2a07f" } }}>
-        <main style="box-sizing:border-box;width:100%;max-width:60rem;margin:0 auto;padding:1.5rem 1rem 3rem">
+        <div style="box-sizing:border-box;width:100%;max-width:60rem;margin:0 auto;padding:1.5rem 1rem 3rem">
           {s.draft !== undefined
             ? (
               <section style="display:grid;gap:0.75rem">
@@ -176,6 +186,17 @@ export default pattern((s: PatternState<State>) => {
                     Write a recipe
                   </cf-button>
                 </div>
+                {s.thrownAway !== undefined && (
+                  <p
+                    role="status"
+                    style="display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem;margin:0 0 1rem"
+                  >
+                    {titleOf(s.thrownAway)} is thrown away.
+                    <cf-button variant="outline" onClick={putBack(s)}>
+                      Undo
+                    </cf-button>
+                  </p>
+                )}
                 <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(15rem,1fr));gap:1rem">
                   {s.recipes.map((recipe) => (
                     <button
@@ -274,7 +295,7 @@ export default pattern((s: PatternState<State>) => {
                 </div>
               </article>
             )}
-        </main>
+        </div>
       </cf-theme>
     ),
   };

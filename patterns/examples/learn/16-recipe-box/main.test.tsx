@@ -82,6 +82,22 @@ export const counts = test("counts each press for one more person", (t) => {
   ];
 });
 
+export const keepsOnce = test("two quick presses keep one recipe", (t) => {
+  const ada = t.owner("Ada");
+  const box = RecipeBox({ recipes: [] });
+  return [
+    ada.sends(box.save, {
+      text:
+        "# Oats\nServes 1\n\n## Ingredients\n- 50 g oats\n\n## Method\n1. Soak.",
+    }),
+    ada.sends(box.save, {
+      text:
+        "# Oats\nServes 1\n\n## Ingredients\n- 50 g oats\n\n## Method\n1. Soak.",
+    }),
+    ada.sees(box.titles, ["Oats"]),
+  ];
+});
+
 export const writes = test("keeps a recipe once it is complete", (t) => {
   const ada = t.owner("Ada");
   const box = RecipeBox({ recipes: [] });
@@ -107,5 +123,8 @@ export const writes = test("keeps a recipe once it is complete", (t) => {
     ada.presses(button("Change the recipe")),
     ada.presses(button("Throw it away")),
     ada.sees(box.titles, []),
+    ada.presses(button("Undo")),
+    ada.sees(box.titles, ["Rice pudding"]),
+    ada.lacks(button("Undo")),
   ];
 });
