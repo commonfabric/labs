@@ -50,8 +50,8 @@ interface State {
   wasted: Default<number, 0>;
   usuals: Default<Usual[], StartingUsuals>;
 
-  // What this tab has typed into the field for other food.
-  name: PerSession<Default<string, "">>;
+  /** The food whose buttons this tab shows. */
+  open: PerSession<Food | undefined>;
 }
 
 /**
@@ -67,16 +67,12 @@ const putIn = handler<{ usual: Usual }, State>(({ usual }, s, { time }) => {
   s.foods.push({ usual, useBy: useByIn(usual.days, time) });
 });
 
-const typeName = handler<{ value: string }, State>((e, s) => {
-  s.name = e.value;
-});
-
 /**
  * New food gets three days, which the buttons beside it can change. From then
  * on, its name is a button too.
  */
-const putInOther = handler<void, State>((_, s, { time }) => {
-  const name = s.name.trim();
+const putInOther = handler<{ name: string }, State>((e, s, { time }) => {
+  const name = e.name.trim();
   if (name === "") throw new Error("What is it?");
   if (name.length > 40) throw new Error("Use a name that fits on a button.");
   if (!s.usuals.some((usual) => usual.name === name)) {
@@ -85,7 +81,10 @@ const putInOther = handler<void, State>((_, s, { time }) => {
   const usual = s.usuals.find((usual) => usual.name === name);
   if (usual === undefined) return;
   s.foods.push({ usual, useBy: useByIn(usual.days, time) });
-  s.name = "";
+});
+
+const select = handler<{ food: Food }, State>(({ food }, s) => {
+  s.open = food;
 });
 
 /** For food whose label names another day. */
@@ -93,7 +92,11 @@ const move = handler<{ food: Food; days: number }, State>(({ food, days }) => {
   food.useBy = food.useBy + days * DAY;
 });
 
-/** Takes food out, and keeps a copy of it for `undo`. */
+/**
+ * Takes food out, and keeps a copy of it for `undo`. The next food moves up under
+ * the pointer. It has no buttons until somebody presses it, so the second press
+ * of a double click does not take it out too.
+ */
 const takeOut = handler<{ food: Food; eaten: boolean }, State>(
   ({ food, eaten }, s) => {
     // Somebody else may have taken it out a moment ago.
@@ -102,6 +105,7 @@ const takeOut = handler<{ food: Food; eaten: boolean }, State>(
     if (eaten) s.eaten += 1;
     else s.wasted += 1;
     s.foods.remove(food);
+    s.open = undefined;
   },
 );
 
@@ -142,7 +146,7 @@ export default pattern((s: PatternState<State>, { time }) => {
     [TITLE]: "Use it up",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#2b7a4b", dark: "#8fd6a8" } }}>
-        <main style="overflow-wrap:anywhere;grid-template-columns:minmax(0, 1fr);max-width:36rem;margin:0 auto;padding:1.5rem 1rem 3rem;display:grid;gap:1.5rem">
+        <div style="overflow-wrap:anywhere;grid-template-columns:minmax(0, 1fr);max-width:36rem;margin:0 auto;padding:1.5rem 1rem 3rem;display:grid;gap:1.5rem">
           <header style="display:grid;gap:0.25rem">
             <h1 style="margin:0;font-size:1rem;font-weight:600;color:var(--cf-theme-color-text-muted)">
               Use it up
@@ -152,6 +156,11 @@ export default pattern((s: PatternState<State>, { time }) => {
                 ? "What is in your fridge?"
                 : advice(first.name, first.left)}
             </p>
+            {first !== undefined && s.open === undefined && (
+              <p style="margin:0;color:var(--cf-theme-color-text-muted)">
+                Press a food to take it out or to change its day.
+              </p>
+            )}
           </header>
 
           {unused && (
@@ -179,59 +188,67 @@ export default pattern((s: PatternState<State>, { time }) => {
           {shelf.map((row) => (
             <article
               aria-label={row.name}
-              style="display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem 1rem"
+              style="display:grid;gap:0.5rem"
             >
-              <div style="flex:1 1 11rem;min-width:0;display:flex;align-items:center;gap:0.75rem">
+              <button
+                type="button"
+                aria-label={`Change ${row.name}`}
+                aria-expanded={row.food === s.open}
+                style="display:flex;align-items:center;gap:0.75rem;padding:0;border:0;background:transparent;color:inherit;font-family:inherit;font-size:1rem;text-align:left;cursor:pointer"
+                onClick={() => select(s)({ food: row.food })}
+              >
                 <span aria-hidden="true" style="font-size:2rem;line-height:1">
                   {row.picture}
                 </span>
-                <div style="flex:1;min-width:0;display:grid;gap:0.25rem">
-                  <div style="display:flex;justify-content:space-between;gap:0.5rem">
+                <span style="flex:1;min-width:0;display:grid;gap:0.25rem">
+                  <span style="display:flex;justify-content:space-between;gap:0.5rem">
                     <strong>{row.name}</strong>
                     <span style="font-size:0.875rem;white-space:nowrap">
                       {timeLeft(row.left)}
                     </span>
-                  </div>
-                  <div style="height:0.375rem;border-radius:1rem;overflow:hidden;background-color:var(--cf-theme-color-border)">
-                    <div style={barStyle(row.left, row.days)} />
-                  </div>
+                  </span>
+                  <span style="display:block;height:0.375rem;border-radius:1rem;overflow:hidden;background-color:var(--cf-theme-color-border)">
+                    <span style={barStyle(row.left, row.days)} />
+                  </span>
+                </span>
+              </button>
+              {row.food === s.open && (
+                <div style="display:flex;flex-wrap:wrap;justify-content:flex-end;gap:0.25rem">
+                  <cf-button
+                    color="neutral"
+                    variant="ghost"
+                    aria-label={`One day less for ${row.name}`}
+                    onClick={() =>
+                      move(s)({ food: row.food, days: -1 })}
+                  >
+                    −1 day
+                  </cf-button>
+                  <cf-button
+                    color="neutral"
+                    variant="ghost"
+                    aria-label={`One day more for ${row.name}`}
+                    onClick={() => move(s)({ food: row.food, days: 1 })}
+                  >
+                    +1 day
+                  </cf-button>
+                  <cf-button
+                    color="accent"
+                    variant="solid"
+                    aria-label={`${row.name}: eaten`}
+                    onClick={() => takeOut(s)({ food: row.food, eaten: true })}
+                  >
+                    Eaten
+                  </cf-button>
+                  <cf-button
+                    color="neutral"
+                    variant="outline"
+                    aria-label={`${row.name}: thrown away`}
+                    onClick={() => takeOut(s)({ food: row.food, eaten: false })}
+                  >
+                    Thrown away
+                  </cf-button>
                 </div>
-              </div>
-              <div style="display:flex;gap:0.25rem">
-                <cf-button
-                  color="neutral"
-                  variant="ghost"
-                  aria-label={`One day less for ${row.name}`}
-                  onClick={() => move(s)({ food: row.food, days: -1 })}
-                >
-                  −1 day
-                </cf-button>
-                <cf-button
-                  color="neutral"
-                  variant="ghost"
-                  aria-label={`One day more for ${row.name}`}
-                  onClick={() =>
-                    move(s)({ food: row.food, days: 1 })}
-                >
-                  +1 day
-                </cf-button>
-                <cf-button
-                  color="accent"
-                  variant="solid"
-                  aria-label={`${row.name}: eaten`}
-                  onClick={() => takeOut(s)({ food: row.food, eaten: true })}
-                >
-                  Eaten
-                </cf-button>
-                <cf-button
-                  color="neutral"
-                  variant="outline"
-                  aria-label={`${row.name}: thrown away`}
-                  onClick={() => takeOut(s)({ food: row.food, eaten: false })}
-                >
-                  Thrown away
-                </cf-button>
-              </div>
+              )}
             </article>
           ))}
 
@@ -268,23 +285,14 @@ export default pattern((s: PatternState<State>, { time }) => {
                 </cf-button>
               ))}
             </div>
-            <form
-              role="form"
-              aria-label="Put in something else"
-              onSubmit={putInOther(s)}
-              style="display:flex;gap:0.5rem"
-            >
-              <input
-                aria-label="Something else"
-                placeholder="Something else"
-                value={s.name}
-                onInput={typeName(s)}
-                style="flex:1;min-width:0"
-              />
-              <button type="submit">Put in</button>
-            </form>
+            <cf-message-input
+              aria-label="Something else"
+              placeholder="Something else"
+              buttonText="Put in"
+              oncf-send={(e) => putInOther(s)({ name: e.message })}
+            />
           </section>
-        </main>
+        </div>
       </cf-theme>
     ),
   };

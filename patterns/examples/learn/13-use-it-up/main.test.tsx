@@ -1,12 +1,6 @@
 /** Only `wait` moves the clock of a test, so food grows old in these tests. */
 
-import {
-  button,
-  control,
-  field,
-  test,
-  wait,
-} from "@commonfabric/pattern-language/test";
+import { button, field, test, wait } from "@commonfabric/pattern-language/test";
 import UseItUp from "./main.tsx";
 
 export const sorts = test("puts what expires first at the top", (t) => {
@@ -35,6 +29,8 @@ export const ages = test("grows more urgent as time passes", (t) => {
     ada.sees(fridge.advice, "Eat today: Chicken"),
     wait({ hours: 24 }),
     ada.sees(fridge.advice, "Look and smell first: Chicken"),
+    ada.lacks(button("Chicken: eaten")),
+    ada.presses(button("Change Chicken")),
     ada.presses(button("One day more for Chicken")),
     ada.sees(fridge.advice, "Eat today: Chicken"),
   ];
@@ -62,6 +58,7 @@ export const takesBack = test("takes back the last removal", (t) => {
   return [
     ada.presses(button("Put in Milk")),
     wait({ days: 2 }),
+    ada.presses(button("Change Milk")),
     ada.presses(button("Milk: thrown away")),
     ada.sees(fridge.shelf, []),
     ada.sees(fridge.wasted, 1),
@@ -70,8 +67,23 @@ export const takesBack = test("takes back the last removal", (t) => {
     ada.sees(fridge.shelf, [{ name: "Milk", left: "5 days left" }]),
     ada.sees(fridge.wasted, 0),
     ada.lacks(button("Undo")),
+    ada.presses(button("Change Milk")),
     ada.presses(button("Milk: eaten")),
     ada.sees(fridge.eaten, 1),
+  ];
+});
+
+export const oneAtATime = test("takes out one food at a time", (t) => {
+  const ada = t.owner("Ada");
+  const fridge = UseItUp({});
+  return [
+    ada.presses(button("Put in Fish")),
+    ada.presses(button("Put in Milk")),
+    ada.presses(button("Change Fish")),
+    ada.presses(button("Fish: eaten")),
+    // Milk is now where Fish was, and it has no buttons yet.
+    ada.lacks(button("Milk: eaten")),
+    ada.sees(fridge.shelf, [{ name: "Milk" }]),
   ];
 });
 
@@ -79,14 +91,13 @@ export const learns = test("offers new food as a button afterwards", (t) => {
   const ada = t.owner("Ada");
   const fridge = UseItUp({});
   return [
-    ada.presses(control("form", "Put in something else")).refused("handler"),
     ada.fills(
       field("Something else"),
       "Hummus with far more words than fit on one button",
     ),
-    ada.presses(control("form", "Put in something else")).refused("handler"),
+    ada.presses(field("Something else")).refused("handler"),
     ada.fills(field("Something else"), "Hummus"),
-    ada.presses(control("form", "Put in something else")),
+    ada.presses(field("Something else")),
     ada.presses(button("Put in Hummus")),
     ada.sees(fridge.shelf, [
       { name: "Hummus", left: "3 days left" },
