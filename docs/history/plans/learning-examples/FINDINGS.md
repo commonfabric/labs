@@ -793,7 +793,8 @@ Notes: [b40](notes/b40.md), [b34-35](notes/b34-35.md),
 
 ### 13. `cf-button` has a wrong name or none for a screen reader
 
-**What happens.** A button whose text is computed keeps its first name. After
+**What happens.** A button whose text is computed keeps its first name, because
+the page changes the characters in the text node that is there. After
 three presses the page shows "Save practice at 84", and a screen reader says
 "Save practice at 72". A button that appears later, under a condition, can have
 no name. On a reviewed button with `discloses`, the name then has the new text
@@ -1044,10 +1045,10 @@ repository have the first form on values that look shared (read only):
 and `showcase/line-4-is-bruno/handlers.ts`.
 
 **What the examples do.** A tick sends the new value, `tick({ item, done:
-!item.done })`. A counter sends the step, and the handler adds it to the stored
-number. A press that must count once sends a number that the page showed, and
-the handler ignores it if the stored number has gone on: `if (attempt !==
-s.attempt) return;` (32).
+!item.done })`, and the handler stores it, `item.done = done`. A counter sends
+the step, and the handler adds it to the stored number. A press that must count
+once sends a number that the page showed, and the handler ignores it if the
+stored number has gone on: `if (attempt !== s.attempt) return;` (32).
 
 **Confirmed** in a browser on a server: with two browsers for 06 in two notes,
 by one run each for 10 and 38, and with a count of the requests for 32 and 33.
@@ -1055,7 +1056,10 @@ For the others the check in the source is the only record. The fourth case was
 run in a browser, with both forms in turn on one server; `cf test` shows no
 difference.
 
-**Cause of the fourth case.** Not known. CLIENT-141 would explain the loss
+**Cause of the fourth case.** Not known. The compiler gives the two forms
+different plans: they differ in what the handler is said to read and write, and
+in the event of the button (compared with `commonfabric-compiler --compare`).
+CLIENT-141 would explain the loss
 without a message (read, not traced): a press waits if the page computed one of
 its arguments from a field that an unanswered press can change. If the argument
 has changed after the answer, nothing is sent, and for the same control with the
@@ -1228,7 +1232,7 @@ section](#security-and-privacy).
 | A private row cannot refer to a row of a public list under `listWithSkip` (36) | store the name and the principal | twice | [b36-37](notes/b36-37.md) |
 | An optional field that the offer lacks makes a wish read as absent, without a message | export every field | once | [v21-22](notes/v21-22.md) |
 | About ten patterns each declare `ProfileView` and the check of its person | export both from the package | read | [b21-22](notes/b21-22.md) |
-| When a shared row is removed, the `PerUser` rows of others that refer to it stay, and nobody can remove them (18) | filter with `includes` | once | [v16-18](notes/v16-18.md) |
+| When a shared row is removed, the `PerUser` rows of others that refer to it stay, and nobody can remove them (18) | filter with a `Set` of the shared rows, or with `includes` if there are few | once | [v16-18](notes/v16-18.md) |
 | After `cf undo`, the row of an event is gone, and its entry stays in a list that a later event has extended. In `flat-hunt` the list then said that all had rated, and a rating was missing | the next handler repairs the list | twice, on a server | [flat](notes/flat.md) |
 | After an owner has changed a role, a press is refused, and `cf call` of the same verb is not (`message-in-a-bottle`) | none | once, cause not found | [vp8](notes/vp8.md) |
 | The button "Public profile" shows "Membership change unavailable" in a space made with `cf create`. `ui/src/v2/components/access.ts:34` | `cf` | twice | [b21-22](notes/b21-22.md) |
@@ -1255,7 +1259,7 @@ section](#security-and-privacy).
 | `run.pending` is true before anything was asked, so the guide's example says "Working" at once | `asked && run.pending` | twice | [b34-35](notes/b34-35.md) |
 | Two people with the same prompt and key get one answer (33) | put the person into the key | twice | [b31-33](notes/b31-33.md) |
 | An answer that does not fit gives "The model stopped while the run owed something." | none | once | [v34-35](notes/v34-35.md) |
-| A pattern cannot fetch a typed address, because a service has one origin (`reading-digest`) | copy the text | read | [p7](notes/p7.md) |
+| A pattern cannot fetch an address on any site that a person types, because a service has one origin (`reading-digest`). It can compute a path on that origin (31) | copy the text | read | [p7](notes/p7.md) |
 | A handler with several expressions over a pasted text was refused at 8,000 Chinese characters | cut first | once | [p7](notes/p7.md) |
 | A tool from another space is refused with `unsupported` (29) | the same space | once | [v28-30](notes/v28-30.md) |
 
@@ -1458,7 +1462,7 @@ could link from its start.
 | Write the entry | A tick sends the new value, a counter sends the step, and a press that counts once sends a number that the page showed (finding 20) |
 | New: Buttons in a list | The four ways to keep the second press of a double click away from the next row (finding 4) |
 | Write the entry | The third parameter of a handler: `time`, `utcDay`, `random`, `issuer` |
-| Write the entry | What is refused before a handler runs: an unknown name of a union, a missing or unknown argument, `NaN`, and an event of more than 65,536 bytes. What the handler has to check: a fraction, 0, a negative number, `1e300`, and a text of 60,000 characters ([q4](notes/q4.md)) |
+| Write the entry | What is refused before a handler runs: an unknown name of a union, a missing or unknown argument, `NaN`, and an event of more than 65,536 bytes. What the handler has to check: a fraction, 0, a negative number, `1e300`, and a text of 60,000 ASCII characters ([q4](notes/q4.md)) |
 | Write the entry | The arrow of an event holds one call. `push` takes no spread. A function that adds rows stands in the handler |
 | Write the entry | A function that changes the state takes `PatternState<State>` |
 | Write the entry | `<main>` is already on the page of the host |

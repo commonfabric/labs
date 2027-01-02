@@ -30,8 +30,16 @@ export default pattern((s: PatternState<State>) => ({
 }));
 ```
 
-The message speaks of callbacks and comparators, and the code has neither. The
-object is written in the attribute instead. The guide should say where its
+The message speaks of callbacks and comparators, and the code has neither. This
+works, with the object written in the attribute:
+
+```text
+<cf-theme theme={{ accentColor: { light: "#2a7fb8", dark: "#7cc4ee" } }}>
+  <p>{s.glasses}</p>
+</cf-theme>
+```
+
+The guide should say where its
 constant belongs, or the compiler should accept a constant made of literals.
 
 Confirmed by a second run.

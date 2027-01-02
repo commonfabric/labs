@@ -192,8 +192,9 @@ Checked: run, on 2027-01-01 and 2027-01-02, with Ben as a writer and Ada as the
 owner. Both joined under typed names with private profiles, published them, took
 the names from the profiles, and made them private again.
 
-21 did not open for Ada, an owner with a private profile, because of the chores that
-only an owner can change. 21, 22 and the tool library did not open after the last
-step. 21 to 26, 28, 30, 36 to 39, potluck and the tool library use `Join` now and
-passed all steps. 27 and 29 show no names. 28 and 30 no longer keep a profile in
-their own rows, so a name appears only once the person has joined.
+Before the repairs, 21 did not open for Ada, an owner with a private profile, because
+of the chores that only an owner can change, and 21, 22 and the tool library did not
+open after the last step. After the repairs, 21 to 26, 28, 30, 36 to 39, potluck and
+the tool library use `Join`, and passed all steps, also the last one. 27 and 29 show
+no names. 28 and 30 no longer keep a profile in their own rows, so a name appears only
+once the person has joined.

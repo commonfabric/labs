@@ -23,7 +23,9 @@ or a constant made from it in the callback.
 The rule: a list of rows inside another list cannot read an outer value, neither
 in its `filter`, nor in the elements of its `map`, nor in an event there. It makes
 no difference which kind the outer list has. An inner list that is written out in
-the source can read outer values everywhere.
+the source can read outer values in its elements and events, if it is mapped
+directly. `filter` and `toSorted` on such a list are refused in a view, also
+without an outer value (D).
 
 | Inside a `map` over any list | Result |
 | --- | --- |

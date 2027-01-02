@@ -41,7 +41,9 @@ presses again within 50 ms, the same marks are stored twice (26 and 110 in place
 20). With a second handler that only clears the tab value, called from `onClick`
 while `onPointerUp` stores, the sum was right each time.
 
-Examples in which one handler stores shared data and empties typed text:
+Examples in which one handler stored shared data and emptied typed text when this was
+run. Since then 13 uses `cf-message-input`, and `garden-year` empties its form in a
+second handler. Finding 1 of `../FINDINGS.md` says what changed in the others.
 
 - One field and Enter, where it happens in practice: 13 (`putInOther`) and
   `garden-year` (`add`). Both stored "alphabravo" with 60 and 120 ms between keys.

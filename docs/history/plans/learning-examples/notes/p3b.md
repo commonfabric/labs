@@ -27,15 +27,16 @@ first `if`, the same lines compile. `car-care` writes
 
 Confirmed by a second run.
 
-### A field for a number that can be absent needs a function
+### A field for a number that can be absent needs a check for `undefined`
 
 Kind: documentation. Severity: small. Checked: run.
 
 `<input value={String(s.n ?? "")} />` with `n?: number` gives
 `invalid scalar conversion`. The next attempt, `` value={`${s.n ?? ""}`} ``, gives
 `` Incompatible values. Expected `string`, but received `number` ``. Neither
-message says what to write. This works:
-`n === undefined ? "" : String(n)`, in `car-care` as a function at module scope.
+message says what to write. This works, also directly in the attribute:
+`value={s.n === undefined ? "" : String(s.n)}`. `car-care` has it as a function at
+module scope, because it needs it more than once.
 
 Confirmed by a second run.
 

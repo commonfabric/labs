@@ -25,10 +25,12 @@ that look shared:
 - `patterns/system/fabrichat/note.tsx` and `pieces.tsx`, `pinned`
 - `patterns/showcase/line-4-is-bruno/handlers.ts`, `ended` and `taken`
 
-The fix is to send the new value: `tick({ item, done: !item.done })`. The
-authoring guide says that a press sends the values the page showed, and that a
-counter should add to the stored value. It does not say what that means for a
-checkbox, and its neighbors teach the flip by example.
+The fix has two parts. The press sends the new value, `tick({ item, done:
+!item.done })`, and the handler stores what it was sent, `item.done = done`. In
+06 the field is called `got`. The authoring guide says that a press sends the
+values the page showed, and that a counter should add to the stored value. It
+does not say what that means for a checkbox, and its neighbors teach the flip
+by example.
 
 ### Writing a date field's value back loses what a person types
 

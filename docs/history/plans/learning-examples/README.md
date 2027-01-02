@@ -42,9 +42,9 @@ policy, and have no order. They stay as they are.
 | --- | --- | --- | --- |
 | 01 | `water-glass` | Count today's glasses of water, with a glass that fills | State with a default, a handler, a derived value, a drawing that follows a value, showing a part only under a condition |
 | 02 | `mood-today` | Choose how today feels and see the page take its color | A union of texts, `switch`, a choice among buttons, a tint |
-| 03 | `tip-split` | Split a restaurant bill | Number fields, `PerSession` values, a function at module scope, text that is no number |
+| 03 | `tip-split` | Split a restaurant bill | Number fields, `PerSession` values, reading a number from a text, text that is no number |
 | 04 | `door-sign` | A note for the door: back at three, baby asleep | A form, sending what the page shows to a handler, a shared value beside a draft |
-| 05 | `dinner-dice` | Let chance decide what to cook | Constants, `ctx.random`, refusing an action with a message |
+| 05 | `dinner-dice` | Let chance decide what to cook | Constants, `ctx.random`, refusing an action with a message, `map` over a written-out list |
 
 ### Level 2: lists
 
@@ -60,9 +60,9 @@ policy, and have no order. They stay as they are.
 
 | Number | Pattern | Use | New |
 | --- | --- | --- | --- |
-| 11 | `birthday-board` | Whose birthday is next | `Temporal.PlainDate`, sorting by a computed value, leap days |
+| 11 | `birthday-board` | Whose birthday is next | Sorting by a computed value, leap days, undo of the last removal |
 | 12 | `sleep-diary` | See a month of sleep | Loops, a chart from rows, averages |
-| 13 | `use-it-up` | Eat what expires first | `time`, states by urgency, undo of the last removal |
+| 13 | `use-it-up` | Eat what expires first | `time`, states by urgency |
 | 14 | `week-of-meals` | Plan dinners by dragging them onto days | Drag and drop, with buttons for people who do not drag |
 | 15 | `what-it-costs` | Subscriptions, and what they cost in a year | Money in whole cents, a tagged union, a total per group |
 
