@@ -34,6 +34,23 @@ export const packs = test("adds a thing to the open bag", (t) => {
   ];
 });
 
+export const oneAtATime = test("leaves one thing at a time", (t) => {
+  const ada = t.owner("Ada");
+  const list = PackingList({
+    things: [
+      { name: "Linen shirts", bag: "Suitcase", packed: true },
+      { name: "Light sweater", bag: "Suitcase", packed: false },
+    ],
+  });
+  return [
+    ada.presses(button("Leave something at home")),
+    ada.presses(button("Leave Linen shirts at home")),
+    // The sweater is now where the shirts were, and it has no button.
+    ada.lacks(button("Leave Light sweater at home")),
+    ada.sees(list.things, [{ name: "Light sweater" }]),
+  ];
+});
+
 export const together = test("two people pack the same thing", (t) => {
   const ada = t.owner("Ada");
   const ben = t.writer("Ben");
