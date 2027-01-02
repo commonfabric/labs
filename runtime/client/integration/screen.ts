@@ -354,7 +354,7 @@ function stop(server: Deno.ChildProcess) {
   }
 }
 
-/** Sends checked member deliveries through the prefilled shell and its worker. */
+/** Sends checked sub-pattern deliveries through the prefilled shell and its worker. */
 export async function childSlots() {
   const dir = await Deno.makeTempDir();
   const core = new URL("runtime/core/", root);
@@ -433,11 +433,7 @@ export async function childSlots() {
         await page.locator('body[data-ready="true"]').waitFor();
         const socket = await connected.promise;
         const buttons = page.locator("main button");
-        expect(await buttons.allTextContents()).toEqual(["red", "blue"]);
-        expect(await page.locator("main").textContent()).toContain(
-          "plain <b>title</b>",
-        );
-        expect(await page.locator("main b").count()).toBe(0);
+        expect(await buttons.allTextContents()).toEqual(["red", "red"]);
         const red = await buttons.first().elementHandle();
         if (!red) throw new Error("Missing first child");
         await red.click();
@@ -452,12 +448,12 @@ export async function childSlots() {
         await page.getByRole("button", { name: "red2" }).waitFor({
           state: "detached",
         });
-        expect(await buttons.allTextContents()).toEqual(["blue"]);
+        expect(await buttons.allTextContents()).toEqual(["red"]);
         expect(await red.evaluate((node) => node.isConnected)).toBe(false);
         socket.send(frames.blob());
-        await page.getByRole("button", { name: "green" }).click();
-        await page.getByRole("button", { name: "green1" }).waitFor();
-        expect(await buttons.allTextContents()).toEqual(["blue", "green1"]);
+        await buttons.nth(1).click();
+        await page.getByRole("button", { name: "red1" }).waitFor();
+        expect(await buttons.allTextContents()).toEqual(["red", "red1"]);
         frames.end();
         socket.close();
       }));

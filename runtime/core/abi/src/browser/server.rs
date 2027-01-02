@@ -81,11 +81,7 @@ fn slots(meta: &mut Writer, p: &BrowserPolicy) -> Result<()> {
             meta.u32(field.field.0)?;
         }
     }
-    count(meta, p.members.len())?;
-    for (id, hash) in &p.members {
-        meta.bytes(id.as_bytes())?;
-        meta.bytes(&hash.0)?;
-    }
+    count(meta, 0)?;
     Ok(())
 }
 
@@ -358,7 +354,7 @@ fn first(
     }
     policy(&mut meta, &message.policy, expose, encoding)?;
     let p = &message.policy;
-    if !p.children.is_empty() || !p.members.is_empty() || !p.targets.is_empty() {
+    if !p.children.is_empty() || !p.targets.is_empty() {
         slots(&mut meta, p)?;
         if !p.targets.is_empty() {
             targets(&mut meta, p)?;
@@ -414,7 +410,7 @@ pub fn encode_frame_for(
 fn extensions(table: &mut Writer, policies: &[(u32, &BrowserPolicy)]) -> Result<()> {
     if policies
         .iter()
-        .any(|(_, p)| !p.children.is_empty() || !p.members.is_empty() || !p.targets.is_empty())
+        .any(|(_, p)| !p.children.is_empty() || !p.targets.is_empty())
     {
         for &(_, p) in policies {
             slots(table, p)?;

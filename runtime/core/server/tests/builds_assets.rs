@@ -114,7 +114,7 @@ impl Server {
         };
         let open = Control::Open(Open {
             kind,
-            understands: vec!["base".into()],
+            understands: vec!["base".into(), "parts".into()],
             requires: vec![],
             client_nonce: [2; 16],
             keys: vec![],

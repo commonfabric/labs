@@ -25,9 +25,14 @@ async fn authenticate(
             profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
         }),
         understands: if live {
-            vec!["base".into(), "d52".into(), "live-edits".into()]
+            vec![
+                "base".into(),
+                "parts".into(),
+                "d52".into(),
+                "live-edits".into(),
+            ]
         } else {
-            vec!["base".into(), "d52".into()]
+            vec!["base".into(), "parts".into(), "d52".into()]
         },
         requires: vec!["d52-compact".into()],
         client_nonce,
@@ -39,8 +44,10 @@ async fn authenticate(
         client: None,
     });
     let reply = exchange(s, open.encode().unwrap()).await;
-    assert!(matches!(Control::decode(&reply), Some(Control::Welcome { offers, .. })
-        if offers.iter().any(|name| name == "d52-compact")));
+    assert!(
+        matches!(Control::decode(&reply), Some(Control::Welcome { offers, .. })
+        if offers.iter().any(|name| name == "d52-compact"))
+    );
     let binding = wire::Session::decode(&reply).unwrap();
     assert_eq!(binding.session_slot, slot);
     assert_eq!(
@@ -65,9 +72,7 @@ async fn delegated_socket(
     live: bool,
     chain: &[Vec<u8>],
 ) -> (Socket, wire::Session) {
-    let mut request = format!("ws://{addr}/ws")
-        .into_client_request()
-        .unwrap();
+    let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
     request
         .headers_mut()
         .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());

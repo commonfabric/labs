@@ -52,7 +52,6 @@ impl Holds {
             })
             || demand.project_children
             || demand.opens_parts
-            || !demand.member_interfaces.is_empty()
             || demand.join_responses
             || !demand.projected_editors.is_empty()
             || !demand.prediction.is_empty()

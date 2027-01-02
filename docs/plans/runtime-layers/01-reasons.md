@@ -201,8 +201,8 @@ exceptions for 1.5 in `server/tests/places.rs`, and `Stage::late` in
 **6. A withheld list, total or embedded pattern withholds only its place.**
 `views::Output` gets `withheld: bool`. The callback of `views::walk` returns
 `Withheld` as an ordinary answer, and all four callers use it (`window.rs`,
-`mounts.rs` and `projection.rs` in `server/src/exec_core/`,
-`exec/src/client/member.rs`). A refused nested query ends one expression,
+`mounts.rs` and `projection.rs` in `server/src/exec_core/`, and
+`workloads/src/pattern_test/execution.rs`). A refused nested query ends one expression,
 through `cfc::withheld`. Lists, regions and embedded patterns draw the mark,
 with no label, count or cause. An embedded instance already loses only its
 place, as a sub-pattern does, and its fixed text goes. *Removed:*

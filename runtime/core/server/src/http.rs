@@ -673,14 +673,12 @@ impl PlanAssets {
         Ok(seen)
     }
 
-    /// Whether a page of the plan `hash` can mount an instance that it names.
-    /// A part that names an instance contract counts, because it can mount or
-    /// read what the page passes to it.
-    pub(crate) fn mounts_instances(&self, hash: PlanHash) -> Option<bool> {
+    /// A dynamic pattern or a child with its own contract can need a new plan.
+    pub(crate) fn applies_dynamic_pattern(&self, hash: PlanHash) -> Option<bool> {
         let page = self.entries.get(&hash)?.installed.verified();
         let parts = self.part_hashes([hash]).ok()?;
         Some(
-            crate::exec_core::window::mounts_instances(&page)
+            crate::exec_core::window::applies_dynamic_pattern(&page)
                 || parts.iter().filter(|part| **part != hash).any(|part| {
                     let part = self.entries[part].installed.verified();
                     !part.interface.requires.is_empty()

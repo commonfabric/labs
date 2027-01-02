@@ -462,7 +462,6 @@ impl PartialEq for Basis {
             targets,
             inputs,
             children,
-            members,
             position,
             time: _,
             partition,
@@ -485,7 +484,6 @@ impl PartialEq for Basis {
             && *removed == new.removed
             && *inputs == new.inputs
             && *children == new.children
-            && *members == new.members
     }
 }
 
@@ -562,13 +560,6 @@ impl Windows {
                 root: self.renderer.root(entry.id)?,
             })
         })
-    }
-
-    /// The instances that the server draws, each with its plan. A nested pattern
-    /// belongs to the instance around it.
-    pub(super) fn instances(&self) -> impl Iterator<Item = (&[u8], PlanHash)> {
-        let whole = self.entries.iter().filter(|entry| entry.path.is_empty());
-        whole.map(|entry| (entry.instance.as_bytes().as_slice(), entry.plan))
     }
 
     pub(super) fn occurrence(
@@ -705,8 +696,6 @@ impl Windows {
                     SubPlanTarget::Plan { hash } if hash == m.plan => (None, None),
                     _ => return Err(Refusal::Refused),
                 },
-                // The view of an instance reads nothing through the host's contract.
-                TemplateNode::MemberView { .. } => (None, None),
                 _ => return Err(Refusal::InvalidInput),
             };
             let child = plans.get(&m.plan).ok_or(Refusal::Missing)?.verified();
@@ -836,7 +825,7 @@ impl Windows {
                             verbs.insert(input, route);
                         }
                     }
-                    ChildKey::Application {
+                    ChildKey {
                         instance: root.instance.clone(),
                         site: site.site,
                         named: matches!(site.target, SubPlanTarget::Plan { .. }),
@@ -844,32 +833,15 @@ impl Windows {
                         target: SubPlanTarget::Plan { hash: m.plan },
                     }
                 }
-                TemplateNode::MemberView {
-                    interface, member, ..
-                } => {
-                    let field = definition.holes[member].field;
-                    let Some(value) = fields.get(&field.0) else {
-                        continue;
-                    };
-                    if self::member(value) != Some(m.instance) {
-                        return Err(Refusal::Refused);
-                    }
-                    ChildKey::Member {
-                        interface: *interface,
-                        instance: m.instance,
-                    }
-                }
                 _ => return Err(Refusal::InvalidInput),
             };
             let mut path = Vec::new();
-            if let TemplateNode::Application { .. } = site {
-                path.extend(owner_entry.into_iter().flat_map(|entry| &entry.path));
-                path.push(Step {
-                    template: m.template,
-                    row: m.row,
-                    slot: m.slot,
-                });
-            }
+            path.extend(owner_entry.into_iter().flat_map(|entry| &entry.path));
+            path.push(Step {
+                template: m.template,
+                row: m.row,
+                slot: m.slot,
+            });
             // A new arm of a region has no element for the old drawing.
             let old_entry = (!replaced(&regions, &parent_slot.instance))
                 .then(|| {
@@ -899,7 +871,6 @@ impl Windows {
             let mut image = views::Image::new();
             views::apply(&mut image, &m.changes)?;
             let delivered = Rc::new(views::restore(&child, &image, labels)?);
-            // The delivery does not name the space of a member of another space.
             let own = policies
                 .entry(m.plan)
                 .or_insert_with(|| cfc::PartPolicies::new(&child, &root.session, None, labels));
@@ -1015,9 +986,6 @@ impl Windows {
             let slots = sites(&definition.root);
             // The reference that chooses what the place shows, if a row has one.
             let field = match slots.get(place.slot as usize) {
-                Some(TemplateNode::MemberView { member, .. }) => {
-                    Some(definition.holes[member].field)
-                }
                 Some(TemplateNode::Application { sub_plan, .. }) => {
                     match host.interface.ref_sites.get(sub_plan) {
                         Some(Binding::Column { field }) => Some(*field),

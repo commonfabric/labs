@@ -285,6 +285,10 @@ pub struct Viewer {
     queued: Vec<u32>,
     request: u32,
     subscription: u32,
+    /// A restart can change the server's port. The space and instance
+    /// still identify the subscription whose tab values the part gets.
+    parts: BTreeMap<([u8; 32], [u8; 32]), u32>,
+    resumed_parts: BTreeMap<u32, (Vec<u8>, ReadOptions)>,
     positions: Positions,
     /// The plans that the core returned for the last baseline.
     held: Vec<[u8; 32]>,
@@ -347,6 +351,8 @@ impl Viewer {
             queued: vec![],
             request: first.request_id,
             subscription: first.sub_id,
+            parts: BTreeMap::new(),
+            resumed_parts: BTreeMap::new(),
             positions: first.positions,
             held: vec![],
             delivered: 0,
@@ -422,28 +428,90 @@ impl Viewer {
         }
     }
 
-    /// Returns the values that the core gives for the control `request`.
-    fn tab_values(&mut self, request: &[u8]) -> Option<(Vec<u8>, ReadOptions)> {
-        let reply = self.core.deliver(request);
-        match success(&reply) {
-            [] => None,
-            // The first blob holds the values. The second states their origin.
-            edits => {
-                let mut read = Reader::payload(edits);
-                assert_eq!(read.u32().unwrap(), 1);
-                assert_eq!(read.u32().unwrap(), self.subscription);
-                let length = read.u32().unwrap() as usize;
-                let values = read.take(length).unwrap().to_vec();
-                let length = read.u32().unwrap() as usize;
-                let origin = Provenance::decode(read.take(length).unwrap()).unwrap();
-                read.finish().unwrap();
-                let options = ReadOptions {
-                    provenance: (!values.is_empty()).then_some(origin),
-                    ..Default::default()
-                };
-                Some((values, options))
+    /// Subscribes to the public views named by the rendered part addresses.
+    async fn open_parts(&mut self) {
+        use commonfabric_core_client::{Entity, parse_lenient, space};
+        let addresses: Vec<_> = self
+            .view
+            .all("cf-part")
+            .map(|element| element.attributes["address"].clone())
+            .collect();
+        let mut old = std::mem::take(&mut self.parts);
+        let mut next = old.values().copied().max().unwrap_or(self.subscription);
+        for address in addresses {
+            let address = parse_lenient(&address, None).unwrap();
+            let Some(Entity::Row(instance)) = address.entity() else {
+                panic!("Expected an instance address")
+            };
+            let space = space(&address).unwrap();
+            let key = (space, *instance);
+            if self.parts.contains_key(&key) {
+                continue;
+            }
+            let ClientMessage::Subscribe(mut request) =
+                subscribe(space.to_vec(), instance.to_vec(), false, 0)
+            else {
+                unreachable!()
+            };
+            self.request += 1;
+            let sub = old.remove(&key).unwrap_or_else(|| {
+                next += 1;
+                next
+            });
+            self.parts.insert(key, sub);
+            request.sub_id = sub;
+            request.request_id = self.request;
+            let (values, mut options) = self.resumed_parts.remove(&sub).unwrap_or_default();
+            request.session_values = values;
+            options.page = Some(Choice::Public);
+            let bytes = request.encode_read(&options).unwrap();
+            self.socket
+                .send(Message::Binary(bytes.into()))
+                .await
+                .unwrap();
+            loop {
+                let message = timeout(LIMIT, receive(&mut self.socket)).await.unwrap();
+                match &message {
+                    ServerMessage::First(first) => assert_eq!(first.sub_id, sub),
+                    ServerMessage::Frame(frame) => self.advance(frame),
+                    _ => panic!("Expected a part, got {message:?}"),
+                }
+                self.deliver(&message, 0);
+                if matches!(message, ServerMessage::First(_)) {
+                    break;
+                }
             }
         }
+    }
+
+    /// A session resume returns the values of every subscription. Each part
+    /// restates its own values and their origin on its own subscribe request.
+    fn tab_values(&mut self, request: &[u8]) -> Option<(Vec<u8>, ReadOptions)> {
+        let reply = self.core.deliver(request);
+        let edits = success(&reply);
+        if edits.is_empty() {
+            return None;
+        }
+        let mut read = Reader::payload(edits);
+        let mut page = None;
+        for _ in 0..read.u32().unwrap() {
+            let sub = read.u32().unwrap();
+            let length = read.u32().unwrap() as usize;
+            let values = read.take(length).unwrap().to_vec();
+            let length = read.u32().unwrap() as usize;
+            let origin = Provenance::decode(read.take(length).unwrap()).unwrap();
+            let options = ReadOptions {
+                provenance: (!values.is_empty()).then_some(origin),
+                ..Default::default()
+            };
+            if sub == self.subscription {
+                page = Some((values, options));
+            } else {
+                self.resumed_parts.insert(sub, (values, options));
+            }
+        }
+        read.finish().unwrap();
+        page
     }
 
     async fn send(&mut self, message: ClientMessage) {
@@ -1134,6 +1202,54 @@ impl Harness {
         self.viewers.len() - 1
     }
 
+    /// Opens each displayed part on its page's socket so calls and presses
+    /// share the same tab. The page keeps its own subscription for window updates.
+    #[allow(dead_code)]
+    pub async fn open_parts(&mut self) {
+        for viewer in &mut self.viewers {
+            viewer.open_parts().await;
+        }
+    }
+
+    /// Asks for the page of an instance under the reader's own access.
+    pub async fn open_part(&mut self, instance: [u8; 32], signer: u8) -> Result<usize, Refusal> {
+        let mut socket = authenticate_url(format!("ws://{}/ws", self.addr), signer).await;
+        let ClientMessage::Subscribe(request) = subscribe(
+            key(SPACE).did().digest().to_vec(),
+            instance.to_vec(),
+            false,
+            0,
+        ) else {
+            unreachable!()
+        };
+        let options = ReadOptions {
+            page: Some(Choice::Public),
+            ..Default::default()
+        };
+        let bytes = request.encode_read(&options).unwrap();
+        loop {
+            socket
+                .send(Message::Binary(bytes.clone().into()))
+                .await
+                .unwrap();
+            match receive(&mut socket).await {
+                ServerMessage::First(first) => {
+                    self.viewers.push(Viewer::start(socket, first, signer));
+                    return Ok(self.viewers.len() - 1);
+                }
+                ServerMessage::Refusal(RefusalMessage {
+                    reason: Refusal::Busy { retry_after_ms },
+                    ..
+                }) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into()))
+                        .await
+                }
+                ServerMessage::Refusal(message) => return Err(message.reason),
+                reply => panic!("Expected first delivery, got {reply:?}"),
+            }
+        }
+    }
+
     /// Opens one viewer for each address of a server that another fixture runs.
     #[allow(dead_code)]
     pub(super) async fn visit(addr: SocketAddr, pages: &[Address]) -> Self {
@@ -1161,16 +1277,18 @@ impl Harness {
     #[allow(dead_code)]
     pub(super) async fn turn(&mut self, index: usize, at: ([u8; 32], [u8; 32]), view: u32) {
         let viewer = &mut self.viewers[index];
-        let old = viewer.subscription;
-        viewer
-            .send(ClientMessage::Unsubscribe(UnsubscribeMessage {
-                sub_id: old,
-            }))
-            .await;
-        let mut end = b"CRAB\x01\0".to_vec();
-        end.extend(old.to_le_bytes());
-        let unmounted = viewer.core.unsubscribe(&end);
-        assert!(viewer.paint(b'T', unmounted).is_none());
+        let parts = std::mem::take(&mut viewer.parts);
+        for old in parts.into_values().chain([viewer.subscription]) {
+            viewer
+                .send(ClientMessage::Unsubscribe(UnsubscribeMessage {
+                    sub_id: old,
+                }))
+                .await;
+            let mut end = b"CRAB\x01\0".to_vec();
+            end.extend(old.to_le_bytes());
+            let unmounted = viewer.core.unsubscribe(&end);
+            assert!(viewer.paint(b'T', unmounted).is_none());
+        }
         self.open_beside(index, at, view).await;
     }
 
@@ -1213,6 +1331,10 @@ impl Harness {
                 return;
             }
         }
+    }
+
+    pub fn provider(&self, name: &str) -> [u8; 32] {
+        self.providers[name].0
     }
 
     pub(super) async fn start(dir: tempfile::TempDir, plan: CompiledPlan, signers: &[u8]) -> Self {
@@ -1567,7 +1689,9 @@ impl Harness {
     }
 
     fn resumed(&mut self, index: usize) -> Option<(Vec<u8>, ReadOptions)> {
-        self.viewers[index].tab_values(b"CRAB\x01\x47\0\0\0\0")
+        let viewer = &mut self.viewers[index];
+        viewer.resumed_parts.clear();
+        viewer.tab_values(b"CRAB\x01\x47\0\0\0\0")
     }
 
     /// Sends an event and loses the connection with the reply to it.
@@ -1888,6 +2012,9 @@ impl Harness {
             _ => panic!("Expected a page, got {message:?}"),
         };
         viewer.deliver(&message, mode);
+        if fresh && !viewer.parts.is_empty() {
+            viewer.open_parts().await;
+        }
         message
     }
 

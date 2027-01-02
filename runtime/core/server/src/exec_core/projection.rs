@@ -485,8 +485,6 @@ impl Read<'_> {
             project_children,
             opens_parts,
             missing_requests,
-            applied,
-            member_interfaces,
             wishes,
             // The instances that references lead to have no position here, and
             // neither have the ones that those read.
@@ -545,7 +543,6 @@ impl Read<'_> {
             links: _,
             leaves: _,
             waiting: _,
-            members_changed: _,
         } = demand;
         let Read {
             roots,
@@ -577,8 +574,6 @@ impl Read<'_> {
         let elsewhere = *join_responses
             || (*project_children || *opens_parts) && !addresses_only
             || !missing_requests.is_empty()
-            || !applied.is_empty()
-            || !member_interfaces.is_empty()
             || !wishes.is_empty()
             || !targets_read.is_empty()
             || host.has_instances(self.policy.instance)
@@ -678,7 +673,6 @@ impl Read<'_> {
                 .selection
                 .directory
                 .is_some(),
-            (self.roots.sessions.get(&self.actor.id)).is_some_and(|s| s.parts),
         )?;
         cold.controls.clone_from(&demand.controls);
         cold.deferred.clone_from(&demand.deferred);
@@ -1004,7 +998,6 @@ impl Read<'_> {
             // the template walk knows which queries actually ran.
             let mut visited = BTreeSet::new();
             let mut result = demand.empty_views();
-            let mut applied = BTreeMap::new();
             let mut view_id = request.view;
             let mut step = "provider";
             let selection = &self.host.installations[&self.policy.instance].selection;
@@ -1284,11 +1277,6 @@ impl Read<'_> {
                                 dictionary,
                             )?;
                         }
-                        // Where the server draws the parts, it finds the plan
-                        // of each instance and marks one that it cannot draw.
-                        if !demand.member_interfaces.is_empty() && !demand.project_children {
-                            provider.resolve_handles(id, &mut packed);
-                        }
                         Ok(packed)
                     };
                     let rows = if demand.remote.contains(&id) {
@@ -1361,12 +1349,6 @@ impl Read<'_> {
                         "Row-set read skipped {} withheld contributors",
                         skipped.get()
                     );
-                }
-                if walk.is_ok() {
-                    let Ok(bindings) = provider.dependencies(&result) else {
-                        return Ok(Err(Refusal::Refused));
-                    };
-                    applied = bindings;
                 }
                 Ok(walk)
             };
@@ -1493,7 +1475,6 @@ impl Read<'_> {
                         read: self,
                         demand,
                         worlds,
-                        applied: &mut applied,
                         places: mounts::Places::naming_parts(
                             self.roots
                                 .sessions
@@ -1584,7 +1565,7 @@ impl Read<'_> {
                 window::retain_requests(plan, visited.iter().copied(), &mut missing);
                 demand.missing_requests = missing;
             }
-            Ok((result, applied, mounts))
+            Ok((result, mounts))
         })();
         // This viewer's requests must not enter a reusable projection.
         world.requests = None;
@@ -1850,7 +1831,6 @@ impl ExecSpaceCore {
             subscription.clone(),
             &policy,
             installation.selection.directory.is_some(),
-            (host.roots.sessions.get(&actor.id)).is_some_and(|s| s.parts),
         )?;
         // A retained position cannot distinguish an input hold from a
         // finished window after an earlier withdrawal. A diff cannot erase
@@ -1936,7 +1916,7 @@ impl ExecSpaceCore {
                 }
             }
         }
-        let (views, applied, mounts) = read_old.project_at(
+        let (views, mounts) = read_old.project_at(
             &verified,
             &mut demand,
             &mut Worlds::default(),
@@ -1966,7 +1946,7 @@ impl ExecSpaceCore {
             read.labels,
             &views,
         )?);
-        host.bind_slots(&mut policy, &demand, &applied, &rows)?;
+        host.bind_slots(&mut policy, &demand, &rows)?;
         let support = demand.support(
             old.sequenced(),
             plan,
@@ -2088,7 +2068,7 @@ impl ExecSpaceCore {
         policy.mounts = shown.mounts.clone();
         policy.undrawn = shown.undrawn.clone();
         policy.removed = shown.removed.clone();
-        host.bind_slots(&mut policy, current, &current.applied, &rows)?;
+        host.bind_slots(&mut policy, current, &rows)?;
         let release = Release {
             plan: &verified,
             session: &peer.session,

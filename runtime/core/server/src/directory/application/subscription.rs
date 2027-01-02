@@ -260,9 +260,16 @@ impl Subscription {
         request: &mut SubscribeMessage,
         options: &ReadOptions,
     ) -> Option<Self> {
+        let can_draw =
+            options.projection.is_none() && peer.verified.unrestricted() && !peer.session.acts_for;
+        // A spread has a private forwarding template. A reader that cannot
+        // draw it still asks for the rows under its own authority.
+        let forwarded = options.page.is_some()
+            && plan.plan.interface.delegate_mount == Some(ViewId(request.view));
         let browser = if peer.engine
             && !options.rows
-            && crate::http::presentation(&plan.plan, ViewId(request.view))
+            && (crate::http::presentation(&plan.plan, ViewId(request.view))
+                || forwarded && can_draw)
             && plan
                 .plan
                 .views
@@ -270,10 +277,7 @@ impl Subscription {
                 .template
                 .is_some()
         {
-            if options.projection.is_some()
-                || !peer.verified.unrestricted()
-                || peer.session.acts_for
-            {
+            if !can_draw {
                 return None;
             }
             Some(super::bindings::Browser::new(request, options.once))
@@ -773,7 +777,6 @@ impl Subscription {
             // Room grants must be ready when the directory publishes the frame.
             && self.presence.is_none()
             && installed.branch.is_none()
-            && rendered.providers.is_empty()
             && let Some(directory) = live.application.directory.upgrade()
         {
             let checked = installed.checked()?;
@@ -794,7 +797,6 @@ impl Subscription {
                     policy: &rendered.policy,
                 };
                 let bytes = browser.release(
-                    None,
                     &peer,
                     request_id,
                     &mut tables,
@@ -817,7 +819,6 @@ impl Subscription {
                 policy: &rendered.policy,
             };
             let bytes = browser.release(
-                Some(live),
                 peer,
                 demand.request,
                 tables,

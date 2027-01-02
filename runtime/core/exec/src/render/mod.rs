@@ -237,7 +237,7 @@ fn region_selectors(root: &TemplateNode) -> Vec<HoleId> {
 #[derive(Clone)]
 enum Slot {
     Application(SubPlanUseId, Rc<PlanTable<InputId, Binding>>),
-    Member(InterfaceId, ViewId, Option<Id>),
+    Part,
 }
 
 /// Places whose values come exclusively from a confirmed drawing.
@@ -696,20 +696,7 @@ impl Builder<'_, '_, '_> {
                 });
                 node.slots.push(Slot::Application(*sub_plan, capture));
             }
-            TemplateNode::MemberView {
-                member,
-                interface,
-                view,
-            } => {
-                let target = match node.holes.get(member).map(|datum| &*datum.value) {
-                    Some(Value::Reference(crate::Reference::Handle(id))) => Some(*id),
-                    // The slot of an instance that the page opens itself is
-                    // empty here (CLIENT-41).
-                    Some(Value::Undefined | Value::Opaque(_)) | None => None,
-                    _ => return Err(Refusal::InvalidInput),
-                };
-                node.slots.push(Slot::Member(*interface, *view, target));
-            }
+            TemplateNode::MemberView { .. } => node.slots.push(Slot::Part),
             _ => {}
         }
         Ok(())

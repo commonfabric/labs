@@ -731,9 +731,9 @@ fn read_slots(extra: &mut Reader, policy: &mut BrowserPolicy) -> Result<()> {
         let inputs = policy_inputs(r)?;
         Ok((hash, inputs))
     })?;
-    policy.members = table(extra, 64, |r| {
-        Ok((id_from_bytes(&r.fixed()?), PlanHash(r.fixed()?)))
-    })?;
+    if extra.u32()? != 0 {
+        return Err(Error::Encoding);
+    }
     Ok(())
 }
 

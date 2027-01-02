@@ -13,7 +13,8 @@ use commonfabric_core_exec::{
 fn list_registrations_name_projection_slots_in_document_order() {
     use commonfabric_core_ir::plan::{TemplateId, TemplateNode, WindowAnchor};
 
-    let (mut plan, _) = list::list();
+    let (mut plan, initial) = list::list();
+    assert_eq!(list::imports(&initial).len(), 2);
     let root = &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root;
     let mut last = root.clone();
     let TemplateNode::List { window, .. } = &mut last else {
@@ -24,6 +25,7 @@ fn list_registrations_name_projection_slots_in_document_order() {
         children: vec![root.clone(), root.clone(), last],
     };
     let mut first = fixture::baseline(&plan);
+    first.plans.extend(initial.plans.into_iter().skip(1));
     first.rows.clear();
     let mut core = BrowserCore::default();
     core.first(first).unwrap();
@@ -33,7 +35,7 @@ fn list_registrations_name_projection_slots_in_document_order() {
 }
 
 #[test]
-fn member_events_follow_the_provider_through_moves_and_stop_on_removal() {
+fn child_events_follow_the_row_through_moves_and_stop_on_removal() {
     let (_, first) = list::list();
     let policy = first.policy.clone();
     let mut core = BrowserCore::default();
@@ -55,10 +57,10 @@ fn member_events_follow_the_provider_through_moves_and_stop_on_removal() {
             _ => None,
         })
         .collect();
-    assert_eq!(mounts.len(), 3);
+    assert_eq!(mounts.len(), 4);
     assert_eq!(mounts[1].2, InstanceRef::Explicit(mounts[0].0));
-    assert_ne!(mounts[0].1, mounts[2].1);
-    assert!(batch.children.iter().any(|c|matches!(c,Command::Minimum{text:Some(d),..} if *d.value==Value::Text("plain <b>title</b>".into()))));
+    assert_eq!(mounts[0].1, mounts[2].1);
+    assert_ne!(mounts[0].0, mounts[2].0);
     let gesture = || Gesture {
         instance: InstanceRef::Explicit(mounts[1].0),
         binding: 0,

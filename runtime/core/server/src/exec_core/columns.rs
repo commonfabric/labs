@@ -926,15 +926,13 @@ impl Tab {
 }
 
 impl BrowserBindings {
-    /// Whether the browser of this session holds the session fields of the
-    /// instance: it has a page of it, or draws it as a member of a page. It
-    /// holds none of a member that the server draws.
+    /// Whether a page of the instance holds its session fields in this browser.
     pub(crate) fn browser_holds(&self, id: SessionId, instance: [u8; 32], plan: PlanHash) -> bool {
         self.peers.get(&id).is_some_and(|peer| {
             peer.demand.values().any(|d| {
-                d.subscription.instance == instance && d.subscription.plan == plan
-                    || !d.project_children
-                        && d.applied.get(&Id::from_bytes(instance)) == Some(&plan)
+                d.subscription.instance == instance
+                    && d.subscription.plan == plan
+                    && d.withdrawn.is_none()
             })
         })
     }

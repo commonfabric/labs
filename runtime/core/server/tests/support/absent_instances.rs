@@ -70,10 +70,17 @@ async fn looks(
     loop {
         let url = format!("ws://{}/ws", server.addr);
         let socket = socket::authenticate_url(url, viewer).await;
-        let (_tab, render) = Tab::show(socket, step, app, lock).await;
-        let seen = expected
-            .iter()
-            .map(|&(text, _)| (text, times(&render, text)));
+        let (tab, render) = Tab::show(socket, step, app, lock).await;
+        let seen = expected.iter().map(|&(text, _)| {
+            (
+                text,
+                if text == UNDRAWN {
+                    tab.missing
+                } else {
+                    times(&render, text)
+                },
+            )
+        });
         let seen: Vec<_> = seen.collect();
         if seen == expected {
             return;
@@ -152,15 +159,22 @@ async fn comes_and_goes(rooted: bool) {
     tab.follow("three", vec!["first", "three"]).await;
     looks(&server, 1, at, titles(0, 0, 0), 1, "three").await;
 
-    // A page draws no instance of another space. That card is still there, so
-    // the texts for a missing card do not come back.
+    // Only the owner can open the instance in the other space.
     let card = Argument::ExternalInstance {
         space: cleo.0,
         instance: cleo.1,
     };
     call(&mut owner, app, "take", n + 5, take(card, "four")).await;
-    tab.follow("four", vec![UNDRAWN, "four"]).await;
-    looks(&server, 1, at, titles(0, 0, 8), 0, "four").await;
+    tab.follow("four", vec!["Cleo", "four"]).await;
+    looks(
+        &server,
+        1,
+        at,
+        [("Cleo", 8), ("Ben", 0), (UNDRAWN, 0)],
+        0,
+        "four",
+    )
+    .await;
     looks(&server, 2, at, titles(0, 0, 8), 0, "four").await;
     server.stop().await;
 }

@@ -719,6 +719,7 @@ impl Server {
             scope,
             &open_bytes(&nonce, &identity, &self.addr.to_string()),
         );
+        m.understands.push("parts".into());
         m.kind = ClientKind::Engine(commonfabric_core_abi::session::CoreSupport {
             formats: vec![1],
             profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],

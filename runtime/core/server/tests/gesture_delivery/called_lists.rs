@@ -60,7 +60,9 @@ async fn page(take: &str, send: &str) -> Harness {
 async fn page_with(take: &str, send: &str, save: &str) -> Harness {
     let page = PAGE.replace("TAKE", take).replace("SEND", send);
     let page = page.replace("SAVE", save);
-    Harness::members(compile(&page), &[1, 2, 1], None).await
+    let mut app = Harness::members(compile(&page), &[1, 2, 1], None).await;
+    app.open_parts().await;
+    app
 }
 
 #[track_caller]
@@ -296,6 +298,7 @@ async fn a_press_does_not_reuse_a_list_after_a_restart_lost_the_answer() {
     let source = PAGE.replace("TAKE", EMPTY).replace("SEND", "item.take();");
     let source = source.replace("SAVE", "");
     let mut app = Harness::members(compile(&source), &[1, 2, 1], None).await;
+    app.open_parts().await;
     write(&mut app, 2, 0).await;
     let first = app.submit(2, click("Note"));
     let second = app.submit(2, click("Note"));
@@ -307,7 +310,7 @@ async fn a_press_does_not_reuse_a_list_after_a_restart_lost_the_answer() {
     let refused = app.settle(second).await;
     assert!(refused.restated.is_some());
     unavailable(&refused.outcome);
-    assert_eq!(shown(&app, 2)[0][0], "1");
+    assert_eq!(texts(app.view(2), "b"), ["1", "0"]);
     app.shutdown().await;
 }
 

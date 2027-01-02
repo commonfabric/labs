@@ -5,10 +5,7 @@
 use super::*;
 pub(super) use crate::exec_core::window::{ReadFailure, view_image};
 use crate::{
-    exec_core::{
-        demand::{passes_storage, shows_members},
-        embedded, install,
-    },
+    exec_core::{demand::passes_storage, embedded, install},
     protocol::{Dictionaries, ServerMessage, SubscribeMessage},
 };
 use commonfabric_core_exec::{
@@ -277,19 +274,15 @@ enum Slots {
     /// The server names the instances. The browser draws the parts, because it
     /// alone has the fields that one of them keeps.
     Named,
-    /// The server draws the parts and names or draws the instances.
+    /// The server draws the sub-patterns and names the instances.
     Drawn,
 }
 
-fn slots(
-    installed: &InstancePlan,
-    assets: Option<&crate::http::PlanAssets>,
-    opens_parts: bool,
-) -> Option<Slots> {
+fn slots(installed: &InstancePlan, assets: Option<&crate::http::PlanAssets>) -> Option<Slots> {
     // Only the server has the address of an instance that a row names.
     let names = |plan: &ExecutablePlan| {
         let mut templates = plan.templates.values();
-        opens_parts && templates.any(|t| client::projected::member_holes(t).next().is_some())
+        templates.any(|t| client::projected::member_holes(t).next().is_some())
     };
     let mut named = names(&installed.plan);
     if let Some(assets) = assets {
@@ -373,10 +366,7 @@ fn draws_parts(installed: &InstancePlan, assets: Option<&crate::http::PlanAssets
         }
         plans.push(child.executable());
     }
-    // The browser does not get an instance that a row names. Only it has the
-    // fields that a part keeps.
-    let shows = !parts.keep_field && plans.iter().any(|plan| shows_members(plan));
-    Some(shows || passes_storage(assets, plans))
+    Some(passes_storage(assets, plans))
 }
 
 /// Validates a CLIENT-110 destination without contacting it.
@@ -674,7 +664,6 @@ pub(super) fn collection<'a>(
                                     .ok_or_else(unavailable)?,
                             );
                             let mut execution = live.execution();
-                            execution.member_asset = asset;
                             execution.capture = Some(super::Capture::Member);
                             let mut data = execution
                                 .project_for(principal, Some(peer), row.instance, &child, false)
@@ -756,7 +745,6 @@ pub(super) fn collection<'a>(
                 };
                 child.ui = Some(ui);
                 let mut execution = live.execution();
-                execution.member_asset = Some(asset);
                 execution.capture = Some(super::Capture::Member);
                 execution.render_positions = render_positions;
                 let mut data = execution.project_for(principal, Some(peer), id, &child, true)?;
@@ -953,9 +941,8 @@ impl Live {
             // pending event still names the plan that produced its answer.
             if let Some(app) = &demand.application
                 && let Some(browser) = &app.browser
-                && (app.instance() == kept.instance
-                    || browser.providers.contains_key(&kept.instance))
-                && mount.is_none_or(|state| browser.mounts().any(|m| Arc::ptr_eq(state, m)))
+                && app.instance() == kept.instance
+                && mount.is_none_or(|state| Arc::ptr_eq(state, &browser.controls))
             {
                 *browser.returned.lock().expect("event answer") = kept.results.clone();
                 return true;
@@ -979,7 +966,6 @@ impl Live {
         {
             return Some(Arc::new(Mutex::new(values.into())));
         }
-        let mut embedded = false;
         let shown = self
             .subscribers
             .get(&peer.id)?
@@ -988,23 +974,18 @@ impl Live {
             .filter(|demand| demand.branch.unwrap_or(0) == branch)
             .filter_map(|demand| demand.application.as_ref())
             .any(|app| {
-                app.browser.as_ref().is_some_and(|browser| {
-                    embedded |= browser.providers.contains_key(&instance);
-                    app.instance() == instance && app.hash == hash && app.window.slot == view
-                })
+                app.browser.is_some()
+                    && app.instance() == instance
+                    && app.hash == hash
+                    && app.window.slot == view
             });
-        if shown {
-            let mounts = self.application.mounts.borrow();
-            return mounts.get(peer, branch, instance, hash);
+        if !shown {
+            return None;
         }
-        let member = embedded
-            && self.inspect_plan(peer, instance, |h, p| {
-                h == hash && crate::http::web_view(p) == Some(view)
-            }) == Some(true);
-        member.then(|| {
-            let fields = self.execution().session_fields(peer, instance, hash);
-            Arc::new(Mutex::new(fields.unwrap_or_default().into()))
-        })
+        self.application
+            .mounts
+            .borrow()
+            .get(peer, branch, instance, hash)
     }
 
     /// Whether the session has a page of this instance, whose browser then
@@ -1426,7 +1407,6 @@ pub(super) struct Browser {
     pub(super) paint: Option<Vec<u8>>,
     include_changes: bool,
     held: Vec<[u8; 32]>,
-    providers: BTreeMap<[u8; 32], State>,
     controls: State,
     // The values of the subscription's message, until the first projection.
     resumed: Mutex<Vec<u8>>,
@@ -1449,7 +1429,6 @@ impl Browser {
             policy: None,
             paint: None,
             session_inputs: None,
-            providers: Default::default(),
             include_changes: request.include_changes,
             held: request.held_plan_hashes.clone(),
             controls: Default::default(),
@@ -1540,7 +1519,7 @@ impl Subscription {
         let labels = &mut projection.labels;
         let world = &mut projection.world;
         let slots = if browser {
-            slots(installed, assets, peer.verified.parts)?
+            slots(installed, assets)?
         } else {
             Slots::Browser
         };
@@ -1886,15 +1865,10 @@ impl Subscription {
             rows,
             mounted_membership: windows.reads_membership,
             plans: windows.plans,
-            providers: windows.providers,
         })
     }
 }
 impl Browser {
-    fn mounts(&self) -> impl Iterator<Item = &State> {
-        std::iter::once(&self.controls).chain(self.providers.values())
-    }
-
     /// Whether an event left values that no frame has brought to the tab.
     pub(super) fn has_results(&self) -> bool {
         self.returned
@@ -1963,7 +1937,6 @@ impl Browser {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn release(
         &mut self,
-        live: Option<&Live>,
         peer: &Peer,
         request_id: u32,
         tables: &mut Dictionaries,
@@ -2129,19 +2102,6 @@ impl Browser {
         self.session_inputs = Some(session_inputs);
         self.policy = Some(policy.clone());
         self.held.extend(delivered);
-        self.providers
-            .retain(|key, _| rendered.providers.contains_key(key));
-        if !self.detached {
-            for (&key, &hash) in &rendered.providers {
-                let live = live?;
-                let mut mounts = live.application.mounts.borrow_mut();
-                let state = mounts.get(peer, 0, key, hash).unwrap_or_default();
-                mounts
-                    .0
-                    .insert((peer.id, 0, key, hash), Arc::downgrade(&state));
-                self.providers.insert(key, state);
-            }
-        }
         self.rows = current;
         self.window = Some(window);
         Some(bytes)

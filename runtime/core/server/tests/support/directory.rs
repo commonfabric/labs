@@ -187,7 +187,7 @@ async fn open_enrolled(
     chain: Vec<Vec<u8>>,
     scope: Option<Vec<u8>>,
     requires: Vec<String>,
-    understands: Vec<String>,
+    mut understands: Vec<String>,
     home: Option<Create>,
 ) -> (Socket, Control, [u8; 32]) {
     let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
@@ -210,6 +210,11 @@ async fn open_enrolled(
     };
     assert!(requires.iter().all(|name| offers.contains(name)));
     let socket::Detached { chain, keys, .. } = socket::detach(&chain, None);
+    if matches!(kind, ClientKind::Engine(_))
+        && !understands.iter().chain(&requires).any(|f| f == "parts")
+    {
+        understands.push("parts".into());
+    }
     let open = Control::Open(Open {
         kind,
         understands,

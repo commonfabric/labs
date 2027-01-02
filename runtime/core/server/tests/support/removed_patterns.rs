@@ -360,13 +360,8 @@ async fn a_card_that_cannot_be_loaded_leaves_the_rest_of_the_page() {
     board.save(&with_note(), names).await;
     board.add("two").await;
     let lock = board.lock.clone();
-    let texts = [
-        "one",
-        "hello",
-        "two",
-        "This page does not exist, or you cannot open it.",
-    ];
-    assert_eq!(board.page(board.app, &lock, &texts).await, [2, 2, 2, 0]);
+    let texts = ["one", "hello", "two"];
+    assert_eq!(board.page(board.app, &lock, &texts).await, [2, 2, 2]);
 
     let keeps_source = |kept: bool| {
         move |db: &rusqlite::Connection| {
@@ -379,13 +374,16 @@ async fn a_card_that_cannot_be_loaded_leaves_the_rest_of_the_page() {
         }
     };
     let mut board = board.restart_after(keeps_source(false)).await;
-    assert_eq!(board.page(board.app, &lock, &texts).await, [1, 0, 2, 1]);
+    let (tab, shown) = Tab::open(&board.server, "missing card", board.app, &lock).await;
+    assert_eq!(tab.missing, 1);
+    assert_eq!(texts.map(|text| times(&shown, text)), [1, 0, 2]);
+    drop(tab);
     board.call(board.app, "rename", ("title", "Later")).await;
     let title = lock.views.active["entry#Page.title"];
     assert_eq!(board.view(board.app, title, &["Later"]).await, [1]);
 
     let board = board.restart_after(keeps_source(true)).await;
-    assert_eq!(board.page(board.app, &lock, &texts).await, [2, 2, 2, 0]);
+    assert_eq!(board.page(board.app, &lock, &texts).await, [2, 2, 2]);
 }
 
 /// Another application shows the one whose source lost the pattern, or a card
@@ -418,6 +416,14 @@ async fn a_host_shows_an_application_that_keeps_a_card_of_a_removed_pattern() {
     }
     assert_eq!(shown[0], [2, 2]);
     board.save(&without_card(), vec![]).await;
+    // Saving ends the subscription of the board. Open it again through
+    // each host before checking that a later change reaches both.
+    open.clear();
+    for (host, lock) in &hosts {
+        let (tab, render) = Tab::open(&board.server, "the updated host", *host, lock).await;
+        assert_eq!(times(&render, "Board"), 1);
+        open.push(tab);
+    }
     board.call(board.app, "rename", ("title", "Later")).await;
     for (tab, place) in open.iter_mut().zip(["the same space", "another space"]) {
         tab.follow(place, vec!["Later"]).await;

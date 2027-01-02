@@ -2368,6 +2368,7 @@ impl Trail {
     }
 
     /// Starts at `instance`, the last of this trail, as on its own page.
+    #[cfg(test)]
     pub fn restart(&self, instance: [u8; 32]) -> Self {
         Self {
             levels: vec![instance],
@@ -2682,11 +2683,9 @@ impl Execution<'_> {
             None,
             limit,
         )?;
-        // A mounted member has its own template on this page. A read of a
-        // member's exports alone has no such view of the tab.
-        let mounted = matches!(self.capture, Some(Capture::Member)) && self.member_asset.is_some();
+        // Reading an export does not open the provider's view in this tab.
         let restored = !trail.shown
-            || (self.capture.is_some() && !mounted)
+            || self.capture.is_some()
             || installed.branch.is_some()
             || self.replaying
             || self

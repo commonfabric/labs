@@ -7551,12 +7551,16 @@ impl Live {
     fn send_batch(
         &self,
         peer: &Peer,
-        batch: FrameMessage,
+        mut batch: FrameMessage,
         ended: &[(u32, u32)],
         policies: &[std::ops::Range<usize>],
         mut subscriber: Option<&mut Subscriber>,
         release: &Release,
     ) -> HostResult<()> {
+        // A receipt without a delta needs no plan dictionary.
+        if batch.deltas.is_empty() && batch.dictionaries.plans == [0; 4] {
+            batch.dictionaries.plans.clear();
+        }
         let mut message = ServerMessage::Frame(batch);
         let mut changes = vec![];
         if peer.verified.live_edits
@@ -13182,7 +13186,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         instance: SpaceId,
         view: u32,
         sub_id: u32,
-    ) -> HostResult<()> {
+    ) -> HostResult<crate::protocol::FirstMessage> {
         shared.serve(
             &mut turn.slot,
             writer,
@@ -13210,11 +13214,11 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
             Default::default(),
             &mut false,
         )?;
-        assert!(matches!(
-            ServerMessage::decode(&output.try_recv()?.0)?,
-            ServerMessage::First(_)
-        ));
-        Ok(())
+        let reply = ServerMessage::decode(&output.try_recv()?.0)?;
+        let ServerMessage::First(first) = reply else {
+            panic!("Expected a view, got {reply:?}")
+        };
+        Ok(first)
     }
 
     /// The lock names the column of a session field that a part keeps. A lock
@@ -13267,24 +13271,55 @@ export default pattern((s: PatternState<State>)=>({save:save(s), [UI]: <main>{s.
         Ok(())
     }
 
+    // Reading a card's export keeps the subscription in the directory.
+    // A save closes the queue's connections instead (CLIENT-25).
+    fn card_page(title: &str) -> String {
+        r#"
+import {pattern, handler, UI, type InstanceRef, type PatternState, type Default} from "@commonfabric/pattern-language";
+type Entry = {card: InstanceRef<{title: string}>};
+type State = {cards: Default<Entry[], []>};
+const add = handler<Entry,State>(({card},s)=>{s.cards.push({card});});
+export const Board = pattern((s: PatternState<State>)=>({
+    add:add(s),
+    [UI]: <main>TITLE {s.cards.map(row=><p>{row.card.title}{row.card}</p>)}</main>,
+}));
+"#
+        .replace("TITLE", title)
+    }
+
+    /// Adds a card to the board through its handler before any reader subscribes.
+    fn board_with_card(
+        host: &Deployment,
+        shared: &Shared,
+        turn: &mut Turn,
+    ) -> HostResult<(SpaceId, u32, [u8; 32])> {
+        use commonfabric_core_protocol::argument::{Argument, encode_arguments};
+        let (_lease, writer, mut replies) = connect(host);
+        let live = turn.slot.live.as_mut().unwrap();
+        let (child, ..) = install_title(live, &writer)?;
+        live.position += 1;
+        let (instance, handler, view, hash) =
+            install_with_event(live, &writer, &card_page("first"), 34)?;
+        live.position += 1;
+        writer.ids.lock().unwrap().sent(turn.id, child);
+        writer.ids.lock().unwrap().sent(turn.id, instance);
+        let event = crate::protocol::EventMessage {
+            instance: instance.to_vec(),
+            handler,
+            plan: Some(hash),
+            arguments: encode_arguments(&[(0, Argument::Handle(child))].into()).unwrap(),
+            ..setter_message(35, "")
+        };
+        assert!(send_event(shared, turn, &writer, &mut replies, event)?);
+        Ok((instance, view, hash))
+    }
+
     /// Only a viewer who can still read the space learns that a save moved
     /// the instance (CLIENT-25).
     #[test]
     fn a_moved_view_ends_for_good_without_the_right_to_read_it() -> HostResult<()> {
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
-        };
-        let source = |title: &str| {
-            r#"
-import {pattern, handler, UI, type InstanceRef, type PatternState, type Default} from "@commonfabric/pattern-language";
-type State = {title: Default<string, "Room">; cards: Default<{card: InstanceRef<{title: string}>}[], []>};
-const save = handler<{value:string},State>(({value},s)=>{s.title=value;});
-export default pattern((s: PatternState<State>)=>({
-    save:save(s),
-    [UI]: <main>TITLE {s.title}{s.cards.map(row=><p>{row.card}</p>)}</main>,
-}));
-"#
-            .replace("TITLE", title)
         };
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, mut owner, mut stays) = connect(&host);
@@ -13304,8 +13339,8 @@ export default pattern((s: PatternState<State>)=>({
         let shared = &directory.shared;
         let mut turn = shared.available(id).unwrap();
         turn.slot.wake(shared, id)?;
+        let (instance, view, hash) = board_with_card(&host, shared, &mut turn)?;
         let live = turn.slot.live.as_mut().unwrap();
-        let (instance, _, view, hash) = install_setter(live, &owner, &source("first"))?;
         grant_role(live, &owner, 2, &reader, Role::Reader)?;
         grant_role(live, &owner, 2, &sender, Role::Reader)?;
         for (peer, output) in [
@@ -13313,7 +13348,8 @@ export default pattern((s: PatternState<State>)=>({
             (&reader, &mut leaves),
             (&sender, &mut demoted),
         ] {
-            subscribe_preview(shared, &mut turn, peer, output, instance, view, 1)?;
+            let first = subscribe_preview(shared, &mut turn, peer, output, instance, view, 1)?;
+            assert!(first_has_text(&first, "Room"));
         }
 
         // Nothing is published between these changes.
@@ -13331,7 +13367,7 @@ export default pattern((s: PatternState<State>)=>({
         let lock = crate::exec_core::install::installed_lock(live.core.store(), hash)?.unwrap();
         let request = CompileRequest {
             entry: "main.tsx".into(),
-            modules: [("main.tsx".into(), source("second"))].into(),
+            modules: [("main.tsx".into(), card_page("second"))].into(),
             lock: Some(lock),
             edits: Default::default(),
             lock_mode: LockMode::Update,
@@ -14715,7 +14751,7 @@ const rename = handler<void,MixedState>((_,s)=>{s.title="Named";});
 export const MixedNote = pattern((s: PatternState<MixedState>) => ({
     title: s.title,
     rename: rename(s),
-    [UI]: <section><cf-code-editor $value={s.body} />{s.items.map((row) => <div>{row.item}</div>)}</section>
+    [UI]: <section><cf-code-editor $value={s.body} />{s.items.map((row) => <div>{row.item.title}{row.item}</div>)}</section>
 }));
 "#;
 
@@ -14727,7 +14763,7 @@ const rename = handler<void,HostState>((_,s)=>{s.title="Named";});
 export const Host = pattern((s: PatternState<HostState>) => ({
     title: s.title,
     rename: rename(s),
-    [UI]: <section>{s.items.map((row) => <div>{row.item}</div>)}</section>
+    [UI]: <section>{s.items.map((row) => <div>{row.item.title}{row.item}</div>)}</section>
 }));
 "#;
 
@@ -14779,6 +14815,14 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
     fn bytes_have_text(payload: &[u8], needle: &str) -> bool {
         let utf16: Vec<u8> = needle.encode_utf16().flat_map(u16::to_le_bytes).collect();
         payload.windows(utf16.len()).any(|window| window == utf16)
+    }
+
+    fn first_has_text(first: &crate::protocol::FirstMessage, needle: &str) -> bool {
+        bytes_have_text(&first.rows, needle)
+            || first
+                .changes
+                .as_deref()
+                .is_some_and(|changes| bytes_have_text(changes, needle))
     }
 
     #[test]
@@ -14854,13 +14898,6 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
         let provider_plan = live.instance_plan(&driver, provider, None).unwrap();
         let consumer_plan = live.instance_plan(&driver, consumer, None).unwrap();
         let view = crate::http::root_view(&consumer_plan.plan).unwrap().0;
-        let first_has_text = |first: &crate::protocol::FirstMessage, needle: &str| {
-            bytes_have_text(&first.rows, needle)
-                || first
-                    .changes
-                    .as_deref()
-                    .is_some_and(|changes| bytes_have_text(changes, needle))
-        };
         // 1. Both principals mount `[UI]` while PerUser `sources` is empty and see "unavailable".
         let subscribe_first = |turn: &mut Turn,
                                peer: &Arc<Peer>,
@@ -15272,7 +15309,7 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
     }
 
     #[test]
-    fn directory_delivered_member_view_supports_one_shot_reads() -> HostResult<()> {
+    fn a_page_reading_a_member_export_supports_one_shot_reads() -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, mut peer, mut output) = connect(&host);
         Arc::get_mut(&mut peer).unwrap().engine = true;
@@ -15288,10 +15325,7 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
         let shared = &directory.shared;
         let mut turn = shared.available(id).unwrap();
         turn.slot.wake(shared, id)?;
-        let live = turn.slot.live.as_mut().unwrap();
-        let (instance, ..) = install_setter(live, &peer, DIRECTORY_MEMBER_VIEW)?;
-        let plan = live.instance_plan(&peer, instance, None).unwrap();
-        let view = crate::http::root_view(&plan.plan).unwrap().0;
+        let (instance, view, _) = board_with_card(&host, shared, &mut turn)?;
         let once_request = |request_id| SubscribeMessage {
             sub_id: 1,
             request_id,
@@ -15326,7 +15360,11 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
             )?;
             let packet = output.try_recv()?;
             let message = ServerMessage::decode(&packet.0)?;
-            assert!(matches!(message, ServerMessage::First(f) if f.sub_id == 1));
+            let ServerMessage::First(first) = message else {
+                panic!("Expected a one-shot view, got {message:?}")
+            };
+            assert_eq!((first.sub_id, first.request_id), (1, request_id));
+            assert!(first_has_text(&first, "Room"));
             assert!(peer.subs.lock().unwrap().is_empty());
         }
         Ok(())

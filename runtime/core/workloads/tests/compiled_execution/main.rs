@@ -965,29 +965,16 @@ impl render::Snapshot for Snapshot<'_> {
         _: &PlanTable<InputId, Datum>,
         _: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> Result<render::ChildSnapshot<'_>, Refusal> {
-        let (target, instance) = match key {
-            render::ChildKey::Member { instance, .. } => {
-                let site = self
-                    .plan
-                    .sub_plans
-                    .values()
-                    .find(|sub| sub.site.0 == *instance.as_bytes())
-                    .ok_or(Refusal::Missing)?;
-                (&site.target, instance.as_bytes().to_vec())
-            }
-            render::ChildKey::Application {
-                target,
-                site,
-                owner,
-                ..
-            } => {
-                let mut instance = site.0.to_vec();
-                if let Some(row) = owner {
-                    instance.extend(row.as_bytes());
-                }
-                (target, instance)
-            }
-        };
+        let render::ChildKey {
+            target,
+            site,
+            owner,
+            ..
+        } = key;
+        let mut instance = site.0.to_vec();
+        if let Some(row) = owner {
+            instance.extend(row.as_bytes());
+        }
         let SubPlanTarget::Plan { hash } = target else {
             return Err(Refusal::Missing);
         };
@@ -1001,7 +988,7 @@ impl render::Snapshot for Snapshot<'_> {
             installed,
             view: *view,
             world: match key {
-                render::ChildKey::Application {
+                render::ChildKey {
                     owner: Some(owner), ..
                 } => self.children.get(owner).unwrap_or(self.world),
                 _ => self.world,
@@ -1029,10 +1016,6 @@ impl render::Snapshot for Snapshot<'_> {
             label.clone(),
         ))
     }
-
-    fn minimum(&self, _: InterfaceId, _: Id) -> Result<(ExportFieldId, Datum), Refusal> {
-        Err(Refusal::Missing)
-    }
 }
 
 impl Survey {
@@ -1053,14 +1036,34 @@ impl Survey {
         counters: &mut EvalCounters,
         fuel: u64,
     ) -> Result<Vec<render::Command>, Refusal> {
+        self.paint_view(tree, counters, fuel, None)
+    }
+
+    fn paint_view(
+        &mut self,
+        tree: &mut render::Composition,
+        counters: &mut EvalCounters,
+        fuel: u64,
+        part: Option<ViewId>,
+    ) -> Result<Vec<render::Command>, Refusal> {
         let imports = self.library.iter().map(|(p, _)| p).collect::<Vec<_>>();
-        let plan = verify_plan_with_imports(&self.plan, &imports).unwrap();
+        let plan = if let Some(id) = part {
+            self.library
+                .iter()
+                .find(|(_, v)| *v == id)
+                .unwrap()
+                .0
+                .verified()
+        } else {
+            verify_plan_with_imports(&self.plan, &imports).unwrap()
+        };
         let session = self.session();
         let request = commonfabric_core_exec::subs::Subscription {
             space: vec![1],
             instance: vec![2],
             plan: plan.hash(),
-            view: ViewId(self.lock.views.active[&format!("{}.[UI]", self.root)]),
+            view: part
+                .unwrap_or_else(|| ViewId(self.lock.views.active[&format!("{}.[UI]", self.root)])),
             display: session.clearance().clone(),
             session: session.clone(),
             parameters: vec![],
@@ -1112,7 +1115,7 @@ fn home_mounts_removes_and_readds_an_item_with_a_fresh_owner() {
     assert!(first.iter().any(|cmd| matches!(
         cmd,
         render::Command::MountSlot {
-            key: render::ChildKey::Application { owner: None, .. },
+            key: render::ChildKey { owner: None, .. },
             ..
         }
     )));
@@ -1126,7 +1129,7 @@ fn home_mounts_removes_and_readds_an_item_with_a_fresh_owner() {
         let added = app.paint(&mut tree);
         rendered(&added, text("Notes"));
         rendered(&added, number(1.));
-        assert!(added.iter().any(|cmd|matches!(cmd,render::Command::MountSlot{key:render::ChildKey::Application{owner:Some(owner),..},..} if *owner==item.id)));
+        assert!(added.iter().any(|cmd|matches!(cmd,render::Command::MountSlot{key:render::ChildKey{owner:Some(owner),..},..} if *owner==item.id)));
         app.send("remove", vec![Value::Reference(Reference::Row(item))]);
         assert_eq!(app.output("count"), number(0.));
         let removed = app.paint(&mut tree);
@@ -1162,10 +1165,9 @@ fn fabrichat_routes_thread_input_and_keeps_both_drafts_private() {
             render::Command::MountSlot {
                 instance,
                 plan,
-                key:
-                    render::ChildKey::Application {
-                        owner: Some(owner), ..
-                    },
+                key: render::ChildKey {
+                    owner: Some(owner), ..
+                },
                 ..
             } if *plan == hash && *owner == message.id => Some(*instance),
             _ => None,
@@ -1254,10 +1256,9 @@ fn owners(commands: &[render::Command]) -> Vec<Id> {
         .iter()
         .filter_map(|cmd| match cmd {
             render::Command::MountSlot {
-                key:
-                    render::ChildKey::Application {
-                        owner: Some(id), ..
-                    },
+                key: render::ChildKey {
+                    owner: Some(id), ..
+                },
                 ..
             } => Some(*id),
             _ => None,
@@ -1993,8 +1994,15 @@ fn home_mounts_a_piece_with_constant_inputs_and_no_authored_state() {
         .rows
         .retain(|key, _| app.world.inputs.values().any(|(row, _)| row == key));
     app.bind_providers();
+    let note = ViewId(app.lock.views.active["entry#Note.[UI]"]);
     rendered(
-        &app.paint(&mut render::Composition::default()),
+        &app.paint_view(
+            &mut render::Composition::default(),
+            &mut EvalCounters::default(),
+            1_000_000,
+            Some(note),
+        )
+        .unwrap(),
         text("Today"),
     );
 }
@@ -2009,22 +2017,20 @@ fn open_member_sends_reveal_the_note_text_and_poll_votes() {
     let mut tree = render::Composition::default();
     let before = app.paint(&mut tree);
     rendered(&before, text("Heading"));
-    rendered(&before, text("Which entrance?"));
-    let members = before
-        .iter()
-        .filter_map(|command| match command {
-            render::Command::MountSlot {
-                plan,
-                key: render::ChildKey::Member { instance, .. },
-                ..
-            } => Some(Member {
-                instance: *instance,
-                plan: *plan,
-            }),
-            _ => None,
+    let members = app
+        .plan
+        .sub_plans
+        .values()
+        .filter_map(|site| {
+            let SubPlanTarget::Plan { hash } = site.target else {
+                return None;
+            };
+            Some(Member {
+                instance: Id::from_bytes(site.site.0),
+                plan: hash,
+            })
         })
         .collect::<Vec<_>>();
-    assert_eq!(members.len(), 3);
     for (name, expected) in [
         ("Note", text("North entrance")),
         ("Poll", number(4.)),
@@ -2082,7 +2088,17 @@ fn open_member_sends_reveal_the_note_text_and_poll_votes() {
             argument.label,
         )
         .unwrap();
-        rendered(&app.paint(&mut tree), expected);
+        let view = ViewId(app.lock.views.active[&format!("entry#{name}.[UI]")]);
+        rendered(
+            &app.paint_view(
+                &mut render::Composition::default(),
+                &mut EvalCounters::default(),
+                1_000_000,
+                Some(view),
+            )
+            .unwrap(),
+            expected,
+        );
     }
 }
 
@@ -4120,7 +4136,7 @@ fn t_view_25_per_session_flag_follows_the_owner() {
             .filter_map(|cmd| match cmd {
                 render::Command::MountSlot {
                     key:
-                        render::ChildKey::Application {
+                        render::ChildKey {
                             owner: Some(key), ..
                         },
                     instance,

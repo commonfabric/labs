@@ -3834,14 +3834,16 @@ async fn t_data_43_member_binding_and_scalar_defaults_share_a_scope() {
         .replace("<nav>", "<h1>{s.title}</h1><nav>");
     let mut app = Harness::members(compile(&source), &[1, 2], None).await;
     assert_eq!(app.view(0).one("h1").text, "Gallery");
-    assert_eq!(app.view(1).one("nav").text, "NoteNotePollPoll");
+    let note = app.watch_provider("Note", 2).await;
+    assert_eq!(app.view(note).one("strong").text, "Note");
+    assert_eq!(app.view(1).one("nav").text, "NotePoll");
     assert!(matches!(
         app.fire(1, click("Note")).await.outcome,
         Some(Outcome::Committed { .. })
     ));
     app.reload(0).await;
     assert_eq!(app.view(0).one("h1").text, "Gallery");
-    assert_eq!(app.view(0).one("nav").text, "PinnedNotePollPoll");
+    assert_eq!(app.view(note).one("strong").text, "Pinned");
     app.shutdown().await;
 }
 
@@ -3861,12 +3863,14 @@ async fn t_share_13_forwarded_verbs_require_the_actors_ownership() {
             reason: Reason::new(ReasonClass::Role(Role::Owner))
         })
     );
-    assert_eq!(app.view(1).one("nav").text, "NoteNotePollPoll");
+    let note = app.watch_provider("Note", 2).await;
+    assert_eq!(app.view(note).one("strong").text, "Note");
+    assert_eq!(app.view(1).one("nav").text, "NotePoll");
     assert!(matches!(
         app.fire(0, click("Note")).await.outcome,
         Some(Outcome::Committed { .. })
     ));
-    assert_eq!(app.view(1).one("nav").text, "PinnedNotePollPoll");
+    assert_eq!(app.view(note).one("strong").text, "Pinned");
     app.shutdown().await;
 }
 
@@ -3973,24 +3977,26 @@ export const Poll"#;
     let (before, rest) = MEMBERS.split_once("export const Note").unwrap();
     let (_, after) = rest.split_once("export const Poll").unwrap();
     let mut app = Harness::members(compile(&format!("{before}{NOTE}{after}")), &[1, 2], None).await;
+    let writer = app.watch_provider("Note", 1).await;
+    let reader = app.watch_provider("Note", 2).await;
     let shown = |app: &Harness, viewer| {
         let view = app.view(viewer);
         (view.one("b").text.clone(), view.one("em").text.clone())
     };
     let row = |saved: &str, mark: &str| (saved.to_owned(), mark.to_owned());
-    assert_eq!(shown(&app, 1), row("Nothing saved", "No mark"));
+    assert_eq!(shown(&app, reader), row("Nothing saved", "No mark"));
     for (button, own) in [("Save", "No mark"), ("Mark", "Marked")] {
-        let result = app.fire(0, click(button)).await;
+        let result = app.fire(writer, click(button)).await;
         assert!(
             matches!(result.outcome, Some(Outcome::Committed { .. })),
             "{:?}",
             result.outcome
         );
-        assert_eq!(shown(&app, 0), row("Shared", own));
-        assert_eq!(shown(&app, 1), row("Shared", "No mark"));
+        assert_eq!(shown(&app, writer), row("Shared", own));
+        assert_eq!(shown(&app, reader), row("Shared", "No mark"));
     }
-    app.reload(1).await;
-    assert_eq!(shown(&app, 1), row("Shared", "No mark"));
+    let reader = app.watch_provider("Note", 2).await;
+    assert_eq!(shown(&app, reader), row("Shared", "No mark"));
     app.shutdown().await;
 }
 
@@ -4018,19 +4024,22 @@ export const Poll"#;
     let source = format!("{before}{NOTE}{after}");
     // The third viewer is another tab of the first person.
     let mut app = Harness::members(compile(&source), &[1, 2, 1], None).await;
-    assert_eq!(app.view(1).one("p").text, "Nothing saved");
-    let typed = app.fire(0, edit("Milk")).await;
+    let writer = app.watch_provider("Note", 1).await;
+    let reader = app.watch_provider("Note", 2).await;
+    let second = app.watch_provider("Note", 1).await;
+    assert_eq!(app.view(reader).one("p").text, "Nothing saved");
+    let typed = app.fire(writer, edit("Milk")).await;
     assert!(typed.submission.event.is_none());
-    assert_eq!(app.view(0).one("em").text, "Milk");
+    assert_eq!(app.view(writer).one("em").text, "Milk");
     for stored in ["Milk", "No draft"] {
-        let saved = app.fire(0, click("Save")).await;
+        let saved = app.fire(writer, click("Save")).await;
         assert!(
             matches!(saved.outcome, Some(Outcome::Committed { .. })),
             "{stored}: {:?}",
             saved.outcome
         );
-        assert_eq!(app.view(0).one("em").text, "Nothing typed");
-        for other in [1, 2] {
+        assert_eq!(app.view(writer).one("em").text, "Nothing typed");
+        for other in [reader, second] {
             assert_eq!(app.view(other).one("p").text, stored);
             assert_eq!(app.view(other).one("em").text, "Nothing typed");
         }
@@ -4040,7 +4049,7 @@ export const Poll"#;
 
 async fn mounted_members() -> Harness {
     let app = Harness::members(compile(MEMBERS), &[1, 2], None).await;
-    assert_eq!(app.view(1).one("nav").text, "NoteNotePollPoll");
+    assert_eq!(app.view(1).one("nav").text, "NotePoll");
     app
 }
 
@@ -4051,12 +4060,14 @@ async fn member_links_follow_the_selected_provider_across_viewers() {
         r#"<a href="https://example.com">{s.pinned ? "Pinned" : "Note"}</a>"#,
     );
     let mut app = Harness::members(compile(&source), &[1, 2], None).await;
-    assert_eq!(app.view(0).one("a").text, "Note");
+    let first = app.watch_provider("Note", 1).await;
+    let second = app.watch_provider("Note", 2).await;
+    assert_eq!(app.view(first).one("a").text, "Note");
     assert!(matches!(
         app.fire(1, click("Note")).await.outcome,
         Some(Outcome::Committed { .. })
     ));
-    for i in 0..2 {
+    for i in [first, second] {
         assert_eq!(app.view(i).one("a").text, "Pinned");
     }
     app.shutdown().await;
@@ -4072,16 +4083,10 @@ async fn opaque_member_tracks_provider_commits_across_viewers_and_reload() {
         assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
         assert_eq!(app.view(provider).one("strong").text, expected);
         for i in 0..2 {
-            assert_eq!(
-                app.view(i).one("nav").text,
-                format!("{expected}NotePollPoll")
-            );
+            assert_eq!(app.view(i).one("nav").text, "NotePoll");
         }
         app.reload(1).await;
-        assert_eq!(
-            app.view(1).one("nav").text,
-            format!("{expected}NotePollPoll")
-        );
+        assert_eq!(app.view(1).one("nav").text, "NotePoll");
     }
     app.shutdown().await;
 }
@@ -4093,9 +4098,9 @@ async fn unmounting_the_picker_keeps_the_selected_member_bound() {
     app.fire(0, click("Picker")).await;
     assert_eq!(app.view(0).all("section").count(), 0);
     assert_eq!(app.view(1).one("section").text, "CardCard");
-    assert_eq!(app.view(0).one("nav").text, "NoteNotePollPoll");
+    assert_eq!(app.view(0).one("nav").text, "NotePoll");
     app.reload(0).await;
-    assert_eq!(app.view(0).one("nav").text, "NoteNotePollPoll");
+    assert_eq!(app.view(0).one("nav").text, "NotePoll");
     app.fire(0, click("Picker")).await;
     assert_eq!(app.view(0).one("section").text, "CardCard");
     app.shutdown().await;
@@ -4110,10 +4115,11 @@ async fn opaque_member_uses_only_the_viewers_own_partition() {
     let mut app = Harness::members(compile(&private), &[1, 2], None).await;
     let result = app.fire(0, click("Note")).await;
     assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
-    for (viewer, expected) in [(0, "PinnedNotePollPoll"), (1, "NoteNotePollPoll")] {
-        assert_eq!(app.view(viewer).one("nav").text, expected);
+    for (viewer, expected) in [(0, "Pinned"), (1, "Note")] {
+        let note = app.watch_provider("Note", viewer as u8 + 1).await;
+        assert_eq!(app.view(note).one("strong").text, expected);
         app.reload(viewer).await;
-        assert_eq!(app.view(viewer).one("nav").text, expected);
+        assert_eq!(app.view(viewer).one("nav").text, "NotePoll");
     }
     app.shutdown().await;
 }
@@ -4130,11 +4136,18 @@ async fn direct_provider_edit_reaches_only_the_authorized_member_viewer() {
     let result = app.fire(provider, click("Note")).await;
     assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
     assert_eq!(app.view(provider).one("button").text, "Pinned");
-    for (viewer, expected) in [(0, "PinnedNotePollPoll"), (1, "NoteNotePollPoll")] {
-        assert_eq!(app.view(viewer).one("nav").text, expected);
+    let note = app.provider("Note");
+    assert!(matches!(
+        app.open_part(note, 2).await,
+        Err(commonfabric_core_server::protocol::Refusal::NotFound)
+    ));
+    let other = app.watch_provider("Note", 1).await;
+    assert_eq!(app.view(other).one("button").text, "Pinned");
+    for viewer in 0..2 {
         app.reload(viewer).await;
-        assert_eq!(app.view(viewer).one("nav").text, expected);
+        assert_eq!(app.view(viewer).one("nav").text, "NotePoll");
     }
+    assert_eq!(app.times_received(1, "Pinned"), 0);
     app.shutdown().await;
 }
 
@@ -6765,6 +6778,7 @@ const local = handler<void, Pin>((_, s) => { s.mark = "local"; });"#,
               <button type="button" onClick={toggle(s)}>Own</button></div>"#,
         );
     let mut app = Harness::members(compile(&source), &[1, 2], None).await;
+    app.open_parts().await;
     let alone = app.watch_provider("Note", 1).await;
     let show = |app: &Harness, tab: usize| {
         let view = app.view(tab);
@@ -6822,6 +6836,7 @@ const local = handler<void, Pin>((_, s) => { s.mark = "local"; });"#,
               <button type="button" onClick={toggle(s)}>Own</button></div>"#,
         );
     let mut app = Harness::members(compile(&source), &[1, 2], None).await;
+    app.open_parts().await;
     let show = |app: &Harness| {
         let view = app.view(0);
         ["strong", "em"].map(|tag| view.all(tag).next().unwrap().text.clone())
@@ -6884,6 +6899,7 @@ fn copies_and_drafts(app: &Harness) -> (usize, usize) {
 #[tokio::test]
 async fn a_press_sends_the_draft_of_the_member_that_it_calls() {
     let mut app = Harness::crowd(compile(&drafts(1024)), &[1, 2], 99).await;
+    app.open_parts().await;
     // The note comes after the 99 copies. The message has two bytes for each
     // character, so not all of these drafts would fit.
     for index in 60..100 {
@@ -6925,6 +6941,7 @@ export default pattern((s: PatternState<Reader>) => {
         )
         .replace("<nav>", r#"<button type="button" onClick={all(s)}>All</button><nav>"#);
     let mut app = Harness::crowd(compile(&source), &[1, 2], 9).await;
+    app.open_parts().await;
     // The list is in the order of the titles, so the note comes after nine copies.
     app.fire(0, click("Keep").nth(9)).await;
     // The event also carries a draft that is still empty.
@@ -7005,6 +7022,7 @@ export default pattern((s: PatternState<Reader>) => {"#,
     let mut wrong = vec![];
     for &(button, shown) in places {
         let mut app = Harness::members(plan.clone(), &[1, 2, 1], None).await;
+        app.open_parts().await;
         for (tab, copied) in [(0, "none"), (0, "called"), (2, "none")] {
             let pressed = app.fire(tab, click(button).nth(0)).await.outcome;
             let text = app.view(tab).all(shown).next().map(|n| n.text.clone());
@@ -7386,19 +7404,32 @@ interface Reader {"#;
         .replace("interface Reader {", MAKER);
     let plan = compile(&format!("{before}{NOTE}{after}"));
     let mut app = Harness::members(plan.clone(), &[1, 2], None).await;
+    async fn open_note(app: &mut Harness, note: [u8; 32], signer: u8) -> usize {
+        let parts = socket::part_rows(&app.first(signer).await);
+        let listed = parts.into_iter().find(|&id| id == note).unwrap();
+        app.open_part(listed, signer).await.unwrap()
+    }
+
+    let note = app.provider("Note");
     let marked = |view: &View| view.one("b").text.clone();
-    for viewer in 0..2 {
-        assert_eq!(marked(app.view(viewer)), "waits");
+    let pages = [
+        open_note(&mut app, note, 1).await,
+        open_note(&mut app, note, 2).await,
+    ];
+    for page in pages {
+        assert_eq!(marked(app.view(page)), "waits");
     }
-    app.fire(1, click("Open")).await;
-    for viewer in 0..2 {
-        app.wait(viewer, |view| marked(view) == "marked 1").await;
+    app.fire(pages[1], click("Open")).await;
+    for (viewer, page) in pages.into_iter().enumerate() {
+        app.wait(page, |view| marked(view) == "marked 1").await;
         app.reload(viewer).await;
-        assert_eq!(marked(app.view(viewer)), "marked 1");
+        let reopened = open_note(&mut app, note, viewer as u8 + 1).await;
+        assert_eq!(marked(app.view(reopened)), "marked 1");
     }
-    let app = app.restart(plan, &[1, 2]).await;
-    for viewer in 0..2 {
-        assert_eq!(marked(app.view(viewer)), "marked 1");
+    let mut app = app.restart(plan, &[1, 2]).await;
+    for signer in [1, 2] {
+        let page = open_note(&mut app, note, signer).await;
+        assert_eq!(marked(app.view(page)), "marked 1");
     }
     app.shutdown().await;
 }
@@ -7951,21 +7982,26 @@ async fn a_tab_value_that_the_browser_failed_to_predict_reaches_the_next_handler
         Harness::install(compile(&answers), &[1]).await,
         Harness::members(compile(&listed), &[1, 2], None).await,
     ];
-    for mut app in apps {
+    for (i, mut app) in apps.into_iter().enumerate() {
+        let tab = if i == 2 {
+            app.watch_provider("Note", 1).await
+        } else {
+            0
+        };
         let mut saved = "";
         for text in ["Bread", "Rolls"] {
-            let started = app.fire(0, click("Start")).await;
+            let started = app.fire(tab, click("Start")).await;
             assert!(matches!(started.outcome, Some(Outcome::Committed { .. })));
-            assert_eq!(app.view(0).one("cf-input").value, saved);
-            app.fire(0, edit(text)).await;
-            assert!(!app.view(0).refused, "{text}");
-            let stored = app.fire(0, click("Save")).await;
+            assert_eq!(app.view(tab).one("cf-input").value, saved);
+            app.fire(tab, edit(text)).await;
+            assert!(!app.view(tab).refused, "{text}");
+            let stored = app.fire(tab, click("Save")).await;
             assert!(matches!(stored.outcome, Some(Outcome::Committed { .. })));
-            assert_eq!(app.view(0).one("cf-input").value, "", "{text}");
+            assert_eq!(app.view(tab).one("cf-input").value, "", "{text}");
             saved = text;
         }
-        app.fire(0, click("Start")).await;
-        assert_eq!(app.view(0).one("cf-input").value, saved);
+        app.fire(tab, click("Start")).await;
+        assert_eq!(app.view(tab).one("cf-input").value, saved);
         app.shutdown().await;
     }
 }
@@ -8698,6 +8734,7 @@ interface Pin { pinned: Default<boolean, false>; total: Default<number, 0>; seen
         )
         .replace("<nav>", "<h1>{s.count}</h1><nav>");
     let mut app = Harness::members(compile(&source), &[1, 2], None).await;
+    app.open_parts().await;
     let show = |app: &Harness, tab: usize| {
         let view = app.view(tab);
         ["h1", "em", "strong"].map(|tag| view.all(tag).next().unwrap().text.clone())
@@ -8737,12 +8774,7 @@ export default pattern((s: PatternState<State>) => ({ make: make(s), [UI]: <div>
 /// The form and button work even when the browser lacks the note's marks.
 #[tokio::test]
 async fn a_page_with_a_form_stays_beside_the_instances_that_it_shows() {
-    show_notes(
-        FORM_AND_NOTES,
-        "section",
-        "This page does not exist, or you cannot open it.",
-    )
-    .await;
+    show_notes(FORM_AND_NOTES, "0").await;
 }
 
 /// Only another export needs the marks. The selected view can draw (CLIENT-41).
@@ -8752,10 +8784,10 @@ async fn a_page_with_a_form_shows_a_member_view_that_needs_no_state() {
         "[UI]: <p>{s.marks}</p>",
         "marks: s.marks, [UI]: <p>Fixed</p>",
     );
-    show_notes(&source, "p", "Fixed").await;
+    show_notes(&source, "Fixed").await;
 }
 
-async fn show_notes(source: &str, tag: &str, expected: &str) {
+async fn show_notes(source: &str, expected: &str) {
     let compiled = compile(source);
     let lock = compiled.updated_lock.clone();
     let app = Harness::install(compiled, &[1, 2]).await;
@@ -8766,12 +8798,19 @@ async fn show_notes(source: &str, tag: &str, expected: &str) {
     let shows = |view: &View, count: usize| {
         view.one("h1").text == count.to_string()
             && view.one("i").text == "Nothing typed"
-            && texts(view, tag) == vec![expected; count]
+            && view.all("section").count() == count
     };
     for count in 1..3 {
         app.fire(0, click("Make")).await;
         for viewer in 0..2 {
             app.wait(viewer, |view| shows(view, count)).await;
+            let signer = viewer as u8 + 1;
+            let notes = socket::part_rows(&app.first(signer).await);
+            assert_eq!(notes.len(), count);
+            for note in notes {
+                let page = app.open_part(note, signer).await.unwrap();
+                assert_eq!(app.view(page).one("p").text, expected);
+            }
         }
     }
     app.reload(1).await;

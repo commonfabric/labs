@@ -313,7 +313,7 @@ decides for each of them whether its rows go instead.
 | --- | --- |
 | A checked link, title, image or value | The view that has it, until R2.2 |
 | A reviewed control or a trusted surface | The view that has it |
-| Embedded instances and member interfaces | The view that shows the instance. 12.5 removes most of this |
+| Embedded instances and member interfaces | The view that releases an address or reads an export |
 | Answers to requests | The view that reads the answer |
 | Shared text and its editors | The view with the editor |
 | Rows from `prediction_rows` | Nothing. They are rows as all others |
@@ -509,9 +509,8 @@ the rows goes away at that moment, as after every message of the server
 
 ### R5. Other instances
 
-These need 12.5, after which every embedded instance has a subscription of its
-own, and 9.2, after which a call that writes in another instance commits in one
-event.
+Each embedded instance has its own subscription. A prediction that spans
+instances must take account of which writes commit together.
 
 | Change | Content | Done when |
 | --- | --- | --- |
@@ -524,7 +523,7 @@ handler runs with the plan, the rows and the labels of its own instance. If the
 store lacks an input of the called handler, the whole press waits. A press never
 shows one half of its result.
 
-Where: `exec/src/client/{member,prediction}.rs`, `server/src/exec_core/{holds,demand}.rs`.
+Where: `exec/src/client/prediction.rs`, `server/src/exec_core/{holds,demand}.rs`.
 
 ### R6. Long lists
 
@@ -701,7 +700,7 @@ R1.4 ─ R2.1 ─ R2.2 ─ R2.3 ─ R2.4 ─┐
 R1.3 ─ R3.1 ──────────────────────┴─ R3.2 ─ R3.3 ─ R3.4 ─ R3.5 ─┬─ R4 ─ R9
 R1.1, R1.2 ─ before R4                                          ├─ R6 (after R6.0)
 R2.5 ─ at any time                                              ├─ R7
-12.5, 9.2 ─ before R5                                           └─ R5 ─ R8
+                                                                └─ R5 ─ R8
 ```
 
 R1 to R4 come first and in this order. R2 and R3.1 can run at the same time. R3.2
@@ -714,15 +713,11 @@ do not wait for SQLite.
 
 | Depends on | Why |
 | --- | --- |
-| [labs#11755](https://github.com/commonfabric/labs/pull/11755) (12.5) | R2.1 and R5 assume that an embedded instance has its own subscription. R2.1 can start before it |
 | [labs#11759](https://github.com/commonfabric/labs/pull/11759) (9.2) | R5.3 predicts what one commit does |
 | [labs#11765](https://github.com/commonfabric/labs/pull/11765) (5.4b) | R7.3 takes over its tests |
 | [labs#11459](https://github.com/commonfabric/labs/pull/11459) | What a creating handler reads, for R8 |
 | Steps 1, 6 and 7 of [lookups in views](lookups-in-views.md) | Which lists have a range, for R6 |
 | [specs#143](https://github.com/commonfabric/specs/pull/143) | Rulings 1 to 4. Code may land before it, with the marker |
-
-R2.1 edits `holds.rs` and `demand.rs`, and 12.5 removes parts of both. Whichever
-lands second takes the merge.
 
 ## Risks
 

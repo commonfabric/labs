@@ -319,7 +319,7 @@ impl NestedProvider {
             window: Default::default(),
         };
         let policy = BrowserPolicy::default();
-        Demand::new(assets, &self.root, subscription, &policy, false, false).unwrap()
+        Demand::new(assets, &self.root, subscription, &policy, false).unwrap()
     }
 }
 
@@ -488,7 +488,7 @@ export default Page;
             window: Default::default(),
         };
         let policy = BrowserPolicy::default();
-        let demand = Demand::new(&assets, &page, subscription, &policy, false, false).unwrap();
+        let demand = Demand::new(&assets, &page, subscription, &policy, false).unwrap();
         let asset = &assets.entries[&hash];
         assert!(asset.parts.lookups.is_empty());
         (demand.project_children, asset.wishes().count())

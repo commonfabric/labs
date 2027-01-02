@@ -285,7 +285,12 @@ async fn an_event_under_a_page_of_nine_patterns_loads_no_plan_once_all_have_run(
     }
 
     let unwatched = loads(&mut caller, &mut [], std::slice::from_ref(&press)).await;
-    let mut viewer = Viewer::open(&server, page, &machine).await;
+    // Each part receives its own changes on the page's connection.
+    let (tab, render) = part_lookups::Tab::open(&server, "nine parts", page, &machine).await;
+    for name in &names {
+        assert_eq!(part_lookups::times(&render, name), 1, "{name}");
+    }
+    let mut viewer = Viewer(tab.socket);
     let pressed = loads(&mut caller, &mut [&mut viewer], &[press]).await;
     let turned = loads(&mut caller, &mut [&mut viewer], &turns).await;
     assert_eq!(

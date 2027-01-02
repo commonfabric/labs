@@ -1332,8 +1332,20 @@ async fn an_offer_gives_the_version_that_the_space_runs() {
         ],
     );
     own.save(&next).await;
-    tab.follow("both chats", vec!["Team "]).await;
+    // A browser reopens the page when the save ends its connection.
+    timeout(LIMIT, async {
+        while let Some(message) = tab.socket.next().await {
+            if message.unwrap().is_close() {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("The chat connection stayed open");
     let room = &mut own.room;
+    let (_reopened, render) = Tab::open(&room.server, "both chats", page, &host).await;
+    assert_eq!(times(&render, "Team "), 2);
+    assert_eq!(times(&render, "Reds"), 2);
     assert_eq!(room.page(&["one", "Team ", "Reds"]).await, [1; 3]);
     room.open("one").await;
     assert_eq!(room.export("titles", &["The Reds"]).await, [1]);

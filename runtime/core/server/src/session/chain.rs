@@ -326,7 +326,6 @@ pub struct Verified {
     pub(crate) called_values: bool,
     pub(crate) unanswered_events: bool,
     pub(crate) list_reason: bool,
-    pub(crate) parts: bool,
     pub(crate) tab_list_changes: bool,
     /// Bytes the transport appends after the directory encodes a description.
     pub(crate) description_suffix_bytes: usize,
@@ -459,7 +458,6 @@ pub(crate) fn direct(
         called_values: false,
         unanswered_events: false,
         list_reason: false,
-        parts: false,
         tab_list_changes: false,
         description_suffix_bytes: 0,
         validity: 0,
@@ -694,7 +692,6 @@ pub(crate) fn verify_delegated(
         called_values: false,
         unanswered_events: false,
         list_reason: false,
-        parts: false,
         tab_list_changes: false,
         description_suffix_bytes: 0,
         validity: 0,

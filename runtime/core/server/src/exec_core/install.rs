@@ -526,16 +526,6 @@ pub(crate) fn is_configured(
     Ok(configured(store, lineage)?.is_some_and(|root| root.id.as_bytes() == &instance))
 }
 
-/// Reads the configured application of a lineage unless it was removed from
-/// the space. The store keeps the record and the descriptor of a removed root.
-pub(crate) fn installed(
-    space: &commonfabric_core_exec::space_instance::SpaceInstance,
-    lineage: LineageId,
-) -> HostResult<Option<commonfabric_core_store::instances::Instance>> {
-    let row = configured(space.store(), lineage)?;
-    Ok(row.filter(|row| !space.removed_instance(row.id)))
-}
-
 /// Reads the lock that the installed plan runs under. A release and a save
 /// can install one plan. The locks of a lineage extend each other (LIFE-2),
 /// so the later one is the one that extends the other.

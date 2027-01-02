@@ -819,7 +819,7 @@ describe("Renderer", () => {
   });
 
   describe("region and slot lifecycle", () => {
-    it("moves member controls with their keys and replaces minimum text at the same anchor", () => {
+    it("moves sub-pattern controls with their keys and replaces minimum text at the same anchor", () => {
       const events: RenderEvent[] = [];
       const { root, renderer } = fixture({
         onEvent: (event) => events.push(event),
@@ -828,10 +828,9 @@ describe("Renderer", () => {
       renderer.registerTemplate(
         key(2),
         template({
-          kind: "MemberView",
-          member: 0,
-          interface: 0,
-          view: 0,
+          kind: "Application",
+          sub_plan: 0,
+          bindings: new Map(),
         }),
       );
       for (const [index, value] of ["red", "blue"].entries()) {
@@ -1317,7 +1316,7 @@ describe("Renderer", () => {
       ]).toEqual([0, 0]);
     });
 
-    it("unmounts nested lists, explicit region children, applications, member views, and staged items", () => {
+    it("unmounts nested lists, explicit region children, applications, and staged items", () => {
       const { root, renderer } = fixture();
       renderer.registerTemplate(
         key(1),
@@ -1327,7 +1326,7 @@ describe("Renderer", () => {
             listNode,
             { kind: "Region", selector: 0, arms: new Map() },
             { kind: "Application", sub_plan: 0, bindings: new Map() },
-            { kind: "MemberView", member: 1, interface: 0, view: 0 },
+            { kind: "Application", sub_plan: 1, bindings: new Map() },
           ],
         }),
       );

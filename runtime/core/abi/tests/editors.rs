@@ -11,7 +11,7 @@ mod list;
 use commonfabric_core_abi::{Core, encode_first};
 use commonfabric_core_exec::client::{release::*, *};
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_verify::verify_plan;
+use commonfabric_core_verify::verify_plan_with_imports;
 use fixture::*;
 
 const HEADER: &[u8] = b"CRAB\x01";
@@ -86,7 +86,8 @@ fn locate(core: &mut Core, ids: std::ops::Range<u32>) -> Vec<Option<Place>> {
 }
 
 fn painted(plan: &ExecutablePlan, first: &First) -> Core {
-    let verified = verify_plan(plan).unwrap();
+    let imports = list::imports(first);
+    let verified = verify_plan_with_imports(plan, &imports.iter().collect::<Vec<_>>()).unwrap();
     let release = Release {
         plan: &verified,
         policy: &first.policy,
@@ -122,18 +123,20 @@ fn a_painted_row_has_a_place_and_an_unknown_one_has_none() {
 }
 
 #[test]
-fn every_instance_that_a_list_shows_has_a_place() {
+fn each_application_in_a_list_has_a_place() {
     let (plan, first) = list::list();
     let mut core = painted(&plan, &first);
     // The core numbers the instances that slots show from here on.
     let places = locate(&mut core, 1 << 31..(1 << 31) + 8);
     let shown: Vec<_> = places.iter().flatten().collect();
-    // The list shows the instances 11 and 12. The first one applies a pattern
-    // with an instance of its own.
-    let [first, applied, second] = shown[..] else {
-        panic!("three patterns are painted")
+    let [first, inner, second, other] = shown[..] else {
+        panic!("{shown:?}")
     };
-    assert_eq!([first, second].map(|place| place.instance[0]), [11, 12]);
-    assert_ne!(applied.instance, first.instance);
-    assert!(shown.iter().all(|place| place.steps == 0));
+    assert_eq!(first.instance, second.instance);
+    assert_eq!(first.instance, vec![2]);
+    assert_ne!(inner.instance, other.instance);
+    assert_eq!(
+        [first.steps, inner.steps, second.steps, other.steps],
+        [1, 0, 1, 0]
+    );
 }

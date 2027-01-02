@@ -576,11 +576,19 @@ impl Calls {
 }
 
 impl BrowserCore {
+    /// The plan of an instance shown on its own subscription in this space.
+    fn shown_plan(&self, space: &[u8], instance: &[u8; 32]) -> Option<PlanHash> {
+        self.snapshots.values().find_map(|snapshot| {
+            let request = &snapshot.request;
+            (request.space == space && request.instance == instance).then_some(request.plan)
+        })
+    }
+
     /// The instances that a handler calls. `run` is this browser's run of it, if
     /// it could make one. This browser cannot know the instances without a run,
     /// after one that read stored values, or if a called instance can pass the
     /// call on.
-    pub(super) fn calls(&self, policy: &BrowserPolicy, run: Option<Run>) -> Calls {
+    pub(super) fn calls(&self, space: &[u8], run: Option<Run>) -> Calls {
         let mut calls = Calls {
             instances: vec![],
             known: false,
@@ -596,9 +604,9 @@ impl BrowserCore {
                 && let Value::Reference(Reference::Handle(id)) = &*target.value
             {
                 calls.instances.push(*id.as_bytes());
-                let plan = policy.members.get(id);
+                let plan = self.shown_plan(space, id.as_bytes());
                 calls.known &= plan.is_some_and(|plan| {
-                    self.plans.get(plan).is_some_and(|plan| {
+                    self.plans.get(&plan).is_some_and(|plan| {
                         let plan = plan.verified();
                         let mut verbs = plan.interface.verbs.values();
                         plan.interface.delegate.is_none()
@@ -631,18 +639,15 @@ impl BrowserCore {
         if !earlier().any(|event| event.calls.is_some() || !event.known) {
             return found;
         }
-        let members = policy.members.iter();
-        let mut instances: PlanTable<&[u8], PlanHash> = members
-            .map(|(id, &plan)| (id.as_bytes().as_slice(), plan))
-            .collect();
+        let mut instances: PlanTable<&[u8], PlanHash> = PlanTable::new();
         for shown in self.snapshots.values() {
             let shown = &shown.request;
             if shown.space == *space {
                 instances.insert(&shown.instance, shown.plan);
             }
         }
-        // A page also draws instances inside of its own view, and the tab can hold
-        // values of one that no page shows.
+        // An applied sub-pattern shares its page's subscription. The tab
+        // can also hold values of an instance that no page shows.
         let within = |id| {
             let page = self.snapshots.get(&id);
             page.is_some_and(|page| page.request.space == *space)
@@ -653,7 +658,7 @@ impl BrowserCore {
         for local in self.session_local.iter().filter(|at| at.space == *space) {
             instances.entry(&local.instance).or_insert(local.plan);
         }
-        // A part that the server draws can show an instance that is neither.
+        // A press can outlive the subscription that sent it.
         for event in earlier() {
             instances.entry(&event.instance).or_insert(event.plan);
         }
@@ -903,8 +908,8 @@ impl BrowserCore {
         let sends = |instance: &[u8; 32]| calls.reach(instance);
         // An instance can have a new version of its pattern since the tab got a value.
         let latest = |instance: &[u8; 32], hash: PlanHash| {
-            let latest = policy.members.get(&Id::from_bytes(*instance));
-            latest.copied().filter(|latest| *latest != hash)
+            self.shown_plan(space, instance)
+                .filter(|latest| *latest != hash)
         };
         let mut edits = vec![];
         // The changes of the lists of each instance, and its plan.

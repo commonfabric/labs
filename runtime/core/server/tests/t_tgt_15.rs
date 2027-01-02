@@ -2148,7 +2148,7 @@ async fn configured_members_require_independent_local_authority_and_clearance() 
 }
 
 #[tokio::test]
-async fn nested_member_mounts_reuse_verified_providers_on_main_and_branch() -> HostResult<()> {
+async fn separate_subscriptions_reuse_verified_providers_on_main_and_branch() -> HostResult<()> {
     if !measure::child() {
         return Ok(());
     }
@@ -2200,26 +2200,45 @@ async fn nested_member_mounts_reuse_verified_providers_on_main_and_branch() -> H
         panic!("{frame:?}")
     };
     let branch = Some(u64::from_le_bytes(bytes.as_slice().try_into()?));
-    let request = ClientMessage::decode(&subscription(
+    let ClientMessage::Subscribe(request) = ClientMessage::decode(&subscription(
         id(7),
         instance,
         lock.views.active["entry#default.[UI]"],
     ))
-    .unwrap();
+    .unwrap() else {
+        panic!()
+    };
     for (index, scope) in [None, branch, None, branch].into_iter().enumerate() {
         let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
         measure::start();
-        let reply = exchange(&mut tab, request.encode_scoped(scope)?).await;
-        let work = measure::take();
+        let reply = exchange(
+            &mut tab,
+            request.encode_scoped(&ReadOptions::default(), scope)?,
+        )
+        .await;
         let ServerMessage::First(first) = ServerMessage::decode(&reply)? else {
-            panic!("{:?}", ServerMessage::decode(&reply))
+            panic!()
         };
-        let mounts =
-            commonfabric_core_abi::resolve::released_mounts(&first.dictionaries.identifiers, false)
-                .unwrap();
-        for member in &members {
-            assert!(mounts.contains(member), "{mounts:?}");
+        let addresses = socket::part_rows(&first);
+        for (number, member) in members.iter().enumerate() {
+            assert!(addresses.contains(member), "{addresses:?}");
+            let part = SubscribeMessage {
+                sub_id: 2 + number as u32,
+                request_id: 44 + number as u32,
+                instance: member.to_vec(),
+                view: 0,
+                ..request.clone()
+            };
+            let options = ReadOptions {
+                page: Some(Choice::Public),
+                ..Default::default()
+            };
+            let bytes = exchange(&mut tab, part.encode_scoped(&options, scope)?).await;
+            assert!(
+                matches!(ServerMessage::decode(&bytes)?,ServerMessage::First(f) if f.sub_id==part.sub_id)
+            );
         }
+        let work = measure::take();
         if index >= 2 {
             assert_eq!(
                 (work.plan_scans, work.plan_verifications),

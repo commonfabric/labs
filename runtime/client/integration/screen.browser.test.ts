@@ -12,7 +12,7 @@ function screens() {
 }
 
 describe("cold browser", { ignore: unitOnly }, () => {
-  it("keeps interactive member views and minimum text across a list move", async () =>
+  it("keeps nested applications and their edits across a list move", async () =>
     (await screens()).childSlots());
   for (const survey of ["home", "fabrichat"] as const) {
     it(

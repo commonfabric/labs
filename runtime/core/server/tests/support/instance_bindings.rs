@@ -5970,7 +5970,7 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title, [
         space,
         r#"
 import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
-export const Page = pattern(({page}:PatternState<{page:InstanceRef<{title:string}>}>)=>({...page}));
+export const Page = pattern(({page}:PatternState<{page:InstanceRef<{title:string}>}>)=>({...page, heading:page.title}));
 "#,
         3,
     )
@@ -6008,11 +6008,65 @@ export const Page = pattern((s:PatternState<{items:Entry[]}>)=>({
     )
     .await;
     let first = shows(open(&server, 1, app, &list).await, "from row");
-    let mounts =
-        commonfabric_core_abi::resolve::released_mounts(&first.dictionaries.identifiers, false)
-            .unwrap();
-    assert!(mounts.contains(&wrapped.1), "{mounts:?}");
-    assert!(mounts.contains(&page.1), "{mounts:?}");
+    assert_eq!(socket::part_rows(&first), [wrapped.1]);
+    let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    let open_part = |id: [u8; 32]| {
+        let ClientMessage::Subscribe(request) =
+            ClientMessage::decode(&subscription(space.0, id, 0)).unwrap()
+        else {
+            unreachable!()
+        };
+        let options = ReadOptions {
+            page: Some(Choice::Public),
+            ..Default::default()
+        };
+        request.encode_read(&options).unwrap()
+    };
+    let reply = open_view(&mut tab, open_part(wrapped.1)).await;
+    let ServerMessage::First(next) = reply else {
+        panic!("Expected the presentation that the spread selects, got {reply:?}")
+    };
+    assert_eq!(socket::part_rows(&next), [page.1]);
+    shows(open(&server, 1, page, &source).await, "from row");
+
+    // The spread exports its heading. Its private forwarding template
+    // does not give a delegated reader a new row export.
+    let start = now() - 1000;
+    let grant = Delegation::issue(
+        &key(1),
+        key(2).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::ActsFor,
+        Scope::ALL,
+        start,
+        Some(start + 55_000),
+    )
+    .unwrap();
+    let url = format!("ws://{}/ws", server.addr);
+    let (mut agent, _) =
+        socket::open_with_chain(url, 2, socket::browser(), &[grant.encode().unwrap()]).await;
+    let (mut reader, _) = server.open(2, vec![grant.encode().unwrap()]).await;
+    let heading = middle.views.active["entry#Page.heading"];
+    for viewer in [&mut agent, &mut reader] {
+        let reply = open_view(viewer, subscription(space.0, wrapped.1, heading)).await;
+        let ServerMessage::First(rows) = reply else {
+            panic!("Expected the exported heading, got {reply:?}")
+        };
+        assert_value(&rows.rows, text("from row"));
+        assert_eq!(rows.dictionaries.plans, [0; 4]);
+        assert!(rows.changes.is_none());
+        let reply = open_view(viewer, open_part(wrapped.1)).await;
+        assert!(
+            matches!(
+                reply,
+                ServerMessage::Refusal(RefusalMessage {
+                    reason: Refusal::NotFound,
+                    ..
+                })
+            ),
+            "{reply:?}"
+        );
+    }
 
     let local = pattern(
         &mut owner,
@@ -6043,15 +6097,11 @@ export const Page = pattern(({page}:PatternState<{page:InstanceRef<{title:string
     )
     .await;
     let first = shows(open(&server, 1, app, &list).await, "from row");
-    let table = &first.dictionaries.identifiers;
-    let mounts = commonfabric_core_abi::resolve::mount_delivery(table, false).unwrap();
-    assert!(mounts.ids.contains(&selected.1));
-    assert!(!mounts.ids.contains(&page.1));
-    assert!(
-        mounts
-            .windows
-            .into_iter()
-            .any(|window| contains_value(&table[window], text("local from row")))
+    assert_eq!(socket::part_rows(&first), [selected.1]);
+    let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    shows(
+        open_view(&mut tab, open_part(selected.1)).await,
+        "local from row",
     );
     server.stop().await;
 }
@@ -10844,6 +10894,7 @@ export const Page=pattern((s:PatternState<{{board:Board}}>)=>({{
             ],
         )
         .await;
+        app.open_parts().await;
         let held = |app: &Harness, tab: usize| app.view(tab).one("em").text.clone();
         let stored = |app: &Harness, tab: usize| app.view(tab).one("p").text.clone();
 
@@ -11002,8 +11053,8 @@ export const Page=pattern((s:PatternState<{board:Board}>)=>({
 }));
 "#;
     let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
-    let lock = pattern(&mut owner, space, card, 1).await;
-    let card = instance(&mut owner, space, &lock, 2, &[("title", text("Card"))]).await;
+    let card_lock = pattern(&mut owner, space, card, 1).await;
+    let card = instance(&mut owner, space, &card_lock, 2, &[("title", text("Card"))]).await;
     let lock = pattern(&mut owner, space, board, 3).await;
     let named = [("card", Value::Ref(card.1))];
     let board = instance(&mut owner, space, &lock, 4, &named).await;
@@ -11013,6 +11064,7 @@ export const Page=pattern((s:PatternState<{board:Board}>)=>({
     let page = instance(&mut owner, space, &lock, 7, &named).await;
     let view = lock.views.active["entry#Page.[UI]"];
     let mut app = Harness::visit(server.addr, &[(page, view, 1), (page, view, 1)]).await;
+    app.open_parts().await;
     let show = |app: &Harness, tab: usize| {
         let view = app.view(tab);
         ["strong", "em"].map(|tag| view.one(tag).text.clone())
@@ -11024,11 +11076,20 @@ export const Page=pattern((s:PatternState<{board:Board}>)=>({
     assert_eq!(show(&app, 0), ["Card taken", "quoted"], "{quoted:?}");
     assert_eq!(show(&app, 1), ["Card taken", "none"]);
 
+    // The card has its own subscription, independent of the board's.
+    for tab in 0..2 {
+        let mut parts = app.view(tab).all("cf-part");
+        assert!(parts.any(|part| {
+            use commonfabric_core_client::{Entity, parse_lenient, space};
+            let address = parse_lenient(&part.attributes["address"], None).unwrap();
+            space(&address).unwrap() == card.0
+                && matches!(address.entity(), Some(Entity::Row(id)) if *id == card.1)
+        }));
+    }
+    let mut live = watch(&server, 1, card, &card_lock, "Card").await;
     let remove = event(space, 8, SpaceVerbId::Remove, one(card.1), None);
     assert_eq!(result(&invoke(&mut owner, remove).await), &Value::Unit);
-    for tab in 0..2 {
-        app.wait(tab, |view| view.all("i").next().is_none()).await;
-    }
+    assert!(loses(&mut live, "Card").await);
     assert_eq!(show(&app, 0), ["Card taken", "quoted"]);
     let refused = app.fire(0, click("Quote")).await.outcome;
     assert!(
@@ -11049,15 +11110,15 @@ export const Page=pattern((s:PatternState<{board:Board}>)=>({
     server.stop().await;
 }
 
-/// A page that shows a board with fields and a list of the tab. The server draws
-/// the board there. The page's own button calls it.
+/// A page that calls a board on its own subscription. The board reads a
+/// stored title so its buttons need the server's answer.
 async fn page_with_drawn_board() -> (tempfile::TempDir, Server, super::gesture::Harness) {
     let board = r#"
 import {handler,pattern,type Default,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
-type State={note:Default<string,"">;held:PerSession<Default<string,"none">>;lines:PerSession<Default<{text:string}[],[]>>};
-const add=handler<void,Pick<State,"lines">>((_,s)=>{s.lines.push({text:"line"});});
-const mark=handler<void,Pick<State,"held">>((_,s)=>{s.held="marked";});
-const clear=handler<void,Pick<State,"lines">>((_,s)=>{for(const line of s.lines)s.lines.remove(line);});
+type State={title:Default<string,"marked">;note:Default<string,"">;held:PerSession<Default<string,"none">>;lines:PerSession<Default<{text:string}[],[]>>};
+const add=handler<void,Pick<State,"lines"|"title">>((_,s)=>{s.lines.push({text:s.title});});
+const mark=handler<void,Pick<State,"held"|"title">>((_,s)=>{s.held=s.title;});
+const clear=handler<void,Pick<State,"lines"|"title">>((_,s)=>{for(const line of s.lines)if(line.text===s.title)s.lines.remove(line);});
 const take=handler<void,State>((_,s)=>{s.note=`${s.held}${s.lines.length}`;});
 export const Page=pattern((s:PatternState<State>)=>({
     note:s.note, take:take(s),
@@ -11080,13 +11141,13 @@ export const Page=pattern((s:PatternState<{board:Board}>)=>({
     let named = [("board", Value::Ref(board.1))];
     let page = instance(&mut owner, space, &lock, 4, &named).await;
     let view = lock.views.active["entry#Page.[UI]"];
-    let app = super::gesture::Harness::visit(server.addr, &[(page, view, 1)]).await;
+    let mut app = super::gesture::Harness::visit(server.addr, &[(page, view, 1)]).await;
+    app.open_parts().await;
     (dir, server, app)
 }
 
-/// CLIENT-53: the browser cannot run the buttons of a board that the server
-/// draws. A press that calls the board names the earlier one, and the server gives
-/// it what that one left.
+/// CLIENT-53. A press that calls the board names the earlier press on
+/// its subscription so the server can supply the values that press left.
 #[tokio::test]
 async fn a_press_follows_a_press_of_the_drawn_instance_that_it_calls() {
     use super::gesture::click;
@@ -11141,6 +11202,7 @@ export const Page=pattern((s:PatternState<State>)=>({
     let shown = instance(&mut owner, space, &page, 4, &named).await;
     let view = page.views.active["entry#Page.[UI]"];
     let mut app = Harness::visit(server.addr, &[(shown, view, 1)]).await;
+    app.open_parts().await;
 
     let [first, second] = ["One", "Two"].map(|name| app.submit(0, click(name)));
     assert!(second.event.is_some());
@@ -11151,6 +11213,9 @@ export const Page=pattern((s:PatternState<State>)=>({
     );
     let next = board.replace("<b>{s.seen}</b>", "<b>{s.seen}</b><i>new</i>");
     accepted(upgrade(&mut owner, target, &next, &lock, 5, 1).await);
+    // Installing the new plan ends the connection that serves the board.
+    app.reconnect_at(0, shown, view).await;
+    assert_eq!(app.view(0).one("i").text, "new");
     let looked = app.settle(second).await;
     let outcome = looked.outcome;
     assert!(
@@ -11252,6 +11317,7 @@ export const Page=pattern((s:PatternState<State>)=>({
     let shown = instance(&mut owner, space, &page, 4, &named).await;
     let view = page.views.active["entry#Page.[UI]"];
     let mut app = Harness::visit(server.addr, &[(shown, view, 1); 3]).await;
+    app.open_parts().await;
 
     for (tab, name, quick) in [(0, "Two", true), (1, "Three", true), (2, "Three", false)] {
         let first = app.submit(tab, click("One"));
@@ -11279,10 +11345,8 @@ export const Page=pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
-/// DATA-23: a list of the tab is there for the view and the buttons of a board
-/// that the server draws.
+/// DATA-23. The board's view and its buttons share the tab's list.
 #[tokio::test]
-#[ignore = "a part that the server draws has no lists of the tab yet"]
 async fn a_drawn_board_shows_and_empties_a_list_of_the_tab() {
     use super::gesture::click;
     let (_dir, server, mut app) = page_with_drawn_board().await;
@@ -11331,6 +11395,13 @@ export const Page=pattern((s:PatternState<State>)=>({
         let pressed = app.fire(tab, click(button)).await.outcome;
         let committed = matches!(pressed, Some(Outcome::Committed { .. }));
         assert!(committed, "{button}: {pressed:?}");
+        if button == "Make" {
+            for viewer in 0..2 {
+                app.wait(viewer, |view| view.all("cf-part").next().is_some())
+                    .await;
+            }
+            app.open_parts().await;
+        }
         app.wait(tab, |view| view.all("b").any(|b| b.text == seen))
             .await;
         assert_eq!(app.view(tab).one("i").text, mark, "{button} in {tab}");
@@ -11385,13 +11456,16 @@ export const Page=pattern((s:PatternState<{board:Board}>)=>({
         let paper_at = instance(&mut owner, space, &paper, 4, &bound).await;
         let view = paper.views.active["entry#Page.[UI]"];
         let mut app = Harness::visit(server.addr, &[(paper_at, view, 1)]).await;
+        app.open_parts().await;
         let marked = app.fire(0, click(button)).await.outcome;
         let taken = app.fire(0, click("Take")).await.outcome;
         let note = app.view(0).one("p").text.clone();
         assert_eq!(note, "kept gone 1 1", "{button}: {marked:?} {taken:?}");
 
         accepted(upgrade(&mut owner, space, &changed, &lock, 5, 1).await);
-        app.wait(0, |view| view.one("b").text == "second").await;
+        // Installing the board's new plan ends the connection of its tab.
+        app.reconnect_at(0, paper_at, view).await;
+        assert_eq!(app.view(0).one("b").text, "second");
         for _ in 0..2 {
             let taken = app.fire(0, click("Take")).await.outcome;
             let note = app.view(0).one("p").text.clone();
@@ -11463,6 +11537,7 @@ export const Page=pattern((s:PatternState<State>)=>({
     let page = instance(&mut owner, space, &lock, 6, &named).await;
     let view = lock.views.active["entry#Page.[UI]"];
     let mut app = Harness::visit(server.addr, &[(page, view, 1), (page, view, 1)]).await;
+    app.open_parts().await;
     let show = |app: &Harness, tab: usize| {
         let view = app.view(tab);
         ["strong", "code", "b", "h3"].map(|tag| view.one(tag).text.clone())
@@ -11569,26 +11644,26 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-/// Returns how many of the page's children hold `title`.
-fn children_with(reply: ServerMessage, title: &str) -> usize {
-    let ServerMessage::First(first) = reply else {
-        panic!("{reply:?}")
-    };
-    let table = &first.dictionaries.identifiers;
-    let mounts = commonfabric_core_abi::resolve::mount_delivery(table, false).unwrap();
-    mounts
-        .windows
-        .into_iter()
-        .filter(|window| contains_value(&table[window.clone()], text(title)))
-        .count()
-}
-
 /// Adds notes to `app` and checks that its page shows each of them.
 async fn check_own_notes(server: &Server, owner: &mut Socket, app: Space, lock: &PlanLock, n: u8) {
     for count in 1..=3 {
         invoke_unit(owner, app, "add", n + count).await;
         let page = open(server, 1, app, lock).await;
-        assert_eq!(children_with(page, "pinned"), usize::from(count));
+        let ServerMessage::First(first) = page else {
+            panic!()
+        };
+        let notes = socket::part_rows(&first);
+        assert_eq!(notes.len(), usize::from(count));
+        for note in notes {
+            sees(
+                server,
+                1,
+                (app.0, note),
+                lock.views.active["entry#Note.[UI]"],
+                "pinned",
+            )
+            .await;
+        }
     }
 }
 
@@ -11600,7 +11675,10 @@ async fn a_live_page_resolves_a_child_reference_only_on_a_negotiated_delivery() 
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, space) = setup(&server).await;
-    let lock = pattern(&mut owner, space, NOTES, 1).await;
+    let source = NOTES
+        .replace("size:number", "size:string")
+        .replace("size={s.notes.length}", r#"size={"fixed"}"#);
+    let lock = pattern(&mut owner, space, &source, 1).await;
     let app = instance(&mut owner, space, &lock, 2, &[]).await;
     invoke_unit(&mut owner, app, "add", 3).await;
 
@@ -11612,7 +11690,7 @@ async fn a_live_page_resolves_a_child_reference_only_on_a_negotiated_delivery() 
         socket::subscription(tab, app.0.to_vec(), app.1.to_vec(), false, view).await;
     let mut core = Core::default();
     let initial = ServerMessage::First(first).encode().unwrap();
-    assert!(holds(&socket::paint(&mut core, &initial), "pinned"));
+    assert!(holds(&socket::paint(&mut core, &initial), "fixed"));
 
     // The second note leaves the first unchanged. A relay receives an ordinary
     // frame but must tell the core that the session negotiated reuse (CONN-5).
@@ -11622,7 +11700,7 @@ async fn a_live_page_resolves_a_child_reference_only_on_a_negotiated_delivery() 
     assert_eq!(bytes[5], 5);
     assert_eq!(core.deliver(&bytes), Error::Encoding.reply());
     bytes[5] = 0x55;
-    assert!(holds(&socket::paint(&mut core, &bytes), "pinned"));
+    assert!(holds(&socket::paint(&mut core, &bytes), "fixed"));
     server.stop().await;
 }
 
@@ -15060,6 +15138,7 @@ export const Page=pattern((s:PatternState<{board:Board;card:Card}>)=>({
         let server = Server::start(dir.path(), 99).await;
         for [fill, read] in [["Pick", "Tell"], ["Add", "Count"]] {
             let mut tab = Harness::visit(server.addr, &[(app, view, 1)]).await;
+            tab.open_parts().await;
             let filled = tab.fire(0, click(fill)).await.outcome;
             for again in [false, true] {
                 if again {
@@ -16997,24 +17076,12 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
         let middle = instance(&mut owner, near, &passes, next(), &bound).await;
         let bound = [("card", Value::Ref(middle.1))];
         let app = instance(&mut owner, near, &page, next(), &bound).await;
-        // The page opens for everyone, and its place for the instance can be
-        // empty. The slot of a drawn instance takes public references only, so
-        // it can be empty for the owner of a private one too.
+        // The wrapper can withhold the reference. When it releases one,
+        // a second subscription reads the note as the same person.
         for (viewer, expected) in [(1, (!private).then_some(true)), (2, Some(!private))] {
-            let first = match open(&server, viewer, app, &page).await {
-                ServerMessage::First(first) => first,
-                refused => {
-                    wrong.push((private, viewer, format!("{refused:?}")));
-                    continue;
-                }
-            };
-            let shown = [
-                &first.rows,
-                &first.support_rows,
-                &first.dictionaries.identifiers,
-            ]
-            .iter()
-            .any(|table| contains_value(table, text("first")));
+            let tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
+            let (_, render) = super::part_lookups::Tab::show(tab, "wrapper", app, &page).await;
+            let shown = super::part_lookups::paints(&render, "first");
             if expected.is_some_and(|expected| shown != expected) {
                 wrong.push((private, viewer, format!("shown: {shown}")));
             }

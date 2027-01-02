@@ -952,14 +952,6 @@ fn nested_commands(
                 view: VIEW,
             })
         }
-
-        fn minimum(
-            &self,
-            _: InterfaceId,
-            _: commonfabric_core_ir::identity::Id,
-        ) -> Result<(ExportFieldId, Datum), Refusal> {
-            Err(Refusal::Missing)
-        }
     }
 
     let hash = child.verified().hash();

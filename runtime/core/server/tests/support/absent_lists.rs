@@ -283,8 +283,7 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
         if rooted {
             designate(&mut owner, app).await;
         }
-        let reply = read(&server, 1, app, &host).await;
-        let reply = reply.encode().unwrap();
+        let (_, reply) = Tab::open(&server, "card", app, &host).await;
         let seen = ["My card", "Ann"].map(|text| times(&reply, text).min(1));
         if seen != [1, count - 1] {
             wrong.push((rooted, count, seen));

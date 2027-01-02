@@ -56,9 +56,10 @@ Facts that decide the design:
 - **The outer pattern cannot read what a person types in a part.** `#dispatch`
   in `client/src/render/renderer.ts` ignores `input`, `change`, `submit` and
   `cf-*` events of elements inside.
-- **The server can send the address of a part** in place of its view
-  (`release_parts` in `exec/src/client/views.rs`), if the session has the
-  feature `parts` (CONN-7). A `subscribe` can ask for the page of an instance,
+- **The server sends the address of a part** in the page's delivery
+  (`release_parts` in `exec/src/client/views.rs`). An engine must advertise
+  `parts` to open a session or it gets `update-required` (CONN-7).
+  A `subscribe` can ask for the page of an instance,
   without a view number (`Choice` in `protocol/src/protocol.rs`). The browser uses
   both for each place it opens.
 - Reading exports (`s.recipe.title`) across spaces works by another path
@@ -126,7 +127,6 @@ not find or print the text of a part that is not open.
 | --- | --- | --- | --- | --- |
 | 1 | Nothing. Check first whether an event for a handler that a sub-pattern owns passes the comparison of plans (`application/event.rs`, line 2318). | +750, −90 | `client/test/renderer.test.ts`; `client/integration/trusted.browser.test.ts`: a press commits in the second subscription, in a sub-pattern in the third row, and in a pattern passed as a value. Its evidence is refused for another row, subscription or instance. | A trusted button in a sub-pattern works |
 | 3 | 1, change 1 of plan 1 | +950, −120 | A new `parts.browser.test.ts` in `client/integration/`: the same instance, space, server and another server as a parameter; one part refused while others work; a cycle; Tab opens a part below the screen; a part arrives while the person types; of 200 cards only those near the screen open. | Parts from other spaces appear, and one that they may not open says why |
-| 5 | Measurements for 1 and 20 parts in one space: the time to a full first screen and the bytes for one change are not worse than before. Not at the same time as change 9 of plan 5. | +150, −1,500 | Rewrite `nested_member_mounts_reuse_verified_providers_on_main_and_branch` in `t_tgt_15.rs`, both `directory_delivered_member_view_…` in `routing.rs` and `exec/tests/execution/slots.rs` for two subscriptions. `cf read` prints the address of a part. | A page with many parts reacts faster |
 | 6 | 3, change 6 of plan 9 | +700, −30 | Those of change 3 with another server, which stops and returns; the browser connects to the page's server only; a press in a part counts there, and its evidence is refused for another instance; without a valid statement nothing is passed on; in a part, a picture opens, an upload is stored by the other server and its event is accepted there, a video starts in the middle, and a guest loads its files; a person without access gets the same answer as for a missing file. | A page from a friend's server appears in theirs |
 
 1. **A press names the place where the control was drawn.** _Which
@@ -159,17 +159,6 @@ not find or print the text of a part that is not open.
    `server/src/queue.rs`), and `MAX_PLANS` (32, `exec/src/client/mod.rs`,
    `abi/src/lib.rs`), still within `MAX_INSTALLED_BYTES`. `remove_subscription`
    releases plans that nothing uses.
-5. **Remove the evaluation of parts in a page.** The arm for `MemberView` in
-   `collect` and in `mounts_instances` (`exec_core/window.rs`); `Member`,
-   `Source::member` and its two implementations (`Windows` in `mounts.rs`,
-   `DirectoryWindows` in `application/windows.rs`); `applied`; the entries for
-   instances in the list `undrawn`, which stays for sub-patterns;
-   `shows_members` in `exec_core/demand.rs`; `ChildKey::Member` in
-   `exec/src/render/composition.rs`, `client/slots.rs` and
-   `client/projected.rs`. Then `exec/src/client/member.rs` and
-   `server/src/directory/application/member.rs`: events of the outer page no
-   longer need rows of parts (`with_source`). Older sessions get
-   `update-required`.
 6. **Parts on another server.** The page's server passes on what the page sends
    for a space on another server: subscriptions, windows and events with their
    evidence. It passes the answers back. A router does the same today for the
@@ -202,8 +191,8 @@ as `server/src/session/first_view.rs` does for the opening page.
 ## Stored data and running clients
 
 Stored rows and plans stay. Home shows its default profile through
-`{chosen.target}`. A class name on an empty element opens nothing. Open
-pages of an older build work until change 5, and then reload.
+`{chosen.target}`. A class name on an empty element opens nothing. An engine that omits
+`parts` receives `update-required` and reloads. Row sessions need no change.
 
 ## Cost
 
@@ -211,23 +200,9 @@ Counted from the code. V parts are near the screen.
 
 | | 1 part | 20 parts |
 | --- | --- | --- |
-| Inline delivery without `parts` | 1 subscription. A change evaluates the page and the part | A change in any part evaluates 21 views |
 | Opening with `parts` | 2 subscriptions | 1 + V, at most 21 |
 | Changing a part with `parts` | 1 view, and the page's if it reads an export of the part | the same |
-| Round trips until the part is there | 2, today 1 | 2, today 1. Opening other spaces runs in parallel |
-
-Costs of inline delivery, measured once each by another session at a6f2a32092, in a debug
-build on a busy computer, with all parts in one space. Only the first part
-changes. "Root" is the page at the root of the space.
-
-| Parts | Page | Opening | One change | Processor time of the server for one change |
-| --- | --- | --- | --- | --- |
-| 1 | root | 10.8 KB | 0.6 KB | 23 ms |
-| 1 | other | 10.7 KB | 0.5 KB | 25 ms |
-| 10 | root | 15.6 KB | 1.3 KB | 32 ms |
-| 10 | other | 14.9 KB | 0.6 KB | 62 ms |
-| 100 | root | 63.7 KB | 7.8 KB | 121 ms |
-| 100 | other | 57.2 KB | 1.3 KB | 323 ms |
+| Round trips until the part is there | 2 | 2. Opening other spaces runs in parallel |
 
 With 200 cards, V is the same, for example 12, until the person scrolls. Each
 open part keeps its space open on the server. Measure 1, 20 and 200 cards, in
@@ -248,14 +223,9 @@ are far away.
 
 ## Specification
 
-- CLIENT-41: "The page subscribes to each instance that it shows, over its
-  session with its own server. That server passes on the messages for an
-  instance on another server. The page's own delivery holds the reference." The
-  sentence about plans in the same response goes, and so does the one that the
-  text is the same whether an instance is missing, refused or failed.
-  T-CLIENT-40 changes.
-- LANG-84: it holds for an instance in any space on any server.
-- Module 09: the place and its states, opening near the screen, the cycle rule,
-  the path in the evidence, and the interface in `subscribe`.
-- `docs/common/patterns/compiled.md`: "Show another instance".
+- CLIENT-41 and T-CLIENT-40 in Module 09 cover the place, the subscription,
+  the cycle rule and the path of a press. For change 6 add a part on another
+  server, including the states of the connection.
+- LANG-84 covers a reference in any space on any server. The example is
+  "Show another instance's view" in `docs/common/patterns/compiled.md`.
 - CFC §13.13: opening an embedded address is a send to these recipients.

@@ -419,7 +419,7 @@ pub(super) fn promote_counted(
     Ok(work)
 }
 
-pub(super) type Output = (views::Image, BTreeMap<Id, PlanHash>, Option<mounts::Places>);
+pub(super) type Output = (views::Image, Option<mounts::Places>);
 
 pub(super) struct Hydration<'a, 'plan> {
     pub worlds: &'a mut Worlds,
@@ -912,7 +912,7 @@ impl Projected<'_> {
         self.update(plan, policy, labels, rows, true)
     }
 
-    /// A mounted member needs its own label dictionary throughout recursion.
+    /// Keeps the world's labels available to deferred queries of its exports.
     pub(super) fn into_parts(mut self) -> (World, LabelDictionary) {
         let projection = self.projection.take().expect("live projection");
         (projection.world, projection.dictionary)

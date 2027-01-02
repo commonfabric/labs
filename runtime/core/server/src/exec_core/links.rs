@@ -89,9 +89,11 @@ impl LinkWindow {
                     continue;
                 }
                 let raw = row.clone();
-                let mut delta = views::Output::default();
-                delta.existence = output.existence.clone();
-                delta.rows.push(raw.clone());
+                let delta = views::Output {
+                    existence: output.existence.clone(),
+                    rows: vec![raw.clone()],
+                    ..Default::default()
+                };
                 let mut delta = views::Image::from([(slot, delta)]);
                 views::release_links(
                     plan,

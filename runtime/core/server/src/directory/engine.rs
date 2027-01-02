@@ -7,7 +7,7 @@ use super::{
     routing::Publication,
     views::InstancePlan,
 };
-use crate::session::{DeliveryOrigin, SessionId};
+use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
     exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, answers::Kept, embedded, install},
@@ -315,7 +315,6 @@ pub(super) struct Engine {
     // These two are in boxes, because each step of an evaluation moves the engine.
     core: Box<std::cell::RefCell<ExecSpaceCore>>,
     worlds: Arc<EngineWorlds>,
-    members: Option<super::application::Members>,
     paused: Option<Box<Paused>>,
     publication: Option<super::routing::EnginePublication>,
     /// The directory has changed something that the editor streams lack.
@@ -840,15 +839,7 @@ impl Live {
         let (store, resume) = self.core.pause_rows()?;
         let (engine, store, file) = engine.worlds.clone().run(move |worlds| {
             let mut running = engine.paused.take().expect("paused engine").resume(store);
-            let source = engine
-                .members
-                .as_ref()
-                .map(super::application::Members::source);
-            let run = || running.check_file(engine.core.get_mut(), worlds, actor, &at, delivery);
-            let file = match source {
-                Some(source) => commonfabric_core_exec::client::member::with_source(source, run),
-                None => run(),
-            };
+            let file = running.check_file(engine.core.get_mut(), worlds, actor, &at, delivery);
             let (store, paused) = running.pause();
             engine.paused = Some(Box::new(paused));
             Ok((engine, store, file))
@@ -1431,24 +1422,6 @@ fn classify_invocation(
         || live.calls_elsewhere(peer, event, instance, installed)
         || live.writes_elsewhere(peer, event, instance, installed))
     .then_some(Invocation::Action)
-}
-
-/// Notes the session rows of the members that a frame changed for `session`.
-fn note_members(
-    space: &SpaceId,
-    core: &mut ExecSpaceCore,
-    session: SessionId,
-    message: &ServerMessage,
-    ids: &mut crate::resolve::SessionIds,
-) {
-    let ServerMessage::Frame(frame) = message else {
-        return;
-    };
-    for delta in &frame.deltas {
-        if let Some(inputs) = core.changed_session_inputs(session, delta.sub_id) {
-            ids.session_inputs(*space, delta.sub_id, inputs);
-        }
-    }
 }
 
 /// Whether a handler calls an instance through an interface that none of the
@@ -2477,7 +2450,6 @@ impl Engine {
             limits,
         };
         let queue = config.queue(true)?;
-        let members = super::application::Members::new(&space, &assets)?;
         let mut core = if let Some(mut core) = existing {
             core.configure_directory(assets, principals, seed);
             core
@@ -2519,7 +2491,6 @@ impl Engine {
                 queue,
                 worlds: core.worker(&directory.worlds, id)?,
                 core: Box::new(core.into()),
-                members,
                 paused: Some(Box::new(paused)),
                 publication: None,
                 editors_behind: false,
@@ -2555,10 +2526,6 @@ impl Engine {
     )> {
         use commonfabric_core_store::sequencer::{BatchLimits, Sequencer};
         self.worlds.clone().run_tracked(move |worlds, interrupted| {
-            let source = self
-                .members
-                .as_ref()
-                .map(super::application::Members::source);
             // Reads can resume the queue before its next admission. Return
             // the writer claim with both positions and the coarse clock.
             let current = match &mut state {
@@ -2577,23 +2544,16 @@ impl Engine {
                     durable: sequencer.durable().clone(),
                     ..Default::default()
                 });
-            let mut run = || {
-                self.core.get_mut().row_committed(
-                    crate::queue::SpaceResources {
-                        sequencer: &mut sequencer,
-                        labels: &mut labels,
-                        admission_work: Default::default(),
-                        worlds,
-                    },
-                    &report,
-                    Default::default(),
-                )
-            };
-            let mut delivery = if let Some(source) = source {
-                commonfabric_core_exec::client::member::with_source(source, run)?
-            } else {
-                run()?
-            };
+            let mut delivery = self.core.get_mut().row_committed(
+                crate::queue::SpaceResources {
+                    sequencer: &mut sequencer,
+                    labels: &mut labels,
+                    admission_work: Default::default(),
+                    worlds,
+                },
+                &report,
+                Default::default(),
+            )?;
             self.paused().replace_labels(labels);
             let mut frames = BTreeMap::new();
             for (&peer, client) in &self.clients {
@@ -2731,16 +2691,7 @@ impl Engine {
                         subscriptions: None,
                     });
                 }
-                let source = self
-                    .members
-                    .as_ref()
-                    .map(super::application::Members::source);
-                let run = || running.step(queue, self.core.get_mut(), worlds, step);
-                if let Some(source) = source {
-                    commonfabric_core_exec::client::member::with_source(source, run)?;
-                } else {
-                    run()?;
-                }
+                running.step(queue, self.core.get_mut(), worlds, step)?;
                 *interrupted = None;
             }
             // Every client observes the commit only after its rule causes
@@ -2829,14 +2780,6 @@ impl Engine {
                                     for end in ended {
                                         ids.end(self.id, end.sub_id);
                                     }
-                                    let id = client.session.acting.id;
-                                    note_members(
-                                        &self.id,
-                                        self.core.get_mut(),
-                                        id,
-                                        &frame,
-                                        &mut ids,
-                                    );
                                 }
                             }
                         }
@@ -2870,8 +2813,6 @@ impl Engine {
                                     .session_inputs(client.session.acting.id, sub);
                                 ids.session_inputs(self.id, sub, inputs);
                             }
-                            let id = client.session.acting.id;
-                            note_members(&self.id, self.core.get_mut(), id, message, &mut ids);
                         }
                         if matches!(message, Ok(ServerMessage::Refusal(_)))
                             || matches!(
@@ -3033,16 +2974,7 @@ impl Interrupted {
                         retry: Some(index),
                         subscriptions: self.subscriptions.clone(),
                     });
-                    let source = engine
-                        .members
-                        .as_ref()
-                        .map(super::application::Members::source);
-                    let mut run = || running.retry(engine.core.get_mut(), worlds, event);
-                    if let Some(source) = source {
-                        commonfabric_core_exec::client::member::with_source(source, run)?;
-                    } else {
-                        run()?;
-                    }
+                    running.retry(engine.core.get_mut(), worlds, event)?;
                     *interrupted = None;
                 }
                 Ok(())
@@ -3478,7 +3410,6 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
         upstream: Default::default(),
         core: Box::new(core.into()),
         worlds: pool.attach([1; 32])?,
-        members: None,
         paused: Some(Box::new(paused)),
         publication: None,
         editors_behind: false,
@@ -3597,7 +3528,6 @@ async fn cross_thread_engine_frames_stay_staged_under_stage_guard() -> HostResul
         upstream: Default::default(),
         core: Box::new(core.into()),
         worlds: pool.attach(space_id)?,
-        members: None,
         paused: Some(Box::new(paused)),
         publication: None,
         editors_behind: false,

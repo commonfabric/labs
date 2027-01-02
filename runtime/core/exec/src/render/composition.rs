@@ -6,7 +6,7 @@ use crate::{
     client::Step,
     eval::{EvalCounters, Evaluator, QueryBindings},
     runtime::Limit,
-    subs::{Subscription, compose_slot},
+    subs::{Subscription, compose},
 };
 use commonfabric_core_kernel::LabelDictionary;
 
@@ -17,22 +17,16 @@ pub struct SlotRef {
     pub slot: u32,
 }
 
-/// State belongs to an application site and its owner, or to a member instance.
+/// State belongs to an application site and its owner.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ChildKey {
-    Application {
-        instance: Vec<u8>,
-        site: SiteId,
-        owner: Option<Id>,
-        /// Whether the site names the plan directly. A pattern reference also
-        /// resolves to a plan by the time the snapshot supplies the inputs.
-        named: bool,
-        target: SubPlanTarget,
-    },
-    Member {
-        interface: InterfaceId,
-        instance: Id,
-    },
+pub struct ChildKey {
+    pub instance: Vec<u8>,
+    pub site: SiteId,
+    pub owner: Option<Id>,
+    /// Whether the site names the plan directly. A pattern reference also
+    /// resolves to a plan by the time the snapshot supplies the inputs.
+    pub named: bool,
+    pub target: SubPlanTarget,
 }
 
 /// A host resolves the child state and query provider at the parent's position.
@@ -46,13 +40,8 @@ pub struct ChildSnapshot<'a> {
     pub view: ViewId,
 }
 
-/// Resolves instance identities and the reader's declared minimum text.
+/// Resolves the state of a sub-pattern.
 pub trait Snapshot {
-    /// Whether the snapshot supplies the instance behind a member view.
-    fn has_member(&self, _instance: Id) -> bool {
-        true
-    }
-
     fn child(
         &self,
         key: &ChildKey,
@@ -73,12 +62,6 @@ pub trait Snapshot {
     ) -> Result<Datum, Refusal> {
         Err(Refusal::Missing)
     }
-
-    fn minimum(
-        &self,
-        interface: InterfaceId,
-        instance: Id,
-    ) -> Result<(ExportFieldId, Datum), Refusal>;
 }
 
 /// Slot mounts and ordinary edits share one ordered stream of instance IDs.
@@ -177,7 +160,6 @@ impl Composition {
             fuel,
             renderer: self.renderer.clone(),
             previous: &self.children,
-            providers: PlanTable::new(),
             patterns: PlanTable::new(),
             replaced: crate::Seen::new(),
             children: Default::default(),
@@ -254,7 +236,6 @@ struct Frame<'a> {
     renderer: Renderer,
     previous: &'a PlanTable<SlotRef, Child>,
     replaced: crate::Seen<InstanceRef>,
-    providers: PlanTable<(PlanHash, InterfaceId, ViewId, PlanHash), Option<ViewId>>,
     patterns: PlanTable<PlanHash, PlanTable<SubPlanUseId, FieldId>>,
     children: Vec<(SlotRef, Child)>,
     output: ComposedBatch,
@@ -275,29 +256,13 @@ impl<'a> Frame<'a> {
             return Err(Refusal::Limit);
         }
         let start = self.counters.fuel_used;
-        let missing = matches!(parent, Some((_, ChildKey::Member { instance, .. }))
-            if !self.snapshot.has_member(*instance));
-        let scene = compose_slot(
-            evaluator,
-            request,
-            self.labels,
-            self.counters,
-            self.fuel,
-            missing,
-        );
+        let scene = compose(evaluator, request, self.labels, self.counters, self.fuel);
         // The page goes on after a child that fails, so its fuel counts too.
         self.charge(self.counters.fuel_used - start)?;
         let mut scene = scene?;
         if let Some(confirmed) = source.confirmed {
             let start = self.counters.fuel_used;
-            let prior = compose_slot(
-                confirmed,
-                request,
-                self.labels,
-                self.counters,
-                self.fuel,
-                missing,
-            );
+            let prior = compose(confirmed, request, self.labels, self.counters, self.fuel);
             self.charge(self.counters.fuel_used - start)?;
             scene.restore(prior?);
         }
@@ -433,127 +398,120 @@ impl<'a> Frame<'a> {
         let mut path = Vec::new();
         let old = self.old(&address);
         let mut inputs = PlanTable::new();
-        let key = match slot {
-            Slot::Member(_, _, None) => {
-                self.clear(&address, old);
-                return Ok(());
-            }
-            Slot::Member(interface, _, Some(instance)) => ChildKey::Member {
-                interface: *interface,
-                instance: *instance,
-            },
-            Slot::Application(id, bindings) => {
-                let sub = &evaluator.plan().sub_plans[id];
-                let owner = match sub.mode {
-                    SubPlanMode::Once => None,
-                    SubPlanMode::PerRow { .. } => Some(row.ok_or(Refusal::Missing)?.id),
-                };
-                let mut target = sub.target.clone();
-                if matches!(target, SubPlanTarget::Reference { .. }) {
-                    let pattern = if let Some(Binding::Column { field }) =
-                        evaluator.plan().interface.ref_sites.get(id)
-                    {
-                        Some(*field)
-                    } else if let Some(fields) = self.patterns.get(&request.plan) {
-                        fields.get(id).copied()
-                    } else {
-                        let mut fields = PlanTable::new();
-                        for node in evaluator.plan().queries.values().flat_map(|q| &q.nodes) {
-                            if let Operator::PerRowRef {
-                                sub_plan, pattern, ..
-                            } = node.operator
-                                && fields
-                                    .insert(sub_plan, pattern)
-                                    .is_some_and(|old| old != pattern)
-                            {
-                                return Err(Refusal::InvalidInput);
-                            }
-                        }
-                        let pattern = fields.get(id).copied();
-                        self.patterns.insert(request.plan, fields);
-                        pattern
-                    };
-                    if let Some(pattern) = pattern {
-                        let reference = row.ok_or(Refusal::Missing)?.field(pattern)?;
-                        if !cfc::readable(reference, evaluator.session.clearance(), self.labels)
-                            .map_err(|_| Refusal::Refused)?
+        let Slot::Application(id, bindings) = slot else {
+            return Ok(());
+        };
+        let key = {
+            let sub = &evaluator.plan().sub_plans[id];
+            let owner = match sub.mode {
+                SubPlanMode::Once => None,
+                SubPlanMode::PerRow { .. } => Some(row.ok_or(Refusal::Missing)?.id),
+            };
+            let mut target = sub.target.clone();
+            if matches!(target, SubPlanTarget::Reference { .. }) {
+                let pattern = if let Some(Binding::Column { field }) =
+                    evaluator.plan().interface.ref_sites.get(id)
+                {
+                    Some(*field)
+                } else if let Some(fields) = self.patterns.get(&request.plan) {
+                    fields.get(id).copied()
+                } else {
+                    let mut fields = PlanTable::new();
+                    for node in evaluator.plan().queries.values().flat_map(|q| &q.nodes) {
+                        if let Operator::PerRowRef {
+                            sub_plan, pattern, ..
+                        } = node.operator
+                            && fields
+                                .insert(sub_plan, pattern)
+                                .is_some_and(|old| old != pattern)
                         {
-                            return Err(Refusal::Refused);
+                            return Err(Refusal::InvalidInput);
                         }
-                        if reference.reason().is_some() {
+                    }
+                    let pattern = fields.get(id).copied();
+                    self.patterns.insert(request.plan, fields);
+                    pattern
+                };
+                if let Some(pattern) = pattern {
+                    let reference = row.ok_or(Refusal::Missing)?.field(pattern)?;
+                    if !cfc::readable(reference, evaluator.session.clearance(), self.labels)
+                        .map_err(|_| Refusal::Refused)?
+                    {
+                        return Err(Refusal::Refused);
+                    }
+                    if reference.reason().is_some() {
+                        self.clear(&address, old);
+                        return Ok(());
+                    }
+                    let reference = match &*reference.value {
+                        Value::Some(inner) => inner,
+                        Value::Undefined => {
                             self.clear(&address, old);
                             return Ok(());
                         }
-                        let reference = match &*reference.value {
-                            Value::Some(inner) => inner,
-                            Value::Undefined => {
-                                self.clear(&address, old);
-                                return Ok(());
-                            }
-                            _ => reference,
-                        };
-                        let Value::Reference(Reference::Pattern { use_id, bindings }) =
-                            &*reference.value
-                        else {
-                            return Err(Refusal::InvalidInput);
-                        };
-                        let bound = evaluator.plan().sub_plans.get(use_id);
-                        let bound = bound.ok_or(Refusal::Missing)?;
-                        target = bound.target.clone();
-                        let SubPlanTarget::Plan { hash } = target else {
-                            return Err(Refusal::Missing);
-                        };
-                        // A reference numbers its inputs by the contract.
-                        for (field, value) in bindings {
-                            let field = ExportFieldId(field.0);
-                            let input = self.snapshot.slot_input(hash, field);
-                            let input = input.ok_or(Refusal::Missing)?;
-                            inputs.insert(input, value.clone());
-                        }
+                        _ => reference,
+                    };
+                    let Value::Reference(Reference::Pattern { use_id, bindings }) =
+                        &*reference.value
+                    else {
+                        return Err(Refusal::InvalidInput);
+                    };
+                    let bound = evaluator.plan().sub_plans.get(use_id);
+                    let bound = bound.ok_or(Refusal::Missing)?;
+                    target = bound.target.clone();
+                    let SubPlanTarget::Plan { hash } = target else {
+                        return Err(Refusal::Missing);
+                    };
+                    // A reference numbers its inputs by the contract.
+                    for (field, value) in bindings {
+                        let field = ExportFieldId(field.0);
+                        let input = self.snapshot.slot_input(hash, field);
+                        let input = input.ok_or(Refusal::Missing)?;
+                        inputs.insert(input, value.clone());
                     }
                 }
-                for (input, binding) in &sub.bindings {
-                    if !bindings.contains_key(input) {
-                        inputs.insert(*input, self.capture(source, row, *input, binding)?);
+            }
+            for (input, binding) in &sub.bindings {
+                if !bindings.contains_key(input) {
+                    inputs.insert(*input, self.capture(source, row, *input, binding)?);
+                }
+            }
+            for (input, binding) in bindings.iter() {
+                let mut input = *input;
+                let reference = evaluator.plan().interface.ref_sites.contains_key(id);
+                if reference {
+                    let SubPlanTarget::Plan { hash } = target else {
+                        return Err(Refusal::Missing);
+                    };
+                    let mapped = self.snapshot.slot_input(hash, ExportFieldId(input.0));
+                    let mapped = mapped.ok_or(Refusal::Missing)?;
+                    input = mapped;
+                    if inputs.contains_key(&input) {
+                        return Err(Refusal::InvalidInput);
                     }
                 }
-                for (input, binding) in bindings.iter() {
-                    let mut input = *input;
-                    let reference = evaluator.plan().interface.ref_sites.contains_key(id);
-                    if reference {
-                        let SubPlanTarget::Plan { hash } = target else {
-                            return Err(Refusal::Missing);
-                        };
-                        let mapped = self.snapshot.slot_input(hash, ExportFieldId(input.0));
-                        let mapped = mapped.ok_or(Refusal::Missing)?;
-                        input = mapped;
-                        if inputs.contains_key(&input) {
-                            return Err(Refusal::InvalidInput);
-                        }
-                    }
-                    let mut value = self.capture(source, row, input, binding)?;
-                    if reference
-                        && let Value::Reference(Reference::Field { row, field, .. }) = &*value.value
-                    {
-                        let mut datum = evaluator
-                            .world
-                            .rows
-                            .get(row)
-                            .and_then(|r| r.fields.get(field))
-                            .ok_or(Refusal::Missing)?
-                            .clone();
-                        datum.label = cfc::observe(self.labels, &datum.label, &value.label)?;
-                        value = datum;
-                    }
-                    inputs.insert(input, value);
+                let mut value = self.capture(source, row, input, binding)?;
+                if reference
+                    && let Value::Reference(Reference::Field { row, field, .. }) = &*value.value
+                {
+                    let mut datum = evaluator
+                        .world
+                        .rows
+                        .get(row)
+                        .and_then(|r| r.fields.get(field))
+                        .ok_or(Refusal::Missing)?
+                        .clone();
+                    datum.label = cfc::observe(self.labels, &datum.label, &value.label)?;
+                    value = datum;
                 }
-                ChildKey::Application {
-                    instance: request.instance.clone(),
-                    site: sub.site,
-                    named: matches!(sub.target, SubPlanTarget::Plan { .. }),
-                    owner,
-                    target,
-                }
+                inputs.insert(input, value);
+            }
+            ChildKey {
+                instance: request.instance.clone(),
+                site: sub.site,
+                named: matches!(sub.target, SubPlanTarget::Plan { .. }),
+                owner,
+                target,
             }
         };
         // A position whose child has a failed input shows nothing (LANG-92).
@@ -570,54 +528,34 @@ impl<'a> Frame<'a> {
             return Ok(());
         }
         let mut scalar = None;
-        let view = match slot {
-            Slot::Member(interface, view, _) => {
-                let pair = (request.plan, *interface, *view, verified.hash());
-                if let Some(resolved) = self.providers.get(&pair) {
-                    *resolved
-                } else {
-                    let resolved = evaluator
-                        .plan()
-                        .member_view(*interface, *view, &verified)
-                        .map_err(|_| Refusal::Refused)?;
-                    self.providers.insert(pair, resolved);
-                    resolved
-                }
+        let view = {
+            let target = &key.target;
+            if let SubPlanTarget::Plan { hash } = target
+                && *hash != verified.hash()
+            {
+                return Err(Refusal::Refused);
             }
-            Slot::Application(id, _) => {
-                let ChildKey::Application { target, .. } = &key else {
-                    unreachable!()
-                };
-                if let SubPlanTarget::Plan { hash } = target
-                    && *hash != verified.hash()
-                {
-                    return Err(Refusal::Refused);
-                }
-                if let SubPlanTarget::Reference { interface } =
-                    evaluator.plan().sub_plans[id].target
-                    && if evaluator.plan().interface.ref_sites.contains_key(id) {
-                        !evaluator.plan().accepts_slot(interface, &verified)
-                    } else {
-                        !plan.interface.provides.contains_key(&interface)
-                    }
-                {
-                    return Err(Refusal::Refused);
-                }
-                if evaluator.plan().interface.ref_outputs.contains_key(id) {
-                    let output = evaluator.plan().slot_output(*id, &verified);
-                    let (view, field) = output.ok_or(Refusal::Missing)?;
-                    scalar = Some(field);
-                    Some(view)
+            if let SubPlanTarget::Reference { interface } = evaluator.plan().sub_plans[id].target
+                && if evaluator.plan().interface.ref_sites.contains_key(id) {
+                    !evaluator.plan().accepts_slot(interface, &verified)
                 } else {
-                    Some(child.view)
+                    !plan.interface.provides.contains_key(&interface)
                 }
+            {
+                return Err(Refusal::Refused);
+            }
+            if evaluator.plan().interface.ref_outputs.contains_key(id) {
+                let output = evaluator.plan().slot_output(*id, &verified);
+                let (view, field) = output.ok_or(Refusal::Missing)?;
+                scalar = Some(field);
+                view
+            } else {
+                child.view
             }
         };
         // Static views can have no row. There is then no row to
         // address, but the view still draws its local controls.
-        if matches!(key, ChildKey::Application { .. })
-            && let Some(row) = row
-        {
+        if let Some(row) = row {
             path.extend_from_slice(source.path);
             path.push(Step {
                 template: owner.template,
@@ -627,169 +565,122 @@ impl<'a> Frame<'a> {
         }
         let same = old.filter(|old| old.key.as_ref() == Some(&key) && old.path == path);
         let (mut root, mut minimum) = (None, None);
-        if let ChildKey::Member {
-            interface,
-            instance,
-        } = key
-            && view.is_none()
-        {
-            let contract = evaluator
-                .plan()
-                .interface
-                .requires
-                .get(&interface)
-                .or_else(|| evaluator.plan().interface.provides.get(&interface))
-                .ok_or(Refusal::Missing)?;
-            let (field, text) = self.snapshot.minimum(interface, instance)?;
-            let column = contract.outputs.get(&field).ok_or(Refusal::Refused)?;
-            let mut matches = plan.interface.provides[&interface]
-                .outputs
-                .values()
-                .filter(|f| f.name.accepts(&column.name));
-            let provided = matches.next().ok_or(Refusal::Refused)?;
-            if matches.next().is_some()
-                || plan.types[provided.ty.ty.0 as usize] != TypeDef::String
-                || evaluator.plan().types[column.ty.ty.0 as usize] != TypeDef::String
-                || !matches!(*text.value, Value::Text(_))
-                || !cfc::readable(&text, evaluator.session.clearance(), self.labels)
-                    .map_err(|_| Refusal::Refused)?
-                || !cfc::sink_allowed(
-                    &SinkClass::Text,
-                    false,
-                    &text,
-                    evaluator.world,
-                    &request.display,
-                    self.labels,
-                )?
-            {
-                return Err(Refusal::Refused);
+        let previous = same.filter(|old| old.minimum.is_none());
+        if previous.is_none() {
+            self.clear(&address, old);
+        }
+        let sub = Subscription {
+            plan: verified.hash(),
+            view,
+            instance: child.instance,
+            parameters: vec![],
+            window: Default::default(),
+            space: request.space.clone(),
+            session: request.session.clone(),
+            display: request.display.clone(),
+        };
+        let mut world = std::borrow::Cow::Borrowed(child.world);
+        for (id, datum) in inputs.iter_mut() {
+            let input = plan.inputs.get(id).ok_or(Refusal::InvalidInput)?;
+            *datum = crate::eval::with_presence(plan, input.ty, datum.clone());
+            crate::eval::types::check(plan, input.ty, datum).inspect_err(|_| {
+                cfc::Cause::ChildInput.refused();
+            })?;
+            if world.inputs.contains_key(id) {
+                world.to_mut().inputs.remove(id);
             }
-            if same.and_then(|old| old.minimum.as_ref()) != Some(&text) {
-                self.clear(&address, old);
-                self.output.commands.push(Command::Minimum {
-                    parent: address.clone(),
-                    text: Some(text.clone()),
-                });
+        }
+        // Only a server can answer a wish. Where nothing binds the wish of a
+        // child, each expression that uses it fails by itself (LANG-114).
+        let unanswered = Datum::new(
+            Value::Reason(UnavailableReason::Error),
+            self.labels.public(),
+        );
+        for (query, def) in &plan.queries {
+            for parameter in &def.parameters {
+                let ParameterSource::Input { input } = parameter.source else {
+                    continue;
+                };
+                let value = match inputs.get(&input) {
+                    Some(value) => value,
+                    None if plan.inputs[&input].wish.is_some()
+                        && !world.inputs.contains_key(&input) =>
+                    {
+                        &unanswered
+                    }
+                    None => continue,
+                };
+                world
+                    .to_mut()
+                    .query_parameters
+                    .insert((*query, parameter.id), value.clone());
             }
+        }
+        let bindings = PlanTable::new();
+        let authority = PlanTable::new();
+        let mut eval = Evaluator::new(
+            &verified,
+            &world,
+            evaluator.session,
+            evaluator.identity,
+            &bindings,
+            &authority,
+        );
+        eval.query_bindings = child.provider;
+        if let Some(field) = scalar {
+            let start = self.counters.fuel_used;
+            let text = crate::client::projected::slot_text(
+                &eval,
+                sub.view,
+                field,
+                &sub.display,
+                self.labels,
+                self.counters,
+                self.fuel,
+            );
+            self.charge(self.counters.fuel_used - start)?;
+            let text = text?;
+            self.output.commands.push(Command::Minimum {
+                parent: address.clone(),
+                text: Some(text.clone()),
+            });
             minimum = Some(text);
         } else {
-            let previous = same.filter(|old| old.minimum.is_none());
-            if previous.is_none() {
-                self.clear(&address, old);
-            }
-            let sub = Subscription {
-                plan: verified.hash(),
-                view: view.ok_or(Refusal::Missing)?,
-                instance: child.instance,
-                parameters: vec![],
-                window: Default::default(),
-                space: request.space.clone(),
-                session: request.session.clone(),
-                display: request.display.clone(),
-            };
-            let mut world = std::borrow::Cow::Borrowed(child.world);
-            for (id, datum) in inputs.iter_mut() {
-                let input = plan.inputs.get(id).ok_or(Refusal::InvalidInput)?;
-                *datum = crate::eval::with_presence(plan, input.ty, datum.clone());
-                crate::eval::types::check(plan, input.ty, datum).inspect_err(|_| {
-                    cfc::Cause::ChildInput.refused();
-                })?;
-                if world.inputs.contains_key(id) {
-                    world.to_mut().inputs.remove(id);
-                }
-            }
-            // Only a server can answer a wish. Where nothing binds the wish of a
-            // child, each expression that uses it fails by itself (LANG-114).
-            let unanswered = Datum::new(
-                Value::Reason(UnavailableReason::Error),
-                self.labels.public(),
-            );
-            for (query, def) in &plan.queries {
-                for parameter in &def.parameters {
-                    let ParameterSource::Input { input } = parameter.source else {
-                        continue;
-                    };
-                    let value = match inputs.get(&input) {
-                        Some(value) => value,
-                        None if plan.inputs[&input].wish.is_some()
-                            && !world.inputs.contains_key(&input) =>
-                        {
-                            &unanswered
-                        }
-                        None => continue,
-                    };
-                    world
-                        .to_mut()
-                        .query_parameters
-                        .insert((*query, parameter.id), value.clone());
-                }
-            }
-            let bindings = PlanTable::new();
-            let authority = PlanTable::new();
-            let mut eval = Evaluator::new(
-                &verified,
-                &world,
-                evaluator.session,
-                evaluator.identity,
-                &bindings,
-                &authority,
-            );
-            eval.query_bindings = child.provider;
-            if let Some(field) = scalar {
-                let start = self.counters.fuel_used;
-                let text = crate::client::projected::slot_text(
-                    &eval,
-                    sub.view,
-                    field,
-                    &sub.display,
-                    self.labels,
-                    self.counters,
-                    self.fuel,
+            // Bind the same mount inputs to the confirmed rows. A child
+            // paints after its parent, outside the parent's restoration.
+            let confirmed = child
+                .confirmed
+                .filter(|_| protected(plan, sub.view))
+                .map(|base| {
+                    let mut base = base.clone();
+                    base.inputs.clone_from(&world.inputs);
+                    base.query_parameters.clone_from(&world.query_parameters);
+                    base
+                });
+            let prior = confirmed.as_ref().map(|base| {
+                let mut prior = Evaluator::new(
+                    &verified,
+                    base,
+                    evaluator.session,
+                    evaluator.identity,
+                    &bindings,
+                    &authority,
                 );
-                self.charge(self.counters.fuel_used - start)?;
-                let text = text?;
-                self.output.commands.push(Command::Minimum {
-                    parent: address.clone(),
-                    text: Some(text.clone()),
-                });
-                minimum = Some(text);
-            } else {
-                // Bind the same mount inputs to the confirmed rows. A child
-                // paints after its parent, outside the parent's restoration.
-                let confirmed = child
-                    .confirmed
-                    .filter(|_| protected(plan, sub.view))
-                    .map(|base| {
-                        let mut base = base.clone();
-                        base.inputs.clone_from(&world.inputs);
-                        base.query_parameters.clone_from(&world.query_parameters);
-                        base
-                    });
-                let prior = confirmed.as_ref().map(|base| {
-                    let mut prior = Evaluator::new(
-                        &verified,
-                        base,
-                        evaluator.session,
-                        evaluator.identity,
-                        &bindings,
-                        &authority,
-                    );
-                    prior.query_bindings = child.provider;
-                    prior
-                });
-                root = self.paint(
-                    Source {
-                        path: &path,
-                        evaluator: &eval,
-                        confirmed: prior.as_ref(),
-                        request: &sub,
-                        inputs: &inputs,
-                    },
-                    previous.and_then(|old| old.root.as_deref()),
-                    Some((&address, &key)),
-                    depth,
-                )?;
-            }
+                prior.query_bindings = child.provider;
+                prior
+            });
+            root = self.paint(
+                Source {
+                    path: &path,
+                    evaluator: &eval,
+                    confirmed: prior.as_ref(),
+                    request: &sub,
+                    inputs: &inputs,
+                },
+                previous.and_then(|old| old.root.as_deref()),
+                Some((&address, &key)),
+                depth,
+            )?;
         }
         let key = Some(key);
         self.children.push((

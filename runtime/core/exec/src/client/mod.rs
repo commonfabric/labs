@@ -21,8 +21,6 @@ mod image;
 mod local_model;
 mod matching;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod member;
-#[cfg(not(target_arch = "wasm32"))]
 mod outcome;
 mod prediction;
 pub mod presence;
@@ -63,10 +61,10 @@ pub struct BrowserPolicy {
     pub viewer_role: Option<commonfabric_core_store::schema::Role>,
     /// Owning space authenticated by the host when resolving module policies.
     pub policy_space: Option<[u8; 32]>,
-    /// Checked views for each visible directory application or member slot.
+    /// Checked views for visible sub-pattern applications.
     /// Some with no entries keeps parent addresses for later deltas.
     pub mounts: Option<Vec<views::Mount>>,
-    /// Member slots that have no window in `mounts`.
+    /// Sub-patterns that have no window in `mounts`.
     pub undrawn: Vec<views::Undrawn>,
     /// Rows that optional references in the values of the page name and that
     /// this reader does not find (DATA-15), in ascending order.
@@ -79,8 +77,6 @@ pub struct BrowserPolicy {
     pub inputs: PlanTable<InputId, FieldUse>,
     /// Verified library hashes and their instance state columns.
     pub children: PlanTable<PlanHash, PlanTable<InputId, FieldUse>>,
-    /// The installed provider for each member handle.
-    pub members: PlanTable<Id, PlanHash>,
     pub position: MemoPosition,
     pub time: u64,
     pub partition: u32,
@@ -2757,7 +2753,7 @@ impl BrowserCore {
                     &mut Default::default(),
                 )
             });
-            calls = Some(self.calls(&policy, run.and_then(Result::ok)));
+            calls = Some(self.calls(&request.space, run.and_then(Result::ok)));
         }
         if let Some(press) = press.as_ref().filter(|_| earlier.is_empty()) {
             let own = running.filter(|_| route.is_none());
@@ -3709,7 +3705,6 @@ impl BrowserCore {
             pending.push(snapshot.request.plan);
             pending.extend(policy.targets.keys().copied());
             pending.extend(policy.children.keys().copied());
-            pending.extend(policy.members.values().copied());
             pending.extend(policy.mounts.iter().flatten().map(|m| m.plan));
         }
         pending.extend(self.pending.iter().map(|event| event.plan));
@@ -4329,8 +4324,8 @@ impl BrowserCore {
             }
             if scene.is_some()
                 && (!verified.executable().sub_plans.is_empty()
-                    || !verified.executable().interface.requires.is_empty()
-                    || !verified.executable().interface.provides.is_empty())
+                    || snapshot.policy.mounts.is_some()
+                    || !snapshot.policy.undrawn.is_empty())
             {
                 // The mount owners must see the same pending entries as the scene.
                 let visible = &mut world;
@@ -4613,12 +4608,7 @@ impl BrowserCore {
         }
         for view in views.values() {
             result.include(&view.existence.confidentiality);
-            for row in view
-                .rows
-                .iter()
-                .chain(view.support.values())
-                .chain(view.members.values())
-            {
+            for row in view.rows.iter().chain(view.support.values()) {
                 result.include(&row.label.confidentiality);
                 result.include_fields(row.fields.values());
             }

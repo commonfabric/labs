@@ -27,7 +27,7 @@ fn delivery(source: &str) -> DeliveryKind {
         &page.installed.verified(),
         &request,
         page.windows(),
-        assets.mounts_instances(hash).unwrap(),
+        assets.applies_dynamic_pattern(hash).unwrap(),
         page.parts.composed(),
     )
 }
@@ -56,7 +56,7 @@ export const Page = pattern((s: PatternState<State>) => ({
 }
 
 #[test]
-fn only_a_page_that_mounts_or_reads_an_instance_leaves_its_session() {
+fn only_a_page_that_binds_or_reads_an_instance_needs_the_directory() {
     let page = |lookup: &str, parts: &str, content: &str| {
         format!(
             r#"
@@ -112,13 +112,22 @@ const Outer = pattern((s:PatternState<{profile?:InstanceRef<ProfileView>}>)=>({
             DeliveryKind::Directory,
         ),
         (
-            "mounted",
+            "an instance supplied as an input",
+            page(
+                "profile:InstanceRef<ProfileView>",
+                "",
+                "<div>{s.profile}</div>",
+            ),
+            DeliveryKind::Directory,
+        ),
+        (
+            "shown from a wish",
             page(
                 profile,
                 "",
                 "{s.profile===undefined ? <p>None</p> : <div>{s.profile}</div>}",
             ),
-            DeliveryKind::Directory,
+            DeliveryKind::Session,
         ),
         (
             "passed to a part",
@@ -142,7 +151,7 @@ const Outer = pattern((s:PatternState<{profile?:InstanceRef<ProfileView>}>)=>({
                 "",
                 "<ul>{s.friends.map(f=><li>{f.profile}</li>)}</ul>",
             ),
-            DeliveryKind::Directory,
+            DeliveryKind::Session,
         ),
         (
             "a pattern that a row chooses",

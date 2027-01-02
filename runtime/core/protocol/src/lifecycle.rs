@@ -54,6 +54,7 @@ impl Default for Features {
                 WRITE_BOUND.into(),
                 LOCK_EDITS.into(),
                 D52_COMPACT.into(),
+                crate::session::PARTS.into(),
                 crate::session::FIRST_VIEW.into(),
                 crate::session::HELD_PLANS.into(),
                 crate::collaborative::FEATURE.into(),

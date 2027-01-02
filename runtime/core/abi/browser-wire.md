@@ -383,11 +383,14 @@ transport carries unchanged.
   in the values of the page name these rows, and this reader does not find them
   (DATA-15). Only a session that understands `removed-rows` gets the list
   (CONN-5). Every first message of one session names the same session
-  identifier, whichever space and instance it is for. When a policy carries
-  child slots or member bindings, their tables follow the policy records in
-  subscription order. If any child has a durable event target, one more table
-  per policy follows in the same order. Each entry pairs a 32-byte child plan
-  hash with a 32-byte instance ID.
+  identifier, whichever space and instance it is for. When any policy carries
+  child slots or durable event targets, the policy records are followed by one
+  child slot table per policy in subscription order. Each table ends with a
+  reserved u32 zero. Only applied sub-patterns have slots in this table. An
+  instance shown by a page has its address in the view and its own subscription.
+  If any child has a durable event target, one more table per policy follows in
+  the same order. Each entry pairs a 32-byte child plan hash with a 32-byte
+  instance ID.
 - A first or correlated delta carries the subscribe or window request ID it
   answers. Zero on a delta denotes an unsolicited update. The server checks the
   requested slice and the browser applies the same window to its confirmed query

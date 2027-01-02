@@ -1,89 +1,32 @@
-//! Shared member list for native browser tests and checked Chrome deliveries.
+//! Shared per-row applications for native browser tests and checked Chrome deliveries.
 
 use crate::fixture::*;
 use commonfabric_core_exec::client::*;
-use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_store::schema::Value;
+use commonfabric_core_ir::plan::*;
 
-const CONTRACT: InterfaceId = InterfaceId(4);
-const MEMBER: TypeId = TypeId(9);
-const ITEMS: RelationId = RelationId(1);
-const ITEM: TypeId = TypeId(10);
-const TEXT: TypeId = TypeId(11);
-
-fn name(value: &str) -> ExportName {
-    ExportName {
-        current: value.into(),
-        former: Default::default(),
-    }
-}
-
-fn contract() -> MinimumInterface {
-    MinimumInterface {
-        inputs: Default::default(),
-        outputs: [(
-            ExportFieldId(1),
-            ContractField {
-                name: name("title"),
-                ty: field(TEXT),
-            },
-        )]
-        .into(),
-        queries: [(
-            ExportQueryId(VIEW.0),
-            ContractQuery {
-                name: name("UI"),
-                parameters: vec![],
-                row_type: GROUP,
-            },
-        )]
-        .into(),
-        verbs: Default::default(),
-        allow_skip: false,
-    }
-}
-
-fn parent() -> ExecutablePlan {
+fn parent(hash: PlanHash) -> ExecutablePlan {
     let mut plan = fixture();
-    plan.interface.requires.insert(CONTRACT, contract());
-    plan.types.extend([
-        TypeDef::Reference {
-            kind: RefKind::Instance {
-                interface: CONTRACT,
-            },
-        },
-        TypeDef::Row {
-            fields: [(KEY, field(MEMBER)), (COUNT, field(TEXT))].into(),
-        },
-        TypeDef::String,
-    ]);
-    let mut items = plan.relations[&REL].clone();
-    items.row_type = ITEM;
-    items.fields.get_mut(&KEY).unwrap().ty = field(MEMBER);
-    let mut title = items.fields[&KEY].clone();
-    title.ty = field(TEXT);
-    items.fields.insert(COUNT, title);
-    plan.relations.insert(ITEMS, items);
-    scan_template(&mut plan, ITEMS, ITEM);
+    scan_template(&mut plan, REL, ROW);
     let item = TemplateId(1);
+    let sub_plan = SubPlanUseId(0);
+    plan.sub_plans.insert(
+        sub_plan,
+        SubPlanUse {
+            target: SubPlanTarget::Plan { hash },
+            mode: SubPlanMode::PerRow { query: QueryId(1) },
+            bindings: Default::default(),
+            site: SiteId([3; 32]),
+        },
+    );
     plan.templates.insert(
         item,
         TemplateDef {
             view: VIEW,
-            root: TemplateNode::MemberView {
-                member: HoleId(0),
-                interface: CONTRACT,
-                view: VIEW,
+            root: TemplateNode::Application {
+                sub_plan,
+                bindings: Default::default(),
             },
-            holes: [(
-                HoleId(0),
-                Hole {
-                    field: KEY,
-                    ty: MEMBER,
-                    sink: SinkClass::Text,
-                },
-            )]
-            .into(),
+            holes: Default::default(),
         },
     );
     let root = plan.templates.get_mut(&TemplateId(0)).unwrap();
@@ -109,23 +52,9 @@ fn parent() -> ExecutablePlan {
     plan
 }
 
-fn provider(kind: u8) -> ExecutablePlan {
+fn counter() -> ExecutablePlan {
     let mut plan = fixture();
-    plan.header.lineage = LineageId([kind; 32]);
-    plan.types
-        .extend([TypeDef::Int, TypeDef::Bool, TypeDef::String]);
-    plan.interface.provides.insert(CONTRACT, contract());
-    if kind != 3 {
-        plan.interface.outputs.insert(
-            VIEW,
-            ExportOutput {
-                name: name("UI"),
-                row_type: GROUP,
-                label: LabelExpr::Dynamic,
-                fields: Default::default(),
-            },
-        );
-    }
+    plan.header.lineage = LineageId([1; 32]);
     plan.relations.get_mut(&REL).unwrap().scope = Scope::PerSession;
     let TemplateNode::Element {
         children, events, ..
@@ -137,12 +66,7 @@ fn provider(kind: u8) -> ExecutablePlan {
     children.insert(
         0,
         TemplateNode::Text {
-            value: match kind {
-                1 => "red",
-                4 => "green",
-                _ => "blue",
-            }
-            .into(),
+            value: "red".into(),
         },
     );
     plan
@@ -150,78 +74,69 @@ fn provider(kind: u8) -> ExecutablePlan {
 
 fn item(kind: u8, index: u64) -> ConfirmedRow {
     let mut row = confirmed(kind, 1);
-    row.relation = ITEMS;
     row.row.occurrence = Some(index.to_be_bytes().to_vec());
-    row.row.fields = [
-        (KEY.0, Value::Ref([kind + 10; 32])),
-        (COUNT.0, Value::text(&"plain <b>title</b>".into())),
-    ]
-    .into();
     row
 }
 
+/// Installs the dependencies of a fixture in the order it supplies them.
+pub fn imports(first: &First) -> Vec<commonfabric_core_verify::InstalledPlan> {
+    let mut imports = Vec::new();
+    for entry in first.plans.iter().skip(1) {
+        let loaded = commonfabric_core_verify::InstalledPlan::install_with_imports(
+            &entry.bytes,
+            entry.hash,
+            &imports.iter().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        imports.push(loaded);
+    }
+    imports
+}
+
 pub fn list() -> (ExecutablePlan, First) {
-    let plan = parent();
+    let mut child = counter();
+    let nested = child.clone();
+    let hash = executable_hash(&nested).unwrap();
+    child.header.lineage = LineageId([5; 32]);
+    let sub_plan = SubPlanUseId(0);
+    child.sub_plans.insert(
+        sub_plan,
+        SubPlanUse {
+            target: SubPlanTarget::Plan { hash },
+            mode: SubPlanMode::Once,
+            bindings: Default::default(),
+            site: SiteId([5; 32]),
+        },
+    );
+    let root = child.templates.get_mut(&TemplateId(0)).unwrap();
+    root.holes.clear();
+    child.handlers.get_mut(&HANDLER).unwrap().bound = false;
+    root.root = TemplateNode::Application {
+        sub_plan,
+        bindings: Default::default(),
+    };
+    let plan = parent(executable_hash(&child).unwrap());
     let mut first = baseline(&plan);
     first.rows.clear();
-    for kind in 1..=3 {
-        let mut child = provider(kind);
-        if kind == 1 {
-            let nested = provider(1);
-            let hash = executable_hash(&nested).unwrap();
-            first.plans.push(PlanBytes {
-                hash,
-                bytes: encode_executable(&nested).unwrap(),
-            });
-            child.header.lineage = LineageId([5; 32]);
-            let sub_plan = SubPlanUseId(0);
-            child.sub_plans.insert(
-                sub_plan,
-                SubPlanUse {
-                    target: SubPlanTarget::Plan { hash },
-                    mode: SubPlanMode::Once,
-                    bindings: Default::default(),
-                    site: SiteId([5; 32]),
-                },
-            );
-            let root = child.templates.get_mut(&TemplateId(0)).unwrap();
-            root.holes.clear();
-            child.handlers.get_mut(&HANDLER).unwrap().bound = false;
-            root.root = TemplateNode::Application {
-                sub_plan,
-                bindings: Default::default(),
-            };
-        }
-        let hash = executable_hash(&child).unwrap();
-        first
-            .policy
-            .members
-            .insert(Id::from_bytes([kind + 10; 32]), hash);
+    for p in [nested, child] {
         first.plans.push(PlanBytes {
-            hash,
-            bytes: encode_executable(&child).unwrap(),
+            hash: executable_hash(&p).unwrap(),
+            bytes: encode_executable(&p).unwrap(),
         });
-        first.rows.push(item(kind, u64::from(kind)));
     }
+    first.rows.extend([item(1, 1), item(2, 2)]);
     (plan, first)
 }
 
-pub fn reorder(mut policy: BrowserPolicy, sequence: u64) -> Frame {
-    let mut plans = vec![];
+pub fn reorder(policy: BrowserPolicy, sequence: u64) -> Frame {
+    let plans = vec![];
     let edit = if sequence == 4 {
-        let provider = provider(4);
-        let hash = executable_hash(&provider).unwrap();
-        plans.push(PlanBytes {
-            hash,
-            bytes: encode_executable(&provider).unwrap(),
-        });
-        policy.members.insert(Id::from_bytes([14; 32]), hash);
         RowEdit::Put(Box::new(item(4, 4)))
     } else if sequence == 2 {
         RowEdit::Put(Box::new(item(2, 0)))
     } else {
         RowEdit::Remove {
-            relation: ITEMS,
+            relation: REL,
             id: [1; 32],
         }
     };

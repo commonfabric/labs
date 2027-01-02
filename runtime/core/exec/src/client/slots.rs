@@ -288,18 +288,15 @@ impl Trees {
             .map(|context| &context.world)
     }
 
-    /// The instances in the slots of the subscriptions that `within` admits, each
-    /// with its plan. This browser or the server draws them.
+    /// The sub-patterns the browser runs for the selected subscriptions.
     pub(super) fn instances(
         &self,
         within: impl Fn(u32) -> bool,
     ) -> impl Iterator<Item = (&[u8], PlanHash)> {
         let trees = self.trees.iter().filter(move |(id, _)| within(**id));
-        trees.flat_map(|(_, tree)| {
-            let active = tree.active.iter();
-            let here = active.map(|context| (context.instance.as_slice(), context.hash));
-            here.chain(tree.windows.iter().flat_map(projected::Windows::instances))
-        })
+        trees
+            .flat_map(|(_, tree)| &tree.active)
+            .map(|context| (context.instance.as_slice(), context.hash))
     }
 
     /// Keeps what an earlier page showed in its parts, without the data behind it.
@@ -574,56 +571,9 @@ pub(super) struct Library<'a> {
     subscription: &'a BrowserSubscription,
     bases: PlanTable<PlanHash, Result<World, Refusal>>,
     support: crate::runtime::RowTable<Row>,
-    members: crate::runtime::RowTable<Row>,
-    minimum: PlanTable<(InterfaceId, Id), (ExportFieldId, Datum)>,
     pages: Vec<Page>,
     count: Cell<usize>,
     public: TimedLabel,
-}
-
-type MemberText = ((InterfaceId, Id), (ExportFieldId, Datum));
-
-// A minimum value is a field of the reader's row. Keep the membership
-// and handle labels even when the field itself has a public label.
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn member_text(
-    plan: &ExecutablePlan,
-    labels: &mut LabelDictionary,
-    minimum: &mut Vec<MemberText>,
-    existence: &TimedLabel,
-    ty: TypeId,
-    value: &Datum,
-    field: &dyn Fn(FieldId) -> Option<Datum>,
-) -> Result<(), Refusal> {
-    let (
-        TypeDef::Reference {
-            kind: RefKind::Instance { interface },
-        },
-        Value::Reference(Reference::Handle(id)),
-    ) = (&plan.types[ty.0 as usize], &*value.value)
-    else {
-        return Ok(());
-    };
-    let Some(contract) = plan
-        .interface
-        .requires
-        .get(interface)
-        .or_else(|| plan.interface.provides.get(interface))
-    else {
-        return Ok(());
-    };
-    for (&export, column) in &contract.outputs {
-        if plan.types[column.ty.ty.0 as usize] == TypeDef::String
-            && let Some(mut text) = field(FieldId(export.0))
-        {
-            for source in [existence, &value.label] {
-                text.label = crate::cfc::observe(labels, &text.label, source)?;
-            }
-            minimum.push(((*interface, *id), (export, text)));
-            break;
-        }
-    }
-    Ok(())
 }
 
 impl<'a> Library<'a> {
@@ -639,11 +589,7 @@ impl<'a> Library<'a> {
     ) -> Result<Self, Refusal> {
         let image = &snapshot.views;
         let mut bases = PlanTable::new();
-        let mut minimum = Vec::new();
         let mut pending = vec![request.plan];
-        for &member in policy.members.values() {
-            pending.push(member);
-        }
         for &child in policy.children.keys() {
             pending.push(child);
         }
@@ -665,7 +611,6 @@ impl<'a> Library<'a> {
             if hash == request.plan {
                 continue;
             }
-            // A member's finished view supplies no complete list.
             let mut world = World {
                 prediction_lists: Some(Default::default()),
                 ..World::default()
@@ -683,16 +628,6 @@ impl<'a> Library<'a> {
                 Ok(world)
             });
             bases.insert(hash, base);
-        }
-        let mut members = crate::runtime::RowTable::default();
-        for (key, row) in image.values().flat_map(|o| &o.members) {
-            let hash = policy.members.get(&key.id).ok_or(Refusal::Missing)?;
-            let installed = core.plans.get(hash).ok_or(Refusal::Missing)?;
-            let verified = installed.verified();
-            members.insert(
-                key.clone(),
-                views::restore_row(verified.executable(), key, row, request, labels)?,
-            );
         }
         let parent = evaluator.plan();
         let mut support = views::restore_support(parent, image, request, labels)?;
@@ -712,63 +647,9 @@ impl<'a> Library<'a> {
             if !support.contains_key(key) {
                 support.insert(key.clone(), row.clone());
             }
-            if !row
-                .fields
-                .values()
-                .any(|v| matches!(*v.value, Value::Reference(Reference::Handle(_))))
-            {
-                continue;
-            }
-            let membership = crate::cfc::row_membership(evaluator.world, key, labels)?;
-            let existence = labels
-                .join_ids(&membership, &row.existence)
-                .map_err(|_| Refusal::Refused)?;
-            let mut fields = PlanTable::new();
-            for (&field, value) in &row.fields {
-                let ty = &parent.relations[&key.relation].fields[&field].ty;
-                fields.insert(
-                    field,
-                    crate::cfc::project_field(
-                        evaluator.world,
-                        (key.relation, field),
-                        ty,
-                        Some(value),
-                        labels,
-                    )?,
-                );
-            }
-            for (field, value) in &fields {
-                let ty = parent.relations[&key.relation].fields[field].ty.ty;
-                member_text(parent, labels, &mut minimum, &existence, ty, value, &|id| {
-                    fields.get(&id).cloned()
-                })?;
-            }
-        }
-        if let Some((delivered, _)) = evaluator.delivered {
-            for &(view, slot) in image.keys() {
-                let def = &parent.views[&view];
-                let TypeDef::Row { fields } = &parent.types[def.row_type.0 as usize] else {
-                    return Err(Refusal::InvalidInput);
-                };
-                let Some(Ok(output)) = delivered.get(&(def.query, slot)) else {
-                    continue;
-                };
-                for row in &output.rows {
-                    let label = labels
-                        .join_ids(&output.existence, &row.record.label)
-                        .map_err(|_| Refusal::Refused)?;
-                    for (&id, value) in row.fields()? {
-                        let ty = fields.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?.ty;
-                        member_text(parent, labels, &mut minimum, &label, ty, value, &|id| {
-                            row.field(id).ok().cloned()
-                        })?;
-                    }
-                }
-            }
         }
         Ok(Self {
             support,
-            members,
             plans: &core.plans,
             policy,
             request,
@@ -777,7 +658,6 @@ impl<'a> Library<'a> {
             pending: &core.pending,
             subscription: &snapshot.request,
             bases,
-            minimum: crate::table(minimum),
             pages: crate::map_vec(0..256, |_| OnceCell::new()),
             count: Cell::new(0),
             public: labels.public(),
@@ -814,10 +694,6 @@ impl<'a> Library<'a> {
 }
 
 impl render::Snapshot for Library<'_> {
-    fn has_member(&self, instance: Id) -> bool {
-        self.policy.members.contains_key(&instance)
-    }
-
     fn slot_input(&self, hash: PlanHash, field: ExportFieldId) -> Option<InputId> {
         self.plans
             .get(&hash)?
@@ -826,16 +702,6 @@ impl render::Snapshot for Library<'_> {
             .ref_inputs
             .get(&field)
             .copied()
-    }
-    fn minimum(
-        &self,
-        interface: InterfaceId,
-        instance: Id,
-    ) -> Result<(ExportFieldId, Datum), Refusal> {
-        self.minimum
-            .get(&(interface, instance))
-            .cloned()
-            .ok_or(Refusal::Missing)
     }
     fn reference(
         &self,
@@ -864,56 +730,43 @@ impl render::Snapshot for Library<'_> {
         inputs: &PlanTable<InputId, Datum>,
         labels: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> Result<ChildSnapshot<'_>, Refusal> {
-        let (hash, instance) = match key {
-            ChildKey::Member {
-                instance,
-                interface,
-            } => {
-                let hash = match self.policy.members.get(instance) {
-                    Some(hash) => *hash,
-                    None => self.provider(*interface)?,
-                };
-                (hash, *instance)
-            }
-            ChildKey::Application {
-                instance,
-                site,
-                owner,
-                target,
-                ..
-            } => {
-                let hash = match target {
-                    SubPlanTarget::Plan { hash } => *hash,
-                    SubPlanTarget::Reference { interface } => self.provider(*interface)?,
-                };
-                let partition = crate::map_vec(instance, |&b| u16::from(b));
-                let parent = mint(
-                    self.identity,
-                    &Cause::State {
-                        owner: Id::from_bytes(self.policy.instance),
-                        site: *site,
-                        partition: Partition::Session(&partition),
-                    },
-                );
-                let scope = mint(
-                    self.identity,
-                    &Cause::State {
-                        owner: parent,
-                        site: *site,
-                        partition: Partition::Space,
-                    },
-                );
-                let id = mint(
-                    self.identity,
-                    &Cause::State {
-                        owner: scope,
-                        site: SiteId(*owner.unwrap_or(scope).as_bytes()),
-                        partition: Partition::Space,
-                    },
-                );
-                (hash, id)
-            }
+        let ChildKey {
+            instance,
+            site,
+            owner,
+            named,
+            target,
+        } = key;
+        let hash = match target {
+            SubPlanTarget::Plan { hash } => *hash,
+            SubPlanTarget::Reference { interface } => self.provider(*interface)?,
         };
+        let partition = crate::map_vec(instance, |&b| u16::from(b));
+        let parent = mint(
+            self.identity,
+            &Cause::State {
+                owner: Id::from_bytes(self.policy.instance),
+                site: *site,
+                partition: Partition::Session(&partition),
+            },
+        );
+        let scope = mint(
+            self.identity,
+            &Cause::State {
+                owner: parent,
+                site: *site,
+                partition: Partition::Space,
+            },
+        );
+        let id = mint(
+            self.identity,
+            &Cause::State {
+                owner: scope,
+                site: SiteId(*owner.unwrap_or(scope).as_bytes()),
+                partition: Partition::Space,
+            },
+        );
+        let instance = id;
         let installed = self.plans.get(&hash).ok_or(Refusal::Missing)?;
         let verified = installed.verified();
         let plan = verified.executable();
@@ -989,28 +842,17 @@ impl render::Snapshot for Library<'_> {
                     field.relation,
                     self.policy.partition,
                 );
-                let live =
-                    if matches!(key, ChildKey::Member { .. }) && def.scope != Scope::PerSession {
-                        self.members.get(&crate::RowKey {
-                            relation: field.relation,
-                            id: collection,
-                        })
-                    } else {
-                        None
-                    };
                 if !world.rows.contains_key(&row) {
                     world.rows.insert(
                         row.clone(),
-                        live.cloned().unwrap_or_else(|| Row {
+                        Row {
                             existence: world.existence[&field.relation].clone(),
                             fields: Default::default(),
-                        }),
+                        },
                     );
                 }
                 let current = world.rows.get_mut(&row).ok_or(Refusal::Missing)?;
-                if live.is_none()
-                    && let Some(c) = column.default
-                {
+                if let Some(c) = column.default {
                     let Constant::Value { value, .. } = &plan.constants[c.0 as usize] else {
                         return Err(Refusal::InvalidInput);
                     };
@@ -1025,12 +867,10 @@ impl render::Snapshot for Library<'_> {
                 world.inputs.insert(input, (row, field.field));
             }
         }
-        if let ChildKey::Application { named, .. } = key {
-            world.own_created_instances(plan, collection, &self.public);
-            let passed = |id: &InputId| inputs.contains_key(id) || world.inputs.contains_key(id);
-            let left_out = crate::eval::left_out(plan, *named, passed).map(|id| (id, collection));
-            world.left_out = left_out.collect();
-        }
+        world.own_created_instances(plan, collection, &self.public);
+        let passed = |id: &InputId| inputs.contains_key(id) || world.inputs.contains_key(id);
+        let left_out = crate::eval::left_out(plan, *named, passed).map(|id| (id, collection));
+        world.left_out = left_out.collect();
         apply_session(
             &mut world,
             self.state,
@@ -1040,13 +880,7 @@ impl render::Snapshot for Library<'_> {
             self.policy.partition,
         );
         let mut verbs = PlanTable::new();
-        if let ChildKey::Application {
-            site,
-            instance: parent,
-            ..
-        } = key
-            && parent == &self.request.instance
-        {
+        if key.instance == self.request.instance {
             let root = self.plans[&self.request.plan].verified();
             for &input in inputs.keys() {
                 let declared = plan.inputs.get(&input).ok_or(Refusal::InvalidInput)?;

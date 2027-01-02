@@ -534,7 +534,12 @@ impl Deployment {
         let first_drawing = supports(FIRST_DRAWING);
         let list_reason = supports("list-reason");
         let release_session = supports(RELEASE_SESSION);
-        let parts = supports(PARTS);
+        if matches!(m.kind, ClientKind::Engine(_)) && !supports(PARTS) {
+            return Err(Box::new(refuse(
+                Refused::UpdateRequired,
+                vec![PARTS.into()],
+            )));
+        }
         let tab_list_changes = supports(TAB_LIST_CHANGES);
         let mut requirements = Requirements {
             understands: m.understands,
@@ -644,7 +649,6 @@ impl Deployment {
             tab_list_changes,
             release_session,
             held_plans: Default::default(),
-            parts,
             interaction,
             presence,
             authority: authority.to_owned(),
@@ -850,7 +854,6 @@ impl Deployment {
             tab_list_changes: false,
             release_session: false,
             held_plans: Default::default(),
-            parts: false,
             interaction,
             presence: None,
             authority: authority.to_owned(),
@@ -891,7 +894,6 @@ pub(crate) struct Lease {
     pub release_session: bool,
     /// The plans whose bytes the socket leaves out of each `first`.
     pub held_plans: crate::http::socket::HeldPlans,
-    pub parts: bool,
     pub interaction: commonfabric_core_protocol::interaction::Session,
     pub presence: Option<PresenceLimits>,
     pub authority: String,

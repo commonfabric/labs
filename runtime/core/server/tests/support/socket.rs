@@ -189,6 +189,50 @@ pub(super) async fn authenticate(addr: SocketAddr, _n: u8, signer: u8) -> Socket
     authenticate_url(format!("ws://{addr}/ws"), signer).await
 }
 
+/// The rows of the instances a page names for independent subscriptions.
+#[allow(dead_code)]
+pub(super) fn part_rows(first: &commonfabric_core_server::protocol::FirstMessage) -> Vec<[u8; 32]> {
+    [&first.rows, &first.dictionaries.identifiers]
+        .into_iter()
+        .flat_map(|bytes| part_addresses(bytes))
+        .map(|(_, _, row)| row)
+        .collect()
+}
+
+#[allow(dead_code)]
+pub(super) fn part_addresses(
+    bytes: &[u8],
+) -> Vec<(
+    commonfabric_core_exec::client::views::Opening,
+    [u8; 32],
+    [u8; 32],
+)> {
+    use commonfabric_core_client::{Entity, parse_lenient};
+    use commonfabric_core_exec::client::views::PartAddress;
+    let mut found = Vec::new();
+    for (at, _) in bytes.windows(5).enumerate().filter(|(_, b)| *b == b"cf://") {
+        let Some(prefix) = at.checked_sub(5).and_then(|start| bytes.get(start..at - 1)) else {
+            continue;
+        };
+        let length = u32::from_le_bytes(prefix.try_into().unwrap()) as usize;
+        let Some(part) = bytes
+            .get(at - 1..at - 1 + length)
+            .and_then(PartAddress::decode)
+        else {
+            continue;
+        };
+        let address = parse_lenient(&part.address, None).unwrap();
+        if let Some(Entity::Row(row)) = address.entity() {
+            found.push((
+                part.opening,
+                commonfabric_core_client::space(&address).unwrap(),
+                *row,
+            ));
+        }
+    }
+    found
+}
+
 /// What a browser says of itself when it opens a session.
 pub(super) fn browser() -> ClientKind {
     ClientKind::Engine(CoreSupport {
@@ -332,6 +376,10 @@ async fn open_session(
         keys,
     } = detach(chain, reads_for);
     let reads_for = reads_for.as_deref();
+    let mut understands = understands;
+    if matches!(kind, ClientKind::Engine(_)) && !understands.iter().any(|f| f == "parts") {
+        understands.push("parts".into());
+    }
     let open = Control::Open(Open {
         kind,
         understands,

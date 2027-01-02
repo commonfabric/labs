@@ -71,6 +71,9 @@ pub(super) async fn open_with(
     };
     let signature = open_proof(&key(signer), &nonce, &identity, &addr.to_string()).unwrap();
     let mut requires = vec!["base".into()];
+    if matches!(kind, ClientKind::Engine(_)) {
+        understands.push("parts".into());
+    }
     let client_nonce = [1; 16];
     if !fields.is_empty() {
         understands.extend(features.iter().map(|name| name.to_string()));

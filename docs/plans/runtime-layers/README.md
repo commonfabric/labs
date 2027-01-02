@@ -151,7 +151,6 @@ In `calls.rs`, land 2.4 before 3.5. In `state.rs`, land 1.4 before 2.5.
 | 11.9 | Drafts and "Update for Family" | 11.8, 3.4, 8.9 | D | An agent that states no limit needs a press or a statement in a shared space from here on |
 | 13.5 | `cf test` looks as a second person | 1.5, 1.6 | E | Read the notes of all patterns before it lands |
 | 13.7 | The documents | 13.3, 13.8 | A |  |
-| 12.5 | Remove the evaluation of parts in a page | measurements |  | Not beside 5.9. Older sessions get `update-required` |
 
 ### Step 6
 
@@ -160,7 +159,7 @@ In `calls.rs`, land 2.4 before 3.5. In `state.rs`, land 1.4 before 2.5.
 | 3.8 | A release through a call | 3.4, 3.6 | specs#158 |  |
 | 9.5 | Files | 3.8 | specs#158 |  |
 | 5.8 | One function for the inputs | 5.7 |  |  |
-| 5.9 | Parts of pages, files and branches | 5.8 |  | Not beside 12.5 |
+| 5.9 | Parts of pages, files and branches | 5.8 |  |  |
 | 7.3 | Remove the proposals pattern | 7.2 | specs#158 | Drop the proposals in existing Homes; none ever ran. Removes the case of this pattern in `follow/recompile.rs` (LIFE-99) |
 | 7.4 | Remove the rest of the recognition | 7.3 | specs#158 |  |
 | 11.6b | Remove `Surface` and the endorsements | 7.3 | specs#158 |  |
