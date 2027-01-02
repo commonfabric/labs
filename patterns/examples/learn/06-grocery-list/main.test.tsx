@@ -35,13 +35,36 @@ export const twins = test("keeps two rows with the same text apart", (t) => {
   });
   return [
     // `read(list.items)[1]` is a reference to the second row.
-    ada.sends(list.tick, ({ read }) => ({ item: read(list.items)[1] })),
+    ada.sends(list.tick, ({ read }) => ({
+      item: read(list.items)[1],
+      got: true,
+    })),
     ada.sees(list.items, [
       { name: "3 lemons", got: false },
       { name: "3 lemons", got: true },
     ]),
     ada.sends(list.remove, ({ read }) => ({ item: read(list.items)[0] })),
     ada.sees(list.items, [{ name: "3 lemons", got: true }]),
+  ];
+});
+
+export const together = test("two people tick the same row", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const list = GroceryList({ items: [{ name: "Spinach", got: false }] });
+  return [
+    // Both pages showed an empty box when Ada and Ben pressed it.
+    ada.sends(list.tick, ({ read }) => ({
+      item: read(list.items)[0],
+      got: true,
+    })),
+    ben.sends(list.tick, ({ read }) => ({
+      item: read(list.items)[0],
+      got: true,
+    })),
+    ben.sees(list.items, [{ name: "Spinach", got: true }]),
+    ben.presses(control("checkbox", "Spinach")),
+    ada.sees(list.items, [{ name: "Spinach", got: false }]),
   ];
 });
 

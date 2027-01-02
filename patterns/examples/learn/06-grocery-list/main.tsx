@@ -54,9 +54,12 @@ const add = handler<{ name: string }, State>((event, s) => {
  * The event brings the row itself and not a copy of it, so a change to
  * `item.got` changes the list. If somebody has removed the row in the meantime,
  * the runtime refuses the event and nothing changes.
+ *
+ * The event also says what `got` becomes. If the handler turned the value around
+ * instead, two people who tick the same row at once would undo each other.
  */
-const tick = handler<{ item: Item }, State>(({ item }) => {
-  item.got = !item.got;
+const tick = handler<{ item: Item; got: boolean }, State>(({ item, got }) => {
+  item.got = got;
 });
 
 /** `remove` takes the row out, whatever its position is by now. */
@@ -109,7 +112,7 @@ export default pattern((s: PatternState<State>) => {
                   aria-checked={item.got}
                   style="flex:1;min-width:0;display:flex;align-items:center;gap:0.75rem;padding:0.875rem 1rem;border:0;background:transparent;color:inherit;font-family:inherit;font-size:1.0625rem;text-align:left;cursor:pointer"
                   onClick={() =>
-                    tickItem({ item })}
+                    tickItem({ item, got: !item.got })}
                 >
                   <span style="display:flex;color:var(--cf-theme-color-primary)">
                     <svg viewBox="0 0 24 24" width="24" height="24">
