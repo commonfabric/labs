@@ -79,6 +79,8 @@ const close = handler<void, State>((_, s) => {
  */
 const setWatered = handler<{ plant: Plant; date: string }, State>(
   ({ plant, date }, _, ctx) => {
+    // It sends "" while the day does not exist yet.
+    if (date === "") return;
     const day = decode<Temporal.PlainDate>(date);
     if (day.status !== "fulfilled") throw new Error("Enter a date.");
     if (day.value.year < 1000) return;

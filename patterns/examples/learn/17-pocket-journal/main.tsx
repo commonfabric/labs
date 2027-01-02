@@ -68,12 +68,11 @@ const closePage = handler<void, State>((_, s, ctx) => {
   s.pageDay = "";
 });
 
-/** Writes about another day, such as yesterday, or about today for "". */
+/** Writes about another day, such as yesterday. */
 const setDay = handler<{ day: string }, State>(({ day }, s) => {
-  if (day === "") {
-    s.pageDay = "";
-    return;
-  }
+  // While somebody types, a date field sends "" whenever the day does not exist
+  // yet. Storing that would empty the field under their hands.
+  if (day === "") return;
   // `from` refuses a text that is no day, such as "2027-02-30".
   const date = Temporal.PlainDate.from(day);
   // A date field also sends the year 202 while somebody types 2026.

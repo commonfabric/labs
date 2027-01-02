@@ -68,10 +68,12 @@ const chooseTo = handler<{ value: string }, State>((e, s) => {
   s.to = e.value;
 });
 const typeDeparts = handler<{ value: string }, State>((e, s) => {
-  s.departs = e.value;
+  // While somebody types, a date field sends "" whenever the day does not exist
+  // yet. Storing that would empty the field under their hands.
+  if (e.value !== "") s.departs = e.value;
 });
 const typeArrives = handler<{ value: string }, State>((e, s) => {
-  s.arrives = e.value;
+  if (e.value !== "") s.arrives = e.value;
 });
 
 function kindOf(text: string): Kind {

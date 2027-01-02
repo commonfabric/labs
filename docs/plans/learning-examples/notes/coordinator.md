@@ -22,3 +22,18 @@ The fix is to send the new value: `tick({ item, done: !item.done })`. The
 authoring guide says that a press sends the values the page showed, and that a
 counter should add to the stored value. It does not say what that means for a
 checkbox, and its neighbors teach the flip by example.
+
+### Writing a date field's value back loses what a person types
+
+Kind: bug, or documentation. Severity: blocks. Checked: run with real key events.
+
+With `value={s.day}` and `onInput` storing each value, typing `10052026` over a
+filled date field leaves it empty, at 20 ms and at 250 ms between keys. The browser
+sends `""` while the day reads `0`, and the page writes that back. 11, 12, 17 and 20
+had this fault, and no test could show it, because `fills` sends one complete text.
+They now ignore `""`. Sending the value back as `undefined` instead of `""` worked
+when typing slowly and not when typing fast. A time field was not affected.
+
+With that, a field that somebody clears looks empty while the last day is still
+stored. The renderer could leave a date field alone while it has the focus and is
+incomplete (`validity.badInput`), and the guide should show the form that works.

@@ -26,6 +26,8 @@ export const averages =
       ada.fills(field("Awake at"), "06:30"),
       ada.presses(button("Save this night")),
       ada.fills(field("Morning"), "2023-11-14"),
+      // A date field sends this while somebody types over a day.
+      ada.fills(field("Morning"), ""),
       ada.fills(field("Asleep at"), "00:30"),
       ada.fills(field("Awake at"), "08:30"),
       ada.presses(button("Save this night")),

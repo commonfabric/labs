@@ -103,6 +103,8 @@ export const newborn = test("waits a year for a first birthday", (t) => {
   return [
     ada.fills(field("Name"), "Lea"),
     ada.fills(field("Day of birth"), "2023-11-15"),
+    // A date field sends this while somebody types over a day.
+    ada.fills(field("Day of birth"), ""),
     ada.presses(control("form", "Add a birthday")),
     ada.sees(page.board, [{ event: "turns 1", countdown: "in 367 days" }]),
     wait({ days: 1 }),

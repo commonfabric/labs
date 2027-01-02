@@ -68,6 +68,8 @@ export const drawsOverTheDateLine = test("draws over the Pacific", (t) => {
     ada.fills(control("combobox", "To"), "Auckland"),
     ada.fills(field("Departs"), "2027-02-01T10:00"),
     ada.fills(field("Arrives"), "2027-02-01T14:00"),
+    // A date field sends this while somebody types over a day.
+    ada.fills(field("Arrives"), ""),
     ada.presses(button("Add to the trip")),
     ada.sees(trip.lines, "M-171.8 13.8Q-178.5 28.0 -185.2 36.8"),
   ];

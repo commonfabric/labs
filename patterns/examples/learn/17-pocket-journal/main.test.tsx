@@ -37,8 +37,6 @@ export const writesLater = test("keeps a page for another day", (t) => {
     ada.sends(journal.setDay, { day: "2026-02-28" }),
     ada.sends(journal.setDay, { day: "0202-02-28" }),
     ada.sends(journal.setDay, { day: "" }),
-    ada.sends(journal.setDay, { day: "2026-02-28" }),
-    ada.sends(journal.setDay, { day: "0202-02-28" }),
     ada.presses(button("Close the page")),
     ada.sees(journal.entries, [
       { day: "2026-02-28", text: "Too tired yesterday." },

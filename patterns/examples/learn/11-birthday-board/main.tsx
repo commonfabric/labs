@@ -89,7 +89,9 @@ const typeName = handler<{ value: string }, State>((e, s) => {
 });
 
 const chooseDate = handler<{ value: string }, State>((e, s) => {
-  s.born = e.value;
+  // While somebody types, a date field sends "" whenever the day does not exist
+  // yet. Storing that would empty the field under their hands.
+  if (e.value !== "") s.born = e.value;
 });
 
 const chooseAge = handler<{ checked: boolean }, State>((e, s) => {

@@ -80,6 +80,8 @@ const lend = handler<void, State>((_, s, { utcDay }) => {
 /** While a person types the year 2026, the field sends the years 2, 20 and 202. */
 const setSince = handler<{ loan: Loan; date: string }, State>(
   ({ loan, date }, _, { utcDay }) => {
+    // It sends "" while the day does not exist yet.
+    if (date === "") return;
     const day = decode<Temporal.PlainDate>(date);
     if (day.status !== "fulfilled") throw new Error("Enter a date.");
     if (day.value.year < 1000) return;

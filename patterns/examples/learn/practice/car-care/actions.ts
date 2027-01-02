@@ -103,6 +103,8 @@ export const select = handler<{ service: Service | undefined }, State>(
 /** While a person types the year 2027, the field sends the years 2, 20 and 202. */
 export const setDay = handler<{ service: Service; value: string }, State>(
   ({ service, value }, _, { utcDay }) => {
+    // It sends "" while the day does not exist yet.
+    if (value === "") return;
     const day = decode<Temporal.PlainDate>(value);
     if (day.status !== "fulfilled") throw new Error("Enter a date.");
     if (day.value.year < 1000) return;

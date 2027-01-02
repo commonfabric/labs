@@ -41,6 +41,9 @@ interface State {
 }
 
 const chooseMorning = handler<{ value: string }, State>((e, s) => {
+  // While somebody types, a date field sends "" whenever the day does not exist
+  // yet. Storing that would empty the field under their hands.
+  if (e.value === "") return;
   s.morning = e.value;
   s.asleep = undefined;
   s.awake = undefined;
