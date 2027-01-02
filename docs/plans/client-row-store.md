@@ -521,10 +521,11 @@ which R2.3 and R3.2 change.
 
 **R2.11.** The browser runs a handler that reads a wish or a field of another
 instance if the page has all the values that this run reads, and the whole of
-each list that it searches. Otherwise the press waits. The server also sends
-what it found for a wish that only the handlers of the page read. It does not
-send a field of an instance for a handler alone: the page has such a field if
-one of its views shows it.
+each list in which it finds rows by their fields. Otherwise the press waits. A
+handler that searches in text stays with the server. The server also sends what
+it found for a wish that only the handlers of the page read. It does not send a
+field of an instance for a handler alone: the page has such a field if one of
+its views shows it.
 
 **R2.10.** The page asks for the bytes of a file by the place where it shows the
 file (EFFECT-59). The server cannot find this place in a view that the page
