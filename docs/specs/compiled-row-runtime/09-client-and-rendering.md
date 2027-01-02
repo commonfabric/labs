@@ -75,7 +75,9 @@ dedicated worker.
   as its label. When the session ends, the client forgets such a value. For
   a field that only the browser reads, the tab keeps the draft and sends
   typed text only if both the field and the value are public. This lets a
-  new version move the view to the server. The tab keeps, but does not send,
+  new version move the view to the server. When the session ends, the tab
+  also forgets a reference that reads as absent because its row is missing
+  (DATA-15), even in a field that no view reads. The tab keeps, but does not send,
   values that are too large for the message, and a value that an event of the
   same instance may have replaced, if the event has no outcome yet or ended
   without the client knowing which value it left.
@@ -112,6 +114,11 @@ dedicated worker.
   long as a gesture that was made on them can wait. It forgets them as soon as
   the element stands for another row or view, or the person may no longer read
   a value of the row (CLIENT-21), and then refuses a gesture that needs them.
+  If the person loses a right in a view, for example because they left an
+  audience, the client forgets all earlier pages of that view. A new policy or
+  grant position alone is no reason to forget them, because most of them take
+  nothing from the person. Any other row that leaves the page stays in the
+  earlier pages until the client forgets them, and a gesture on it is refused.
   This holds for a gesture with evidence too. CLIENT-65 says which delivery
   its evidence names. A gesture that a separate confirmation follows counts as
   made at the confirmation, and the server refuses it if the control then
@@ -1254,7 +1261,10 @@ server's durable store (DATA-24).
   everybody may read each part of it that the message would state. The server
   refuses an event as `invalid` if its handler read a session-scope field or
   list that the message does not carry, or if it would store a reference to a
-  session-scope row. The values are bounded in bytes. An event over the bound is
+  session-scope row. The values can name a stored row that this session was
+  never sent, because the tab kept them from an earlier session. The handler
+  finds such a row only if the acting principal may read it. The values are
+  bounded in bytes. An event over the bound is
   refused as `budget` with the bound `event-bytes` (CALL-29).
 
   The same holds for a verb of another instance that the handler calls: a call
@@ -1749,10 +1759,15 @@ the server and in the browser.
   no part in its byline.
 - **CLIENT-62.** Each value is checked against the sink class of its hole and
   the viewer's clearance on the server, once, before any byte of the response
-  is produced. A value that fails is replaced by the refusal in every
-  representation the response carries: rows, support rows, filled holes,
-  diagnostics, and error text. A component property that stays in the
-  viewer's page is a display sink, whose audience is the viewer (CFC
+  is produced. A value that the viewer may not read is withheld from rows,
+  support rows, filled holes, diagnostics, and error text. When a component
+  property requires public data and the component's presence is public,
+  a private value the viewer may read leaves only that property empty.
+  Other holes that may show it keep the value. A failed check still refuses
+  the release for a guest input or when a private condition or list decides
+  whether the component appears (LABEL-30).
+  A component property that stays in the viewer's page is a display sink,
+  whose audience is the viewer (CFC
   section 8.10.6). Every other property takes public data only, except the
   `value` of a text control and the text of an editor. That text carries the
   label of its field (LABEL-95), and the editor's stream (CLIENT-82) sends it
@@ -1976,31 +1991,50 @@ collaboration were compared against the real-time targets:
   `render_seq` for a space to the delivery's server timestamp
   `rendered_at_ms` (on SERVER-16's clock) and internal durable batch number
   $B_{\text{render}}$ without exposing that batch number on the wire
-  (STORE-44). Rebuilding the state after $B_{\text{render}}$ under STORE-31
-  reads only `Prior values` of batches $B > B_{\text{render}}$ (all committed
-  at or after `rendered_at_ms`), and STORE-64 and STORE-65 retain every batch
-  within `history_window_ms >= render_validity_ms` (`CONN-9`) and never trim
-  any batch $B > B_{\text{render}}$ of an open session's still-valid delivery,
-  even when $B_{\text{render}}$ itself committed before an idle span older
-  than `history_window_ms`. Private writes by other principals therefore
-  never shorten a confirmed render's lifetime. In valid gesture evidence,
-  `rendered_positions` equals the position field of the delivery that
-  `render_seq` names (CLIENT-15), and
-  `commit_time_ms - rendered_at_ms <= render_validity_ms` (with no
-  separate `history_floor` check on $B_{\text{render}}$); if `commit_time_ms -
-  rendered_at_ms > render_validity_ms` while the surface sat open, the action
-  settles as `Refused` with reason class `stale-render`
-  ([CALL-14](20-invocation-and-outcomes.md))—identically whether other
-  principals were idle or active before or after delivery (CALL-13,
-  T-CALL-1)—so the shell refreshes the subscription's confirmed state at a
-  new `render_seq` and asks for a fresh gesture. Both times are the
-  server's. The `created_at_ms` that the evidence signs is the device's. It
-  is within the bounds of [CALL-6](20-invocation-and-outcomes.md), as for
-  every event, and is compared with neither of them. It can be earlier than the
-  delivery, because a press right after typing waits for the delivery that
-  holds the typed text (CLIENT-65). The shell names only a delivery that it
-  has received, and for a direct activation only one that holds what the
-  control showed at the press.
+  (STORE-44). In valid gesture evidence, `rendered_positions` matches the
+  position field of the delivery that `render_seq` names (CLIENT-15), and the
+  delivery is valid when the action commits.
+  A delivery is valid for as long as it is the latest one of
+  its subscription, because the page shows it for all of that time. A person
+  may think about a message for an hour before they send it. Once the server
+  has sent the next delivery, the earlier one stays valid for
+  `render_validity_ms` (CONN-9), in which the next one can reach the page. An
+  action on a delivery that is no longer valid settles as `Refused` with reason
+  class `stale-render` ([CALL-14](20-invocation-and-outcomes.md)). Activity
+  that does not change what the subscription shows has no effect on this
+  (CALL-13, T-CALL-1). The shell then refreshes the subscription's confirmed
+  state at a new `render_seq` and asks for a fresh gesture.
+
+  The age of a delivery does not show that anything changed, and there can be a
+  change that the server has not sent yet. What the action discloses and sends,
+  and what the person may do, are therefore checked against current state at
+  commit (CLIENT-67, CLIENT-72).
+
+  A press may be on its way for as long as any other event (CALL-6). One that
+  an open connection held back still commits if nothing that it discloses or
+  sends has changed. If the person has meanwhile done the same on another
+  device, it is done twice. The control shows that its press has no answer
+  yet. Over a new connection the press is refused, because it names a delivery
+  of another session. CFC §6.4.4 limits the life of an intent, which the
+  server makes and consumes within one transaction.
+
+  A refused action is recorded with the state that its delivery showed.
+  Rebuilding the state after $B_{\text{render}}$ under STORE-31 reads only
+  `Prior values` of batches $B > B_{\text{render}}$ (all committed at or after
+  `rendered_at_ms`). It is done only for a delivery no older than
+  `render_validity_ms`, and STORE-64 and STORE-65 retain every batch within
+  `history_window_ms >= render_validity_ms` and never trim any batch
+  $B > B_{\text{render}}$ of such a delivery in an open session, even when
+  $B_{\text{render}}$ itself committed before an idle span older than
+  `history_window_ms`. For an older delivery the record holds no such state.
+
+  These times are the server's. The `created_at_ms` that the evidence signs is
+  the device's. It is within the bounds of
+  [CALL-6](20-invocation-and-outcomes.md), as for every event, and is compared
+  with none of them. It can be earlier than the delivery, because a press right
+  after typing waits for the delivery that holds the typed text (CLIENT-65).
+  The shell names only a delivery that it has received, and for a direct
+  activation only one that holds what the control showed at the press.
 - **CLIENT-69.** The digest of the signed gesture evidence is consumed in
   the transaction that commits the handler, in the monotone plane of
   LABEL-51 (LABEL-77). A redelivery of the same `(principal, target,
@@ -2937,15 +2971,16 @@ run in a native application in place of a browser.
   user-partition writes at the same render age—as well as delivering at the
   end of an idle span older than `history_window_ms` versus after a recent
   private write, followed in both runs by another private write and a trim
-  before acting within `render_validity_ms`—gives equal outcome bytes
-  both before `render_validity_ms`
-  (both gestures commit) and after `render_validity_ms` (both gestures
-  settle as `Refused` with class `stale-render`, after which refreshing the
-  subscription at a new `render_seq` and confirming with a fresh gesture
-  commits). A gesture commits on a device whose clock is five minutes behind
-  the server's and on one whose clock is ahead by less than the bound of
-  CALL-6. On one that is further ahead it is `rejected` as `expired`, as any
-  event is.
+  before acting—gives equal outcome bytes both within `render_validity_ms`
+  of the delivery and later. All of these gestures commit because no later
+  delivery replaced theirs. A gesture that names a replaced delivery commits
+  within `render_validity_ms` of the next one if the disclosed value is what
+  it was, and settles after it as `Refused` with class `stale-render`. A fresh
+  gesture on the latest delivery then commits. A person who lost the right
+  to act since the delivery is refused for that.
+  A gesture commits on a device whose clock is five minutes behind the
+  server's and on one whose clock is ahead by less than the bound of CALL-6.
+  On one that is further ahead it is `rejected` as `expired`, as any event is.
 - **T-CLIENT-25. A principal in a view.** `cf-principal` bound to the
   viewer shows the identifier IDENT-1 gives and copies that text.
   `cf-principal-input` sends an event that carries a `Principal` for a

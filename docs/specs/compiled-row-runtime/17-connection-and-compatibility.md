@@ -164,6 +164,10 @@ named features.
   the parts inside the other rows again. A first delivery establishes a new
   baseline and carries no references. A receipt replay without its delta
   discards the policy table.
+  With `removed-rows`, a browser's policy can name the removed rows that
+  optional references of the page lead to (DATA-15). A page without it goes
+  on showing such a reference as present, and so does a page whose session
+  another server routes.
   With `failed-parts`, the policy of a browser delivery also names the places
   of sub-patterns that the server could not draw
   ([CLIENT-41](09-client-and-rendering.md#sub-patterns-in-lists)). For a

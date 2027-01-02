@@ -32,7 +32,7 @@ impl Root for Source {
     fn identity(&self) -> &SpaceIdentity {
         &self.identity
     }
-    fn materialize(&self, _time: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
+    fn materialize(&self, _: &Session, labels: &mut LabelDictionary) -> Result<World, Refusal> {
         let mut data = world(labels);
         if let Some((n, label)) = &self.value {
             let mut row = key(&self.identity, 1);
@@ -1047,8 +1047,12 @@ impl Root for Flagged {
     fn identity(&self) -> &SpaceIdentity {
         self.0.identity()
     }
-    fn materialize(&self, time: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
-        let mut data = self.0.materialize(time, labels)?;
+    fn materialize(
+        &self,
+        session: &Session,
+        labels: &mut LabelDictionary,
+    ) -> Result<World, Refusal> {
+        let mut data = self.0.materialize(session, labels)?;
         let own = labels.intern(readers(&["Bob"])).unwrap();
         let public = labels.public();
         labels.join_ids(&public, &own).unwrap();

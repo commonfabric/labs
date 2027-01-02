@@ -663,8 +663,8 @@ export function decodeServerMessage(
   if (message.kind !== "unknown" && !("seq" in message)) {
     throw new TypeError("Expected a server message");
   }
-  // A live replacement advances positions without completing a request.
-  // The host forwards the original First bytes to the core for installation.
+  // A live replacement changes the rows without completing a request.
+  // The host forwards the original `first` bytes to the core for installation.
   if (
     message.kind === "first" && baselineMode.get(bytes) === "live"
   ) {
