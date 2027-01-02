@@ -1036,6 +1036,110 @@ async fn t_effect_20_a_list_shows_the_files_of_the_instances_that_have_one() {
     site.stop().await;
 }
 
+/// Places the picture of [`add_picture`] where the server has not put it, as the
+/// page does for a view that it computes itself.
+fn computed(page: &Page, file_space: u8) -> Json {
+    json!({
+        "space": hex(&installed::id(page.space)), "instance": hex(&page.instance),
+        "view": page.view, "row": hex(&[111; 32]), "column": 0, "path": [],
+        "file": {
+            "space": hex(&installed::id(file_space)),
+            "hash": hex(&commonfabric_core_ir::bundle::content_hash(b"picture")),
+            "mediaType": "image/png",
+        },
+    })
+}
+
+/// Checks that the server sends the bytes of the picture at `at`.
+async fn served(page: &Page, token: [u8; 32], at: &Json) {
+    let request = at.to_string();
+    let (status, _, body) = page.post(token, "fetch", request.as_bytes(), "").await;
+    assert_eq!((status, body.as_slice()), (200, b"picture".as_slice()));
+}
+
+#[tokio::test]
+async fn t_effect_59_a_page_names_the_file_in_a_view_that_it_computes() {
+    let source = SOURCE
+        .replace("Default, PerSpace,", "Default, PerSpace, PerUser,")
+        .replace("type State={", "type State={ mine:PerUser<Default<Entry[],[]>>;")
+        .replace(
+            "const copy=",
+            r#"const keep=handler<{file:BlobRef},State>(({file},s)=>{s.mine.push({file,name:"own"});});
+const empty=handler<void,State>((_,s)=>{for(const own of s.mine)s.mine.remove(own);});
+const copy="#,
+        )
+        .replace("return {append,", "return {keep:keep(s), append,")
+        .replace(
+            "<div>{",
+            "<div><button onClick={duplicate}>Copy</button><button onClick={empty(s)}>Empty</button>{s.mine.map(f=><img src={f.file} alt={f.name}/>)}{",
+        );
+    let dir = tempfile::tempdir().unwrap();
+    let site = Site::install(dir.path(), 60_000, &gesture::compile(&source)).await;
+    let at = computed(&site, 7);
+    let mut unnamed = at.clone();
+    unnamed.as_object_mut().unwrap().remove("file");
+
+    // The picture that one person keeps is no one else's.
+    let (mut writer, _) = add_picture(&site, 2, "keep").await;
+    let (_own, own_token, _) = site.connect(2).await;
+    served(&site, own_token, &at).await;
+    refused(&site, own_token, &unnamed).await;
+    let (_before, token, _) = site.connect(3).await;
+    refused(&site, token, &at).await;
+
+    let (_shared, _) = add_picture(&site, 2, "append").await;
+    let (mut reader, token, _) = site.connect(3).await;
+    served(&site, token, &at).await;
+    for (field, other) in [
+        ("hash", hex(&[5; 32])),
+        ("space", hex(&installed::id(8))),
+        ("mediaType", "image/gif".into()),
+    ] {
+        let mut another = at.clone();
+        another["file"][field] = json!(other);
+        refused(&site, token, &another).await;
+    }
+
+    let outcome = site.invoke(&mut writer, "drop", None).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    refused(&site, token, &at).await;
+    served(&site, own_token, &at).await;
+    site.leave(&mut reader).await;
+    refused(&site, token, &at).await;
+    site.stop().await;
+}
+
+#[tokio::test]
+async fn t_effect_59_a_page_names_the_file_of_an_instance_that_it_reads() {
+    let source = BOOKS
+        .replace(
+            "export const Shelf=",
+            "const clear=handler<void,State>((_,s)=>{for(const b of s.books)s.books.remove(b);});\nexport const Shelf=",
+        )
+        .replace(
+            "<p>Shelf</p>",
+            r#"<div><button onClick={clear(s)}>Clear</button>
+ {s.books.map(b=>b.cover.picture!==undefined&&<img src={b.cover.picture} alt="Cover"/>)}</div>"#,
+        );
+    let dir = tempfile::tempdir().unwrap();
+    let cover = gesture::compile(COVER);
+    seed(dir.path(), 8, &cover);
+    let mut site = Site::install(dir.path(), 60_000, &gesture::compile(HOME)).await;
+    site.page = Page::beside_root(dir.path(), site.addr, 7, &source);
+    let cover = Page::new(dir.path(), site.addr, 8, &cover);
+    let (author, _) = add_picture(&cover, 1, "choose").await;
+    let (mut owner, ..) = site.connect(1).await;
+    add_link(&site, &mut owner, &cover).await;
+
+    let (mut viewer, token, _) = site.connect(3).await;
+    let at = computed(&site, 8);
+    served(&site, token, &at).await;
+    cover.leave(&mut viewer).await;
+    refused(&site, token, &at).await;
+    drop((author, owner, viewer));
+    site.stop().await;
+}
+
 #[tokio::test]
 async fn t_effect_20_two_spaces_show_each_others_files_at_once() {
     let dir = tempfile::tempdir().unwrap();
