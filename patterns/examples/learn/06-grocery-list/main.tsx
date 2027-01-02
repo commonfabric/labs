@@ -90,7 +90,11 @@ export default pattern((s: PatternState<State>) => {
                 oncf-send={(e) => addItem({ name: e.message })}
               />
               {inBasket > 0 && (
-                <cf-button variant="outline" onClick={putAway(s)}>
+                <cf-button
+                  variant="outline"
+                  aria-label={`Put away ${inBasket} from the basket`}
+                  onClick={putAway(s)}
+                >
                   Put away {inBasket} from the basket
                 </cf-button>
               )}
