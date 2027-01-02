@@ -17,7 +17,18 @@ export interface Task {
   done: boolean;
 }
 
+export interface Heading {
+  part: Part;
+}
+
 export interface State {
+  /** The headings of the page. No handler changes them. */
+  headings: Default<Heading[], [
+    { part: "Morning" },
+    { part: "Afternoon" },
+    { part: "Evening" },
+  ]>;
+
   tasks: Default<Task[], [
     { name: "Water the tomatoes"; part: "Morning"; done: true },
     { name: "Call the dentist"; part: "Morning"; done: false },

@@ -79,8 +79,13 @@ export default pattern((s: PatternState<State>) => {
             )}
           </header>
           <div style={dayStyle}>
-            {parts.map((part) => {
-              // The tasks are a list inside the list of parts. An inner list
+            {s.headings.map(({ part }) => {
+              // The headings are stored rows, because the compiler then works
+              // out what stands under them once. A list that is written out in
+              // the source, such as `parts`, is enough if its entries are short,
+              // such as one button each.
+              //
+              // The tasks are a list inside the list of headings. An inner list
               // cannot use `part`, not even in `filter((t) => t.part === part)`.
               // So the three lists are made above, and this chooses one. In a
               // row, `task.part` says which part it is.

@@ -86,11 +86,12 @@ for the car. That compiles.
 
 ### When to use which form
 
-- A few fixed groups: make one filtered list for each group above the view, and
-  choose among them in the outer callback. The inner row reads its own field
-  (`task.part`) in place of the outer element. Level 2. `practice/day-plan`.
-- Groups that people add, or more than about five: a part for each group. Level 6.
-  `practice/moving-boxes`.
+- A few fixed groups: store the groups as starting rows, make one filtered list
+  for each group above the view, and choose among the lists in the outer callback by
+  a field of the group. The inner row reads its own field (`task.part`) in place of
+  the outer row. Level 2. `practice/day-plan`. A test can press the buttons. A
+  written-out list of groups also works, but only with little in each group.
+- Groups that people add: a part for each group. Level 6. `practice/moving-boxes`.
 - At most a few rows in a group: a fixed list of places with `.at(n)`.
 - Only names: one text with `.join(", ")`.
 
@@ -122,9 +123,76 @@ The longest fixed list that compiled, in a page with nothing else:
 | a fixed list of 4 places inside, each with `.at(k)` and a checkbox | 12, so 48 copies |
 | the same 4 places inside a stored list | the places can be 51, and the days do not count |
 
-So a part also helps against this limit, because it is compiled once. Neither of
-the two practice patterns comes near it. The message could name the list
-that made the most copies. Its place, `1:1`, tells nothing.
+So a part and stored groups both help against this limit. The message could name
+the list that made the most copies. Its place, `1:1`, tells nothing, and with
+several files it can name one that has nothing to do with it.
+
+### `14-week-of-meals` is close to the compiler's budget
+
+Kind: surprise. Severity: costs time for those who copy it. Checked: run.
+
+Readers build a week from 14, whose seven evenings are a written-out list. I added
+content to copies until `work budget exhausted` came. A "seat" is an entry of a
+fixed list that finds one stored row with `.at(n)` and shows a button for it.
+
+| Added | Largest number that compiled |
+| --- | --- |
+| 14: seats in each evening | 4 |
+| 14: plain buttons in each evening | 13 |
+| 14: more evenings as they are | 19 |
+| `day-plan` with written-out headings: seats under each heading | 12 |
+| `day-plan` with stored headings: seats under each heading | 41 |
+| `day-plan` with written-out headings: plain buttons under each heading | 56 |
+| `day-plan` with stored headings: plain buttons under each heading | 179 |
+
+So a week with a car of five seats on each day does not fit into the form of 14. 14
+itself compiles and needs no change for its own purpose. Somebody who adds a list to
+each evening has to store the evenings as rows first.
+
+### A part inside a list that a condition chooses is refused
+
+Kind: bug, or a missing feature with an unclear message. Severity: costs time.
+Checked: run.
+
+The form of `day-plan` chooses a list with a condition. A part as the content of
+such a list does not compile, even without any outer list:
+
+```text
+const Item = pattern((p: PatternState<{ task: Task }>) => ({ [UI]: <i>{p.task.name}</i> }));
+…
+const am = s.tasks.filter((t) => t.part === "morning");
+const pm = s.tasks.filter((t) => t.part === "noon");
+…
+{(s.open === "morning" ? am : pm).map((t) => <Item task={t} />)}
+```
+
+```text
+missing child application site
+```
+
+The message is the same inside a list of stored rows. Inside a written-out list it
+is another one, which a reader met:
+
+```text
+{["morning", "noon"].map((part) => (
+  <div>{(part === "morning" ? am : pm).map((t) => <Item task={t} />)}</div>
+))}
+```
+
+```text
+duplicate mounted child position
+```
+
+The written-out list is not the cause. `{[1, 2].map((n) => <div>{s.tasks.map((t) =>
+<Item task={t} />)}</div>)}` compiles, and so does a list of stored rows in place of
+the numbers. Plain elements in the chosen list compile too. What works with a part is
+the condition around the two lists, in a written-out and in a stored outer list:
+
+```text
+{group.title === "morning"
+  ? am.map((t) => <Item task={t} />)
+  : pm.map((t) => <Item task={t} />)}
+```
 
 ### A part's list is not in the numbers of `cf test`
 
