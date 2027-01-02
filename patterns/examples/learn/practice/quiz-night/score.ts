@@ -7,7 +7,10 @@ import type { Answer } from "./game.ts";
 /** How many questions give points, about one evening. */
 export const EVENING = 20;
 
-/** No table has more players. The newest answers are among the last ones. */
+/**
+ * The page shows so many of the newest answers, which is more than a table has
+ * players. The points count all answers.
+ */
 export const TABLE = 100;
 
 /** What the page shows about the answers, apart from the answers themselves. */

@@ -29,6 +29,11 @@ export const opens = test("the last answer opens all of them", (t) => {
     ada.sees(quiz.readers, []),
     ada.lacks(control("group", "Ada: 1,500, closest")),
     ben.lacks(control("group", "Ada: 1,500, closest")),
+    ben.fills(field("Your answer"), "1,5"),
+    ben.sends(
+      quiz.answer,
+      ({ read }) => ({ question: read(quiz.questions)[0] }),
+    ).refused("handler"),
     ben.fills(field("Your answer"), "300"),
     ben.presses(button("Lock it in")),
     ada.sees(quiz.opened, true),

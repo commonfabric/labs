@@ -1,8 +1,14 @@
 /** Reading, writing and comparing numbers. */
 
-/** The number that somebody typed, with or without commas, to three decimals. */
+/**
+ * The number that somebody typed, to three decimals. Commas have to stand
+ * between thousands. In many countries "1,5" is one and a half, and not 15.
+ */
 export function numberIn(text: string): number | undefined {
-  const plain = text.replaceAll(",", "").trim();
+  const typed = text.trim();
+  const grouped = /^[+-]?\d{1,3}(,\d{3})+(\.\d*)?$/;
+  if (typed.includes(",") && !grouped.test(typed)) return undefined;
+  const plain = typed.replaceAll(",", "");
   const number = Number(plain);
   if (plain === "" || !Number.isFinite(number)) return undefined;
   if (Math.abs(number) > 1e12) return undefined;
