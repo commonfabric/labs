@@ -26,12 +26,15 @@ import {
 } from "./config.ts";
 import { isTableName, tableRows } from "./gcp.ts";
 import {
+  CLOCK_MS,
   type Minutes,
   noMinutes,
   numberIn,
   readMinutes,
   type RefusalLine,
+  TEN_MINUTES_MS,
   textIn,
+  unanswered,
 } from "./router-minutes.ts";
 import type { Status } from "./types.ts";
 
@@ -52,9 +55,6 @@ const SETTINGS_COUNT_MS = (ROUTER_USAGE_HOURS - 24) * HOUR_MS;
 
 /** The least that a router counts of an hour it ran in from start to end. */
 export const WHOLE_HOUR_SECS = 3599;
-
-/** How far a router's clock may be ahead of the time a line was written. */
-const CLOCK_MS = 60_000;
 
 /** What a report says of one kind of scope and resource in one hour. */
 export interface Usage {
@@ -87,15 +87,38 @@ export interface RouterHour {
 
   /** By scope and resource, as `usageKey` joins them. */
   usage: Map<string, Usage>;
+}
 
-  /** The refusals of this hour by reason, if the router reported any. */
-  refusals?: RefusalLine[];
+/**
+ * What all lines of one router say of the clients in one hour. Each number is the
+ * largest that a line gives, so there were at least so many.
+ */
+export interface RouterRecord {
+  hour: number;
+
+  /** When the report was written, or without one the last line. */
+  written: number;
+
+  /** The hourly report, which a router that still counts has not written yet. */
+  report?: RouterHour;
+
+  /** Until when the lines reach, if there is no report. */
+  until?: number;
+
+  /** The refusals by reason, and the ten minutes in which nobody had an answer. */
+  lines: RefusalLine[];
+
+  /** How many clients and addresses the router had. */
+  had: Record<"principal" | "address", number>;
 }
 
 /** One router's reports, oldest hour first. */
 export interface Router {
   name: string;
   hours: RouterHour[];
+
+  /** The hours that it reported, and those of which it wrote only other lines. */
+  records: RouterRecord[];
 
   /** Each time everything together passed a ceiling. */
   ceilingsPassed: { hour: number; written: number; resource: string }[];
@@ -215,18 +238,36 @@ const field = (name: string, value: string) =>
 const QUIET = `REGEXP_CONTAINS(textPayload, 'memory-router-usage-hour') ` +
   `AND NOT REGEXP_CONTAINS(textPayload, 'connections-past-limit|refus|rate-limited') ` +
   String.raw`AND NOT REGEXP_CONTAINS(textPayload, r'\bsettings\\?":\\?"[^a]') ` +
-  `AND CAST(${field("covered_secs", "[0-9]+")} AS INT64) >= ${WHOLE_HOUR_SECS} ` +
+  `AND SAFE_CAST(${field("covered_secs", "[0-9]+")} AS INT64) >= ${WHOLE_HOUR_SECS} ` +
   `AND ${field("past_ceiling", "[0-9]+")} = '0' ` +
   `AND ${field("uncounted", "[0-9]+")} = '0' ` +
   `AND (${field("ceiling", "[0-9]+")} IS NULL ` +
-  `OR CAST(${field("max", "[0-9]+")} AS FLOAT64) < ` +
-  `${USAGE_NEAR} * CAST(${field("ceiling", "[0-9]+")} AS FLOAT64))`;
+  `OR SAFE_CAST(${field("max", "[0-9]+")} AS FLOAT64) < ` +
+  `${USAGE_NEAR} * SAFE_CAST(${field("ceiling", "[0-9]+")} AS FLOAT64))`;
 
 const since = (interval: string) =>
   `timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL ${interval})`;
 
-/** The SQL for whether a line has response times, which no event needs. */
-const TIMES = `REGEXP_CONTAINS(textPayload, 'memory-router-usage-time')`;
+/**
+ * The SQL for whether a line has response times that no event needs. One needs the
+ * ten minutes in which clients waited and nobody had an answer.
+ */
+const TIMES = `REGEXP_CONTAINS(textPayload, 'memory-router-usage-time') ` +
+  `AND NOT COALESCE(${field("answered", "[0-9]+")} = '0' ` +
+  `AND ${field("waited", "[0-9]+")} != '0', FALSE)`;
+
+/**
+ * The SQL for whether a line on a reason is one that no event needs: it refused
+ * nothing, or another line of its hour on the same has as many clients.
+ */
+const FEWER = `REGEXP_CONTAINS(textPayload, 'memory-router-usage-refusals') ` +
+  String.raw`AND (NOT REGEXP_CONTAINS(textPayload, r'\boutcome\\?":\\?"refused') ` +
+  `OR ROW_NUMBER() OVER (PARTITION BY TO_JSON_STRING(labels), ` +
+  ["reason", "group", "scope"].map((name) =>
+    String.raw`REGEXP_EXTRACT(textPayload, r'\b${name}\\?":\\?"([a-z0-9-]+)'), `
+  ).join("") +
+  `DIV(SAFE_CAST(${field("from", "[0-9]+")} AS INT64), 3600) ` +
+  `ORDER BY SAFE_CAST(${field("clients", "[0-9]+")} AS INT64) DESC) > 1)`;
 
 // The labels come as JSON, because BigQuery replaces characters in the names of
 // columns. The first line of each router shows whether it was already running.
@@ -236,7 +277,7 @@ export const routerSql = (table: string): string =>
   `AND REGEXP_CONTAINS(textPayload, ` +
   `'memory-router-(usage-(hour|ceiling|refusals|times|time-ranges)|client-settings)') ` +
   `QUALIFY ${since(`${ROUTER_USAGE_HOURS} HOUR`)} ` +
-  `OR NOT (COALESCE(${QUIET}, FALSE) OR ${TIMES}) ` +
+  `OR NOT (COALESCE(${QUIET}, FALSE) OR (${TIMES}) OR COALESCE(${FEWER}, FALSE)) ` +
   `OR ROW_NUMBER() OVER (PARTITION BY TO_JSON_STRING(labels) ` +
   `ORDER BY timestamp) = 1 ` +
   `ORDER BY timestamp`;
@@ -265,7 +306,7 @@ function blocksIn(event: Record<string, unknown>): Blocks | undefined {
   const { blocks_held: held, blocks_until: until } = event;
   if (held === undefined && until === undefined) return undefined;
   const count = (value: unknown): value is number =>
-    Number.isSafeInteger(value) && Number(value) >= 0;
+    Number.isInteger(value) && Number(value) >= 0 && Number(value) < 1e12;
   if (!count(held) || !Array.isArray(until) || !until.every(count)) {
     throw new Error("blocks without their number or their ends");
   }
@@ -333,6 +374,72 @@ const saying = (
   since: before?.result === result ? before.since : written,
   written,
 });
+
+/** How many scopes of one kind used anything, by the numbers of a report. */
+export const scopesOf = (
+  usage: ReadonlyMap<string, Usage>,
+  scope: string,
+): number =>
+  maxOf([
+    0,
+    ...[...usage].map(([key, one]) =>
+      key.startsWith(usageKey(scope, "")) ? one.scopes : 0
+    ),
+  ]);
+
+/**
+ * The records of one router, from its hourly reports and its lines on tens of
+ * minutes, oldest first. Without a report, the lines on response times say how
+ * many clients there were. Without those too, the hour before says it.
+ */
+function recordsOf(
+  hours: ReadonlyMap<number, RouterHour>,
+  { refusals, times }: Minutes,
+): RouterRecord[] {
+  const records = new Map<number, RouterRecord>();
+  const timed = new Map<RouterRecord, number>();
+  for (const report of hours.values()) {
+    const { hour, written, usage } = report;
+    const had = {
+      principal: scopesOf(usage, "principal"),
+      address: scopesOf(usage, "address"),
+    };
+    records.set(hour, { hour, written, report, lines: [], had });
+  }
+  const recordOf = (from: number, written: number): RouterRecord => {
+    const hour = Math.floor(from / HOUR_MS) * HOUR_MS;
+    const record: RouterRecord = records.get(hour) ??
+      { hour, written, lines: [], had: { principal: 0, address: 0 } };
+    records.set(hour, record);
+    if (!record.report) {
+      record.written = Math.max(record.written, written);
+      record.until = Math.max(record.until ?? 0, from + TEN_MINUTES_MS);
+    }
+    return record;
+  };
+  for (const { from, written, clients } of times) {
+    const record = recordOf(from, written);
+    timed.set(record, Math.max(timed.get(record) ?? 0, clients));
+  }
+  for (const line of [...refusals, ...unanswered(times)]) {
+    recordOf(line.from, line.written).lines.push(line);
+  }
+  const all = [...records.values()].sort((a, b) => a.hour - b.hour);
+  all.forEach((record, index) => {
+    const { had, lines, report } = record;
+    const before = report ? undefined : all[index - 1]?.had;
+    const asked = { principal: timed.get(record), address: undefined };
+    for (const scope of ["principal", "address"] as const) {
+      had[scope] = maxOf([
+        had[scope],
+        asked[scope] ?? before?.[scope] ?? 0,
+        ...lines.filter((line) => line.scope === scope)
+          .map(({ clients }) => clients),
+      ]);
+    }
+  });
+  return all;
+}
 
 /** The reports in `rows` of time written, labels and text, oldest first. */
 export function readUsage(rows: readonly string[][]): RouterUsage {
@@ -442,14 +549,11 @@ export function readUsage(rows: readonly string[][]): RouterUsage {
   ) {
     const deployment = name.slice(0, name.lastIndexOf("-"));
     const members = deployments.get(deployment) ?? [];
-    for (const refusal of lines.minutes.refusals) {
-      const report = hours.get(Math.floor(refusal.from / HOUR_MS) * HOUR_MS);
-      if (report) (report.refusals ??= []).push(refusal);
-    }
     members.push({
       ...lines,
       name,
       hours: [...hours.values()].sort((a, b) => a.hour - b.hour),
+      records: recordsOf(hours, lines.minutes),
     });
     deployments.set(deployment, members);
   }
@@ -524,8 +628,9 @@ export interface Totals {
   addressesFailing: number;
   signInsFailed: number;
 
-  /** How many clients had a stream that broke. */
+  /** How many clients had a stream that broke, or that a host refused. */
   broken: Count;
+  refusedByHost: Count;
 
   /**
    * The least part of what all clients received that went to one of them, or
@@ -541,6 +646,9 @@ export interface Count {
 
   /** How many clients that router had. */
   of: number;
+
+  /** Whether that is the least it can be, because the hour is not reported. */
+  partly?: boolean;
 }
 
 /** Several routers' reports taken together, as one on `hour`. */
@@ -554,13 +662,7 @@ function together(hour: number, reports: readonly RouterHour[]): Totals {
     usage.get(usageKey("principal", "bytes-to-client")) ?? []
   );
   const highest = (numbers: number[]) => maxOf([0, ...numbers]);
-  const clients = reports.map(({ usage }) =>
-    highest(
-      [...usage].map(([key, { scopes }]) =>
-        key.startsWith(usageKey("principal", "")) ? scopes : 0
-      ),
-    )
-  );
+  const clients = reports.map(({ usage }) => scopesOf(usage, "principal"));
   // Of two routers with the same number, the one with fewer clients counts.
   const counted = (numbers: number[]): Count => {
     const least = highest(numbers);
@@ -587,6 +689,9 @@ function together(hour: number, reports: readonly RouterHour[]): Totals {
     addressesFailing: sum(all("address", "sign-ins-failed", "scopes")),
     signInsFailed: highest(all("address", "sign-ins-failed", "max")),
     broken: counted(all("principal", "broken-streams", "scopes")),
+    refusedByHost: counted(
+      all("principal", "streams-refused-by-host", "scopes"),
+    ),
     busiestShare: bytesToClients > 0
       ? Math.min(1, clientMax / bytesToClients)
       : undefined,
@@ -707,6 +812,9 @@ export interface HourFinding extends Pick<Finding, "kind" | "topic" | "what"> {
 
   /** What tells this finding from the others of its kind and hour. */
   about: string;
+
+  /** Until when it is known, if the router still counts the hour. */
+  until?: number;
 
   /** The same finding in several hours, without its number. */
   always: string;

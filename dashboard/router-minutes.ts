@@ -12,6 +12,9 @@
 
 export const TEN_MINUTES_MS = 600_000;
 
+/** How far a router's clock may be ahead of the time a line was written. */
+export const CLOCK_MS = 60_000;
+
 /** What can become of a request that was refused. Each has one of these ends. */
 export const ENDS = [
   "came_through",
@@ -33,7 +36,10 @@ export interface RefusalLine {
   /** Who has to act: `limit`, `ours` or `unknown`. */
   group: string;
 
-  /** `refused`, `would-refuse`, `not-found` or `client-left`. */
+  /**
+   * `refused`, `would-refuse`, `not-found` or `client-left`. One that
+   * `unanswered()` makes has `unanswered`.
+   */
   outcome: string;
 
   /** What `clients` counts: `principal` or `address`. */
@@ -110,7 +116,10 @@ export type Fields = Record<string, unknown>;
 
 export function numberIn(event: Fields, field: string): number {
   const value = event[field];
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+  if (
+    typeof value !== "number" || !(value >= 0) ||
+    value > Number.MAX_SAFE_INTEGER
+  ) {
     throw new Error(`a report without ${field}`);
   }
   return value;
@@ -120,6 +129,19 @@ export function textIn(event: Fields, field: string): string {
   const value = event[field];
   if (typeof value !== "string") throw new Error(`a report without ${field}`);
   return value;
+}
+
+/** When the ten minutes of a line began. */
+function fromIn(event: Fields, written: number): number {
+  const from = numberIn(event, "from") * 1000;
+  if (from > written + CLOCK_MS) throw new Error("ten minutes to come");
+  return from;
+}
+
+/** A group that is not known here does not tell who has to act. */
+function groupIn(event: Fields): string {
+  const group = textIn(event, "group");
+  return group === "limit" || group === "ours" ? group : "unknown";
 }
 
 /** The word for a reason. It becomes part of a command that the page shows. */
@@ -157,14 +179,14 @@ export function readMinutes(
   event: Fields,
   written: number,
 ): boolean {
-  const from = () => numberIn(event, "from") * 1000;
+  const from = () => fromIn(event, written);
   switch (event.event) {
     case "memory-router-usage-refusals":
       minutes.refusals.push({
         from: from(),
         written,
         reason: reasonIn(event),
-        group: textIn(event, "group"),
+        group: groupIn(event),
         outcome: textIn(event, "outcome"),
         scope: textIn(event, "scope"),
         clients: numberIn(event, "clients"),
@@ -207,6 +229,32 @@ export function readMinutes(
       return false;
   }
 }
+
+/**
+ * The ten minutes of `times` in which clients waited long for one kind of request
+ * and nobody had an answer, as lines on a reason. The router has no line on it,
+ * because it refused nothing.
+ */
+export const unanswered = (times: readonly TimesLine[]): RefusalLine[] =>
+  times.filter(({ who, answered, waited }) =>
+    who === "all" && answered === 0 && waited > 0
+  ).map(({ from, written, waited, unanswered }) => ({
+    from,
+    written,
+    reason: "no-answer",
+    group: "ours",
+    outcome: "unanswered",
+    scope: "principal",
+    clients: waited,
+    requests: unanswered,
+    times: unanswered,
+    ends: {
+      came_through: 0,
+      refused_for_good: 0,
+      end_unknown: unanswered,
+      not_followed: 0,
+    },
+  }));
 
 /** Whether a router with these lines counts refusals by their reason. */
 export const saysReasons = ({ refusals, times }: Minutes): boolean =>

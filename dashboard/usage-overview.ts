@@ -12,6 +12,7 @@ import { maxOf } from "@commonfabric/collections/math";
 import { aiToday } from "./ai-usage.ts";
 import {
   ROUTER_USAGE_HOURS,
+  USAGE_COMPARE_ANSWERS,
   USAGE_COMPARE_HOURS,
   USAGE_FEW_ANSWERS,
   USAGE_HEAVY_PART,
@@ -74,6 +75,7 @@ import { LEVELS, USAGE_DETAILS_PATH } from "./usage-page.ts";
 import {
   atLeast,
   busiestPart,
+  datedHour,
   hourText,
   isHeavy,
   lastOfEach,
@@ -113,7 +115,7 @@ const leastOf = ({ clients, clientsLeast }: Totals) =>
 const SEVERAL: Record<Request, string> = { save: "saves", read: "reads" };
 
 /** How long nearly all saves took, or reads if nobody saved anything. */
-function responseFigure(read: UsageRead): string {
+function responseFigure(read: UsageRead, now: number): string {
   const name = "response time";
   const routers = routersOf(read);
   const last = lastTimes(routers);
@@ -124,10 +126,10 @@ function responseFigure(read: UsageRead): string {
     })
     : [];
   if (!last) return figure(name, "—", "no reports yet");
-  const when = `${hourText(last.start)}`;
+  const when = datedHour(last.start, now);
   if (!first) return figure(name, "—", `nothing was answered, ${when}`);
   const { waits, request } = first;
-  const many = waits.answered >= USAGE_FEW_ANSWERS;
+  const many = waits.timed >= USAGE_FEW_ANSWERS;
   return figure(
     name,
     waitText(many ? waits.p95 : waits.longest),
@@ -171,14 +173,14 @@ function top(read: UsageRead, found: readonly Problem[], now: number): string {
       refused === 0 && signInsFail
         ? "had requests refused after sign-in"
         : "had requests refused",
-      !last ? "—" : refused === 0 ? "none" : `at least ${groupDigits(refused)}`,
+      refused > 0 ? `at least ${groupDigits(refused)}` : last ? "none" : "—",
       !last
         ? ""
         : broken === 0
         ? "no stream broke"
         : `a stream broke for ${atLeast(last.broken, last)}`,
     )
-  }${responseFigure(read)}${
+  }${responseFigure(read, now)}${
     figure(
       "nearest limit",
       nearest ? percent(nearest.share) : "—",
@@ -222,7 +224,7 @@ const HIGH = 96;
 const LOW = 64;
 const GAP = 30;
 
-const NONE: Refusals = { hour: 0, served: 0, met: [] };
+const NONE: Refusals = { hour: 0, clients: 0, clientsLeast: 0, met: [] };
 
 /**
  * What the hours together show of one client's load and others' trouble. The
@@ -374,7 +376,7 @@ function kindRow(
       ? "would have been refused"
       : group
       ? GROUP_NAMES[group]
-      : groupName(kind.group)
+      : groupName(kind)
   }</td><td>${
     count === 0 ? "none" : `at least ${refusedText(kind, count)}`
   }</td><td class="trend">${
@@ -384,10 +386,10 @@ function kindRow(
 
 /** Every kind of refusal that occurred, and the names of the others. */
 function refusals(read: UsageRead, now: number): string {
-  if (!lastReported(read, now)) return "";
   const routers = routersOf(read);
   const kinds = kindsOf(routers);
   const hours = refusalHours(routers);
+  if (hours.length === 0) return "";
   const occurred = new Set(
     hours.flatMap(({ met }) => met.map(({ kind }) => kind)),
   );
@@ -396,7 +398,7 @@ function refusals(read: UsageRead, now: number): string {
     .map(({ name }) => name.toLowerCase());
   const table = seen.length === 0
     ? ""
-    : `<div class="wide"><table class="kinds"><thead><tr><th>kind</th><th>what it says</th><th>last hour reported</th><th colspan="2">the last ${ROUTER_USAGE_HOURS} hours</th></tr></thead><tbody>${
+    : `<div class="wide"><table class="kinds"><thead><tr><th>kind</th><th>what it says</th><th>last hour reported, and since</th><th colspan="2">the last ${ROUTER_USAGE_HOURS} hours</th></tr></thead><tbody>${
       seen.map((kind) => kindRow(kind, read, hours, now)).join("")
     }</tbody></table></div>`;
   const none = others.length === 0
@@ -488,15 +490,15 @@ function waitsRow(name: string, waits: Waits | undefined, trend = ""): string {
   if (!waits) {
     return `<tr><td>${name}</td><td colspan="7">nobody else asked</td></tr>`;
   }
-  const { answered, p50, p95, p99, longest, unanswered, waited } = waits;
+  const { answered, timed, p50, p95, p99, longest, unanswered, waited } = waits;
   const from = (least: number, ms: number) =>
-    answered >= least ? waitText(ms) : "—";
+    timed >= least ? waitText(ms) : "—";
   return `<tr><td>${name}</td>${
     cells([
       groupDigits(answered),
       from(USAGE_FEW_ANSWERS, p50),
       from(USAGE_FEW_ANSWERS, p95),
-      from(100, p99),
+      from(USAGE_COMPARE_ANSWERS, p99),
       answered > 0 ? waitText(longest) : "—",
       `${waited.clients} of ${waited.of}${
         unanswered > 0
@@ -531,7 +533,7 @@ function responses(read: UsageRead, now: number): string {
       sparkline(
         hours.flatMap((from) => {
           const waits = waitsIn(routers, request, who, from, from + HOUR_MS);
-          return waits && waits.answered >= USAGE_FEW_ANSWERS
+          return waits && waits.timed >= USAGE_FEW_ANSWERS
             ? [waits.p95]
             : [];
         }),
@@ -555,7 +557,7 @@ function responses(read: UsageRead, now: number): string {
     ? ` ${timing.length} of ${plural(routers.length, "router")} measure them.`
     : "";
   return `<section id="times">${title}<p class="said">From ${
-    hourText(start)
+    datedHour(start, now)
   }. In ten minutes, one client made up to ${busiest.requests}% of a router's requests and carried up to ${busiest.bytes}% of its data.</p>
     <div class="wide"><table class="waits"><thead><tr><th></th><th class="number">answers</th><th class="number">half within</th><th class="number">95 of 100 within</th><th class="number">99 of 100 within</th><th class="number">longest</th><th class="number">clients that waited over ${
     waitText(overMs)
@@ -566,7 +568,11 @@ function responses(read: UsageRead, now: number): string {
 }
 
 /** Whether the others waited longer than usual for their saves or reads. */
-function othersSlower(read: UsageRead, heavy: boolean): [Status, string][] {
+function othersSlower(
+  read: UsageRead,
+  heavy: boolean,
+  now: number,
+): [Status, string][] {
   const routers = routersOf(read);
   const last = lastTimes(routers);
   if (!last) {
@@ -575,17 +581,20 @@ function othersSlower(read: UsageRead, heavy: boolean): [Status, string][] {
   const rows = REQUESTS.flatMap((request): [Status, string][] => {
     const waits = waitsIn(routers, request, "others", last.start);
     const usual = waitsIn(routers, request, "others", 0, last.start);
-    if (!waits || waits.answered < USAGE_FEW_ANSWERS) return [];
-    const now = `95 of 100 ${SEVERAL[request]} of the other clients took ${
+    if (!waits || waits.timed < USAGE_FEW_ANSWERS) return [];
+    const took = `95 of 100 ${SEVERAL[request]} of the other clients took ${
       waitText(waits.p95)
-    } or less, ${hourText(last.start)}`;
-    if (!usual || usual.answered < USAGE_FEW_ANSWERS) {
-      return [["unknown", `${now}. What is usual is not known yet.`]];
+    } or less, ${datedHour(last.start, now)}`;
+    if (!usual || Math.min(waits.timed, usual.timed) < USAGE_COMPARE_ANSWERS) {
+      return [[
+        "unknown",
+        `${took}. There are too few answers to say whether that is usual.`,
+      ]];
     }
     const slower = waits.p95 >= USAGE_SLOWER * usual.p95;
     return [[
-      slower && heavy ? "warn" : "good",
-      `${now}. Before, it was ${waitText(usual.p95)}.${
+      slower ? "warn" : "good",
+      `${took}. Before, it was ${waitText(usual.p95)}.${
         slower && heavy
           ? " That does not show that the busiest client is the cause."
           : ""
@@ -628,7 +637,7 @@ function heavyUse(read: UsageRead, now: number): string {
         string,
       ]]
       : []),
-    ...othersSlower(read, isHeavy(last)),
+    ...othersSlower(read, isHeavy(last), now),
   ];
   return `<section><h2>heavy use that nothing stops</h2><ul>${
     rows.map(([status, text]) =>
@@ -688,11 +697,7 @@ function parts(read: UsageRead, now: number): string {
     const [status, text] = blocksHeld(held);
     rows.push([`Blocks in ${name}`, status, text]);
   }
-  const hosts = highest(
-    lastRefusals(routersOf(read), now)?.met.filter(({ kind }) =>
-      kind.id === "streams-refused-by-host"
-    ) ?? [],
-  )?.least ?? 0;
+  const hosts = last?.refusedByHost.least ?? 0;
   const broken = last?.broken.least ?? 0;
   rows.push([
     "Before sign-in",

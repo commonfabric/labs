@@ -25,10 +25,15 @@ function kept(text: string): boolean {
   const start = sql.indexOf(before) + before.length;
   const end = sql.indexOf(", FALSE) OR ", start);
   const quiet = sql.slice(start, end);
-  const [, times] = sql.slice(end).match(
-    /^, FALSE\) OR REGEXP_CONTAINS\(textPayload, '(.*?)'\)\) OR /,
+  const [, times, answered, waited, refusals, refused] = sql.slice(end).match(
+    /^, FALSE\) OR \(REGEXP_CONTAINS\(textPayload, '(.*?)'\) AND NOT COALESCE\(REGEXP_EXTRACT\(textPayload, r'(.*?)'\) = '0' AND REGEXP_EXTRACT\(textPayload, r'(.*?)'\) != '0', FALSE\)\) OR COALESCE\(REGEXP_CONTAINS\(textPayload, '(.*?)'\) AND \(NOT REGEXP_CONTAINS\(textPayload, r'(.*?)'\) OR ROW_NUMBER/,
   )!;
-  if (new RegExp(times).test(text)) return false;
+  const has = (pattern: string) => new RegExp(pattern).test(text);
+  const numberOf = (pattern: string) => text.match(new RegExp(pattern))?.[1];
+  if (has(times)) {
+    return numberOf(answered) === "0" && Number(numberOf(waited)) > 0;
+  }
+  if (has(refusals) && !has(refused)) return false;
   const terms = quiet.split(/ AND (?![^(]*IS NULL)/);
   const value = (term: string): number | undefined => {
     const [, pattern] = term.match(/REGEXP_EXTRACT\(textPayload, r'(.*?)'\)/)!;
@@ -44,7 +49,7 @@ function kept(text: string): boolean {
     if (term.endsWith("= '0'")) return number === 0;
     if (term.endsWith(">= 3599")) return number !== undefined && number >= 3599;
     const [, most, share, ceiling] = term.match(
-      /IS NULL OR (CAST.*) < ([0-9.]+) \* (CAST.*)\)$/,
+      /IS NULL OR (SAFE_CAST.*) < ([0-9.]+) \* (SAFE_CAST.*)\)$/,
     )!;
     return value(ceiling) === undefined ||
       value(most)! < Number(share) * value(ceiling)!;
@@ -82,10 +87,17 @@ describe("routerSql()", () => {
       expect(kept(hourly({ ...quiet, ...numbers }))).toBe(true);
     }
     expect(kept(hourly(quiet, "connections-past-limit"))).toBe(true);
-    const minutes = (kind: string) =>
-      kept(line(HOST, HOUR, { event: `memory-router-usage-${kind}` })[2]);
-    expect(["refusals", "times", "time-ranges"].map(minutes))
-      .toEqual([true, false, false]);
+    const minutes = (kind: string, fields = {}) =>
+      kept(line(HOST, HOUR, { event: `memory-router-usage-${kind}`, ...fields })[2]);
+    expect(["times", "time-ranges"].map((kind) => minutes(kind)))
+      .toEqual([false, false]);
+    const waited = { waited: 9, waited_over_ms: 2000 };
+    expect(minutes("times", { answered: 0, ...waited })).toBe(true);
+    expect(minutes("times", { answered: 3, ...waited })).toBe(false);
+    expect(minutes("times", { answered: 0, ...waited, waited: 0 })).toBe(false);
+    expect(["refused", "not-found", "client-left", "would-refuse"]
+      .map((outcome) => minutes("refusals", { outcome })))
+      .toEqual([true, false, false, false]);
     expect(kept(settingsLine(HOST, "applied", HOUR)[2])).toBe(true);
     expect(kept(
       line(HOST, HOUR + HOUR_MS, { event: "memory-router-usage-ceiling" })[2],
@@ -101,6 +113,15 @@ describe("routerSql()", () => {
       "OR ROW_NUMBER() OVER (PARTITION BY TO_JSON_STRING(labels) " +
         "ORDER BY timestamp) = 1 ORDER BY timestamp",
     );
+  });
+
+  it("takes of the old lines on one reason in one hour the one with the most clients", () => {
+    const sql = routerSql("p.d.t");
+    expect(sql).toMatch(
+      /PARTITION BY TO_JSON_STRING\(labels\), [^;]*reason[^;]*group[^;]*scope[^;]*from[^;]*, 3600\) ORDER BY SAFE_CAST\([^;]*clients[^;]*DESC\) > 1/,
+    );
+    // A number that is too large fails the whole query with the plain CAST.
+    expect(sql).not.toMatch(/[^_]CAST\(/);
   });
 
   it("asks for the events that the reader knows, and for no other", () => {

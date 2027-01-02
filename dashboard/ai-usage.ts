@@ -165,6 +165,7 @@ export function readAiUsage(rows: readonly string[][]): AiUsage {
       const ends = message === REACHED
         ? (Math.floor(written / DAY_MS) + 1) * DAY_MS
         : numberIn(line, "period_ends") * 1000;
+      if (ends > written + 2 * DAY_MS) throw new Error("a day to come");
       const dropped = message === WHOLE_TOTAL
         ? numberIn(line, "dropped_lines")
         : 0;

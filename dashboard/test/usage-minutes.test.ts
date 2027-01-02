@@ -259,11 +259,10 @@ describe("the status from reasons", () => {
     const { body, status } = pageOf([...calm, fault("host-fault", 3)]);
     expect(status).toBe("bad");
     expect(headline(body)).toBe(
-      "At least 3 clients had requests refused: the host failed, from 09:50 UTC",
+      "At least 3 clients had requests refused: the host sent something that it may not send, from 09:50 UTC",
     );
     expect(body).toContain("In it, at least 3 clients (15%) had requests refused");
     expect(body).toContain("| grep -E 'host-fault'");
-    expect(body).toContain("None is known to have come through");
     expect(pageOf([...calm, fault("host-fault", 2)]).status).toBe("warn");
     expect(pageOf([...hourOf(A, HOUR, 40), fault("host-fault", 3)]).status)
       .toBe("warn");
@@ -283,7 +282,7 @@ describe("the status from reasons", () => {
     expect(status).toBe("bad");
     expect(headline(body)).toContain("At least 4 addresses could not connect");
     expect(body).toContain("No hour is reported yet.");
-    expect(body).toContain("2 came through later in them.");
+    expect(body).toContain("(9 requests, 2 came through later)");
     expect(pageOf([line(HOUR - 2 * HOUR_MS)]).body).not.toContain("<article");
     expect(usageView(readOf([line(HOUR + HOUR_MS)]), NOW)).toMatchObject({
       status: "bad",
@@ -296,7 +295,7 @@ describe("the status from reasons", () => {
     const early = refusalLine(A, hour, "host-fault", "ours");
     const rows = [...hourOf(A, hour, 9), early];
     const [found] = problems(readOf(rows), hour + 2.9 * HOUR_MS);
-    expect(found.title).toContain("the host failed");
+    expect(found.title).toContain("the host sent something that it may not send");
     expect(problems(readOf(rows), hour + 9 * HOUR_MS)
       .filter(({ urgent }) => urgent)).toEqual([]);
 
@@ -331,15 +330,19 @@ describe("the status from reasons", () => {
     ];
     const found = problems(readOf(rows), NOW);
     expect(found.map(({ title }) => title)).toEqual([
-      "At least 4 clients had requests refused: the host failed",
+      "At least 4 clients had requests refused: the host sent something that it may not send",
     ]);
     expect(found[0].who).toContain(
-      "In the whole of the last hour reported, 09:00 to 10:00 UTC: 34 requests.",
+      "In the hour from 09:00 to 10:00 UTC. The hour before was not reported. " +
+        "In that hour, from 09:00 to 10:00 UTC.",
     );
+    expect(found[0].cause).toContain("(34 requests)");
     expect(headline(pageOf(rows).body)).not.toContain("more thing");
 
     const next = [...hourOf(A, HOUR, 20), fault("host-fault", 4, HOUR + HOUR_MS)];
-    expect(problems(readOf(next), NOW)[0].who).not.toContain("In the whole");
+    expect(problems(readOf(next), NOW)[0].who).toContain(
+      "In the hour from 10:00 UTC, which is counted until 10:10 UTC, and not in the hour before.",
+    );
   });
 
   it("keeps another fault of the hour apart from the urgent one", () => {
@@ -360,7 +363,7 @@ describe("the status from reasons", () => {
     expect(card.title).toContain("At least 1 client");
     expect(card.title).toContain("requests refused as a space moved");
     expect(card.cause).toContain("In that hour: the space moved (9 requests).");
-    expect(card.cause).not.toContain("the host failed");
+    expect(card.cause).not.toContain("the host sent something that it may not send");
     expect(card.commands![1]).not.toContain("host-fault");
     // Of 7 clients, 4 at most met only the urgent fault.
     expect(cards(7, moved)[0].title).toContain("At least 3 clients");
@@ -402,7 +405,7 @@ describe("the status from reasons", () => {
     expect(moved.card.todo).toContain("Nothing yet.");
     expect(moved.card.title).toContain("requests refused as a space moved");
     expect(first.card.title).toContain("requests refused by a fault of ours");
-    expect(of("space-moved", 2).card.cause).toContain("A planned move");
+    expect(of("space-moved", 2).card.todo).toContain("Nothing yet.");
   });
 
   it("names three reasons, and says how many others there were", () => {
@@ -620,14 +623,19 @@ describe("response times", () => {
           max: share,
         }),
         ...timesLines(A, HOUR - 2 * HOUR_MS, "save", "others", [29, before]),
-        ...timesLines(A, HOUR, "save", "others", [range, 50]),
+        ...timesLines(A, HOUR, "save", "others", [range, 100]),
       ]).body.split("<h2>heavy use that nothing stops</h2>")[1].split("</ul>")[0];
     const slower = "That does not show that the busiest client is the cause";
-    expect(of(37, 50, 60)).toContain("took 640 ms or less");
-    expect(of(37, 50, 60)).toContain(`Before, it was 160 ms. ${slower}`);
-    expect(of(37, 50, 10)).not.toContain(slower);
-    expect(of(30, 50, 60)).not.toContain(slower);
-    expect(of(37, 5, 60)).toContain("What is usual is not known yet.");
+    const dotOf = (html: string) =>
+      html.match(/<span class="dot (\w+)"><\/span><span>95 of 100/)?.[1];
+    expect(of(37, 100, 60)).toContain("took 640 ms or less");
+    expect(of(37, 100, 60)).toContain(`Before, it was 160 ms. ${slower}`);
+    expect(of(37, 100, 10)).not.toContain(slower);
+    expect(of(30, 100, 60)).not.toContain(slower);
+    expect([of(37, 100, 60), of(37, 100, 10), of(30, 100, 60)].map(dotOf))
+      .toEqual(["amber", "amber", "green"]);
+    expect(of(37, 99, 60)).toContain("too few answers to say whether that is usual");
+    expect(dotOf(of(37, 99, 60))).toBe("gray");
     const few = pageOf([
       ...hourOf(A, HOUR, 9),
       ...timesLines(A, HOUR, "save", "others", [1, 3]),

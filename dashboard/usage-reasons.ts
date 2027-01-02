@@ -17,24 +17,17 @@ import {
   saysReasons,
   TEN_MINUTES_MS,
 } from "./router-minutes.ts";
-import {
-  type Count,
-  COUNTS_MS,
-  type Router,
-  type RouterHour,
-  usageKey,
-} from "./router-usage.ts";
-import type { Status } from "./types.ts";
+import type { Count, Router } from "./router-usage.ts";
 
 /** What each reason says, after "refused because". */
-const REASONS: Record<string, string> = {
+const REASONS = new Map(Object.entries({
   "directory-unavailable": "the directory of spaces could not be read",
   "topology-changed": "the set of hosts had just changed",
   "not-placed": "the space was not found",
   "space-limit": "one connection opened too many spaces",
   "ownership-changed": "the space was moving",
   "dial-failed": "the router could not connect to the host",
-  "link-refused": "the router's connection to the host had ended",
+  "link-refused": "the client's session, or the link to the host, had ended",
   "link-lost": "the connection to the host broke",
   "link-unknown-host": "the router had no connection to the host yet",
   "link-placement-older": "the space had moved again meanwhile",
@@ -56,10 +49,11 @@ const REASONS: Record<string, string> = {
   "subscription-stale": "the space moved while it was read",
   "stream-lost": "the stream to the host broke",
   "host-closing": "the host was stopping",
-  "host-fault": "the host failed",
+  "host-fault": "the host sent something that it may not send",
   "authority-lost": "the session had lost its rights",
-  "subscription-not-live": "the read had already ended",
-  "unknown-subject": "the request named nobody who is signed in",
+  "subscription-not-live": "the read had no first answer yet",
+  "unknown-subject":
+    "the request named a read, a space or a number that its session does not have",
   "session-limit": "one session asked for too much at once",
   "behind-busy": "an earlier save of the space had to wait",
   "space-stuck": "the host took nothing more for the space",
@@ -98,9 +92,9 @@ const REASONS: Record<string, string> = {
     "the router could not set the client's bounds",
   "worker-start-failed-process":
     "the router could not start the client's process",
-};
+}));
 
-export const reasonText = (reason: string): string => REASONS[reason] ?? reason;
+export const reasonText = (reason: string): string => REASONS.get(reason) ?? reason;
 
 /**
  * Faults that no planned move of a space causes, and no restart of a router. They
@@ -118,10 +112,11 @@ const URGENT = new Set([
   "host-route-limit",
   "host-fault",
   "space-stuck",
+  "no-answer",
 ]);
 
 /** What clients meet when a space moves as planned. */
-const MOVES = new Set([
+export const MOVES = new Set([
   "topology-changed",
   "ownership-changed",
   "link-placement-older",
@@ -141,26 +136,38 @@ const DIRECTORY = "memory-router-directory";
 const OF_LISTENER =
   /^(worker-(?!closed)|unauthenticated-limit|connection-rate|source-)/;
 
-/** The reasons whose lines in the directory's journal name the space. */
-const WITH_SPACE = new Set([
-  ...MOVES,
+/**
+ * The reasons for which the directory places no request. The hourly count of
+ * refusals has the clients that met one.
+ */
+export const PLACEMENT = new Set([
   "directory-unavailable",
-  "not-placed",
+  "topology-changed",
   "space-limit",
+  "ownership-changed",
   "dial-failed",
   "link-refused",
   "link-lost",
   "link-unknown-host",
+  "link-placement-older",
   "directory-overtaken-failed",
   "toolshed-denied",
   "missing-ticket",
   "invalid-request",
-  "worker-closed",
   "space-unavailable",
   "relocation-queue-full",
   "relocation-deadline",
   "requeue-limit",
+  "placement-went-back",
   "placement-limit",
+]);
+
+/** The reasons whose lines in the directory's journal name the space. */
+const WITH_SPACE = new Set([
+  ...PLACEMENT,
+  ...MOVES,
+  "not-placed",
+  "worker-closed",
   "stream-lost",
   "host-closing",
   "host-fault",
@@ -192,30 +199,6 @@ type WithReason = Pick<RefusalLine, "reason">;
 export const allUrgent = (lines: readonly WithReason[]): boolean =>
   lines.length > 0 && lines.every(({ reason }) => URGENT.has(reason));
 
-/**
- * `report` without the faults that need somebody at once, for what else it says.
- * The hourly count of clients that met a fault of ours has both, and a client can
- * have met both. Without those that met an urgent one, at least the rest remain.
- */
-export function withoutUrgent(report: RouterHour): RouterHour {
-  const all = report.refusals ?? [];
-  const urgent = all.filter((line) => turnedAway(line) && allUrgent([line]));
-  if (urgent.length === 0) return report;
-  const refusals = all.filter((line) => !urgent.includes(line));
-  const ofClients = (lines: readonly RefusalLine[]) =>
-    lines.filter(({ group, scope }) => group === "ours" && scope === "principal");
-  const others = ofClients(refusals.filter(turnedAway));
-  const met = ofClients(urgent).reduce((sum, { clients }) => sum + clients, 0);
-  const usage = new Map(report.usage);
-  const key = usageKey("principal", "refused-by-us");
-  const counted = usage.get(key);
-  if (counted) {
-    const scopes = others.length > 0 ? Math.max(0, counted.scopes - met) : 0;
-    usage.set(key, { ...counted, scopes });
-  }
-  return { ...report, refusals, usage };
-}
-
 export const allMoves = (lines: readonly WithReason[]): boolean =>
   lines.length > 0 && lines.every(({ reason }) => MOVES.has(reason));
 
@@ -223,46 +206,20 @@ export const allMoves = (lines: readonly WithReason[]): boolean =>
 export const reachesMany = ({ least, of }: Count): boolean =>
   least >= USAGE_MANY_CLIENTS && least >= USAGE_MANY_PART * of;
 
-/** A fault that needs somebody at once. */
-export interface Urgent {
-  router: string;
-  line: RefusalLine;
-  status: Status;
-}
-
 /**
- * The faults that need somebody at once, of the last two hours and of a router's
- * last hour while that is recent: of each reason the ten minutes in which it met
- * the most clients. Each is red if it met many.
+ * How many tens of minutes one planned move can reach. The router holds a request
+ * for a space that moves for 30 seconds at most (`queue_deadline_ms` in its
+ * `RouterConfig`), and then refuses it for another reason. So short a time touches
+ * two of them at most.
  */
-export function urgentFaults(
-  routers: readonly Router[],
-  clientsOf: (report: RouterHour) => number,
-  now: number,
-): Urgent[] {
-  const worst = new Map<string, Urgent>();
-  for (const { name, hours, minutes } of routers) {
-    const last = hours.at(-1);
-    const isRecent = ({ written }: { written: number }) =>
-      now - written <= COUNTS_MS;
-    for (const line of minutes.refusals) {
-      const { reason, clients: least, scope } = line;
-      if (
-        !URGENT.has(reason) || !turnedAway(line) || least === 0 ||
-        !(isRecent(line) || last && line.from >= last.hour && isRecent(last))
-      ) continue;
-      const of = last && scope === "principal" ? clientsOf(last) : 0;
-      const before = worst.get(reason);
-      if (before && before.line.clients > least) continue;
-      worst.set(reason, {
-        router: name,
-        line,
-        status: reachesMany({ least, of }) ? "bad" : "warn",
-      });
-    }
-  }
-  return [...worst.values()];
-}
+const MOVE_REACHES = 2;
+
+/** Whether the moves in `lines` are more than one planned move. */
+export const movesOn = (lines: readonly RefusalLine[]): boolean =>
+  new Set(
+    lines.filter((line) => allMoves([line]) && line.requests > 0)
+      .map(({ from }) => from),
+  ).size > MOVE_REACHES;
 
 /** What one reason did over the time that the page shows. */
 export interface ReasonSum {

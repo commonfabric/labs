@@ -234,6 +234,7 @@ describe("router-usage", () => {
         addressesFailing: 4,
         signInsFailed: 21,
         broken: { least: 3, of: 4 },
+        refusedByHost: { least: 0, of: 4 },
         busiestShare: 61 / 2000,
       }]);
     });

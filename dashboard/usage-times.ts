@@ -46,6 +46,9 @@ export function percentile(
 /** How one kind of request went for some clients over a time. */
 export interface Waits {
   answered: number;
+
+  /** How many of the answers the percentiles are made from. */
+  timed: number;
   p50: number;
   p95: number;
   p99: number;
@@ -91,7 +94,8 @@ export function waitsIn(
     b.waited - a.waited || a.clients - b.clients
   );
   return {
-    answered: counts.reduce((sum, count) => sum + count, 0),
+    answered: lines.reduce((sum, { answered }) => sum + answered, 0),
+    timed: counts.reduce((sum, count) => sum + count, 0),
     p50: percentile(counts, 50, longest),
     p95: percentile(counts, 95, longest),
     p99: percentile(counts, 99, longest),

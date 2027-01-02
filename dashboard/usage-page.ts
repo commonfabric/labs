@@ -233,8 +233,8 @@ function refusalSection(read: UsageRead, now: number): string {
       row(
         "It says",
         acts
-          ? groupName(kind.group)
-          : `${groupName(kind.group)}, or would have: it only reports`,
+          ? groupName(kind)
+          : `${groupName(kind)}, or would have: it only reports`,
       )
     }${
       row(

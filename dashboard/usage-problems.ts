@@ -7,7 +7,7 @@
  * and a client of two routers counts at each. No report names one.
  */
 
-import { maxOf } from "@commonfabric/collections/math";
+import { maxOf, minOf } from "@commonfabric/collections/math";
 
 import {
   type AiTotal,
@@ -37,10 +37,10 @@ import {
   lastWritten,
   limitsNow,
   resourceName,
-  type Router,
   type Topic,
   type Totals,
   totals,
+  usageKey,
 } from "./router-usage.ts";
 import {
   groupDigits,
@@ -53,11 +53,7 @@ import { clock, dayOf, utc, WHICH_SERVICE } from "./usage-events.ts";
 import { routersOf, usageFindings, type UsageRead } from "./usage-findings.ts";
 import {
   reasonText,
-  turnedAway,
   unitsOf,
-  type Urgent,
-  urgentFaults,
-  withoutUrgent,
 } from "./usage-reasons.ts";
 import {
   didText,
@@ -69,9 +65,10 @@ import {
   ofClients,
   REFUSAL_KINDS,
   type RefusalKind,
+  refusalHours,
+  type Refusals,
   refusedText,
   runsOf,
-  scopesOf,
   worstOf,
 } from "./usage-refusals.ts";
 
@@ -99,6 +96,9 @@ export interface Problem {
   /** When the time began that it is about, if it is about one. */
   from?: number;
 
+  /** The first of the hours in a row that had it, if they are several. */
+  since?: number;
+
   /** Whether that time is over, and the routers have reported a later hour. */
   earlier?: boolean;
 
@@ -120,11 +120,15 @@ export const plural = (count: number, one: string, several = `${one}s`) =>
 
 /**
  * `count` clients of `hour`, as "at least 7 clients (29% of one router's)". The
- * part is left out when the router has too few clients for one.
+ * part is left out when the router has too few clients for one, or has not reported
+ * how many.
  */
-export const atLeast = ({ least, of }: Count, hour: Totals): string =>
+export const atLeast = (
+  { least, of, partly }: Count,
+  hour: Pick<Totals, "clients" | "clientsLeast">,
+): string =>
   `at least ${plural(least, "client")}${
-    of < USAGE_PERCENT_CLIENTS
+    partly || of < USAGE_PERCENT_CLIENTS
       ? ""
       : ` (${Math.floor(100 * least / of)}%${
         hour.clients > hour.clientsLeast ? " of one router's" : ""
@@ -135,6 +139,10 @@ const capital = (text: string) => text[0].toUpperCase() + text.slice(1);
 
 export const hourText = (hour: number): string =>
   `${clock(hour)} to ${clock(hour + HOUR_MS)} UTC`;
+
+/** The same, with its day unless that is today. */
+export const datedHour = (hour: number, now: number): string =>
+  `${dayOf(hour) === dayOf(now) ? "" : `${dayOf(hour)}, `}${hourText(hour)}`;
 
 /** The last hour that the routers of `read` reported, all taken together. */
 export const lastReported = (read: UsageRead, now: number) =>
@@ -168,7 +176,7 @@ const BROKEN = {
 
 /**
  * The commands that open a shell on the host of `router`, and that read there
- * what `units` logged in one hour.
+ * what `units` logged from then until then.
  */
 const journal = (
   project: string | undefined,
@@ -176,7 +184,7 @@ const journal = (
   units: readonly string[],
   text: string,
   from: number,
-  until = from + HOUR_MS,
+  until: number,
 ): string[] => {
   const of = `--project ${project ?? "PROJECT"}`;
   return [
@@ -218,117 +226,92 @@ const REFUSED_BY: Record<Group, string> = {
     "A limit that turns many away at once is probably wrong. The clients are not.",
 };
 
-type Place =
-  & Pick<Met, "router" | "report" | "since" | "before">
-  & Partial<Pick<Met, "moves">>;
-
 /** Who met it and when, what to do, and the commands that show more. */
 function placed(
   kind: Pick<RefusalKind, "todo" | "atFirst" | "units" | "grep" | "link">,
-  { router, report: { hour }, since, before, moves }: Place,
+  { router, record, since, before, group, reasons = [] }:
+    & Pick<Met, "router" | "record" | "since" | "before">
+    & Partial<Pick<Met, "group" | "reasons">>,
   project?: string,
-): Pick<Problem, "who" | "todo" | "commands" | "link" | "from"> {
+): Pick<Problem, "who" | "todo" | "commands" | "link" | "from" | "since"> {
+  const { hour, until } = record;
   const hours = (hour - since) / HOUR_MS + 1;
+  const times = reasons.map(({ from }) => from);
+  const from = times.length > 0 ? minOf(times) : hour;
+  const end = times.length > 0 ? maxOf(times) + TEN_MINUTES_MS : hour + HOUR_MS;
+  const last = `${hours > 1 ? "one" : "hour"} from ${
+    until === undefined
+      ? hourText(hour)
+      : `${clock(hour)} UTC, which is counted until ${clock(until)} UTC`
+  }`;
   return {
-    who: hours > 1
-      ? `In every hour since ${utc(since)} UTC, up to the last one reported, ${
-        hourText(hour)
-      }.`
-      : `In the last hour reported, ${hourText(hour)}${
+    who: (hours > 1
+      ? `In every hour since ${utc(since)} UTC, up to the ${last}.`
+      : `In the ${last}${
         before
           ? ", and not in the hour before."
           : ". The hour before was not reported."
-      }`,
-    todo: hours > 1
-      ? `It has gone on for ${hours} hours. ${kind.todo}`
-      : moves && kind.atFirst || kind.todo,
-    commands: journal(project, router, kind.units, kind.grep, hour),
+      }`) +
+      (times.length > 0
+        ? ` In that hour, from ${clock(from)} to ${clock(end)} UTC.`
+        : ""),
+    todo: group === "moved" && kind.atFirst ||
+      (hours > 1 ? `It has gone on for ${hours} hours. ` : "") + kind.todo,
+    commands: journal(project, router, kind.units, kind.grep, from, end),
     link: kind.link,
-    from: hour,
+    from,
+    since: hours > 1 ? since : undefined,
   };
 }
 
 /** How many reasons a card names. */
 const REASONS_NAMED = 3;
 
+/** The reasons of `lines`, the one that the most requests met first. */
+function byRequests(lines: readonly RefusalLine[]) {
+  const sums = new Map<string, { requests: number; came: number }>();
+  for (const { reason, requests, ends } of lines) {
+    const { requests: sum, came } = sums.get(reason) ?? { requests: 0, came: 0 };
+    sums.set(reason, {
+      requests: sum + requests,
+      came: came + ends.came_through,
+    });
+  }
+  return [...sums].sort(([, a], [, b]) => b.requests - a.requests);
+}
+
+const others = (count: number) =>
+  count > 0 ? `and ${plural(count, "other reason")}` : "";
+
 /** The reasons of `lines` with the most requests, each with its number. */
 function reasonsText(lines: readonly RefusalLine[]): string {
-  const requests = new Map<string, number>();
-  for (const line of lines) {
-    requests.set(line.reason, (requests.get(line.reason) ?? 0) + line.requests);
-  }
-  const most = [...requests].sort(([, a], [, b]) => b - a);
+  const most = byRequests(lines);
   if (most.length === 0) return "";
-  const named = most.slice(0, REASONS_NAMED).map(([reason, count]) =>
-    `${reasonText(reason)} (${plural(count, "request")})`
+  const named = most.slice(0, REASONS_NAMED).map(([reason, one]) =>
+    `${reasonText(reason)} (${plural(one.requests, "request")}${
+      one.came > 0 ? `, ${groupDigits(one.came)} came through later` : ""
+    })`
   );
-  const more = most.length - named.length;
-  return ` In that hour: ${named.join("; ")}${
-    more > 0 ? `; and ${plural(more, "other reason")}` : ""
+  return ` In that hour: ${
+    [...named, others(most.length - named.length)].filter(Boolean).join("; ")
   }.`;
 }
 
-/** `kind`, with the journal lines of the reasons that were met. */
-function lookedInto(kind: RefusalKind, lines: readonly RefusalLine[]) {
-  const reasons = [...new Set(lines.map(({ reason }) => reason))].sort();
-  return reasons.length === 0 ? kind : {
-    ...kind,
-    units: [...new Set(reasons.flatMap(unitsOf))].sort(),
-    grep: reasons.join("|"),
-  };
-}
-
-/** How many requests met `reason` in the last hour reported, as a sentence. */
-function inLastHour(
-  reason: string,
-  routers: readonly Router[],
-  now: number,
-): string {
-  const last = lastReports(routers, now).map(({ report }) => report);
-  const hour = maxOf([0, ...last.map((report) => report.hour)]);
-  const requests = last.filter((report) => report.hour === hour)
-    .flatMap(({ refusals = [] }) => refusals)
-    .filter((line) => line.reason === reason && turnedAway(line))
-    .reduce((sum, line) => sum + line.requests, 0);
-  return requests === 0
-    ? ""
-    : ` In the whole of the last hour reported, ${hourText(hour)}: ${
-      plural(requests, "request")
-    }.`;
-}
-
-/** The card for a fault that needs somebody at once. */
-function urgentProblem(
-  { router, status, line }: Urgent,
-  lastHourText: string,
-  project?: string,
-): Problem {
-  const { reason, from, scope, clients, requests, ends } = line;
-  const until = from + TEN_MINUTES_MS;
-  const who = scope === "address"
-    ? `${plural(clients, "address", "addresses")} could not connect`
-    : `${plural(clients, "client")} had requests refused`;
-  const came = ends.came_through;
+/** The kind of `met`, with the journal lines of the reasons that were met. */
+function lookedInto({ kind, reasons, urgent }: Met): RefusalKind {
+  const words = [...new Set(reasons.map(({ reason }) => reason))].sort();
+  if (words.length === 0 || kind.id === "no-answer") return kind;
   return {
-    status,
-    short: "our own fault",
-    title: `At least ${who}: ${reasonText(reason)}`,
-    clients,
-    urgent: true,
-    from,
-    who: `In the ten minutes from ${clock(from)} to ${clock(until)} UTC, for ${
-      plural(requests, "request")
-    }. ${
-      came > 0
-        ? `${groupDigits(came)} came through later in them.`
-        : "None is known to have come through in them."
-    }${lastHourText}`,
-    cause:
-      "This is a fault of ours, not of the clients. A space that moves does not cause it.",
-    todo:
-      "See on this router's host what failed, and whether it goes on. If the router or a host is full, move spaces to others, or raise the limit.",
-    commands: journal(project, router, unitsOf(reason), reason, from, until),
-    link: { href: `${ROUTER_README}#refusals`, text: "what the reports count" },
+    ...kind,
+    units: [...new Set(words.flatMap(unitsOf))].sort(),
+    grep: words.join("|"),
+    ...(urgent
+      ? {
+        meaning: "A space that moves does not cause it.",
+        todo:
+          "See on this router's host what failed, and whether it goes on. If the router or a host is full, move spaces to others, or raise the limit.",
+      }
+      : {}),
   };
 }
 
@@ -338,62 +321,100 @@ const signInText = ({ kind, count }: Met, served: number): string =>
     refusedText(kind, count.least)
   } ${kind.did}`;
 
+/** What addresses met, which the first sentence tells when no client met any. */
+const ofAddresses = ({ met }: Refusals): Met | undefined =>
+  worstOf(met.filter(({ kind, status }) =>
+    kind.scope === "address" && status !== "good"
+  ));
+
+/** What one card says of `met`, which are of one kind, urgent or not. */
+function refusedTitle(worst: Met, count: Count, refusals: Refusals): string {
+  const { kind, reasons, urgent } = worst;
+  if (urgent && kind.didAtOnce) {
+    const [[first], ...more] = byRequests(reasons);
+    return `at least ${
+      refusedText(kind, count.least)
+    } ${kind.didAtOnce}: ${reasonText(first)} ${others(more.length)}`.trimEnd();
+  }
+  return kind.scope === "principal"
+    ? `${atLeast(count, refusals)} ${didText(worst)}`
+    : signInText({ ...worst, count }, refusals.clientsLeast);
+}
+
 /**
- * What went wrong for clients in the last hour reported. As with a limit, it
- * counts for two hours after the report. A limit that turns few away is no
- * problem, and has no card. Neither have a few failed sign-ins.
+ * What went wrong for clients in the last hour reported and since. As with a
+ * limit, it counts for two hours after it was written. So does a fault that needs
+ * somebody at once, also after a later hour was reported. A limit that turns few
+ * away is no problem, and has no card. Neither have a few failed sign-ins.
  */
 function clientProblems(read: UsageRead, now: number): Problem[] {
   const last = lastReported(read, now);
-  // Faults that need somebody at once have cards of their own.
-  const routers = routersOf(read).map((router) => ({
-    ...router,
-    hours: router.hours.map(withoutUrgent),
-  }));
+  const routers = routersOf(read);
   const refusals = lastRefusals(routers, now);
-  if (!last || !refusals || isOld(read, now)) return [];
+  if (!refusals) return [];
   const project = read.routers?.project;
-  const refused = REFUSAL_KINDS.flatMap((kind): Problem[] => {
-    const met = refusals.met.filter((one) => one.kind === kind);
+  const apart = (of: readonly Met[]) =>
+    of.flatMap((one) => one.parts.length > 0 ? one.parts : [one]);
+  const met = [
+    ...apart(refusals.met).filter(({ urgent }) => !urgent),
+    ...refusalHours(routers).flatMap((hour) => apart(hour.met))
+      .filter(({ urgent }) => urgent),
+  ].filter(({ record }) => now - record.written <= COUNTS_MS);
+  const clientsRefused = ofClients(refusals).length > 0;
+  const addresses = clientsRefused ? undefined : ofAddresses(refusals);
+  const cards = REFUSAL_KINDS.flatMap((kind) =>
+    [true, false].map((urgent) =>
+      met.filter((one) => one.kind === kind && one.urgent === urgent)
+    )
+  );
+  const refused = cards.flatMap((met): Problem[] => {
     const worst = worstOf(met);
     if (!worst || worst.status === "good") return [];
-    const clients = kind.scope === "principal";
-    const count = highest(met.filter(({ acts }) => acts)) ?? worst.count;
+    const { urgent, group, record, reasons } = worst;
+    const kind = lookedInto(worst);
+    const count = highest(met.filter((one) =>
+      one.acts === worst.acts && one.status === worst.status &&
+      one.record.hour === record.hour
+    )) ?? worst.count;
     return [{
       status: worst.status,
-      short: clients || kind.group === "ours"
+      short: urgent
+        ? "our own fault"
+        : kind.scope === "principal" || !kind.strangers
         ? "requests refused"
         : "sign-ins fail",
-      title: capital(
-        clients
-          ? `${atLeast(count, last)} ${didText(worst)}`
-          : signInText({ ...worst, count }, refusals.served),
-      ),
+      title: capital(refusedTitle(worst, count, refusals)),
       clients: count.least,
-      told: true,
-      cause: `${kind.meaning} ${REFUSED_BY[worst.group]}${
-        reasonsText(worst.reasons)
+      urgent,
+      told: !urgent &&
+        (kind.scope === "principal" || worst.kind === addresses?.kind),
+      cause: `${kind.meaning} ${REFUSED_BY[group]}${
+        kind.id === "no-answer" ? "" : reasonsText(reasons)
       }${
-        worst.group === "ours" && worst.moves &&
-          worst.since === worst.report.hour - HOUR_MS
+        group === "ours" && kind.coarse && worst.since === record.hour - HOUR_MS
           ? " A planned move from one full hour into the next looks the same."
           : ""
-      }${besides(last)}`,
-      ...placed(lookedInto(kind, worst.reasons), worst, project),
+      }${last?.hour === record.hour ? besides(last) : ""}`,
+      ...placed(kind, worst, project),
     }];
   });
-  const { broken } = last;
   if (
-    broken.least < USAGE_MANY_CLIENTS ||
-    broken.least < USAGE_BROKEN_PART * broken.of
+    !last || isOld(read, now) || last.broken.least < USAGE_MANY_CLIENTS ||
+    last.broken.least < USAGE_BROKEN_PART * last.broken.of
   ) return refused;
-  const [most] = lastReports(routers, now).flatMap(({ router, report }) => {
-    const of = routers.find(({ name }) => name === router);
-    return runsOf(BROKEN, of?.hours ?? [])
-      .filter((run) =>
-        run.report === report && run.count.least === broken.least
-      ).map((run) => ({ router, ...run }));
-  });
+  const { broken } = last;
+  const reports = lastReports(routers, now).map(({ report }) => report);
+  const [most] = routers.flatMap((router) =>
+    runsOf(
+      BROKEN.scope,
+      ({ report }) =>
+        report?.usage.get(usageKey(BROKEN.scope, BROKEN.resource))?.scopes ?? 0,
+      router.records,
+    ).filter(({ record, count }) =>
+      record.report && reports.includes(record.report) &&
+      count.least === broken.least
+    ).map((run) => ({ router: router.name, ...run }))
+  );
   return [...refused, {
     status: "warn",
     short: "streams broke",
@@ -573,7 +594,7 @@ function findingProblem(finding: Finding, project?: string): Problem {
     from: hour,
     commands: text && router !== undefined && hour !== undefined &&
         kind === "past"
-      ? journal(project, router, ["memory-router-link"], text, hour)
+      ? journal(project, router, ["memory-router-link"], text, hour, hour + HOUR_MS)
       : undefined,
   };
 }
@@ -601,9 +622,9 @@ function aged(one: Problem, last: number): Problem {
 }
 
 /**
- * What needs somebody, the worst first, and of those what affects the most
- * clients. What was read before a source failed may no longer hold, so it is
- * left out while the source cannot be read.
+ * What needs somebody, the worst first, of those what goes on now, and of those
+ * what affects the most clients. What was read before a source failed may no longer
+ * hold, so it is left out while the source cannot be read.
  */
 export function problems(all: UsageRead, now: number): Problem[] {
   const read: UsageRead = {
@@ -618,25 +639,14 @@ export function problems(all: UsageRead, now: number): Problem[] {
   );
   const project = read.routers?.project;
   const last = lastReported(read, now)?.hour ?? 0;
+  const hourOf = ({ from = last }: Problem) => Math.floor(from / HOUR_MS);
   return [
-    ...urgentFaults(
-      routersOf(read),
-      (report) => scopesOf(report, "principal"),
-      now,
-    ).map((one) =>
-      urgentProblem(
-        one,
-        isOld(read, now)
-          ? ""
-          : inLastHour(one.line.reason, routersOf(read), now),
-        project,
-      )
-    ),
     ...clientProblems(read, now),
     ...others.map((one) => findingProblem(one, project)),
     ...track.map(trackProblem),
   ].map((one) => aged(one, last)).sort((a, b) =>
     STATUS_RANK[b.status] - STATUS_RANK[a.status] ||
+    hourOf(b) - hourOf(a) ||
     (b.clients ?? 0) - (a.clients ?? 0)
   );
 }
@@ -707,23 +717,20 @@ const BY: Record<Group, string> = {
   limit: "by a limit",
 };
 
-/** What an hour says of clients that were turned away, as one sentence. */
-function requestsText(read: UsageRead, last: Totals, now: number): string {
-  const refusals = lastRefusals(routersOf(read), now);
+/** What `refusals` say of clients that were turned away, as one sentence. */
+function requestsText(refusals: Refusals | undefined): string {
   const groups = refusals ? refusedBy(ofClients(refusals)) : [];
-  if (groups.length === 0) {
-    const signIns = worstOf(
-      refusals?.met.filter(({ kind, status }) =>
-        kind.scope === "address" && status !== "good"
-      ) ?? [],
-    );
-    return signIns
-      ? signInText(signIns, refusals?.served ?? 0)
+  if (!refusals || groups.length === 0) {
+    const addresses = refusals && ofAddresses(refusals);
+    return addresses
+      ? signInText(addresses, refusals.clientsLeast)
       : "no client had requests refused";
   }
   const [first, ...rest] = groups;
   if (rest.length === 0) {
-    return `${atLeast(first.count, last)} had requests refused ${BY[first.group]}`;
+    return `${atLeast(first.count, refusals)} had requests refused ${
+      BY[first.group]
+    }`;
   }
   const others = rest.map(({ group, count }, index) =>
     `${index === rest.length - 1 ? "and " : ""}${
@@ -739,70 +746,93 @@ function requestsText(read: UsageRead, last: Totals, now: number): string {
 export const sinceText = (at: number, now: number): string =>
   `${dayOf(at) === dayOf(now) ? clock(at) : utc(at)} UTC`;
 
-/** The page's first sentence, and what it is made from. */
+/** How many things need somebody besides those that the headline names. */
+function restText(rest: readonly Problem[], named: boolean): string {
+  const count = rest.length;
+  if (count === 0) return "";
+  if (named) {
+    return `. ${
+      plural(count, "more thing needs", "more things need")
+    } attention`;
+  }
+  const earlier = rest.filter((one) => one.earlier).length;
+  return earlier === count
+    ? `. ${plural(count, "thing", "things")} from an earlier hour ${
+      count === 1 ? "needs" : "need"
+    } a look`
+    : `, but ${plural(count, "thing needs", "things need")} attention${
+      earlier > 0 ? `, ${earlier} of them from an earlier hour` : ""
+    }`;
+}
+
+/**
+ * The page's first sentence, and what it is made from. It says how many clients
+ * were refused. When that leaves out a red fault, or the worst that needs somebody
+ * at once, it has the titles of those cards in its place.
+ */
 export function verdict(
   read: UsageRead,
   found: readonly Problem[],
   now: number,
 ): { text: string; about: string } {
   const last = lastReported(read, now);
-  const urgent = found.find((one) =>
-    one.urgent && !one.earlier && one.status === found[0].status
+  const refusals = lastRefusals(routersOf(read), now);
+  const reported = refusals && {
+    ...refusals,
+    met: refusals.met.filter(({ record }) => record.hour <= refusals.hour),
+  };
+  const inIt = requestsText(reported);
+  const when = last ? `${datedHour(last.hour, now)}.` : "";
+  const leads = ({ status, urgent, earlier }: Problem) =>
+    status === "bad" || urgent && !earlier && status === found[0].status;
+  const untold = found.some((one) => !one.told && leads(one));
+  const named = untold ? found.filter(leads) : [];
+  const told = found.filter((one) => one.told);
+  const titles = named.map(({ title, urgent, earlier, from = 0, since }) =>
+    title + (!urgent || earlier
+      ? ""
+      : since === undefined
+      ? `, from ${clock(from)} UTC`
+      : `, in each hour since ${sinceText(since, now)}`)
   );
-  if (urgent?.from !== undefined) {
-    const more = found.length - 1;
+  if (read.routersFailure && last) {
     return {
-      text: `${urgent.title}, from ${clock(urgent.from)} UTC${
-        more > 0
-          ? `. ${plural(more, "more thing needs", "more things need")} attention`
-          : ""
-      }`,
-      about: last
-        ? `The last hour reported is ${hourText(last.hour)}. In it, ${
-          requestsText(read, last, now)
-        }.`
-        : "No hour is reported yet.",
-    };
-  }
-  if (!last) {
-    return {
-      text: read.routersFailure
-        ? "The routers' reports cannot be read"
-        : `No router has reported in ${ROUTER_USAGE_HOURS} hours`,
-      about: "So this page cannot say how clients are served.",
-    };
-  }
-  const { hour } = last;
-  const requests = requestsText(read, last, now);
-  const day = dayOf(hour) === dayOf(now) ? "" : `${dayOf(hour)}, `;
-  const when = `${day}${hourText(hour)}.`;
-  if (read.routersFailure) {
-    return {
-      text: `The routers' reports cannot be read. In the last hour read, ${requests}`,
+      text: [
+        ...titles,
+        `The routers' reports cannot be read. In the last hour read, ${inIt}`,
+      ].join(". "),
       about: `The last hour read is ${when} What has happened since is not known.`,
     };
   }
-  if (isOld(read, now)) {
-    return {
-      text: `No report since ${
-        sinceText(reportWritten(read) ?? hour, now)
-      }: nobody used the routers, or they do not report`,
-      about: `The last hour reported is ${when} In it, ${requests}. A router that nobody uses does not report, so this is no fault by itself.`,
-    };
+  if (!untold && told.length === 0) {
+    if (!last) {
+      return {
+        text: read.routersFailure
+          ? "The routers' reports cannot be read"
+          : `No router has reported in ${ROUTER_USAGE_HOURS} hours`,
+        about: "So this page cannot say how clients are served.",
+      };
+    }
+    if (isOld(read, now)) {
+      return {
+        text: `No report since ${
+          sinceText(reportWritten(read) ?? last.hour, now)
+        }: nobody used the routers, or they do not report`,
+        about: `The last hour reported is ${when} In it, ${inIt}. A router that nobody uses does not report, so this is no fault by itself.`,
+      };
+    }
   }
-  const others = found.filter(({ told }) => !told).length;
-  const earlier = found.filter((one) => one.earlier).length;
-  const attention = others === 0 || found.length > others
-    ? ""
-    : earlier === others
-    ? `. ${plural(others, "thing", "things")} from an earlier hour ${
-      others === 1 ? "needs" : "need"
-    } a look`
-    : `, but ${plural(others, "thing needs", "things need")} attention${
-      earlier > 0 ? `, ${earlier} of them from an earlier hour` : ""
-    }`;
+  const rest = found.filter((one) => !one.told && !named.includes(one));
+  const later = reported && refusals.met.length > reported.met.length
+    ? " Since then, routers told of more refusals in an hour that is not over."
+    : "";
   return {
-    text: capital(requests) + attention,
-    about: `The last hour reported is ${when} A router reports an hour with the first use after it.`,
+    text: (untold ? titles.join(". ") : capital(requestsText(refusals))) +
+      restText(rest, untold),
+    about: !last
+      ? "No hour is reported yet."
+      : untold
+      ? `The last hour reported is ${when} In it, ${inIt}.${later}`
+      : `The last hour reported is ${when}${later} A router reports an hour with the first use after it.`,
   };
 }
