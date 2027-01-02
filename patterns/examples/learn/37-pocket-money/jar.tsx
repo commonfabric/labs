@@ -5,9 +5,12 @@
 
 import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
 
-/** The outlines of all coins as one path, in rows of five from the bottom. */
+/**
+ * The outlines of all coins as one path, in rows of five from the bottom. A path
+ * has to begin with M, so an empty jar has the path "M0 0".
+ */
 function coinPath(coins: number): string {
-  let path = "";
+  let path = "M0 0";
   for (let coin = 0; coin < coins; coin++) {
     const row = Math.floor(coin / 5);
     const left = 33 + (coin % 5) * 22 + (row % 2) * 6;
