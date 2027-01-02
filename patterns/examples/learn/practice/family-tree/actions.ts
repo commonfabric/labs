@@ -39,6 +39,9 @@ export interface State {
   /** Who is being added. Without it, the page shows the relatives. */
   role: PerSession<Role | undefined>;
 
+  /** The relative whom this tab has asked about, before it unlinks them. */
+  leaving: PerSession<number | undefined>;
+
   /** The person whom this user removed last. */
   removed: PerUser<Removal | undefined>;
 }
@@ -46,6 +49,7 @@ export interface State {
 export const show = handler<{ id: number }, State>(({ id }, s) => {
   s.middle = id;
   s.role = undefined;
+  s.leaving = undefined;
 });
 
 export const ask = handler<{ role: Role }, State>(({ role }, s) => {
@@ -127,6 +131,14 @@ export const setBorn = handler<{ id: number; year: string }, State>((e, s) => {
   if (person !== undefined) person.born = Number(e.year);
 });
 
+/**
+ * The page asks first. The next relative moves up when one goes, so the second
+ * of two quick presses would unlink that one too.
+ */
+export const askToUnlink = handler<{ other?: number }, State>((e, s) => {
+  s.leaving = e.other;
+});
+
 /** Undoes a wrong link between two people, whichever of them it starts from. */
 export const unlink = handler<{ id: number; other: number }, State>(
   ({ id, other }, s) => {
@@ -140,6 +152,7 @@ export const unlink = handler<{ id: number; other: number }, State>(
       (one.a === id && one.b === other) || (one.a === other && one.b === id)
     );
     for (const couple of wrong) s.couples.remove(couple);
+    s.leaving = undefined;
   },
 );
 
@@ -153,6 +166,7 @@ export const remove = handler<{ id: number }, State>(({ id }, s) => {
   const { name, born, parentA, parentB } = person;
   s.removed = { id, name, born, parentA, parentB };
   s.people.remove(person);
+  s.leaving = undefined;
 });
 
 export const undo = handler<void, State>((_, s) => {

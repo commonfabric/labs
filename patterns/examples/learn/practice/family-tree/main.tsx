@@ -20,6 +20,7 @@ import {
 import {
   add,
   ask,
+  askToUnlink,
   cancel,
   pressPlace,
   remove,
@@ -167,26 +168,35 @@ export default pattern((s: PatternState<State>) => {
                     buttonText="Add"
                     oncf-send={(e) => add(s)({ text: e.message })}
                   />
+                  {
+                    /* Closed at first. This form takes the place of the button
+                      that opened it, and a second quick press would choose
+                      whoever is there. */
+                  }
                   {fitting.length > 0 && (
-                    <p style={mutedStyle}>
-                      Or choose somebody who is here already.
-                      {role?.kind === "partner"
-                        ? ""
-                        : " Nobody can be their own ancestor, so some are missing."}
-                    </p>
+                    <details>
+                      <summary style="cursor:pointer">
+                        Or choose somebody who is here already
+                      </summary>
+                      {role?.kind !== "partner" && (
+                        <p style={mutedStyle}>
+                          Nobody can be their own ancestor, so some are missing.
+                        </p>
+                      )}
+                      <div style={`${chipsStyle};padding-top:0.75rem`}>
+                        {fitting.map((one) => (
+                          <button
+                            type="button"
+                            style={chipStyle}
+                            aria-label={`Choose ${one.name}`}
+                            onClick={() => add(s)({ id: one.id })}
+                          >
+                            {one.name} <small>{yearOf(one.born)}</small>
+                          </button>
+                        ))}
+                      </div>
+                    </details>
                   )}
-                  <div style={chipsStyle}>
-                    {fitting.map((one) => (
-                      <button
-                        type="button"
-                        style={chipStyle}
-                        aria-label={`Choose ${one.name}`}
-                        onClick={() => add(s)({ id: one.id })}
-                      >
-                        {one.name} <small>{yearOf(one.born)}</small>
-                      </button>
-                    ))}
-                  </div>
                   {role !== undefined && (
                     <div>
                       <cf-button variant="ghost" onClick={cancel(s)}>
@@ -241,14 +251,32 @@ export default pattern((s: PatternState<State>) => {
                           Add a child
                         </cf-button>
                       )}
-                      {tie.kind !== "sibling" && (
+                      {tie.kind !== "sibling" && s.leaving !== one.id && (
                         <cf-button
                           variant="ghost"
                           color="neutral"
                           aria-label={`Unlink ${one.name}`}
-                          onClick={() => unlink(s)({ id, other: one.id })}
+                          onClick={() => askToUnlink(s)({ other: one.id })}
                         >
                           Unlink
+                        </cf-button>
+                      )}
+                      {s.leaving === one.id && (
+                        <cf-button
+                          aria-label={`Yes, unlink ${one.name}`}
+                          onClick={() => unlink(s)({ id, other: one.id })}
+                        >
+                          Yes, unlink
+                        </cf-button>
+                      )}
+                      {s.leaving === one.id && (
+                        <cf-button
+                          variant="ghost"
+                          color="neutral"
+                          aria-label={`Keep ${one.name}`}
+                          onClick={() => askToUnlink(s)({})}
+                        >
+                          Keep
                         </cf-button>
                       )}
                     </div>

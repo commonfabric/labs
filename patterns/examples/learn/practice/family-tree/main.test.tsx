@@ -58,6 +58,7 @@ export const adds = test("adds people where they belong", (t) => {
     ]),
     ada.presses(button("Show Otto")),
     ada.presses(button("Unlink Viktor Sand")),
+    ada.presses(button("Yes, unlink Viktor Sand")),
     ada.sees(tree.relatives, [
       "Greta Marrow, parent",
       "Ines Marrow, brother or sister through Greta Marrow",
@@ -72,8 +73,12 @@ export const unlinks = test("takes a wrong link back", (t) => {
   return [
     ada.presses(button("Show Rosalind Pike")),
     ada.presses(button("Unlink Jonas Adair")),
+    ada.presses(button("Keep Jonas Adair")),
+    ada.presses(button("Unlink Jonas Adair")),
+    ada.presses(button("Yes, unlink Jonas Adair")),
     ada.sees(tree.relatives, ["Tomas Adair, partner"]),
     ada.presses(button("Unlink Tomas Adair")),
+    ada.presses(button("Yes, unlink Tomas Adair")),
     ada.sees(tree.relatives, []),
     ada.presses(button("Show Tomas Adair")),
     ada.sees(tree.relatives, [
