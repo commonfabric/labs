@@ -138,6 +138,10 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   // A tab that has not moved the metronome begins where its person left off.
   const tempo = s.tempo ??
     (piece === undefined ? 60 : reached(s.log, piece, me));
+  // What this tab typed for another piece waits until that one is chosen again.
+  const own = s.entryFor === piece;
+  const seconds = own ? s.seconds : 0;
+  const minutes = own ? s.minutes : "";
   const beats = piece === undefined ? 4 : piece.beats;
 
   const mine = s.log.filter((entry) => entry.by === me);
@@ -155,7 +159,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
     beats,
     pieces: s.pieces,
     log: s.log,
-    minutes: s.minutes,
+    minutes,
     join: join(s),
     choose: pick,
     setTempo: set,
@@ -239,12 +243,18 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
               <section style={CARD} aria-label="Log your practice">
                 <h2 style={H2}>Log your practice</h2>
                 <p style={QUIET}>
-                  {s.seconds > 0
-                    ? `The metronome ran for ${duration(s.seconds)}.`
+                  {seconds > 0
+                    ? `The metronome ran for ${duration(seconds)}.`
                     : "The metronome fills in the minutes when you stop it."}
                   {" "}
                   Your tempo is {tempo}.
                 </p>
+                {!own && s.entryFor !== undefined &&
+                  (s.minutes !== "" || s.note !== "") && (
+                  <p role="status" aria-label="Not saved yet" style={QUIET}>
+                    What you wrote for {s.entryFor.title} is not saved yet.
+                  </p>
+                )}
                 <form
                   role="form"
                   aria-label="Practice"
@@ -255,14 +265,14 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                     type="number"
                     aria-label="Minutes"
                     placeholder="Minutes"
-                    value={s.minutes}
+                    value={minutes}
                     onInput={typeMinutes(s)}
                     style={`width:7rem;${FIELD}`}
                   />
                   <input
                     aria-label="Note"
                     placeholder="What to work on next"
-                    value={s.note}
+                    value={own ? s.note : ""}
                     onInput={typeNote(s)}
                     style={`flex:1 1 12rem;${FIELD}`}
                   />

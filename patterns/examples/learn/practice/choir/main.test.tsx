@@ -89,8 +89,11 @@ export const one = test("only one note is open at a time", (t) => {
     ada.fills(field("My note"), "Slower."),
     // A press on another song would replace what is in the draft.
     ada.lacks(button("My note: The Blue Bird, Stanford")),
-    // A song that rests takes its field along, and the other notes can open.
+    // A song that rests keeps its field until the note is closed.
     ada.presses(button("Let it rest: Shenandoah")),
+    ada.sees(field("My note").value, "Slower."),
+    ada.presses(button("Save note")),
+    ada.presses(control("form", "My note on Shenandoah")),
     ada.lacks(field("My note")),
     ada.sees(button("My note: The Blue Bird, Stanford").count, 1),
   ];

@@ -71,6 +71,7 @@ const closePage = handler<void, State>((_, s, ctx) => {
   // The second of two quick presses finds the page empty.
   if (text === "") return;
   const day = s.pageDay === "" ? dayFrom(ctx.utcDay) : s.pageDay;
+  if (day < "1000") throw new Error("Write all four digits of the year.");
   const entry = s.entries.find((one) => one.day === day);
   if (entry === undefined) {
     s.entries.push({ day, text });
@@ -86,10 +87,11 @@ const setDay = handler<{ day: string }, State>(({ day }, s) => {
   // While somebody types, a date field sends "" whenever the day does not exist
   // yet. Storing that would empty the field under their hands.
   if (day === "") return;
+  // A date field also sends the year 202 while somebody types 2026. The page
+  // keeps it, because a field that gets back another day than it sent begins the
+  // year again. `closePage` refuses such a day.
   // `from` refuses a text that is no day, such as "2027-02-30".
-  const date = Temporal.PlainDate.from(day);
-  // A date field also sends the year 202 while somebody types 2026.
-  if (date.year >= 1000) s.pageDay = date.toString();
+  s.pageDay = Temporal.PlainDate.from(day).toString();
 });
 
 /** Adds to the open page without an editor, for example from a program. */

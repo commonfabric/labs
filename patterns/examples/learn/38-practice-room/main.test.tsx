@@ -42,6 +42,41 @@ export const practices = test("logs a practice for both people", (t) => {
   ];
 });
 
+export const unsaved = test("keeps what is typed with its piece", (t) => {
+  const ada = t.owner("Ada");
+  const room = PracticeRoom({});
+  return [
+    ada.sends(room.join, { name: "Ada" }),
+    ada.sends(room.stopped, { seconds: 600 }),
+    ada.fills(field("Note"), "Left hand alone"),
+    ada.presses(button("Prelude in C, Bach, 48 of 69")),
+    ada.sees(room.minutes, ""),
+    ada.sees(field("Note").value, ""),
+    ada.sees(
+      control("status", "Not saved yet").textContent,
+      "What you wrote for Minuet in G, Petzold is not saved yet.",
+    ),
+    // The form is empty, so this saves nothing.
+    ada.presses(button("Save practice")),
+    ada.presses(control("form", "Practice")),
+    ada.presses(button("Minuet in G, Petzold, 72 of 116")),
+    ada.sees(room.minutes, "10"),
+    ada.sees(field("Note").value, "Left hand alone"),
+    ada.presses(button("Save practice")),
+    ada.presses(control("form", "Practice")),
+    ada.sees(room.log, [
+      { piece: { title: "Minuet in G, Petzold" }, minutes: 10 },
+    ]),
+    ada.presses(button("Prelude in C, Bach, 48 of 69")),
+    ada.fills(field("Minutes"), "5"),
+    ada.presses(button("Save practice")),
+    ada.sees(room.log, [
+      { piece: { title: "Minuet in G, Petzold" }, minutes: 10 },
+      { piece: { title: "Prelude in C, Bach" }, minutes: 5, note: "" },
+    ]),
+  ];
+});
+
 export const ownEntries = test("lets nobody remove another's entry", (t) => {
   const ada = t.owner("Ada");
   const ben = t.writer("Ben");

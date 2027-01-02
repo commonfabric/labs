@@ -40,6 +40,7 @@ import { nameOf } from "../../people.ts";
 import {
   answer,
   ask,
+  draftOf,
   FULL,
   goOnWithout,
   next,
@@ -73,7 +74,8 @@ export default pattern((s: PatternState<State>, { viewer }) => {
   const opened = question?.opened === true;
   const left = s.questions.filter((q) => q.opened !== true).length;
   const full = s.stored >= FULL;
-  const draft = numberIn(s.draft);
+  const typed = draftOf(s.draft, s.draftFor, question);
+  const draft = numberIn(typed);
 
   // Only for a reader. The page asks for `answers` nowhere else, because the
   // server refuses the whole page to somebody who may not read them.
@@ -116,15 +118,24 @@ export default pattern((s: PatternState<State>, { viewer }) => {
 
               {!opened && me !== undefined && !answered && (
                 <div style={column}>
-                  {/* `oncf-submit` is the Enter key. */}
-                  <cf-input
-                    aria-label="Your answer"
-                    inputmode="decimal"
-                    placeholder="A number"
-                    value={s.draft}
-                    oncf-input={write(s)}
-                    oncf-submit={() => lockIn({ question })}
-                  />
+                  {
+                    /* Each question has a field of its own. One field for all
+                      would keep its text when the others go on, and the next key
+                      would store that text for the new question. `oncf-submit`
+                      is the Enter key. */
+                  }
+                  {s.questions.filter((one) => one === question).map((one) => (
+                    <cf-input
+                      aria-label="Your answer"
+                      inputmode="decimal"
+                      placeholder="A number"
+                      value={typed}
+                      oncf-input={(e) =>
+                        write(s)({ question: one, value: e.value })}
+                      oncf-submit={() =>
+                        lockIn({ question: one })}
+                    />
+                  ))}
                   <p role="status" style="margin:0">
                     {draft === undefined
                       ? "Only numbers count. The closest one gets the point."

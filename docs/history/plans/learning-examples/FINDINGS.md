@@ -8,8 +8,8 @@ reason: "Findings about the language and the runtime at commit 831a237e45, from 
 # What the learning examples show about the language and the runtime
 
 This report sums up the notes in [`notes/`](notes/). They were written while
-forty numbered examples and 29 practice patterns were built, checked and used in
-a browser, and while fifteen readers who did not know the language each wrote one
+forty numbered examples and 39 practice patterns were built, checked and used in
+a browser, and while 25 readers who did not know the language each wrote one
 pattern. It is for the person who decides what to repair first.
 
 ## In two minutes
@@ -34,12 +34,14 @@ and of the people who use a pattern.
 
 - **What a person types or presses quickly is stored wrongly.** A form can join
   two entries, or lose the last letter or a whole entry, and nothing reports it.
-  21 of the 68 patterns were changed, and a form with several fields still fails
-  on a slow page (finding 1). The second press of a double click often reaches
+  21 of the first 68 patterns were changed, and a form with several fields still
+  fails on a slow page (finding 1). The second press of a double click often reaches
   another button, for example "Remove" of the next row. 45 patterns were changed
-  because of it (finding 4). A draft declared as `compiled.md` recommends,
-  `PerSession<Confidential<…>>`, is often refused when the person saves it
-  ([choir](notes/choir.md)).
+  because of it (finding 4). A date field stored a wrong day in up to 8 of 30
+  tries (finding 15), and a text that was typed for one row was saved with
+  another in seven patterns (finding 21). A draft declared as `compiled.md`
+  recommends, `PerSession<Confidential<…>>`, is often refused when the person
+  saves it ([choir](notes/choir.md)).
 - **The compiler refuses common forms, and its message does not name the
   cause.** A list inside a list, a list that the page computes, and starting
   rows beside `once` are the main ones (findings 3, 5, 9 and 11). The compiler
@@ -108,12 +110,13 @@ Pull requests are those of `commonfabric/labs` on January 2, 2027.
 | 12 | [Starting rows hold few types, and their file cannot be imported](#12-starting-rows-hold-few-types-and-their-file-cannot-be-imported) | 16 | test | yes, repeated | none found |
 | 13 | [`cf-button` has a wrong name or none for a screen reader](#13-cf-button-has-a-wrong-name-or-none-for-a-screen-reader) | 12 | browser | yes | none found |
 | 14 | [`cf-button` and `cf-input` do not take part in a form](#14-cf-button-and-cf-input-do-not-take-part-in-a-form) | 5 | browser, test | yes | none found |
-| 15 | [A date field loses what a person types](#15-a-date-field-loses-what-a-person-types) | 6 | browser | yes | none found |
+| 15 | [A date field loses what a person types](#15-a-date-field-loses-what-a-person-types) | 11 | browser | yes | none found |
 | 16 | [No page can learn the day where its reader is](#16-no-page-can-learn-the-day-where-its-reader-is) | 7 | browser, test | yes | none found |
 | 17 | [Live values are lost in four ways](#17-live-values-are-lost-in-four-ways) | 2 | browser | yes | none found |
 | 18 | [Parts that work in a test are missing or do nothing in a browser](#18-parts-that-work-in-a-test-are-missing-or-do-nothing-in-a-browser) | 3 | browser | yes, two cases no | 11594 (draft), 11817 |
 | 19 | [The editor offers attributes that the compiler refuses](#19-the-editor-offers-attributes-that-the-compiler-refuses) | 15 | test | yes, repeated | none found |
 | 20 | [Two people or two quick presses undo each other or count twice](#20-two-people-or-two-quick-presses-undo-each-other-or-count-twice) | 31 | browser | 6 of 31 | none found |
+| 21 | [A text that is typed for one row is saved with another](#21-a-text-that-is-typed-for-one-row-is-saved-with-another) | 10 | browser | yes | none found |
 
 "Test" means `cf test`, which also shows what the compiler refuses. "Server"
 means a local deployment, used by `cf` or by a browser.
@@ -219,11 +222,12 @@ const clearForm = handler<void, State>((_, s) => {
 </form>
 ```
 
-The form has three traps of its own. The second handler has to keep what the
-first one refuses. The button must always be there: 04 showed it only while
-there was text, and Enter without a button only emptied the field. And the
-second handler must not read `utcDay` itself, so 11 and `savings-goal` send it
-the day.
+The form has four traps of its own. The second handler has to keep what the
+first one refuses. In `interview-practice` it emptied the field after a refusal
+by the server, so that pattern keeps one handler. The button must always be
+there: 04 showed it only while there was text, and Enter without a button only
+emptied the field. And the second handler must not read `utcDay` itself, so 11
+and `savings-goal` send it the day.
 
 **What remains.**
 
@@ -865,31 +869,61 @@ Notes: [b02-04](notes/b02-04.md), [v14-15](notes/v14-15.md),
 
 ### 15. A date field loses what a person types
 
-**What happens.** With the usual binding, typing a day that begins with 0
-empties the whole field. While a year is typed, the browser also sends the years
-0002, 0020 and 0202, and a handler stores them.
+**What happens.** Somebody changes a date with the keyboard, and another day is
+stored, without a message. In `job-hunt` 10 of 48 dates were wrong, in
+`meter-readings` 8 of 30, and in `car-care` 5 of 30. The year begins again in
+the middle and ends as 0027, or "01" becomes 12. If the handler also stores the
+empty text, the field empties itself: `our-cat` lost 18 of 30 dates so.
 
 ```text
-<input type="date" value={s.day} onInput={chooseDay(s)} />
+const setDay = handler<{ value: string }, State>(({ value }, s) => {
+  if (value === "" || value < "1000") return;
+  s.day = value;
+});
+<input type="date" value={s.day} onChange={setDay(s)} />
 ```
 
-**Who is affected.** 11, 12, 17, 20 and `savings-goal` lost the text. 09 stored
-the year 202 and then refused 2028 as a day in the future.
+**Who is affected.** 09, 11, 12, 17, 20, `car-care`, `job-hunt`, `lent-things`,
+`meter-readings`, `our-cat` and `savings-goal`. No field for a time went wrong.
 
-**Cause** (run with real keys). An incomplete date has the value `""`. The
-handler stores it, and the page writes it back into the field.
+**Cause** (run with real keys, 60 to 200 ms apart). The browser sends an event
+for each part of a date: `""` while the day or the month reads 0, and the years
+0002, 0020 and 0202 before 2027. If the handler ignores such an event, the field
+and the page differ. The page then writes its own value back into the field, one
+or two keys late, and what was typed of the year or the day is lost. A value
+that only the tab has comes back in the same way. If the page sorts its rows by
+the date, the row can also move, or leave the page, while somebody types.
 
-**What the examples do.** They ignore `""` and years before 1000. A field that
-somebody clears then looks empty while the last day is still stored.
+**What the examples do.** A press opens the field and copies the day into a
+value of the tab. The field shows the copy, so nothing changes it while somebody
+types:
 
-**Confirmed** by several runs in a browser. `cf test` cannot show it, because
+```text
+shownDay: PerSession<Default<string, "">>;
+const open = handler<void, State>((_, s) => {
+  s.isOpen = true;
+  s.shownDay = s.day;
+});
+{s.isOpen && <input type="date" value={s.shownDay} onChange={setDay(s)} />}
+```
+
+With this form 0 of 268 dates were wrong. Every other press that changes the day
+has to close the field. A form with a button that saves can keep everything
+except `""` in the tab, and refuse early years with the button. Then a day can
+still go wrong, in 6 of 384 dates, but the field shows it and the button refuses
+it.
+
+**Confirmed** by more than 1,000 dates in Chrome on a busy computer. Phones and the
+calendar of the browser were not tried. `cf test` cannot show it, because
 `fills` sends one complete text.
 
-**Repair.** The renderer leaves a date field alone while it has the focus and
-`validity.badInput` is true. The guide shows one form that works.
+**Repair.** The renderer does not write into a date field while it has the
+focus. The guide shows the form above until then. An `onFocus` on an `input`
+would make it shorter, and the compiler refuses it.
 
-Notes: [coordinator](notes/coordinator.md), [p3a](notes/p3a.md),
-[b08-10](notes/b08-10.md).
+Notes: [job-hunt](notes/job-hunt.md) with a table of all fields,
+[meter-readings](notes/meter-readings.md), [coordinator](notes/coordinator.md),
+[p3a](notes/p3a.md), [b08-10](notes/b08-10.md).
 
 ### 16. No page can learn the day where its reader is
 
@@ -1076,6 +1110,54 @@ patterns above, which authors copy. Compare the plans of the two forms of 10.
 Notes: [coordinator](notes/coordinator.md), [v05-07](notes/v05-07.md),
 [v08-10](notes/v08-10.md), [v38-39](notes/v38-39.md), [q1](notes/q1.md).
 
+### 21. A text that is typed for one row is saved with another
+
+**What happens.** Somebody types a line for one row, does not send it, and
+chooses another row. The line is still in the field, and "Save" stores it with
+the other row. The same happens without a press of their own: if somebody else
+removes the row, the page shows the next one under the same text. In 10 the name
+that Ada typed for "Rowing" went to "Squat" when Ben removed "Rowing".
+
+```text
+const row = s.open ?? s.rows.at(0);
+<cf-message-input oncf-send={(e) => add(s)({ row, text: e.message })} />
+```
+
+**Who is affected.** 10, 38, `family-tree`, `interview-practice`,
+`keep-in-touch`, `quiz-night` and `school-timetable` stored a text with the
+wrong row. In 39, `choir` and `house-rules` a text was lost without a message.
+All ten had passed their tests and a check in a browser before.
+
+**Cause.** The renderer keeps an element if the page has the same element in the
+same place, and the field keeps what was typed. A stored `PerSession` draft has
+the same fault, because it does not know its row. In `house-rules` the field
+shows the stored text, so the new words of another person replaced what somebody
+was typing.
+
+**What the examples do.** Each row gets a field of its own:
+
+```text
+{s.rows.filter((one) => one === row).map((one) => <cf-message-input … />)}
+```
+
+`[row.id].map(…)` looks the same and does not help. A stored draft is saved
+together with its row and used for that row only. A form that changes a stored
+text works on a copy, taken when it is opened. If somebody else can change the
+row that the page shows, a stored draft needs both, the row beside it and a field
+for each row. With the row alone, the next key stored the whole text for the new
+question in `interview-practice` and `quiz-night`.
+
+**Confirmed** in a browser with real keys, before and after each repair, with
+two people where another person is the cause. `cf test` shows the fault for a
+stored draft only.
+
+**Repair.** Say in the guide when an element is kept, and give an author a `key`
+or something like it. An example with "a card for the chosen row" belongs in the
+guide, because this page is so common.
+
+Notes: [keep-in-touch](notes/keep-in-touch.md) with six forms that were tried,
+[interview-practice](notes/interview-practice.md).
+
 ## All other findings
 
 The third column says how the finding was checked: "twice" by a second run,
@@ -1136,6 +1218,8 @@ documents only.
 | A `PerUser` list of `InstanceRef` cannot be assigned: `An array of InstanceRef is not assignable to a mutable array of InstanceRef` (28) | keep a mark in the shared row | once, repeated | [f3](notes/f3.md) |
 | The key of a `once` call stays used after `cf recover`, so the event is not sent when a counter reaches the same value again (`flat-hunt`) | a random number as the key | twice, on a server | [flat](notes/flat.md) |
 | Smaller refusals: `push` with a spread, a callback that returns early, a function that returns a `Map` or `Set`, a loop over a `Set`, `Array.from({ length })`, a method after `?.`, `String(n ?? "")`, a child without inputs, a record with one more field | each note has the form that works | twice for most | [b11-13](notes/b11-13.md), [p4a](notes/p4a.md), [p4b](notes/p4b.md), [b36-37](notes/b36-37.md), [b31-33](notes/b31-33.md), [p3b](notes/p3b.md), [b34-35](notes/b34-35.md), [vp67](notes/vp67.md) |
+| `import type` in both directions between two files is a `cyclic import` (`meter-readings`) | put the types in a file of their own | once | [meter-readings](notes/meter-readings.md) |
+| `cf save` calls a version with one more value in a union of a tab field `Incompatible upgrade` (`keep-in-touch`) | a new field | twice | [keep-in-touch](notes/keep-in-touch.md) |
 
 ### Views and components
 
@@ -1181,6 +1265,9 @@ documents only.
 | A press can miss when another person's change moves the page (22) | keep the height of rows | once | [v21-22](notes/v21-22.md) |
 | A list that is sorted by what a press changes moves the next row under the pointer (`flat-hunt`) | sort by something that no press changes | once | [flat](notes/flat.md) |
 | A private value shows as the middle of a slider, which looks like a value (38) | none | once | [private-profiles](notes/private-profiles.md) |
+| A press shows only after the answer of the server if a part of the page gets the list, or names from `nameOf` (`find-a-date`) | draw the list in the page | twice | [find-a-date](notes/find-a-date.md) |
+| A button that becomes `disabled` after its press loses the focus of the keyboard (`four-in-a-row`) | refuse in the handler instead | once | [four-in-a-row](notes/four-in-a-row.md) |
+| "This action is not allowed by the space's policy." for a field that sends its row in the event (`quiz-night`), while `cf test` passes. The cause is not known | take the row from `filter(…).map(…)`, or find it in the handler | once | [keep-in-touch](notes/keep-in-touch.md) |
 
 ### Styles
 
@@ -1218,6 +1305,8 @@ documents only.
 | `refused("role")` fails if the handler throws first | send an event that the handler accepts | once | [v38-39](notes/v38-39.md) |
 | `control("region", …)` does not find a labeled `section` | none | once | [p5b](notes/p5b.md) |
 | A test has to write out a field with a default in a starting row | write it | once | [v26-27](notes/v26-27.md) |
+| `cf test` passed a version of `family-tree` that the server refused with `work budget exhausted` | install before a commit | once | [keep-in-touch](notes/keep-in-touch.md) |
+| `deno check` knows `refused` after `sends` and `reviews` and not after `presses`, which the compiler accepts. `base/pattern-language/src/testing.ts` lacks it | nothing; the test runs | twice, and read | [b38-39](notes/b38-39.md) |
 
 ### People and privacy
 
@@ -1241,6 +1330,8 @@ section](#security-and-privacy).
 | The button "Public profile" shows "Membership change unavailable" in a space made with `cf create`. `ui/src/v2/components/access.ts:34` | `cf` | twice | [b21-22](notes/b21-22.md) |
 | Nobody can remove or empty an older private row while the group of its readers has a member who came later (36). Ben writes a private note, an owner adds Ada to `children`, and Ben's removal is refused with `policy`, until Ada leaves the group. Cause: the note keeps the readers that it got when it was written. Reading it makes the removal private to them, and the removal has to fit the list, whose readers now include Ada (`admit`, `core/exec/src/runtime/machine/state.rs:1384` and `:1558`). LABEL-47 treats a removal as a write of the list, but the proposed §8.12.5 in `commonfabric/specs` #173, which is open, does not ask for this refusal: for a list that may hide rows, the removal has to fit the readers of the row, here Ben alone. LABEL-131 speaks only of replaced values. The open #11828 adds a check of the row's readers; its description names no repair of this case | the owner takes the new member out, the writer removes the note, and the owner adds the member again. The page of 36 says so | in a browser and repeated with the test of 36; the cause is read | [w3](notes/w3.md) |
 | Two people who remove the same thing: one reads "What this action needs does not exist" (28). The refusal comes before the handler runs, so its own message never appears (`moving-boxes`) | none | once each | [v28-30](notes/v28-30.md), [vp9](notes/vp9.md) |
+| A handler that reads a private list before it pushes fixes the readers of that moment. Whoever joins the role later cannot open the page, and the next press is refused (`wish-list`) | push without reading, and let the last row of a person count | twice | [wish-list](notes/wish-list.md) |
+| `WriteAuthorizedBy` on the list of a role limits handlers and does not stop `cf bind` (`wish-list`) | nothing; an owner can do it | once | [wish-list](notes/wish-list.md) |
 
 ### Presence
 
@@ -1365,6 +1456,12 @@ against a server that others use.
    recover` after reading what it had opened. If `once` sends the opening as an
    event of its own, as in `flat-hunt`, an undo of the last answer leaves it
    open. That event needs `RequiresOwner`, or a friend can send it and undo it.
+
+   A rule "whoever is A cannot become B" does not hold either. In `wish-list` a
+   writer undid the event "It is my birthday", became a guest and read who gives
+   what. The pattern now lets a guest admit each further guest. An owner still
+   gets in: they undid the first guest's event with `cf undo --sender`, and were
+   the first guest themselves. Run once each, on a server.
 5. **Any member can read a row of a list that no page shows, if they have its
    address.** `flat-hunt` keeps its closed ratings in a list without a label,
    which no output, no view and no handler behind a button reads. `cf read
@@ -1410,6 +1507,14 @@ against a server that others use.
 
 ### What a pattern can give away without an error
 
+- **That something private has changed.** Each answer of `cf read` has the
+  `position` of the space, which grows with each event. Whoever finds a public
+  list unchanged and the number higher knows that somebody did something, and
+  not what. Run (`wish-list`).
+- **A label that is missing.** `cf test` cannot state that somebody may not read
+  a list: all tests of `wish-list` passed without its label, because the page
+  had a condition too. `peek.fixture.tsx` there is a second pattern that shows
+  it. Run.
 - **The order of public rows.** If 24 adds them in the order of the draw, the
   next row is the answer. No label covers the order of a loop. Run.
 - **Starting rows** can be read by every reader of the space, and their list

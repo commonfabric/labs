@@ -27,6 +27,13 @@ export interface State {
   // What this tab shows, and what it has typed.
   vehicle: PerSession<Default<Vehicle, "Car">>;
   selected: PerSession<Service | undefined>;
+
+  /**
+   * What the date field shows: the day from when the service was selected. A day
+   * that comes back into the field while somebody types would make it begin the
+   * year again.
+   */
+  shownDay: PerSession<Default<string, "">>;
   asking: PerSession<Default<boolean, false>>;
   typed: PerSession<Default<string, "">>;
 }
@@ -85,6 +92,8 @@ export const finish = handler<{ service: Service }, State>(
     s.last = { service, day: service.day, at: service.at };
     service.day = day;
     service.at = at;
+    // The date field would still show the day before.
+    if (s.selected === service) s.selected = undefined;
   },
 );
 
@@ -93,12 +102,14 @@ export const undo = handler<void, State>((_, s) => {
   if (last === undefined) return;
   last.service.day = last.day;
   last.service.at = last.at;
+  if (s.selected === last.service) s.selected = undefined;
   s.last = undefined;
 });
 
 export const select = handler<{ service: Service | undefined }, State>(
   ({ service }, s) => {
     s.selected = service;
+    s.shownDay = service?.day ?? "";
     s.asking = false;
   },
 );
@@ -166,14 +177,16 @@ export const add = handler<{ name: string }, State>(
     // The page computes with each service, and its work has a limit.
     const count = s.services.filter((row) => row.vehicle === s.vehicle).length;
     if (count >= 20) throw new Error("A vehicle has space for 20 services.");
+    const day = dateOf(utcDay).toString();
     s.services.push({
       vehicle: s.vehicle,
       name: name.trim(),
       months: 12,
-      day: dateOf(utcDay).toString(),
+      day,
       at: kmOf(s.readings, s.vehicle),
     });
     s.selected = s.services.at(-1);
+    s.shownDay = day;
     s.asking = false;
   },
 );

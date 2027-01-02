@@ -55,8 +55,9 @@ export interface State extends People {
   /** The moment that this tab shows. */
   open: PerSession<Moment | undefined>;
 
-  /** The story that this tab has typed and not saved yet. */
+  /** The story that this tab has typed and not saved yet, and its moment. */
   draft: PerSession<string | undefined>;
+  draftFor: PerSession<Moment | undefined>;
 }
 
 /** The sender's own row, without which nothing can be added. */
@@ -118,7 +119,6 @@ export const addMoment = handler<{ title: string }, State>(
     if (title.trim() === "") throw new Error("Say what happened.");
     s.moments.push({ title: title.trim(), scene: "lake" });
     s.open = s.moments.at(-1);
-    s.draft = undefined;
   },
 );
 
@@ -138,12 +138,10 @@ export const removeMoment = handler<{ moment: Moment }, State>(
 
 export const look = handler<{ moment: Moment }, State>(({ moment }, s) => {
   s.open = moment;
-  s.draft = undefined;
 });
 
 export const close = handler<void, State>((_, s) => {
   s.open = undefined;
-  s.draft = undefined;
 });
 
 /** Turns to the next moment, or to the one before with -1. */
@@ -152,11 +150,15 @@ export const turn = handler<{ by: number }, State>(({ by }, s) => {
   const count = s.moments.length;
   if (place < 0) return;
   s.open = s.moments.at((place + by + count) % count);
-  s.draft = undefined;
 });
 
+/**
+ * Keeps the moment with the draft, so that the story waits there while somebody
+ * looks at other moments. A new story for another moment takes its place.
+ */
 export const typeStory = handler<{ value: string }, State>(({ value }, s) => {
   s.draft = value;
+  s.draftFor = s.open;
 });
 
 /**
@@ -169,7 +171,7 @@ export const typeStory = handler<{ value: string }, State>(({ value }, s) => {
 export const tell = handler<{ moment: Moment }, State>(
   ({ moment }, s, { issuer }) => {
     // The second of two quick presses finds no draft.
-    if (s.draft === undefined) return;
+    if (s.draft === undefined || s.draftFor !== moment) return;
     const me = member(s.people, issuer);
     const words = s.draft.trim();
     const mine = s.stories.find((t) => t.moment === moment && t.by === me);

@@ -7,7 +7,7 @@ reason: "Notes that an author or a tester took while the learning examples were 
 
 # How new readers got on with the material
 
-Fifteen agents that had not seen the pattern language each wrote one pattern on
+Twenty-five agents that had not seen the pattern language each wrote one pattern on
 January 2, 2027, with tests, and recorded every run of `cf test`. Some could read
 the learning examples and the rest of the documentation. The others had the
 documentation and all patterns outside `patterns/examples/learn/`. No run used a
@@ -52,6 +52,34 @@ The tests of e1 passed at the third run. It then used eight runs to try its page
 with the entries of two years. Over all rounds, the six readers without the
 examples had 9 to 21 runs that did not compile, 15.5 on average. The six with
 `REFUSALS.md`, `day-plan` and `moving-boxes` had 1 to 8, on average 3.3.
+
+The fourth round were ten readers with the examples. Each wrote one of the later
+practice patterns, and then used it in a browser. The numbers are from before the
+browser.
+
+| Pattern | Runs | Did not compile |
+| --- | ---: | ---: |
+| `keep-in-touch` | 2 | 0 |
+| `four-in-a-row` | 3 | 1 |
+| `tasting-notes` | 5 | 2 |
+| `find-a-date` | 5 | 2 |
+| `school-timetable` | 6 | 3 |
+| `meter-readings` | 7 | 4 |
+| `job-hunt` | 7 | 3 |
+| `our-cat` | 8 | 4 |
+| `wish-list` | 8 | 4 |
+| `interview-practice` | 12 | 9 |
+
+That is 3.2 on average. In `interview-practice` six of the nine had one cause that
+`REFUSALS.md` did not name: `generateText` in a `map` under a constant. Three
+readers lost a run to `align-content`. After these ten, both are on the page.
+
+Then each pattern was checked by the writer of another one. Every check found
+at least one fault that the writer had missed with all tests passing and after use
+in a browser: an answer lost when the host settles the date (`find-a-date`), a line
+saved with the wrong friend (`keep-in-touch`), a use of gas that was "150% more"
+because a year was compared with four weeks (`meter-readings`), wrong days from a
+date field (`job-hunt`).
 
 All three readers of "Our cat" wrote the same hole, and no test or message showed
 it: one `remove` handler took several optional entries and checked the author of

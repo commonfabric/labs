@@ -290,7 +290,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                       <input
                         aria-label="Last done on"
                         type="date"
-                        value={row.service.day}
+                        value={s.shownDay}
                         onChange={(e) =>
                           setDay(s)({ service: row.service, value: e.value })}
                       />

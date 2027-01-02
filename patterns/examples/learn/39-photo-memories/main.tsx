@@ -95,8 +95,9 @@ export default pattern((s: PatternState<State>, { viewer }) => {
   const photos = s.photos.filter((p) => p.moment === s.open);
   const told = s.stories.filter((t) => t.moment === s.open);
   const mine = told.find((t) => t.by.principal === viewer);
-  const writing = mine === undefined || s.draft !== undefined;
-  const text = s.draft ?? "";
+  const draft = s.draftFor === s.open ? s.draft : undefined;
+  const writing = mine === undefined || draft !== undefined;
+  const text = draft ?? "";
 
   const show = look(s);
   const go = turn(s);
@@ -135,6 +136,13 @@ export default pattern((s: PatternState<State>, { viewer }) => {
             profile={s.profile}
             join={join(s)}
           />
+
+          {s.draft !== undefined && s.draftFor !== undefined &&
+            s.draftFor !== s.open && (
+            <p role="status" aria-label="Not saved yet" style={QUIET}>
+              Your story about “{s.draftFor.title}” is not saved yet.
+            </p>
+          )}
 
           {open === undefined && (
             <section aria-label="Moments" style={GRID}>
@@ -292,7 +300,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                   {/* Nothing is left to save after the first of two quick presses. */}
                   <button
                     type="submit"
-                    disabled={s.draft === undefined}
+                    disabled={draft === undefined}
                     style={SUBMIT}
                     onClick={() =>
                       keep({ moment: open })}

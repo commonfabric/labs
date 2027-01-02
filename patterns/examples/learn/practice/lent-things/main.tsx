@@ -21,6 +21,8 @@ import {
 } from "@commonfabric/pattern-language";
 import {
   cardStyle,
+  dateText,
+  dayStyle,
   gapStyle,
   lastLineStyle,
   lineStyle,
@@ -40,6 +42,14 @@ interface State {
   // What this tab has typed into the sentence at the top.
   what: PerSession<Default<string, "">>;
   to: PerSession<Default<string, "">>;
+
+  /**
+   * The card with an open date field, and the day from when it was opened. The
+   * field goes on showing that day. One that comes back while somebody types
+   * would make it begin the year again.
+   */
+  changing: PerSession<Loan | undefined>;
+  shownDay: PerSession<Default<string, "">>;
 }
 
 /** The date of a day that is counted from January 1, 1970. */
@@ -86,6 +96,11 @@ const clearSentence = handler<void, State>((_, s) => {
   if (s.what.trim() === "" || s.to.trim() === "") return;
   s.what = "";
   s.to = "";
+});
+
+const change = handler<{ loan: Loan }, State>(({ loan }, s) => {
+  s.changing = loan;
+  s.shownDay = loan.since;
 });
 
 /** While a person types the year 2026, the field sends the years 2, 20 and 202. */
@@ -199,16 +214,31 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                   <span style={mutedStyle}>Lent to</span>
                   <span style={wrapStyle}>{loan.to}</span>
                 </div>
-                <label style={lineStyle}>
+                <div style={lineStyle}>
                   <span style={mutedStyle}>Since</span>
-                  <input
-                    aria-label={`Day when ${loan.what} left`}
-                    type="date"
-                    style="min-width:0;padding:0;border:0;background:transparent;color:inherit;font-size:1rem"
-                    value={loan.since}
-                    onChange={(e) => setSince(s)({ loan, date: e.value })}
-                  />
-                </label>
+                  {loan === s.changing
+                    ? (
+                      <input
+                        aria-label={`Day when ${loan.what} left`}
+                        type="date"
+                        style={dayStyle}
+                        value={s.shownDay}
+                        onChange={(e) => setSince(s)({ loan, date: e.value })}
+                      />
+                    )
+                    : (
+                      <button
+                        type="button"
+                        aria-label={`${
+                          dateText(loan.since)
+                        }, change the day when ${loan.what} left`}
+                        style={`${dayStyle};text-align:left;text-decoration:underline dotted;cursor:pointer`}
+                        onClick={() => change(s)({ loan })}
+                      >
+                        {dateText(loan.since)}
+                      </button>
+                    )}
+                </div>
                 {/* On two sides, so a double click never presses both. */}
                 {loan.back
                   ? (

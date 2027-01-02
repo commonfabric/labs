@@ -202,6 +202,25 @@ export const gone = test("the owner goes on without somebody", (t) => {
   ];
 });
 
+export const unsent = test("a number stays with its question", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const quiz = QuizNight({ readers: [] });
+  return [
+    ada.sends(quiz.join, { name: "Ada" }),
+    ben.sends(quiz.join, { name: "Ben" }),
+    ben.fills(field("Your answer"), "1500"),
+    ben.sees(field("Your answer").value, "1500"),
+    ada.fills(field("Your answer"), "1700"),
+    ada.presses(button("Lock it in")),
+    ada.presses(button("Go on without Ben")),
+    ada.presses(button("Next question")),
+    ben.sends(quiz.join, { name: "Ben" }),
+    ben.sees(field("Your answer").value, ""),
+    ben.sees(button("Lock it in").disabled, true),
+  ];
+});
+
 export const waiting = test("going on without the last one opens", (t) => {
   const ada = t.owner("Ada");
   const ben = t.writer("Ben");

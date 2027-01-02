@@ -39,6 +39,32 @@ export const stories = test("tells one moment in the words of two", (t) => {
   ];
 });
 
+export const drafts = test("keeps a story that is not saved yet", (t) => {
+  const ada = t.owner("Ada");
+  const album = PhotoMemories({});
+  return [
+    ada.sends(album.join, { name: "Ada" }),
+    ada.presses(button("Open Soup after the rain")),
+    ada.fills(field("Your story"), "The pot fell over twice."),
+    ada.lacks(control("status", "Not saved yet")),
+    ada.presses(button("All moments")),
+    ada.sees(
+      control("status", "Not saved yet").textContent,
+      "Your story about “Soup after the rain” is not saved yet.",
+    ),
+    ada.presses(button("Open Fog on the first morning")),
+    ada.sees(field("Your story").value, ""),
+    ada.presses(button("Next")),
+    ada.presses(button("Next")),
+    ada.sees(field("Your story").value, "The pot fell over twice."),
+    ada.presses(button("Save your story")),
+    ada.sees(album.stories, [{
+      text: "The pot fell over twice.",
+      moment: { title: "Soup after the rain" },
+    }]),
+  ];
+});
+
 export const photos = test("adds the pictures among the files", (t) => {
   const ada = t.owner("Ada");
   const ben = t.writer("Ben");

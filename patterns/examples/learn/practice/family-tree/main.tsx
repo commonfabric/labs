@@ -162,12 +162,34 @@ export default pattern((s: PatternState<State>) => {
                       ? "Begin with yourself"
                       : question(s.people, role)}
                   </h2>
-                  <cf-message-input
-                    aria-label="Name and year"
-                    placeholder="Hanne Lund, 1929"
-                    buttonText="Add"
-                    oncf-send={(e) => add(s)({ text: e.message })}
-                  />
+                  {
+                    /* The question about the parents of somebody has a field
+                      for each child. With one field for all, a name that is not
+                      sent yet would stay there, and answer the next question. */
+                  }
+                  {role?.kind !== "parent"
+                    ? (
+                      <cf-message-input
+                        aria-label="Name and year"
+                        placeholder="Hanne Lund, 1929"
+                        buttonText="Add"
+                        oncf-send={(e) => add(s)({ text: e.message })}
+                      />
+                    )
+                    : (
+                      <div>
+                        {s.people.map((one) =>
+                          one.id === role.child && (
+                            <cf-message-input
+                              aria-label="Name and year"
+                              placeholder="Hanne Lund, 1929"
+                              buttonText="Add"
+                              oncf-send={(e) => add(s)({ text: e.message })}
+                            />
+                          )
+                        )}
+                      </div>
+                    )}
                   {
                     /* Closed at first. This form takes the place of the button
                       that opened it, and a second quick press would choose
@@ -208,21 +230,30 @@ export default pattern((s: PatternState<State>) => {
               )
               : (
                 <div style={formStyle}>
-                  <div style="display:grid;grid-template-columns:minmax(0, 1fr) 4rem;gap:0.75rem">
-                    <input
-                      aria-label="Name"
-                      style={inputStyle}
-                      value={person.name}
-                      onChange={(e) => rename(s)({ id, name: e.value })}
-                    />
-                    <input
-                      aria-label="Year of birth"
-                      placeholder="Year"
-                      style={inputStyle}
-                      value={yearOf(person.born)}
-                      onChange={(e) => setBorn(s)({ id, year: e.value })}
-                    />
-                  </div>
+                  {
+                    /* One person at most, so that each has fields of their own.
+                      If somebody removes this person while another one types, the
+                      name goes with the field, and not to the next person. */
+                  }
+                  {s.people.filter((one) => one.id === id).map((one) => (
+                    <div style="display:grid;grid-template-columns:minmax(0, 1fr) 4rem;gap:0.75rem">
+                      <input
+                        aria-label="Name"
+                        style={inputStyle}
+                        value={one.name}
+                        onChange={(e) =>
+                          rename(s)({ id: one.id, name: e.value })}
+                      />
+                      <input
+                        aria-label="Year of birth"
+                        placeholder="Year"
+                        style={inputStyle}
+                        value={yearOf(one.born)}
+                        onChange={(e) =>
+                          setBorn(s)({ id: one.id, year: e.value })}
+                      />
+                    </div>
+                  ))}
                   {relatives.map(({ one, tie }) => (
                     <div style={rowStyle}>
                       <span style={wrapStyle}>

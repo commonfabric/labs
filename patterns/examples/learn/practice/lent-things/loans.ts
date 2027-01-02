@@ -72,6 +72,10 @@ export const lastLineStyle =
 export const lineStyle =
   "display:grid;grid-template-columns:3.5rem minmax(0, 1fr);align-items:baseline;gap:0.5rem;padding-bottom:0.25rem;border-bottom:1px solid var(--cf-theme-color-border)";
 
+/** The day on a card, which is a button or a field. */
+export const dayStyle =
+  "min-width:0;padding:0;border:0;background:transparent;color:inherit;font-family:inherit;font-size:1rem";
+
 export const wrapStyle = "min-width:0;overflow-wrap:anywhere";
 export const mutedStyle = "color:var(--cf-theme-color-text-muted)";
 
@@ -86,3 +90,10 @@ export const gapStyle =
 /** The colors of a cf-button, for the button that sends the form. */
 export const submitStyle =
   "padding:0.5rem 0.5625rem;border:0;border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-primary);color:var(--cf-theme-color-primary-foreground);font-family:inherit;font-size:0.8125rem;font-weight:500;cursor:pointer";
+
+/** Such as "Jun 24, 2027". */
+export function dateText(day: string): string {
+  const date = Temporal.PlainDate.from(day);
+  const names = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
+  return `${names[date.month - 1] ?? ""} ${date.day}, ${date.year}`;
+}
