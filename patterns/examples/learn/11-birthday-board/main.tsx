@@ -106,18 +106,16 @@ function birthDate(text: string, utcDay: number) {
   return born.year < 1900 ? undefined : born;
 }
 
-interface Entry {
-  name: string;
-  born: string;
-  showAge: boolean;
-}
-
-const add = handler<Entry, State>((e, s, { utcDay }) => {
+/**
+ * The button sends no values. What the page shows can lack the last key if
+ * somebody presses right after typing it, and the fields in `s` have it.
+ */
+const add = handler<void, State>((_, s, { utcDay }) => {
   // The second of two quick presses finds the form empty.
-  if (e.name === "" && e.born === "") return;
-  const name = e.name.trim();
+  if (s.name === "" && s.born === "") return;
+  const name = s.name.trim();
   if (name === "") throw new Error("Whose birthday is it?");
-  const born = birthDate(e.born, utcDay);
+  const born = birthDate(s.born, utcDay);
   if (born === undefined) {
     throw new Error("Choose a day up to today, and write the whole year.");
   }
@@ -125,7 +123,7 @@ const add = handler<Entry, State>((e, s, { utcDay }) => {
     name,
     month: born.month,
     day: born.day,
-    year: e.showAge ? born.year : undefined,
+    year: s.showAge ? born.year : undefined,
   });
 });
 
@@ -347,8 +345,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
             {/* A press, or Enter in a field, also submits the form. */}
             <button
               type="submit"
-              onClick={() =>
-                add(s)({ name: s.name, born: s.born, showAge: s.showAge })}
+              onClick={add(s)}
               style="justify-self:start;padding:0.5rem 1rem;border:none;border-radius:var(--cf-theme-border-radius);font-weight:600;background-color:var(--cf-theme-color-accent);color:var(--cf-theme-color-accent-foreground)"
             >
               Add birthday
