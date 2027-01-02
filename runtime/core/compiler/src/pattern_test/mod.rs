@@ -92,7 +92,7 @@ pub fn compile_test_bundle(
     })?
 }
 
-/// Reads a test's local sources and shared system modules in patterns.
+/// Reads a test's local sources and the modules that directories in patterns share.
 pub fn compile_test_file(path: impl AsRef<Path>) -> std::result::Result<TestPlan, Vec<Diagnostic>> {
     let path = path.as_ref();
     let entry = path
@@ -112,6 +112,7 @@ pub fn compile_test_file(path: impl AsRef<Path>) -> std::result::Result<TestPlan
         [
             p.join("system/cfc/trusted-surfaces"),
             p.join("system/fabrifile"),
+            p.join("examples/learn"),
         ]
     });
     let allowed = |path: &Path| {

@@ -47,6 +47,44 @@ fn check_tests_compiles_every_scenario_without_running_it() {
     assert!(errors.contains("second.test.tsx:17:"), "{errors}");
 }
 
+/// The learning examples share helpers and build on each other. Other siblings
+/// of a test stay outside its bundle.
+#[test]
+fn check_tests_admits_the_sources_that_learning_examples_share() {
+    let dir = Temp::new("test-learn");
+    let learn = dir.0.join("patterns/examples/learn");
+    let other = dir.0.join("patterns/examples/other");
+    let source = include_str!("fixtures/pattern-test/main.test.ts")
+        .replace("./main.tsx", "../shared/main.tsx");
+    for root in [&learn, &other] {
+        fs::create_dir_all(root.join("shared")).unwrap();
+        fs::create_dir_all(root.join("first")).unwrap();
+        fs::write(
+            root.join("shared/main.tsx"),
+            include_str!("fixtures/pattern-test/main.tsx"),
+        )
+        .unwrap();
+        fs::write(root.join("first/main.test.ts"), &source).unwrap();
+    }
+    let check = |root: &Path| {
+        Command::new(BIN)
+            .arg("--check-tests")
+            .arg(root.join("first/main.test.ts"))
+            .output()
+            .unwrap()
+    };
+    let admitted = check(&learn);
+    assert!(
+        admitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&admitted.stderr)
+    );
+    let refused = check(&other);
+    assert!(!refused.status.success());
+    let errors = String::from_utf8_lossy(&refused.stderr);
+    assert!(errors.contains("outside test bundle"), "{errors}");
+}
+
 struct Temp(PathBuf);
 
 impl Temp {
