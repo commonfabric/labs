@@ -1558,7 +1558,7 @@ These are refusals of the server, which `cf test` repeats.
 ## Accepted by the compiler, and wrong in the browser
 
 `cf test` passes for these, except where the table says that it can show the
-fault. The last column names the file in `docs/plans/learning-examples/notes/`
+fault. The last column names the file in `docs/history/plans/learning-examples/notes/`
 that describes the case. Each of them was seen in a second run.
 
 | What you see                                                                                             | Cause, and what to write                                                                                                                                                                                                                                                                                                                                                                                                                                          | Notes                                 |
