@@ -182,7 +182,7 @@ export const profiles = test("a neighbor appears as in their profile", (t) => {
   const shed = ToolLibrary({ profile });
   return [
     ada.sends(profile.rename, { displayName: "Ada" }),
-    ada.presses(button("Borrow and lend as Ada", shed)),
+    ada.sends(shed.join, {}),
     ada.presses(button("Borrow: Hand saw", shed)),
     ada.sends(profile.rename, { displayName: "Ada L." }),
     ben.sees(shed.tools, (all) => all[2].holder === "Ada L."),

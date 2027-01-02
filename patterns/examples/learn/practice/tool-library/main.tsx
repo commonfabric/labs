@@ -17,7 +17,8 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import { join, nameIn, nameOf } from "../../people.ts";
+import { Join } from "../../join.tsx";
+import { join, nameOf, type Person } from "../../people.ts";
 import {
   add,
   borrow,
@@ -44,9 +45,13 @@ import {
   wrap,
 } from "./styles.ts";
 
+/** The names of some people, or an empty text for none. */
+function namesOf(people: Person[]): string {
+  return people.map((p) => nameOf(p)).join(", ");
+}
+
 export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   const me = s.people.find((p) => p.principal === viewer);
-  const ownName = nameIn(s.profile, viewer);
   const role = myRole();
   const canWrite = role === "owner" || role === "writer";
 
@@ -56,17 +61,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
     const line = s.loans.filter((l) => l.tool === tool);
     const loan = line.find((l) => l.since !== undefined);
     const waiting = line.filter((l) => l.since === undefined);
-    const names = waiting.map((l) => {
-      const person = s.people.find((p) => p.principal === l.by);
-      return person === undefined ? "" : nameOf(person);
-    });
-    const holder = s.people.find((p) =>
-      loan !== undefined && p.principal === loan.by
-    );
     const ownership = s.owners.find((o) => o.tool === tool);
-    const owner = s.people.find((p) =>
-      ownership !== undefined && p.principal === ownership.by
-    );
     const left = loan === undefined
       ? 0
       : daysLeft(loan.since ?? utcDay, tool.days, utcDay);
@@ -76,11 +71,17 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
       tool,
       loan,
       left,
-      holder: holder === undefined ? "" : nameOf(holder),
+      holder: s.people.filter((p) =>
+        loan !== undefined && p.principal === loan.by
+      ),
       holding: loan !== undefined && loan.by === viewer,
-      owner: owner === undefined ? "" : nameOf(owner),
+      owner: s.people.filter((p) =>
+        ownership !== undefined && p.principal === ownership.by
+      ),
       own: ownership !== undefined && ownership.by === viewer,
-      waiting: names.join(", "),
+      waiting: waiting.flatMap((l) =>
+        s.people.filter((p) => p.principal === l.by)
+      ),
       place: waiting.find((l) => l.by === viewer),
       ahead,
       turn: loan === undefined || ahead < 0
@@ -89,7 +90,9 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
     };
   });
   const shown = all.filter((t) => !t.tool.home || t.loan !== undefined);
-  const free = shown.filter((t) => t.loan === undefined && t.waiting === "");
+  const free = shown.filter((t) =>
+    t.loan === undefined && t.waiting.length === 0
+  );
   const borrowed = all.filter((t) => t.holding)
     .toSorted((a, b) => a.left - b.left);
   const first = borrowed.at(0);
@@ -104,7 +107,15 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   const forget = remove(s);
 
   return {
-    tools: all,
+    tools: all.map((t) => ({
+      tool: t.tool,
+      left: t.left,
+      holder: namesOf(t.holder),
+      owner: namesOf(t.owner),
+      waiting: namesOf(t.waiting),
+      ahead: t.ahead,
+      turn: t.turn,
+    })),
     loans: s.loans,
     shown: shown.map((t) => t.tool.name),
     join: joinHere,
@@ -131,36 +142,26 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
           {!canWrite && (
             <p style={`margin:0;${quiet}`}>You can look, but not borrow.</p>
           )}
-          {canWrite && me === undefined && (
-            <div style={column}>
-              {ownName !== "" && (
-                <div>
-                  <cf-button
-                    color="primary"
-                    variant="solid"
-                    size="lg"
-                    onClick={() => joinHere({})}
-                  >
-                    Borrow and lend as {ownName}
-                  </cf-button>
-                </div>
-              )}
-              <cf-message-input
-                aria-label="Your name"
-                placeholder={ownName === ""
-                  ? "What do the neighbors call you?"
-                  : "Or under another name"}
-                buttonText="Join"
-                oncf-send={(e) =>
-                  joinHere({ name: e.message })}
-              />
-            </div>
-          )}
+          <Join
+            why="Join to borrow and lend. The neighbors see your name."
+            people={s.people}
+            profile={s.profile}
+            join={joinHere}
+          />
 
           <section aria-label="Tools" style={wall}>
             {shown.map((t) => {
+              // A button takes only values that everybody here may read, so
+              // they come before the names, which can be private.
+              const borrowLabel = `Borrow: ${t.tool.name}`;
+              const haveLabel = `I have it now: ${t.tool.name}`;
+              const lineLabel = `Get in line: ${t.tool.name}`;
+              const backLabel = `It is back: ${t.tool.name}`;
+              const leaveLabel = `Leave the line: ${t.tool.name}`;
+              const atHome = t.tool.home;
               const loan = t.loan;
               const place = t.place;
+              const isFree = loan === undefined && t.waiting.length === 0;
               return (
                 <div style={board}>
                   <div style="display:flex;justify-content:center;color:var(--cf-theme-color-primary)">
@@ -183,13 +184,17 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                   </div>
                   <strong style={wrap}>{t.tool.name}</strong>
                   <span style={`${quiet};${wrap}`}>
-                    {t.owner === "" ? "From the shed" : `Belongs to ${t.owner}`}
+                    {t.owner.length === 0
+                      ? "From the shed"
+                      : `Belongs to ${namesOf(t.owner)}`}
                   </span>
                   <div style={loanText}>
                     <span style={wrap}>
                       {loan !== undefined
-                        ? `${t.holding ? "You have" : `${t.holder} has`} it`
-                        : t.waiting !== ""
+                        ? `${
+                          t.holding ? "You have" : `${namesOf(t.holder)} has`
+                        } it`
+                        : !isFree
                         ? "Back in the shed"
                         : t.tool.days === 1
                         ? "Free for 1 day"
@@ -200,23 +205,25 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                         {dueText(t.left)}
                       </span>
                     )}
-                    {t.waiting !== "" && (
-                      <span style={`${quiet};${wrap}`}>Next: {t.waiting}</span>
+                    {t.waiting.length > 0 && (
+                      <span style={`${quiet};${wrap}`}>
+                        Next: {namesOf(t.waiting)}
+                      </span>
                     )}
                     {t.turn !== "" && <span style={wrap}>{t.turn}</span>}
-                    {t.tool.home && (
+                    {atHome && (
                       <span style={wrap}>
-                        Goes home to {t.owner} after that
+                        Goes home to {namesOf(t.owner)} after that
                       </span>
                     )}
                   </div>
                   {me !== undefined && (
                     <div style={buttons}>
                       <div>
-                        {loan === undefined && t.waiting === "" && !t.own && (
+                        {isFree && !t.own && (
                           <cf-button
                             color="primary"
-                            aria-label={`Borrow: ${t.tool.name}`}
+                            aria-label={borrowLabel}
                             onClick={() => take({ tool: t.tool })}
                           >
                             Borrow
@@ -225,18 +232,17 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                         {loan === undefined && t.ahead === 0 && (
                           <cf-button
                             color="primary"
-                            aria-label={`I have it now: ${t.tool.name}`}
+                            aria-label={haveLabel}
                             onClick={() => take({ tool: t.tool })}
                           >
                             I have it now
                           </cf-button>
                         )}
-                        {!t.holding && !t.own && !t.tool.home &&
-                          place === undefined &&
-                          (loan !== undefined || t.waiting !== "") && (
+                        {!t.holding && !t.own && !atHome &&
+                          place === undefined && !isFree && (
                           <cf-button
                             variant="outline"
-                            aria-label={`Get in line: ${t.tool.name}`}
+                            aria-label={lineLabel}
                             onClick={() => take({ tool: t.tool })}
                           >
                             Get in line
@@ -247,8 +253,9 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                         {loan !== undefined && (t.holding || t.own) && (
                           <cf-button
                             variant="outline"
-                            aria-label={`It is back: ${t.tool.name}`}
-                            onClick={() => back({ loan })}
+                            aria-label={backLabel}
+                            onClick={() =>
+                              back({ loan })}
                           >
                             It is back
                           </cf-button>
@@ -257,7 +264,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                           (loan === undefined || !t.own) && (
                           <cf-button
                             variant="ghost"
-                            aria-label={`Leave the line: ${t.tool.name}`}
+                            aria-label={leaveLabel}
                             onClick={() => back({ loan: place })}
                           >
                             Leave the line
@@ -341,7 +348,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
               <details>
                 <summary>Is something in the shed yours?</summary>
                 <div style="display:flex;flex-wrap:wrap;gap:0.5rem;padding:0.75rem 0">
-                  {all.filter((t) => t.owner === "").map((t) => (
+                  {all.filter((t) => t.owner.length === 0).map((t) => (
                     <button
                       type="button"
                       aria-label={`Mine: ${t.tool.name}`}
