@@ -36,8 +36,9 @@ export type Book = Default<Page[], [
   },
 ]>;
 
-/** The model gets this many characters from the end of the story. */
+/** The model gets at most this much from the end of the story. */
 export const LOOK_BACK = 4000;
+export const LOOK_BACK_PAGES = 12;
 
 /** A page that is longer does not fit the book. */
 const LONGEST = 1200;

@@ -181,3 +181,35 @@ export const longStories = test("sends the end of a long story", (t) => {
     ada.sees(long.asksForQuietEnd, true),
   ];
 });
+
+export const manyPages = test("sends the last pages of a long book", (t) => {
+  const ada = t.owner("Ada");
+  const page = BedtimeStory({
+    name: "Mo",
+    animal: "fox",
+    trait: "sings",
+    evening: 2,
+    book: [
+      { text: "1", teller: "family", evening: 1, out: false },
+      { text: "2", teller: "family", evening: 1, out: false },
+      { text: "3", teller: "family", evening: 1, out: false },
+      { text: "4", teller: "family", evening: 1, out: false },
+      { text: "5", teller: "family", evening: 1, out: false },
+      { text: "6", teller: "family", evening: 1, out: false },
+      { text: "7", teller: "family", evening: 1, out: false },
+      { text: "8", teller: "family", evening: 1, out: false },
+      { text: "9", teller: "family", evening: 1, out: false },
+      { text: "10", teller: "family", evening: 1, out: false },
+      { text: "11", teller: "family", evening: 1, out: false },
+      { text: "12", teller: "family", evening: 1, out: false },
+      { text: "13", teller: "family", evening: 1, out: false },
+    ],
+  });
+  return [
+    ada.presses(button("Let the model go on")),
+    ada.sees(
+      page.asked,
+      "The hero is a fox named Mo: sings\n\nThe story so far:\n\n2\n\n3\n\n4\n\n5\n\n6\n\n7\n\n8\n\n9\n\n10\n\n11\n\n12\n\n13",
+    ),
+  ];
+});

@@ -29,6 +29,7 @@ import {
   fits,
   instructions,
   LOOK_BACK,
+  LOOK_BACK_PAGES,
   type Page,
   storySoFar,
 } from "./story.ts";
@@ -62,7 +63,8 @@ function storyNow(s: PatternState<State>): string {
     s.name,
     s.animal,
     s.trait,
-    pages.map((page) => page.text),
+    // Only the last ones, since a handler cannot read a book of many evenings.
+    pages.slice(-LOOK_BACK_PAGES).map((page) => page.text),
     pages.filter((page) => page.evening === s.evening).length,
   );
 }
@@ -295,9 +297,12 @@ export default pattern((s: PatternState<State>) => {
                 oncf-send={(e) => tell(s)({ line: e.message, ask: ready })}
               />
               <p style={mutedStyle}>
-                Your line goes into the book at once, and then the model of this
-                server writes the next page. It gets the hero and the last{" "}
-                {LOOK_BACK} characters of the story, and nothing else from here.
+                Your line goes into the book at once. If no page of the model is
+                on its way or waits to be read, the model of this server then
+                writes the next one. It gets the hero, at most the last{" "}
+                {LOOK_BACK}{" "}
+                characters of the story, and late in the evening the wish for a
+                quiet end.
               </p>
             </section>
           )}
