@@ -4147,7 +4147,7 @@ mod tests {
                 probe::with_failed_fullfsync(probe::FullSyncFailure::Portion, write).unwrap_err();
             assert!(
                 matches!(&error, Error::Sqlite(rusqlite::Error::SqliteFailure(error, _))
-                if error.extended_code == rusqlite::ffi::SQLITE_IOERR_WRITE),
+                if error.extended_code.get() == rusqlite::ffi::SQLITE_IOERR_WRITE),
                 "{error:?}"
             );
         };
