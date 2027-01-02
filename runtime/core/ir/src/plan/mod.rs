@@ -587,6 +587,7 @@ tagged! {
 }
 
 tagged! {
+    #[derive(Ord, PartialOrd)]
     Constant {
         0 => Value { ty: TypeId, value: Literal },
         1 => Regex { source: Text, global: bool, ignore_case: bool, multiline: bool,
@@ -601,6 +602,7 @@ tagged! {
     /// The JSON form of a type. It holds the field names and literal values
     /// that the type table omits. Another shape is named by its constant,
     /// which precedes this one.
+    #[derive(Ord, PartialOrd)]
     JsonShape {
         // Every value of a scalar or enum type, or of the type of `null`.
         0 => Scalar,
@@ -622,6 +624,7 @@ tagged! {
 }
 
 record! {
+    #[derive(Ord, PartialOrd)]
     JsonField {
         name: Text,
         shape: ConstantId,
@@ -675,6 +678,7 @@ impl Constant {
 
 tagged! {
     /// Data literals, including the values used as stored defaults.
+    #[derive(Ord, PartialOrd)]
     Literal {
         0 => Unit,
         1 => Bool { value: bool },
@@ -712,6 +716,7 @@ impl Literal {
 }
 
 record! {
+    #[derive(Ord, PartialOrd)]
     LiteralField {
         field: u32,
         value: Literal,
@@ -719,6 +724,7 @@ record! {
 }
 
 tagged! {
+    #[derive(Ord, PartialOrd)]
     VectorOrigin {
         0 => Numbers,
         1 => Model { digest: [u8; 32] },
