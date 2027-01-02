@@ -165,7 +165,7 @@ type Result<T> = std::result::Result<T, Diagnostic>;
 /// analysis budget. A malformed bundle or exhausted budget yields no report.
 pub fn analyze(compiled: &CompiledPlan, limits: Limits) -> Result<Report> {
     crate::parser_stack("plan", || {
-        let limit = limits.work_budget.min(8 << 20);
+        let limit = limits.work_budget.min(crate::limits::MAX_WORK);
         let mut budget = Budget(limit);
         let mut report = Report::default();
         let mut installed = Vec::<InstalledPlan>::new();

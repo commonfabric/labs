@@ -654,6 +654,23 @@ impl Runner<'_> {
                 snapshot.bindings(commonfabric_core_ir::identity::Id::from_bytes(instance.id))
             })
             .map_err(debug)?;
+        // A session column can itself name a row. Place it before decoding so
+        // its references settle against the same image as personal columns.
+        for (column, scope) in &plan.interface.field_scopes {
+            if *scope != Scope::PerSession {
+                continue;
+            }
+            let relation = column.relation;
+            for row in rows.iter_mut().filter(|r| r.relation == relation) {
+                let key = RowKey {
+                    relation,
+                    id: Id::from_bytes(row.row.id),
+                };
+                if let Some(own) = instance.columns.get(&(actor, key, column.field)) {
+                    directory::place_column(column, &mut row.row, own);
+                }
+            }
+        }
         let durable = LabelStore::open(&self.store).map_err(debug)?;
         let mut classes = Map::new();
         let stored = rows.iter().flat_map(|r| {
@@ -790,13 +807,6 @@ impl Runner<'_> {
         let labels = &mut self.labels;
         let world = client::materialize_with(&policy, &plan, rows, labels, &classes, missing);
         let mut world = world.map_err(|e| format!("reading the stored rows: {e:?}"))?;
-        for ((session, key, field), value) in &instance.columns {
-            if *session == actor
-                && let Some(row) = world.rows.get_mut(key)
-            {
-                row.fields.insert(*field, value.clone());
-            }
-        }
         world
             .scoped_fields
             .extend(plan.interface.field_scopes.keys().cloned());
@@ -2146,6 +2156,7 @@ impl Runner<'_> {
                 let prior = prior.remove(&key);
                 let mut fields = Map::new();
                 let mut field_labels = Map::new();
+                let mut reference_labels = Map::new();
                 let mut shared = false;
                 let mut scoped = false;
                 for (&k, v) in &row.fields {
@@ -2159,40 +2170,35 @@ impl Runner<'_> {
                             plan.interface.field_scopes.get(&column)
                     {
                         let field = &def.fields[&k];
-                        let Some(Constant::Value { value, .. }) =
-                            field.default.map(|id| &plan.constants[id.0 as usize])
-                        else {
-                            return Err("Missing scoped column default".into());
-                        };
-                        let default = commonfabric_core_exec::eval::constant_datum(
-                            value,
-                            &self.labels.public(),
-                        );
-                        let default =
-                            client::encode_field(&plan, field.ty.ty, &default).map_err(debug)?;
-                        let value = client::encode_field(&plan, field.ty.ty, v).map_err(debug)?;
-                        if set
-                            || created.contains(&key)
-                                && (value != default || v.label != row.existence)
-                        {
-                            scoped = true;
-                            if *scope == Scope::PerSession {
-                                columns.push(((actor, key.clone(), k), v.clone()));
-                            } else {
-                                personal_columns.push(((rel, id), snap.partition));
-                                flags.push((
-                                    plan.header.lineage,
-                                    directory::flag_key(&plan, &column),
-                                    key.id,
-                                    commonfabric_core_store::instances::Labeled {
-                                        value,
-                                        label: class(&v.label)?,
-                                    },
-                                ));
+                        let default = directory::column_default(&plan, field).map_err(debug)?;
+                        if set || created.contains(&key) {
+                            let value = directory::encode_column(&plan, field, v).map_err(debug)?;
+                            if set || value != default || v.label != row.existence {
+                                scoped = true;
+                                let own = commonfabric_core_store::instances::Labeled {
+                                    value,
+                                    label: class(&v.label)?,
+                                };
+                                if *scope == Scope::PerSession {
+                                    columns.push(((actor, key.clone(), k), own));
+                                } else {
+                                    personal_columns.push(((rel, id), snap.partition));
+                                    flags.push((
+                                        plan.header.lineage,
+                                        directory::flag_key(&plan, &column),
+                                        key.id,
+                                        own,
+                                    ));
+                                }
                             }
                         }
-                        fields.insert(k.0, default);
-                        field_labels.insert(k.0, class(&row.existence)?);
+                        directory::share_column(
+                            (k, field),
+                            (&mut fields, &mut field_labels),
+                            &mut reference_labels,
+                            default,
+                            class(&row.existence)?,
+                        );
                         continue;
                     }
                     shared |= set;
@@ -2205,6 +2211,9 @@ impl Runner<'_> {
                         }
                         if let Some(&label) = stored.field_labels.get(&k.0) {
                             field_labels.insert(k.0, label);
+                        }
+                        if let Some(&labels) = stored.reference_labels.get(&k.0) {
+                            reference_labels.insert(k.0, labels);
                         }
                         continue;
                     }
@@ -2239,12 +2248,13 @@ impl Runner<'_> {
                     occurrence: order.as_ref().map(|(n, _)| n.to_be_bytes().to_vec()),
                     fields,
                     field_labels,
-                    reference_labels: Map::new(),
+                    reference_labels,
                     visibility: Default::default(),
                 };
                 let relation = key.relation;
                 directory::label_absent(def, &mut stored, |field| {
-                    wished.contains(&FieldUse { relation, field })
+                    let column = FieldUse { relation, field };
+                    wished.contains(&column) || plan.interface.field_scopes.contains_key(&column)
                 });
                 records.push((rel, stored));
                 continue;
@@ -3767,22 +3777,37 @@ export const keep = test("a removed task", t => {
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
         let label = row.field_labels.get(&also).copied();
-        (row.fields.get(&also).cloned(), label)
+        let reference = row.reference_labels.get(&also).copied();
+        (row.fields.get(&also).cloned(), label, reference)
     };
     let (clear, steps) = test.steps.split_last().unwrap();
     let mut linked = None;
     for (i, step) in steps.iter().enumerate() {
         runner.step(&step.action).unwrap();
         if i == 1 {
+            let mut rows = runner.store.read(|s| s.scan_relation(key)).unwrap();
+            let mut row = rows.pop().unwrap();
+            let public = row.labels.existence;
+            row.reference_labels.insert(
+                also,
+                binding::ReferenceLabels {
+                    link: public,
+                    supplier: public,
+                    requirement: public,
+                },
+            );
+            runner.store.write(|tx| tx.upsert(key, &row)).unwrap();
             linked = Some(stored(&runner));
         }
     }
     let linked = linked.unwrap();
     assert!(matches!(linked.0, Some(Stored::Ref(_))), "{linked:?}");
+    assert!(linked.2.is_some());
     assert_eq!(stored(&runner), linked);
     // An event that writes the field replaces the reference.
     runner.step(&clear.action).unwrap();
-    assert_eq!(stored(&runner).0, None);
+    let (value, _, reference) = stored(&runner);
+    assert_eq!((value, reference), (None, None));
 }
 
 #[test]
