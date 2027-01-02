@@ -26,3 +26,5 @@ export default pattern((s: PatternState<State>) => ({
 The message speaks of callbacks and comparators, and the code has neither. The
 object is written in the attribute instead. The guide should say where its
 constant belongs, or the compiler should accept a constant made of literals.
+
+Confirmed by a second run.
