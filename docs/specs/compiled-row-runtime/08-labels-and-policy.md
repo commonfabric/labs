@@ -298,7 +298,11 @@ Checks run in four places:
   rows already stored, and the update that tightens it writes nothing into
   them. In a declaration, the current principal is whoever reads. A rule
   that names it therefore closes a row only if a value of the row brought a
-  label.
+  label. Where the label of a shared row or value names readers, a read
+  by reference leaves out the declared clauses that name the current
+  principal. They say only that the reader may read, and the stored label
+  says who else may. A scan keeps them, because its result depends on which
+  rows the reader may know of.
 - **LABEL-73.** Every path that writes passes the same admission: a
   handler's write, a statement, a rule's write, a migration, an undo, and a
   merge.
@@ -317,14 +321,26 @@ Checks run in four places:
   clause is added after the event is admitted, so it does not limit the
   other writes of the event. This requirement is proposed, and is a row of
   [Rulings needed](#rulings-needed).
-- **LABEL-131.** A write that replaces a value in such a place does not
-  depend on the label of that value, if everybody who may know the row may
-  also know what decided the event. Otherwise the label of the replaced
-  value counts as something that decided the event, because the person who
-  stored the value finds it gone (§8.12.5). A write to a collaborative text
-  always depends on it: the edit says how long the text before it was, and
+- **LABEL-131.** Whoever may know of a row in such a place can notice that an
+  event changes or removes it. So the event is refused unless what decided it
+  fits the row's existence label, joined with the declared readers that do not
+  name the acting principal (§8.12.5). The label of a written value counts as
+  something that decided the event. For example, a baker reads the reviews of
+  all customers, and each customer reads their own. What Ben wrote cannot
+  decide that Ada's review goes. A write that replaces a value has a second
+  possibility: what decided the event can fit the label of that value joined
+  with the one above. Then the label of the replaced value counts as something
+  that decided the event. A write to a collaborative text always depends on
+  the label of the text before it: the edit says how long that text was, and
   the field keeps its edits (LABEL-95). This requirement is proposed, and is
   part of the same row as LABEL-130.
+
+  Open problem: the engine does not refuse the event if neither the row nor
+  the value has a stored label that names readers. A default in a pattern's
+  source has none, and neither has a row that somebody puts into a list whose
+  type only limits what it may hold (`MaxConfidentiality`). Everybody who may
+  know such a row can notice that a private reason changed it. §8.12.5 refuses
+  that too.
 - **LABEL-132.** An event commits with the calls that it makes in its space, or
   stores nothing (CALL-8). So whoever may read something that one of the
   handlers stores learns that none of the others failed. What any of these
@@ -1170,6 +1186,7 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
 | A bookmark, a draft, or a per-row flag on a confidential row is refused, or is kept readable after its owner loses access to the row | DATA-67 | T-DATA-21 | D-018 |
 | A space's member list is expanded into per-principal atoms in row labels, so label size grows with members and a membership change re-interns labels across the relation | LABEL-110 | T-LABEL-43 | |
 | Text that an agent wrote is stored as the person's own writing | LABEL-112 | T-LABEL-45 | |
+| A person finds their row changed or gone, and what somebody else wrote decided that | LABEL-131 | T-LABEL-46 | |
 | A public count changes only if a called verb does not fail, and a private value decides whether it fails | LABEL-132 | T-LABEL-47 | |
 | An unsealed micro-frame's keyed hash is accepted for a reviewed write, a grant, an outbox request, or a cross-space export before an ML-DSA-65 batch signature seals it | LABEL-79, LABEL-111 | T-LABEL-43 | |
 
@@ -1470,17 +1487,19 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   `AuthoredFor`, which meets a requirement for `authored-for` and none for
   `authored-by`. Each can replace what the other wrote.
 
-- **T-LABEL-46. Who has a value in a private place.** A list and a field
-  declare the acting principal as their reader, and the values that people
-  store have no label of their own. One person, their agent and a second
-  person each add a row and write the field. Each person and their agent
-  read their own rows, and the field while they wrote it last. A person whom
-  the declaration also names by a role reads all of it. The same holds after
-  a restart, for a value given at the installation, and for one that a
-  handler gives to a new instance. A shared field that the same event writes
-  stays readable to everyone. A private fact cannot decide that another
-  person's value is replaced. The evaluator and the reference interpreter
-  store the same labels.
+- **T-LABEL-46. Who has a value in a private place.** A list and a field declare
+  the acting principal as their reader, and the values that people store have no
+  label of their own. One person, their agent and a second person each add a row
+  and write the field. Each person and their agent read their own rows, and the
+  field while they wrote it last. A person whom the declaration also names by a
+  role reads all of it. The same holds after a restart, for a value given at the
+  installation, and for one that a handler gives to a new instance. A shared
+  field that the same event writes stays readable to everyone. A private fact
+  cannot decide that another person's value is replaced. The evaluator and the
+  reference interpreter store the same labels. A handler of the person who reads
+  every row removes or changes the row of one person because of what another
+  wrote. The event is refused. It commits if only the sender may know the row,
+  or if everybody who may know the row may read what decided the event.
 - **T-LABEL-47. What a failed call shows.** A page changes a public count and
   calls a verb that fails if a private number is large. The event is refused for
   a small and for a large number, whether the call comes before or after the
@@ -1634,7 +1653,7 @@ proposed.
 | --- | --- |
 | Labels on rows and columns in place of paths in a document | The envelope of §4.6.4 is defined over paths |
 | The label of a test for a row's presence | LABEL-80 gives an absent result the existence label the relation declares. The specification's rule on existence labels has to confirm that this is the label, and say what a relation declares. |
-| A declaration of readers that names the acting principal | LABEL-130 stores it bound to the principal of the event, and LABEL-131 says when the label of a replaced value counts. The specification has to state both ([specs#173](https://github.com/commonfabric/specs/pull/173), open). Whether the ruling that every write carries the existence label of a row that the same event creates covers this clause has to be confirmed. As built it does not: an event that adds a private row can also write a shared field. |
+| A declaration of readers that names the acting principal | LABEL-130 stores it bound to the principal of the event, and LABEL-131 says what may decide that a row or a value of somebody else changes, and when the label of a replaced value counts. The specification has to state both ([specs#173](https://github.com/commonfabric/specs/pull/173), open). Whether the ruling that every write carries the existence label of a row that the same event creates covers this clause has to be confirmed. As built it does not: an event that adds a private row can also write a shared field. |
 | The handlers that commit together | LABEL-132 treats an event with the calls that commit with it as one attempt. The specification has to say that too ([specs#181](https://github.com/commonfabric/specs/pull/181), open). |
 | A strict read and a withheld row outside its window | Whether a strict read is refused for a withheld row that no window of the result would show is not stated, and the answer decides what a refusal reveals |
 | What each row mode reveals | §8.17 has to state, for each mode, what a less-cleared viewer learns and who may declare the mode on which data |
@@ -1821,5 +1840,5 @@ identified here. See [Rulings needed](#rulings-needed) for the runtime proposals
 | LABEL-105 | What evidence and audience does a picture fetched by address have? | [#170](https://github.com/commonfabric/specs/pull/170) |
 | LABEL-107 | Which observations from a guest inherit the label of the frame? | None |
 | LABEL-109 | What does following a link release? | [#172](https://github.com/commonfabric/specs/pull/172) |
-| LABEL-130, LABEL-131 | When are readers bound at a write and when does a replaced value count? | [#173](https://github.com/commonfabric/specs/pull/173) |
+| LABEL-130, LABEL-131 | When are readers bound at a write, and what may decide that a stored row or value changes? | [#173](https://github.com/commonfabric/specs/pull/173) |
 | LABEL-132 | Do the handlers that commit together count as one attempt? | [#181](https://github.com/commonfabric/specs/pull/181) |

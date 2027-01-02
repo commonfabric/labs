@@ -818,9 +818,10 @@ error: this write to a field anyone in the space may read reveals whether
 
   A write's reaching paths describe the assignment. Admission can also
   depend on subsequent observations. If the batch replaces a collaborative
-  text, its label contributes too. A write to a shared field whose readers
-  or list limit name the acting person can depend on the replaced value's label
-  at run time (LABEL-131). An early return can commit the batch.
+  text, its label contributes too. Where the readers or the list limit of a
+  shared place name the acting person, the verdict on a changed or removed row
+  can depend on the stored labels of the row and of the replaced value
+  (LABEL-131). An early return can commit the batch.
   A fault abandons it. A static allowance must cover the observations at
   admission on every normal completion that includes the write.
 

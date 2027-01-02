@@ -3065,16 +3065,10 @@ impl Execution<'_> {
                         let value = labels
                             .intern(bindings::portable(cursor::resolved_class(&store, id)?)?)
                             .ok()?;
-                        let joined = labels
-                            .join_ids(world.existence.get(&relation)?, &value)
-                            .ok()?;
-                        world.existence.insert(relation, joined);
+                        world.restrict(relation, None, &value, labels)?;
                     }
                     for (relation, class) in withheld_membership {
-                        let label = labels
-                            .join_ids(world.existence.get(&relation)?, &classes[&class])
-                            .ok()?;
-                        world.existence.insert(relation, label);
+                        world.restrict(relation, None, &classes[&class], labels)?;
                     }
                     Some(())
                 },

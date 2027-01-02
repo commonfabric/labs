@@ -669,6 +669,10 @@ pub struct World {
     /// could be present in a different snapshot. A mixed-label relation must
     /// supply a bound here or through its membership write ceiling.
     pub existence_ceilings: PlanTable<RelationId, TimedLabel>,
+    /// The declared labels of rows and fields without the clauses that name the
+    /// acting person, where different people can write. They apply where the store
+    /// says whose the row or the value is (LABEL-72).
+    pub common_labels: PlanTable<(RelationId, Option<FieldId>), TimedLabel>,
     /// Stored occurrence order where it differs from row-identifier order.
     pub row_order: SnapshotTable<(u64, TimedLabel)>,
     /// The first free position of a relation whose stored rows are not in
@@ -989,6 +993,31 @@ impl World {
                 .map_err(|_| crate::Refusal::Refused)?;
         }
         Ok(Some(label))
+    }
+
+    /// Adds readers to what the plan declares for a relation, or for one of its
+    /// fields. Returns nothing if the plan declares no such place.
+    pub fn restrict(
+        &mut self,
+        relation: RelationId,
+        field: Option<FieldId>,
+        readers: &TimedLabel,
+        labels: &mut LabelDictionary,
+    ) -> Option<()> {
+        let declared = match field {
+            Some(field) => self.field_labels.get(&(relation, field))?,
+            None => self.existence.get(&relation)?,
+        };
+        let joined = labels.join_ids(declared, readers).ok()?;
+        match field {
+            Some(field) => self.field_labels.insert((relation, field), joined),
+            None => self.existence.insert(relation, joined),
+        };
+        if let Some(common) = self.common_labels.get(&(relation, field)) {
+            let joined = labels.join_ids(common, readers).ok()?;
+            self.common_labels.insert((relation, field), joined);
+        }
+        Some(())
     }
 
     /// The row that a reference leads to. A row that this reader may not know of

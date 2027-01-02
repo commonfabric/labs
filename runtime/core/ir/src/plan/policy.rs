@@ -283,15 +283,7 @@ record! {
 impl Confidentiality {
     /// Reports whether one of the readers is the acting person.
     pub fn names_actor(&self) -> bool {
-        let mut atoms = self.clauses.iter().flat_map(|clause| &clause.alternatives);
-        atoms.any(|atom| {
-            matches!(
-                atom.parameters.as_slice(),
-                [AtomParameter::Context {
-                    value: ContextValue::Principal
-                }]
-            )
-        })
+        self.clauses.iter().any(PolicyClause::names_actor)
     }
 }
 
@@ -299,6 +291,20 @@ record! {
     #[derive(Ord, PartialOrd)]
     PolicyClause {
         alternatives: PlanKeys<PolicyAtom>,
+    }
+}
+
+impl PolicyClause {
+    /// Reports whether one of the readers is the acting person.
+    pub fn names_actor(&self) -> bool {
+        self.alternatives.iter().any(|atom| {
+            matches!(
+                atom.parameters.as_slice(),
+                [AtomParameter::Context {
+                    value: ContextValue::Principal
+                }]
+            )
+        })
     }
 }
 

@@ -975,6 +975,16 @@ pub fn is_plain_scalar(types: &[TypeDef], ty: TypeId) -> bool {
     }
 }
 
+/// What the declarations of a place say about its readers without naming the
+/// acting person.
+pub struct CommonReaders {
+    /// The policies that do not name that person.
+    pub policies: Vec<PolicyId>,
+    /// Whether these are all such readers. A policy that names the person can have
+    /// another clause too, and its resolved label does not show the two apart.
+    pub complete: bool,
+}
+
 impl ExecutablePlan {
     /// Whether the plan stores a field whose own type is optional. The compiler
     /// marks the field as optional instead.
@@ -1002,7 +1012,7 @@ impl ExecutablePlan {
     /// An edit of a collaborative text tells something of the text before it.
     /// A shared declaration can bind its readers to the person who stored
     /// the value. When `replaces_unseen` holds, admission checks whether
-    /// the decision to write fits the readers of the row (LABEL-131).
+    /// the decision to write fits whoever may know of the row (LABEL-131).
     /// A list's write ceiling also bounds membership (LABEL-80). If it names
     /// the acting person, the bound at this write can differ from the one
     /// at the previous write. A field's own ceiling does not bound membership.
@@ -1072,6 +1082,33 @@ impl ExecutablePlan {
         let column = definition.and_then(|definition| definition.fields.get(&field));
         column.is_some_and(|column| column.storage != StorageClass::CollaborativeText)
             && self.stored_readers(relation, Some(field)).next().is_some()
+    }
+
+    /// The declared readers of a shared row or field that are the same for every
+    /// reader, if a declaration there names the acting person. Returns nothing
+    /// where none does, or where nobody else can write.
+    pub fn common_readers(
+        &self,
+        relation: RelationId,
+        field: Option<FieldId>,
+    ) -> Option<CommonReaders> {
+        let definition = self.relations.get(&relation)?;
+        let floor = match field {
+            Some(field) => definition.fields.get(&field)?.floor,
+            None => None,
+        };
+        let bounds = [
+            definition.policies.existence,
+            definition.policies.declared_floor,
+            definition.policies.write_ceiling,
+            floor,
+        ];
+        let clauses = |id: &PolicyId| &self.policies[id].confidentiality.clauses;
+        let (named, policies): (Vec<_>, Vec<_>) = (bounds.into_iter().flatten())
+            .partition(|id| clauses(id).iter().any(PolicyClause::names_actor));
+        let complete = (named.iter()).all(|id| clauses(id).iter().all(PolicyClause::names_actor));
+        let shared = !named.is_empty() && self.shared_place(relation, field);
+        shared.then_some(CommonReaders { policies, complete })
     }
 
     /// The policies that say who may write a field: its own, and the one of the

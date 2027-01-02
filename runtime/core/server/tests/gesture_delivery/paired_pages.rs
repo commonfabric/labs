@@ -12,6 +12,10 @@
 //! and nothing more (LABEL-85). So the second person presses such a handler only
 //! where both servers withhold a row.
 //!
+//! The first person also reads the second person's reviews. Something private can
+//! decide that a handler of the first person changes them. The second person would
+//! see that, so the server refuses it (LABEL-131).
+//!
 //! At the end of a case, each person's page must also show the same after a restart
 //! of the server, which has then kept nothing from the presses. And a page that was
 //! open during the presses must show the same as one that is opened after them.
@@ -47,11 +51,15 @@ const BEN: u8 = 2;
 
 const PAGE: &str = r#"
 import {
-  type AllowListingSkip, type Confidential, type CurrentPrincipal, type Default, handler, hasError,
-  listWithSkip, pattern, type PatternState, type PerUser, UI,
+  type AllowListingSkip, type AnyOf, type Confidential, type CurrentPrincipal, type Default, handler,
+  hasError, listWithSkip, pattern, type PatternState, type PerUser, UI,
 } from "@commonfabric/pattern-language";
 type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
 type Ada = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "ADA" }];
+type OwnOrAda = readonly [AnyOf<readonly [
+  { type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal },
+  { type: "https://commonfabric.org/cfc/atom/User"; subject: "ADA" },
+]>];
 interface Note { text: string; rank: number }
 interface Task { title: string; rank: number; hint: Confidential<string, Ada> }
 interface State {
@@ -62,6 +70,7 @@ interface State {
   drafts: AllowListingSkip<Confidential<Default<Note[], []>, Ada>>;
   secret: Confidential<Default<number, 0>, Ada>;
   own: PerUser<Confidential<Default<string, "">, Own>>;
+  reviews: AllowListingSkip<Confidential<Default<Note[], []>, OwnOrAda>>;
 }
 interface Press { text: string; n: Confidential<number, Own> }
 interface Words { text: string }
@@ -96,12 +105,20 @@ const count = handler<Words, State>(({ text }, s) => {
   if (s.notes.length > 2) throw new Error("full");
   s.title = text;
 });
+const review = handler<Words, State>(({ text }, s) => { s.reviews.push({ text, rank: text.length }); });
+const mend = handler<Press, State>(({ text, n }, s) => {
+  if (n > 1) for (const review of s.reviews) review.text = text;
+});
+const clear = handler<Press, State>(({ n }, s) => {
+  if (n > 1) for (const review of s.reviews) s.reviews.remove(review);
+});
 const Card = pattern((s: PatternState<{ name: string; open: Default<boolean, false> }>) => ({
   [UI]: <section>{s.name}{s.open && <b>open</b>}</section>,
 }));
 export default pattern((s: PatternState<State>) => ({
   write: write(s), draft: draft(s), drop: drop(s), assign: assign(s), hint: hint(s), hide: hide(s),
   keep: keep(s), rename: rename(s), name: name(s), leak: leak(s), tell: tell(s), count: count(s),
+  review: review(s), mend: mend(s), clear: clear(s),
   [UI]: <main>
     BODY
   </main>,
@@ -111,6 +128,16 @@ export default pattern((s: PatternState<State>) => ({
 const VERBS: [&str; 12] = [
     "write", "draft", "drop", "assign", "hint", "hide", "keep", "rename", "name", "leak", "tell",
     "count",
+];
+
+/// What the first person presses at the end, where the second person adds reviews.
+const REVIEW_VERBS: [&str; 3] = ["review", "mend", "clear"];
+
+/// Each page has one of these parts too.
+const REVIEW_PARTS: [&str; 3] = [
+    "{listWithSkip(s.reviews).map((review) => <p>{review.text}</p>)}",
+    "{listWithSkip(s.reviews).filter((review) => review.rank > 3).map((review) => <b>{review.text}</b>)}",
+    "{listWithSkip(s.reviews).toSorted((a, b) => b.rank - a.rank).slice(0, 2).map((review) => <p>{review.text}</p>)}",
 ];
 
 /// Parts of a page. Some show what the second person may read, and some use
@@ -158,7 +185,7 @@ const PRIVATE_PARTS: usize = 26;
 /// What a person presses. `n` is private to them and can differ per server.
 struct Press {
     person: u8,
-    verb: usize,
+    verb: &'static str,
     text: String,
     n: [i64; 2],
 }
@@ -389,7 +416,7 @@ impl Side {
         let hash = commonfabric_core_ir::plan::PlanHash(plan.plan_hash);
         let tab = &mut self.writers[usize::from(press.person == BEN)];
         let mut event = socket::browser_event(tab, 7, hash, &[number; 32]);
-        let verb = format!("entry#{}", VERBS[press.verb]);
+        let verb = format!("entry#{}", press.verb);
         let handlers = &plan.updated_lock.handlers.active;
         event.handler = commonfabric_core_ir::plan::HandlerId(
             *handlers
@@ -403,7 +430,7 @@ impl Side {
             Value::Number(commonfabric_core_ir::plan::Number::new(n as f64)),
             Value::Text(press.text.as_str().into()),
         ];
-        let words = ["assign", "rename", "name", "count"].contains(&VERBS[press.verb]);
+        let words = ["assign", "rename", "name", "count", "review"].contains(&press.verb);
         event.arguments = values
             .into_iter()
             .skip(words.into())
@@ -454,9 +481,11 @@ fn presses(choices: &mut Choices) -> Vec<Press> {
     let none = choices.chance(50);
     // Whether the second person has a note withheld on both servers.
     let mut withheld = false;
-    (0..8)
-        .map(|_| {
-            let person = if choices.chance(70) { ADA } else { BEN };
+    (0..12)
+        .map(|number| {
+            let late = number >= 8;
+            let share = if late { 50 } else { 70 };
+            let person = if choices.chance(share) { ADA } else { BEN };
             let n = choices.below(5) as i64;
             let other = match person {
                 ADA if none => 0,
@@ -464,19 +493,23 @@ fn presses(choices: &mut Choices) -> Vec<Press> {
                 _ => n,
             };
             // Notes are in most parts of a page, so many presses write some.
-            let mut verb = if choices.chance(35) {
-                0
+            let mut verb = if late && person == BEN {
+                "review"
+            } else if late {
+                *choices.pick(&REVIEW_VERBS)
+            } else if choices.chance(35) {
+                "write"
             } else {
-                choices.below(VERBS.len())
+                VERBS[choices.below(VERBS.len())]
             };
             if person == ADA {
-                withheld |= VERBS[verb] == "write" && n.min(other) > 0;
-            } else if match VERBS[verb] {
+                withheld |= verb == "write" && n.min(other) > 0;
+            } else if match verb {
                 "leak" | "count" => !withheld,
                 "drop" => true,
                 _ => false,
             } {
-                verb = VERBS.iter().position(|verb| *verb == "rename").unwrap();
+                verb = "rename";
             }
             Press {
                 person,
@@ -567,6 +600,9 @@ async fn compare(seed: u64) -> Option<Seen> {
     // A page cannot have the same part twice.
     body.sort_unstable();
     body.dedup();
+    let watched = choices.chance(50);
+    let presses = presses(&mut choices);
+    body.push(*choices.pick(&REVIEW_PARTS));
     let source = PAGE
         .replace("ADA", socket::key(ADA).did().as_ref())
         .replace("BODY", &body.join("\n    "));
@@ -579,7 +615,7 @@ async fn compare(seed: u64) -> Option<Seen> {
     let [one, other] = dirs;
     // The first person may read all of it. What the server keeps for their page
     // must not reach the second person's.
-    let watched = choices.chance(50).then_some(view);
+    let watched = watched.then_some(view);
     let mut sides = [
         Side::start(one, &plan, watched).await,
         Side::start(other, &plan, watched).await,
@@ -587,7 +623,7 @@ async fn compare(seed: u64) -> Option<Seen> {
     let mut story = format!("seed {seed}, watched: {}: {body:#?}", watched.is_some());
     let mut page = None;
     let mut shown = [None, None];
-    for (number, press) in presses(&mut choices).iter().enumerate() {
+    for (number, press) in presses.iter().enumerate() {
         if page.is_none() {
             let first = [sides[0].open(view).await, sides[1].open(view).await];
             same(&first[0], &first[1], &story);
@@ -617,7 +653,7 @@ async fn compare(seed: u64) -> Option<Seen> {
         let outcomes = [one, other];
         story += &format!(
             "\n{} {}({:?}, {:?}): {outcomes:?}",
-            press.person, VERBS[press.verb], press.text, press.n
+            press.person, press.verb, press.text, press.n
         );
         seen.committed += u64::from(matches!(outcomes[0], Outcome::Committed { .. }));
         if press.person == BEN {

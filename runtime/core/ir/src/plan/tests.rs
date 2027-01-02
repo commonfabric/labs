@@ -2365,6 +2365,73 @@ fn a_shared_place_keeps_the_readers_that_name_the_acting_person() {
     assert_eq!(plan.stored_readers(RelationId(99), None).count(), 0);
 }
 
+/// The readers that a place has beside the acting person are the same for everybody.
+#[test]
+fn a_place_that_names_the_acting_person_has_common_readers_too() {
+    let clause = |parameter| PolicyClause {
+        alternatives: [PolicyAtom {
+            kind: 0,
+            parameters: vec![parameter],
+            guards: Default::default(),
+            evidence: Default::default(),
+        }]
+        .into(),
+    };
+    let policy = |clauses: Vec<PolicyClause>| PolicyDef {
+        integrity: IntegrityExpr::None,
+        confidentiality: Confidentiality {
+            clauses: clauses.into_iter().collect(),
+        },
+        authorship: None,
+        represented_principal: None,
+        authorized_writers: None,
+    };
+    let actor = clause(AtomParameter::Context {
+        value: ContextValue::Principal,
+    });
+    let team = clause(AtomParameter::Int { value: 1 });
+    let (personal, fixed, mixed) = (PolicyId(1), PolicyId(2), PolicyId(3));
+    let mut plan = generated_plan(0).executable;
+    plan.policies = [
+        (personal, policy(vec![actor.clone()])),
+        (fixed, policy(vec![team.clone()])),
+        (mixed, policy(vec![actor, team])),
+    ]
+    .into();
+    plan.interface.field_scopes = PlanMap::new();
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.scope = Scope::PerSpace;
+    let mut common = |rows, limit, floor, field| {
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        relation.policies.existence = rows;
+        relation.policies.declared_floor = None;
+        relation.policies.write_ceiling = limit;
+        relation.fields.get_mut(&FIELD).unwrap().floor = floor;
+        let readers = plan.common_readers(RELATION, field);
+        readers.map(|readers| (readers.policies, readers.complete))
+    };
+
+    let field = Some(FIELD);
+    assert_eq!(common(Some(fixed), None, None, None), None);
+    assert_eq!(common(Some(fixed), None, Some(fixed), field), None);
+    let team = Some((vec![fixed], true));
+    assert_eq!(common(Some(fixed), Some(personal), None, None), team);
+    assert_eq!(common(Some(fixed), None, Some(personal), field), team);
+    assert_eq!(common(Some(personal), None, Some(fixed), field), team);
+    // The readers of a field do not say who knows the row.
+    assert_eq!(common(None, None, Some(personal), None), None);
+    // One policy names the team too, and resolves to a single label.
+    let unknown = Some((vec![], false));
+    assert_eq!(common(Some(mixed), None, None, None), unknown);
+
+    // Nobody else writes what each person has for themselves.
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.policies.existence = Some(personal);
+    relation.scope = Scope::PerUser;
+    assert!(plan.common_readers(RELATION, None).is_none());
+    assert!(plan.common_readers(RelationId(99), None).is_none());
+}
+
 /// A plan whose last constant is the shape of
 /// `{ kind: "a"; list?: number[]; mark?: true } | { kind: "b"; "é.": [string, "x" | "y"] }`.
 fn json_plan() -> (ExecutablePlan, ConstantId) {
