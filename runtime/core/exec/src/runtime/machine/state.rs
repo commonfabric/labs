@@ -1429,6 +1429,12 @@ impl Machine<'_, '_, '_> {
             }
         }
         let attempted = self.operation_label()?;
+        // The handlers of one event commit together, so each change also shows that
+        // the other ones did not fail.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(decided) = self.environment.together {
+            self.labels.depend(&mut self.branch, decided)?;
+        }
         let mut replaced = vec![];
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change

@@ -13,6 +13,7 @@ import {
   type CfcUserAtom,
   type CommandByAction,
   type Confidential,
+  createSpace,
   type CurrentPrincipal,
   type Default,
   embed,
@@ -323,6 +324,14 @@ export function referenceTypeChecks(
   listing: InstanceRef<Listing>,
   members: Members<Listing>,
 ) {
+  // @ts-expect-error A new space cannot supply a title or listing.
+  createSpace(ListingCard);
+  const room = pattern((s: PatternState<{ seats: Default<number, 0> }>) => ({
+    seats: s.seats,
+    [UI]: <div>{s.seats}</div>,
+  }));
+  const created: InstanceRef<{ seats: number }> = createSpace(room);
+  void created;
   const reference: PatternRef<{ listing: Listing }, { summary: string }> =
     ListingCard.bind({ title: "Entry" });
   const perRow: PerRowRef<{ listing: Listing }, { summary: string }> =

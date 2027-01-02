@@ -69,8 +69,10 @@ export interface State extends Shared {
   /** The profile of the viewer, found through their home. */
   profile?: Wish<InstanceRef<ProfileView>, "home", "profile">;
 
-  /** The question the viewer has turned to. */
+  /** The question the viewer has turned to. It is absent once it is taken down. */
   open?: PerSession<Question>;
+  /** Whether the viewer has turned to a question. */
+  turned: PerSession<Default<boolean, false>>;
   /** What the viewer is writing about that question. */
   line: PerSession<Default<string, "">>;
   text: PerSession<Default<string, "">>;
@@ -144,9 +146,10 @@ export const ask = handler<
 /** Turns to a question, to answer it or to say how it went. */
 export const choose = handler<
   { question: Question },
-  Pick<State, "open" | "line">
+  Pick<State, "open" | "turned" | "line">
 >(({ question }, s) => {
   s.open = question;
+  s.turned = true;
   s.line = "";
 });
 
@@ -184,7 +187,7 @@ export const takeBack = handler<
 /** The asker says how it went, which closes the question. */
 export const thank = handler<
   { question: Question; text: string },
-  Pick<State, "open" | "line">
+  Pick<State, "open" | "turned" | "line">
 >(({ question, text }, s, { issuer }) => {
   if (question.by !== issuer) {
     throw new Error("Only the person who asked can say how it went.");
@@ -194,17 +197,19 @@ export const thank = handler<
   if (thanks === "") throw new Error("Say how it went.");
   question.thanks = thanks;
   s.open = undefined;
+  s.turned = false;
   s.line = "";
 });
 
 export const takeDown = handler<
   { question: Question },
-  Pick<State, "questions" | "introductions" | "open" | "line">
+  Pick<State, "questions" | "introductions" | "open" | "turned" | "line">
 >(({ question }, s, { issuer }) => {
   if (question.by !== issuer) {
     throw new Error("Only the person who asked can take a question down.");
   }
   s.open = undefined;
+  s.turned = false;
   s.line = "";
   for (
     const introduction of s.introductions.filter((i) => i.question === question)

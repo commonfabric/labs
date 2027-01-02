@@ -135,7 +135,7 @@ impl Ui {
     }
 }
 
-pub(super) fn portable(shape: &FactoredLabel) -> Option<Label> {
+pub(crate) fn portable(shape: &FactoredLabel) -> Option<Label> {
     shape.exchange_units().is_empty().then(|| Label {
         confidentiality: shape.confidentiality().to_vec(),
         integrity: shape.integrity().to_vec(),

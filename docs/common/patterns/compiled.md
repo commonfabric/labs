@@ -227,8 +227,9 @@ If a handler starts with a partial load and calls a verb on an instance in
 another space, the server runs the handler again with all lists loaded. Even
 a row the handler skips can affect which labels the call carries.
 
-Declare an empty stored collection as `Default<Row[], []>`. An entry pattern can
-start a shared collection with public literals such as
+Declare an empty stored collection as `Default<Row[], []>`. An entry pattern or
+the root passed to `createSpace` can start a shared collection with literals
+such as
 `Default<Row[], [{ flavor: "plum" }]>`. Use plain scalar fields without
 policies, scope overrides or field defaults. Passing rows at creation replaces
 the starting rows. Passing `[]` starts empty. In a handler, append an inline
@@ -684,7 +685,9 @@ Give changed records their own type, as in `{ texts: { text: string }[] }`.
 Match record fields by name. A provider can export more fields than the reader
 uses in a record, also inside a list, an optional value, a value that can be
 `null` or the values of a map. It can add a field later without a change to its
-readers. If the provider removes or renames a required field the reader
+readers. If the reader declares a field as `tag?: string` or
+`tag: string | undefined`, the provider can also let its value be missing later.
+If the provider removes or renames a required field the reader
 declares, or changes its type, the value that contains it becomes
 unavailable to the reader. The lock has an entry for the
 exported value and none for the fields inside it, so `--rename` cannot name
@@ -1583,9 +1586,14 @@ Stored fields, events and outputs can hold `null` too. A `filter`, a `find`, a
 value, `null` and a value apart. A view shows nothing for `null` and for a
 missing value. To sort by such a field, choose a value for `null` first.
 
-An update of an installed pattern cannot add `null` to the type of a stored
-field, or remove it. Add a new field instead. An iframe guest cannot receive or
-send `null` yet.
+An update of an installed pattern can make a required stored field optional,
+except for a `Text` that people edit together. Stored rows keep their values,
+including defaults supplied to older rows. If the update removes a `PerUser`
+default, a person without a stored value now reads `undefined`.
+
+The update cannot make an optional field required, add `null` to the type of a
+stored field or remove it, or add a field to a record that a field holds. Add a
+new optional field instead. An iframe guest cannot receive or send `null` yet.
 
 ## Choose the lifetime and the readers
 
@@ -1659,15 +1667,43 @@ A field of a list row can have its own scope, as in
 handler can give it a value in `push` or assign it later. The value then belongs
 to the person whom the handler runs for, or to their session if the field is
 `PerSession`. A person or a session without a value of its own reads the
-default. The field needs a `Default` for this: without one, an event that gives
-it a value is refused, also if its type allows `undefined`. `cf test` refuses
-every event that adds, changes or removes a row of a list with such a field.
+default. An optional field, as in `mine?: PerUser<string>`, needs none and then
+reads as `undefined`. So does one that a handler sets back to `undefined`. With
+a required field that has no `Default`, a person without a value sees the rest of
+the row and nothing in the place of the field. An event that needs the value
+fails. `cf check` lists a notice with the rule `DATA-23` for such a field,
+except in a wished list, whose provider stores the rows. A row, a record, a
+date and a file cannot be a default, so make a field of such a type optional.
+In a pattern test, a second session of the same person reads
+that person's `PerUser` value and has its own `PerSession` value.
 
 A value that a handler read from `Confidential` data makes the whole new row
 confidential, because the row then shows something about that value. So `push`
 cannot add such a row to a public list. Assign the value in another handler, in
 a later event. A field whose type is `Confidential` hides its own value, but not
 that the row exists.
+
+The same holds if the handler calls a verb of another instance in the same
+space, and a `Confidential` value decides what that verb does, for example
+whether it throws an error. If the call fails, the event stores nothing, so a
+change to a public field would show that the call did not fail. The event
+therefore stores nothing for any value. If the call fails, the event is refused
+for the reason of the call. If the call does not fail, it is refused with
+`policy`. Somebody who may not read the value is not told the reason. Make the
+public change in another event, or store it where only the readers of the value
+can read it.
+`PerUser` and `PerSession` alone do not limit the readers of a value. To clear a
+draft in the same event, declare it with readers, as in
+`PerSession<Confidential<Default<string, "">, Private>>`, where `Private` is
+`readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]`.
+If one of these handlers also calls an instance in another space, that call
+carries the limits of everything that decided any of them, including a value
+that only another handler read. A verb there cannot change a public field with
+it. In a space that not everybody can read, the call is also limited to the
+members of the space if any of these handlers reads stored data.
+If `once` sends the event, its answer and its error are for those who can read
+everything that decided one of the handlers. An output that uses them shows
+nothing to everybody else.
 
 An output can show a `Confidential` value and needs no declaration for this. It
 keeps the readers of the value, and nobody else gets it. If the type of the
@@ -2019,6 +2055,12 @@ shows "This page does not exist, or you cannot open it." The rest of the page wo
 A part that fails for another reason shows the same text. Where the browser
 draws the parts, they share the limits of the page. Reaching one of these
 limits ends the page.
+
+A page or a part can pass an instance that only computes values to one
+part. For example, given `const greeting = Greeting({ name: s.name })`,
+`<Shown greeting={greeting} />` can show `s.greeting.result`. The input
+of `Shown` declares `InstanceRef<{ result: string; [UI]?: JSX.Element }>`
+because `Greeting` has no view. The result follows changes to the name.
 
 A page can pass a stored field to a part, as in
 `<Rating stars={state.stars} />`. When the server draws the part, its handler
@@ -2762,6 +2804,14 @@ same template. Put `data-ui-action="Reserve"` and `onClick={commit(state)}`
 on the button. Use `discloses={[state.savedDate, state.savedItems]}` when
 the date and item list are the two strings under review. Show each disclosed
 value in the same template.
+
+To create a private space in a handler, call `createSpace(Room)` with a
+named pattern that needs no arguments. The result is an `InstanceRef` to
+the root. You can store it in a row and call its verbs in the same handler.
+For example, `const room = createSpace(Room)` can be followed by
+`room.invite({ name: "Ben" })` if the room exports that verb. The call
+waits for the root. The caller owns the space. Recording an invitation
+does not itself give Ben access.
 
 To show a membership change, put `<cf-access value={act}/>` inside the
 button and list the same value in `discloses={[act]}`. For example, use

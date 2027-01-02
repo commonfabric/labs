@@ -51,7 +51,7 @@ use crate::{
     plans::verified::{PlanAsset, SpacePlans},
     protocol::Positions,
 };
-pub(crate) use bindings::{Controls, Waiting, checked_controls, resumed_controls};
+pub(crate) use bindings::{Controls, Waiting, checked_controls, portable, resumed_controls};
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     World,
@@ -1147,6 +1147,7 @@ type EventLabels = std::cell::Cell<Option<Box<LabelStore>>>;
 
 /// Reads the space for one evaluation, including the instances it calls.
 struct Execution<'a> {
+    fresh: event::calls::NewSpaces,
     /// A merge has the live space but no tab of the original writer.
     replaying: bool,
     /// The main writer lends its dictionary to the event's first projection.
@@ -1438,6 +1439,7 @@ impl Live {
 
     fn execution(&self) -> Execution<'_> {
         Execution {
+            fresh: Default::default(),
             replaying: false,
             event_labels: None,
             applied: None,
@@ -1628,16 +1630,24 @@ impl Execution<'_> {
         count.set(count.get() + 1);
         let plan = &installed.plan;
         let root_read = matches!(self.capture, Some(Capture::Root));
-        let delegated = peer.filter(|_| installed.branch.is_none()).and_then(|p| {
-            let core = self.core?;
-            let person = p.verified.reader(&core.space_id())?;
-            (core.role(person)?.can_read()
-                && p.verified
-                    .admits_read_space(&commonfabric_core_exec::roles::SpaceRoles::new(
-                        core.store().members(),
-                    )))
-            .then_some(person)
+        // The session that merges a branch can have a read grant of its
+        // own. It cannot lend that grant to the writer of a replayed event.
+        let reader_session = peer.filter(|p| {
+            !self.replaying
+                || p.session.principal == actor
+                || p.verified.unrestricted() && !p.verified.has_read_grant()
         });
+        let delegated = reader_session
+            .filter(|_| installed.branch.is_none())
+            .and_then(|p| {
+                let core = self.core?;
+                let person = p.verified.reader(&core.space_id())?;
+                (core.role(person)?.can_read()
+                    && p.verified.admits_read_space(
+                        &commonfabric_core_exec::roles::SpaceRoles::new(core.store().members()),
+                    ))
+                .then_some(person)
+            });
         let principal = actor.0;
         let partition = crate::exec_core::partition(actor);
         let mut reader = self.reader.borrow_mut();
@@ -1655,7 +1665,11 @@ impl Execution<'_> {
                 {
                     return Ok(Some((*labels, s.image_positions()?, None)));
                 }
-                Ok(subscription::PublicationRead::load(s, publication))
+                Ok(subscription::PublicationRead::load(
+                    s,
+                    self.store,
+                    publication,
+                ))
             })
             .ok()??;
         let mut rows = vec![];
@@ -2368,11 +2382,12 @@ impl Execution<'_> {
             }
         }
         let clearance = crate::describe::clearance_at(actor, &store, time, limit);
-        let as_person = delegated.zip(peer).map(|(person, peer)| {
+        let grant = delegated.zip(peer).map(|(person, peer)| {
             let members = SpaceRoles::new(self.store.members());
-            let grant = peer
-                .verified
-                .reading_as(person, self.application.space_id, &members);
+            peer.verified
+                .reading_as(person, self.application.space_id, &members)
+        });
+        let as_person = grant.as_ref().map(|grant| {
             let principal = commonfabric_core_kernel::make_principal(time, &grant.facts);
             commonfabric_core_kernel::Clearance::new(
                 &principal,
@@ -2796,8 +2811,7 @@ impl Execution<'_> {
                                 field.clone(),
                             ))
                         {
-                            row.row.fields.insert(field.field.0, value.value.clone());
-                            row.row.field_labels.insert(field.field.0, value.label);
+                            crate::exec_core::columns::place(field, &mut row.row, value);
                         }
                     }
                 }
@@ -3037,9 +3051,14 @@ impl Execution<'_> {
             )
         } else {
             let (caller, _) = policy.session(&session, 0, labels).ok()?;
+            // A delegated page can also find rows within the grant's limit.
+            let own = caller.clearance();
+            let effective = grant
+                .as_ref()
+                .map(|g| own.or_as(&g.facts, g.limit.as_ref()));
             let missing = client::MissingTarget::Gone {
                 loaded: &|r| stored_targets.contains(&r),
-                reader: caller.clearance(),
+                reader: effective.as_ref().unwrap_or(own),
             };
             let mut world = client::materialize_restricted(
                 &policy,
@@ -3157,7 +3176,7 @@ impl Execution<'_> {
             let homes = &self.application.homes;
             let fallback = homes.attach(
                 actor,
-                peer.map(|p| &p.verified),
+                reader_session.map(|p| &p.verified),
                 plan,
                 &installed.plan.parts.every(),
                 &mut world,
@@ -3422,8 +3441,9 @@ pub(crate) fn input_columns(
 }
 
 /// Labels each required field without a value that has its value `elsewhere`,
-/// and removes the label of the others. The store takes a row without a
-/// required value only if it has a label for it (STORE-23).
+/// as with a wish or a value for each person, and removes the label of the
+/// others. The store takes a row without a required value only if it has a label
+/// for it (STORE-23).
 pub fn label_absent(
     def: &RelationDef,
     row: &mut commonfabric_core_store::binding::Row,
