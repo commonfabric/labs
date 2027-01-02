@@ -58,7 +58,7 @@ export const writes = test("keeps, takes out and puts back a slip", (t) => {
     ada.fills(field("A sentence worth keeping"), " Measure twice. "),
     ada.presses(control("form", "Write a slip")),
     // Both fields are empty again, so a second press adds nothing.
-    ada.presses(button("Put it in the jar")),
+    ada.presses(control("form", "Write a slip")),
     ada.sees(jar.count, 1),
     ada.sees(jar.shown, "Measure twice."),
     ada.presses(button("Take this one out of the jar")),
@@ -69,6 +69,20 @@ export const writes = test("keeps, takes out and puts back a slip", (t) => {
     ada.presses(button("Take this one out of the jar")),
     ada.presses(button("Throw away: Measure twice.")),
     ada.sees(jar.outside, []),
+  ];
+});
+
+export const limits = test("refuses a text that fits on no slip", (t) => {
+  const ada = t.owner("Ada");
+  const jar = QuoteJar({ quotes: [] });
+  return [
+    // 301 characters.
+    ada.fills(
+      field("A sentence worth keeping"),
+      "When the snow came in March, she carried the chairs back into the kitchen, lit the stove, set out four cups although there were only two of us, and said that whoever was still on the road tonight would be glad of the light in our window, and that soup, like good news, is always better with somebody!!",
+    ),
+    ada.presses(control("form", "Write a slip")).refused("handler"),
+    ada.sees(jar.count, 0),
   ];
 });
 

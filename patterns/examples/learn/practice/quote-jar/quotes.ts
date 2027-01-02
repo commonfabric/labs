@@ -84,3 +84,7 @@ export function slipColor(n: number): string {
 
 export const fieldStyle =
   "box-sizing:border-box;width:100%;padding:0.625rem;border:1px solid var(--cf-theme-color-border);border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-surface);color:inherit;font-size:1rem";
+
+/** The colors of a cf-button, for the button that sends the form. */
+export const submitStyle =
+  "padding:0.5rem 0.5625rem;border:0;border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-primary);color:var(--cf-theme-color-primary-foreground);font-family:inherit;font-size:0.8125rem;font-weight:500;cursor:pointer";

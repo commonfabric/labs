@@ -26,6 +26,7 @@ import {
   slipPlace,
   slipStyle,
   type StartingQuotes,
+  submitStyle,
   textStyle,
 } from "./quotes.ts";
 
@@ -63,6 +64,9 @@ const add = handler<void, State>((_, s) => {
   // The second of two quick presses finds both fields empty.
   if (text === "" && s.by === "") return;
   if (text === "") throw new Error("Write the sentence first.");
+  if (text.length > 300) {
+    throw new Error("A slip has room for 300 characters.");
+  }
   s.quotes.push({ text, by: s.by.trim(), out: false });
   s.drawn = s.quotes.at(-1);
   s.text = "";
@@ -156,6 +160,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
               </cf-button>
             )}
           </section>
+          {/* With two fields, Enter needs a submit button. A cf-button is none. */}
           <form
             role="form"
             aria-label="Write a slip"
@@ -176,7 +181,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
               value={s.by}
               onInput={typeBy(s)}
             />
-            <cf-button onClick={add(s)}>Put it in the jar</cf-button>
+            <button type="submit" style={submitStyle}>Put it in the jar</button>
           </form>
           {outside.length > 0 && (
             <section
