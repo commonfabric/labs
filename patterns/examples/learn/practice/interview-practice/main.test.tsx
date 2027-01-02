@@ -314,6 +314,37 @@ export const ownDraft = test("keeps a draft with its practice", (t) => {
   ];
 });
 
+export const ownQuestion = test("keeps a draft with its question", (t) => {
+  const ada = t.owner("Ada");
+  const page = Practice({});
+  return [
+    mock("model", { ok: "Good.\nWhat comes next?" }),
+    ada.presses(button("Start")),
+    ada.fills(field("Your answer"), "One"),
+    ada.presses(button("Answer and ask the model")),
+    ada.sees(page.waiting, true),
+    ada.presses(button("Do not wait, ask from the list")),
+    ada.fills(field("Your answer"), "Because"),
+    wait(1),
+    ada.presses(button("Answer that one")),
+    ada.sees(page.question, "What comes next?"),
+    ada.lacks(field("Your answer")),
+    // No press can store it with this question.
+    ada.sends(page.answer, { question: "What comes next?", ask: false }),
+    ada.sees(page.rounds, [{ answer: "One" }]),
+    ada.presses(button("Go back to it")),
+    ada.sees(page.question, "Why do you want to work here?"),
+    ada.presses(button("Answer that one")),
+    ada.presses(button("Throw it away")),
+    ada.fills(field("Your answer"), "Two"),
+    ada.presses(button("Only keep my answer")),
+    ada.sees(page.rounds, [{ answer: "One" }, {
+      question: "What comes next?",
+      answer: "Two",
+    }]),
+  ];
+});
+
 export const lateReply = test("a late or second reply changes nothing", (t) => {
   const ada = t.owner("Ada");
   const page = Practice({});
@@ -368,20 +399,21 @@ export const twoPeople = test("shows a second person the same rounds", (t) => {
     ada.fills(field("Your answer"), "One"),
     // What Ada is typing is hers, and Ben has nothing to send.
     ben.presses(button("Only keep my answer")).refused("handler"),
+    ben.fills(field("Your answer"), "Mine"),
     ada.presses(button("Only keep my answer")),
     ben.sees(page.rounds, [{ answer: "One" }]),
     // Ben answers a question that Ada has already taken away.
-    ben.sends(page.answer, {
-      question: "Tell me about yourself.",
-      text: "Late",
-      ask: false,
-    }).refused("handler"),
-    ben.fills(field("Your answer"), "Mine"),
     ben.sends(page.answer, { question: "Tell me about yourself.", ask: false })
       .refused("handler"),
-    // The refusal took nothing out of his field.
+    // His text waits for its question, and no other one can get it.
+    ben.sees(page.question, "Why do you want to work here?"),
+    ben.lacks(field("Your answer")),
+    ben.presses(button("Go back to it")),
     ben.presses(button("Only keep my answer")),
-    ben.sees(page.rounds, [{ answer: "One" }, { answer: "Mine" }]),
+    ben.sees(page.rounds, [{ answer: "One" }, {
+      question: "Tell me about yourself.",
+      answer: "Mine",
+    }]),
   ];
 });
 
@@ -425,10 +457,26 @@ export const crafted = test("takes a reply only for an open request", (t) => {
   ];
 });
 
+export const lookBack = test("sends at most twelve earlier questions", (t) => {
+  const ada = t.owner("Ada");
+  const page = LongAnswer({});
+  return [
+    ada.sends(page.start, { kind: "job", about: "" }),
+    ada.sends(page.addRounds, { count: 14 }),
+    ada.sends(page.answer, {
+      question: "Tell me about yourself.",
+      text: "One",
+      ask: true,
+    }),
+    ada.sees(page.last, { first: "Question 3?", count: 12 }),
+  ];
+});
+
 export const longTexts = test("keeps a text that is too long", (t) => {
   const ada = t.owner("Ada");
   const page = LongAnswer({});
   const long = LongReply({ word: "word ", words: 300, letters: 400 });
+  const endless = LongReply({ word: "word ", words: 1000, letters: 40 });
   const good = LongReply({ word: "word ", words: 30, letters: 40 });
   return [
     ada.sends(page.start, { kind: "job", about: "" }),
@@ -451,5 +499,9 @@ export const longTexts = test("keeps a text that is too long", (t) => {
     // A last line of 400 letters is no question. All of it is cut as feedback.
     ada.sees(long.feedback, 595),
     ada.sees(long.next, 0),
+    // Only the first 4000 characters are read, and here they end before the
+    // question.
+    ada.sees(endless.feedback, 595),
+    ada.sees(endless.next, 0),
   ];
 });

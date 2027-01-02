@@ -53,6 +53,7 @@ import {
 import { type Kind, kindName, sampleOf, tipFor } from "./questions.ts";
 import {
   ago,
+  draftOf,
   instructions,
   LONGEST_ANSWER,
   nameOf,
@@ -105,6 +106,11 @@ export default pattern((s: PatternState<State>, { time }) => {
   const last = rounds.at(-1);
   const question = openQuestion(talk, rounds, s.asked);
   const tip = talk === undefined ? "" : tipFor(talk.kind, question);
+  const draft = talk === undefined ? "" : draftOf(talk, question);
+  // An answer that was begun for another question waits, and the card shows no
+  // field meanwhile. So it is not stored with the wrong question.
+  const waits = talk !== undefined && talk.draft !== "" &&
+    talk.draftFor !== question;
   const kinds: Kind[] = ["job", "exam", "landlord", "other"];
 
   return {
@@ -303,19 +309,42 @@ export default pattern((s: PatternState<State>, { time }) => {
                   </cf-button>
                 </div>
               )}
-              {canWrite && (
+              {canWrite && waits && (
+                <div style={rowStyle}>
+                  <span role="status" style={mutedStyle}>
+                    Your answer to “{talk.draftFor}” is not finished.
+                  </span>
+                  <cf-button
+                    variant="outline"
+                    onClick={() => choose(s)({ talk, question: talk.draftFor })}
+                  >
+                    Go back to it
+                  </cf-button>
+                  <cf-button
+                    variant="ghost"
+                    onClick={() => writeDraft(s)({ talk, question, value: "" })}
+                  >
+                    Throw it away
+                  </cf-button>
+                </div>
+              )}
+              {canWrite && !waits && (
                 <div style="display:grid;gap:0.75rem">
-                  <cf-textarea
-                    aria-label="Your answer"
-                    placeholder="Say it aloud first, and then write it down."
-                    rows={5}
-                    size="lg"
-                    value={talk.draft}
-                    oncf-input={(e) => writeDraft(s)({ talk, value: e.value })}
-                  />
-                  {talk.draft.length > LONGEST_ANSWER && (
+                  {/* Each practice has a field of its own, so no text moves along. */}
+                  {s.talks.filter((one) => one === talk).map((one) => (
+                    <cf-textarea
+                      aria-label="Your answer"
+                      placeholder="Say it aloud first, and then write it down."
+                      rows={5}
+                      size="lg"
+                      value={draft}
+                      oncf-input={(e) =>
+                        writeDraft(s)({ talk: one, question, value: e.value })}
+                    />
+                  ))}
+                  {draft.length > LONGEST_ANSWER && (
                     <p role="status" style={mutedStyle}>
-                      {tooLong(talk.draft.length)}
+                      {tooLong(draft.length)}
                     </p>
                   )}
                   <div style={rowStyle}>
@@ -323,7 +352,8 @@ export default pattern((s: PatternState<State>, { time }) => {
                       size="lg"
                       color="primary"
                       variant="solid"
-                      onClick={() => answer(s)({ question, ask: true })}
+                      onClick={() =>
+                        answer(s)({ question, ask: true })}
                     >
                       Answer and ask the model
                     </cf-button>

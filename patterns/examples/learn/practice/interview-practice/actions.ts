@@ -8,6 +8,7 @@ import {
 } from "@commonfabric/pattern-language";
 import { type Kind, starterAfter } from "./questions.ts";
 import {
+  draftOf,
   LONGEST_ABOUT,
   LONGEST_ANSWER,
   LONGEST_QUESTION,
@@ -49,11 +50,13 @@ export const writeAbout = handler<{ value: string }, State>(({ value }, s) => {
   s.about = value.slice(0, LONGEST_ABOUT);
 });
 
-export const writeDraft = handler<{ talk: Talk; value: string }, State>(
-  ({ talk, value }) => {
-    talk.draft = value;
-  },
-);
+export const writeDraft = handler<
+  { talk: Talk; question: string; value: string },
+  State
+>(({ talk, question, value }) => {
+  talk.draft = value;
+  talk.draftFor = question;
+});
 
 /**
  * The button sends nothing, and the handler takes what is stored. What the page
@@ -136,7 +139,7 @@ export const answer = handler<
   if (talk === undefined) return;
   const rounds = roundsOf(s, talk);
   const last = rounds.at(-1);
-  const text = (e.text ?? talk.draft).trim();
+  const text = (e.text ?? draftOf(talk, e.question)).trim();
   if (text === "") {
     // The second of two quick presses finds the field empty.
     if (last !== undefined && time - last.time < 3) return;

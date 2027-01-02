@@ -15,6 +15,9 @@ export interface Talk {
 
   /** The answer that each person is writing. It is still there after a reload. */
   draft: PerUser<Default<string, "">>;
+
+  /** The question that the draft answers. The page can show another one by now. */
+  draftFor: PerUser<Default<string, "">>;
 }
 
 /** One question with its answer. */
@@ -105,6 +108,11 @@ export function openQuestion(
   if (last === asked) return "";
   const before = rounds.map((round) => round.question);
   return starterAfter(talk.kind, before, last.question);
+}
+
+/** What a person has written for this question, and not for another one. */
+export function draftOf(talk: Talk, question: string): string {
+  return talk.draftFor === question ? talk.draft : "";
 }
 
 /** Removes characters that nobody can see, and puts the rest on one line. */

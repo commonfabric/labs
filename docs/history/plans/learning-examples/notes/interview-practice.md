@@ -108,3 +108,27 @@ export interface Talk {
   draft: PerUser<Default<string, "">>;
 }
 ```
+
+### A draft also needs the question that it answers
+
+Kind: surprise. Severity: wrong data. Checked: in Chrome with real keys, before
+and after the repair.
+
+- After "Answer that one", the half-written answer to the present question was
+  in the field of the other one, and a press stored it there.
+- While Ada typed without a pause, Ben answered the question, or opened another
+  practice. Her field kept its text, and her next key stored all of it for the
+  new question. This happened also with the question stored beside the draft, as
+  in 38 and 39, because the field stays.
+- A press on another practice 90, 250 or 600 ms after the last key did no harm.
+
+What helped: the row stores the question of the draft. While a draft waits for
+another question, the card shows no field, but "Go back to it" and "Throw it
+away". And `s.talks.filter((one) => one === talk).map(…)` around the field gives
+each practice a field of its own. Somebody who is typing at that moment loses
+the next letters, and finds the rest with "Go back to it".
+
+With this form, 20 of 20 entries were stored whole with 1 to 3 s before the next
+entry, and 19 of 20 with 0.3 to 1 s at a load of 75. There the next entry began
+before the page had the new question: its first two letters were joined to the
+one before, and the others were lost, because the field was gone.
