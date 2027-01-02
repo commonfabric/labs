@@ -36,6 +36,12 @@ export const together = test("two people paint on the same sheet", (t) => {
       color: "b",
     })),
     ben.sees(canvas.painters, (p) => p[1].squares === 2),
+    ben.sends(canvas.paint, ({ read }) => ({
+      sheet: read(canvas.pictures)[2].sheet,
+      squares: [3],
+      color: "b",
+    })),
+    ben.sees(canvas.painters, (p) => p[1].squares === 3),
   ];
 });
 
@@ -76,6 +82,34 @@ export const again = test("a new sheet keeps the old picture", (t) => {
   ];
 });
 
+export const stroll = test("the wall shows a few pictures at once", (t) => {
+  const ada = t.owner("Ada");
+  const canvas = PixelCanvas({
+    sheets: [
+      { pixels: "r" },
+      { pixels: "r" },
+      { pixels: "r" },
+      { pixels: "r" },
+      { pixels: "r" },
+      { pixels: "r" },
+    ],
+  });
+  return [
+    ada.sees(canvas.pictures, (p) => p.length === 6),
+    // The first one is on the easel, and the newest ones come first.
+    ada.sees(button("Paint on picture 6 again").count, 1),
+    ada.sees(button("Paint on picture 3 again").count, 1),
+    ada.lacks(button("Paint on picture 2 again")),
+    ada.lacks(button("Newer pictures")),
+    ada.presses(button("Older pictures")),
+    ada.sees(button("Paint on picture 2 again").count, 1),
+    ada.lacks(button("Paint on picture 3 again")),
+    ada.lacks(button("Older pictures")),
+    ada.presses(button("Newer pictures")),
+    ada.sees(button("Paint on picture 6 again").count, 1),
+  ];
+});
+
 export const odd = test("refuses other colors, squares and readers", (t) => {
   const ada = t.owner("Ada");
   const kim = t.reader("Kim");
@@ -84,7 +118,7 @@ export const odd = test("refuses other colors, squares and readers", (t) => {
     ada.sends(canvas.paint, ({ read }) => ({
       sheet: read(canvas.pictures)[0].sheet,
       squares: [0],
-      color: "rr",
+      color: "ry",
     })).refused("handler"),
     ada.sends(canvas.paint, ({ read }) => ({
       sheet: read(canvas.pictures)[0].sheet,

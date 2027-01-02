@@ -24,10 +24,12 @@ import {
   clearLine,
   drawLine,
   newSheet,
+  PAD,
   paint,
   putOnEasel,
   type State,
   step,
+  walk,
 } from "./actions.ts";
 import {
   blank,
@@ -35,7 +37,7 @@ import {
   isBlank,
   linesOf,
   painted,
-  pathOf,
+  pathsOf,
   placeOf,
   SIDE,
 } from "./picture.ts";
@@ -46,6 +48,9 @@ interface Paint {
   name: string;
   color: string;
 }
+
+/** How many pictures of the wall are on the page at the same time. */
+const AT_ONCE = 4;
 
 export default pattern((s: PatternState<State>) => {
   // These are the colors of the picture and not of the page, so they are the
@@ -64,7 +69,19 @@ export default pattern((s: PatternState<State>) => {
   const canPaint = role === "owner" || role === "writer";
   const sheet = s.easel ?? s.sheets.at(0);
   const spot = s.spot;
-  const line = s.lineOn === sheet ? painted(blank(), s.line, "x") : blank();
+  const drawn = pathsOf(sheet?.pixels ?? blank());
+  const line = s.lineOn === sheet ? s.line : [];
+  // In the first color, because erasing has no path of its own.
+  const drawnLine = pathsOf(painted(blank(), line, "k")).at(0) ?? "M0 0";
+
+  const used = s.sheets.length >= PAD &&
+    !s.sheets.some((one) => isBlank(one.pixels));
+
+  // Only a few pictures at once. Drawing them all is too much work for the
+  // server as the wall fills, and then the page opens for nobody.
+  const hung = s.sheets
+    .filter((one) => one !== sheet && !isBlank(one.pixels)).toReversed();
+  const shown = hung.slice(s.passed).slice(0, AT_ONCE);
 
   // A signature stays as it was written. `nameOf()` would follow the profile,
   // and the page would not open for a painter whose profile is private.
@@ -83,6 +100,7 @@ export default pattern((s: PatternState<State>) => {
   const pick = choose(s);
   const go = step(s);
   const show = putOnEasel(s);
+  const stroll = walk(s);
   return {
     picture: linesOf(sheet?.pixels ?? blank()),
     pictures: s.sheets.map((one) => ({ sheet: one, pixels: one.pixels })),
@@ -117,12 +135,10 @@ export default pattern((s: PatternState<State>) => {
                     aria-label="The picture on the easel"
                   >
                     <rect width={SIDE} height={SIDE} fill="#fffdf6" />
-                    {paints.map((p) => (
-                      <path d={pathOf(sheet.pixels, p.letter)} fill={p.color} />
-                    ))}
+                    {paints.map((p, i) => <path d={drawn[i]} fill={p.color} />)}
                     {paints.map((p) => (
                       <path
-                        d={p.letter === s.color ? pathOf(line, "x") : "M0 0"}
+                        d={p.letter === s.color ? drawnLine : "M0 0"}
                         fill={p.color}
                       />
                     ))}
@@ -178,12 +194,17 @@ export default pattern((s: PatternState<State>) => {
               )}
               {!canPaint && <p style={quiet}>You can watch, but not paint.</p>}
 
-              {canPaint && (
+              {canPaint && !used && (
                 <div>
                   <cf-button variant="outline" onClick={newSheet(s)}>
                     Begin a new sheet
                   </cf-button>
                 </div>
+              )}
+              {canPaint && used && (
+                <p style={quiet}>
+                  All sheets are used. You can paint on an old one again.
+                </p>
               )}
 
               {canPaint && (
@@ -263,43 +284,69 @@ export default pattern((s: PatternState<State>) => {
             />
 
             <h2 style={heading}>On the wall</h2>
-            {!s.sheets.some((one) => one !== sheet && !isBlank(one.pixels)) && (
+            {hung.length === 0 && (
               <p style={quiet}>Nothing yet. A new sheet sends this one here.</p>
             )}
             <div style={wall}>
-              {s.sheets.filter((one) => one !== sheet && !isBlank(one.pixels))
-                .map((one) => (
-                  <div style="display:grid;gap:0.5rem">
-                    <svg
-                      viewBox={`0 0 ${SIDE} ${SIDE}`}
-                      width="100%"
-                      role="img"
-                      aria-label={`Picture ${s.sheets.indexOf(one) + 1}`}
-                    >
-                      <rect width={SIDE} height={SIDE} fill="#fffdf6" />
-                      {paints.map((p) => (
-                        <path d={pathOf(one.pixels, p.letter)} fill={p.color} />
-                      ))}
-                    </svg>
-                    <p style={quiet}>
-                      {painters.filter((p) => p.sheet === one)
-                        .map((p) => p.name).join(", ")}
-                    </p>
-                    {canPaint && (
-                      <cf-button
-                        size="sm"
-                        variant="ghost"
-                        aria-label={`Paint on picture ${
-                          s.sheets.indexOf(one) + 1
-                        } again`}
-                        onClick={() => show({ sheet: one })}
+              {shown.map(
+                (one) => {
+                  const paths = pathsOf(one.pixels);
+                  return (
+                    <div style="display:grid;gap:0.5rem">
+                      <svg
+                        viewBox={`0 0 ${SIDE} ${SIDE}`}
+                        width="100%"
+                        role="img"
+                        aria-label={`Picture ${s.sheets.indexOf(one) + 1}`}
                       >
-                        Paint on it again
-                      </cf-button>
-                    )}
-                  </div>
-                ))}
+                        <rect width={SIDE} height={SIDE} fill="#fffdf6" />
+                        {paints.map((p, i) => (
+                          <path d={paths[i]} fill={p.color} />
+                        ))}
+                      </svg>
+                      <p style={quiet}>
+                        {painters.filter((p) => p.sheet === one)
+                          .map((p) => p.name).join(", ")}
+                      </p>
+                      {canPaint && (
+                        <cf-button
+                          size="sm"
+                          variant="ghost"
+                          aria-label={`Paint on picture ${
+                            s.sheets.indexOf(one) + 1
+                          } again`}
+                          onClick={() => show({ sheet: one })}
+                        >
+                          Paint on it again
+                        </cf-button>
+                      )}
+                    </div>
+                  );
+                },
+              )}
             </div>
+            {(s.passed > 0 || hung.length > AT_ONCE) && (
+              <div style="display:flex;flex-wrap:wrap;gap:0.5rem">
+                {s.passed > 0 && (
+                  <cf-button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => stroll({ by: -AT_ONCE })}
+                  >
+                    Newer pictures
+                  </cf-button>
+                )}
+                {s.passed + AT_ONCE < hung.length && (
+                  <cf-button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => stroll({ by: AT_ONCE })}
+                  >
+                    Older pictures
+                  </cf-button>
+                )}
+              </div>
+            )}
           </section>
         </div>
       </cf-theme>

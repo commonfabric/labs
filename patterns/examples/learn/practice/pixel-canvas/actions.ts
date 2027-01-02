@@ -43,6 +43,9 @@ export interface State extends People {
 
   /** The square that the arrow buttons have reached. */
   spot: PerSession<number | undefined>;
+
+  /** How many of the newest pictures on the wall this tab has passed over. */
+  passed: PerSession<Default<number, 0>>;
 }
 
 /**
@@ -105,17 +108,33 @@ export const paint = handler<
 });
 
 /**
+ * How many sheets there are on one page. In a trial, the server still opened the
+ * page with 100 pictures full of small squares, and not with 200. It is better
+ * to stop here than to have a page that nobody can open.
+ */
+export const PAD = 100;
+
+/**
  * The picture on the easel goes to the wall, and nothing is painted over. A
  * second press finds the blank sheet of the first one and adds no other.
  */
 export const newSheet = handler<void, State>((_, s) => {
   const empty = s.sheets.find((sheet) => isBlank(sheet.pixels));
+  if (empty === undefined && s.sheets.length >= PAD) {
+    throw new Error("All sheets are used. Paint on an old one again.");
+  }
   if (empty === undefined) s.sheets.push({ pixels: blank() });
   s.easel = empty ?? s.sheets.at(-1);
 });
 
+/** Shows older pictures, or newer ones with a number below 0. */
+export const walk = handler<{ by: number }, State>(({ by }, s) => {
+  s.passed = Math.max(0, s.passed + by);
+});
+
 export const putOnEasel = handler<{ sheet: Sheet }, State>(({ sheet }, s) => {
   s.easel = sheet;
+  s.passed = 0;
 });
 
 export const choose = handler<{ color: string }, State>(({ color }, s) => {

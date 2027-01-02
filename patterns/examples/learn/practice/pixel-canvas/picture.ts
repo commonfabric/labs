@@ -83,20 +83,29 @@ export function changes(before: string, after: string): number {
   return count;
 }
 
-/** One SVG path for all squares of a color. */
-export function pathOf(pixels: string, letter: string): string {
-  // The browser refuses an empty path, and this one draws nothing.
-  const parts: string[] = ["M0 0"];
+/**
+ * One SVG path for each color, in the order of `LETTERS`. This goes through the
+ * picture once for all colors, in runs of equal squares. Bare paper needs no
+ * path, so an almost empty sheet costs almost nothing.
+ */
+export function pathsOf(pixels: string): string[] {
+  // The browser refuses an empty path, and "M0 0" draws nothing.
+  const paths = LETTERS.split("").map(() => "M0 0");
   for (let y = 0; y < SIDE; y++) {
+    const line = pixels.slice(y * SIDE, y * SIDE + SIDE);
     let x = 0;
-    while (x < SIDE) {
-      let end = x;
-      while (end < SIDE && pixels[y * SIDE + end] === letter) end++;
-      if (end > x) parts.push(`M${x} ${y}h${end - x}v1h${x - end}z`);
-      x = end + 1;
+    const runs = line.match(/k+|r+|y+|n+|s+|b+|g+|\.+/g);
+    if (runs === null) continue;
+    for (const run of runs) {
+      const long = run.length;
+      if (!run.startsWith(PAPER)) {
+        const color = LETTERS.indexOf(run.slice(0, 1));
+        paths[color] = `${paths[color] ?? ""}M${x} ${y}h${long}v1h-${long}z`;
+      }
+      x += long;
     }
   }
-  return parts.join("");
+  return paths;
 }
 
 /** The thin lines between the squares. */
