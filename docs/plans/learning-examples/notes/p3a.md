@@ -39,6 +39,8 @@ graphics" in `compiled.md` has no list of the attributes. savings-goal draws a
 forecast as dots: a path of lines with the length 0, such as `M5 5h0`, and
 `stroke-linecap="round"`.
 
+Confirmed by a second run.
+
 ### Two kinds of a union cannot be tested with `||` to read a field of both
 
 Kind: missing feature. Severity: small. Checked: run.
