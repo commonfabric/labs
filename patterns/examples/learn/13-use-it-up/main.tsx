@@ -5,9 +5,9 @@
  * Shows what is in the fridge, and what to eat first.
  * An unused page shows example food, until somebody puts something in.
  *
- * New here: the present hour with `time`, states that follow from the time that
- * is left, and a button that takes back the last removal. `food.ts` has the
- * starting food, and what the page says and shows for the time that is left.
+ * New here: the present hour with `time`, and states that follow from the time
+ * that is left. `food.ts` has the starting food, and what the page says and shows
+ * for the time that is left.
  */
 
 import {
@@ -99,8 +99,6 @@ const move = handler<{ food: Food; days: number }, State>(({ food, days }) => {
  */
 const takeOut = handler<{ food: Food; eaten: boolean }, State>(
   ({ food, eaten }, s) => {
-    // Somebody else may have taken it out a moment ago.
-    if (!s.foods.includes(food)) return;
     s.last = { usual: food.usual, useBy: food.useBy, eaten };
     if (eaten) s.eaten += 1;
     else s.wasted += 1;
@@ -109,7 +107,7 @@ const takeOut = handler<{ food: Food; eaten: boolean }, State>(
   },
 );
 
-/** A removed row is gone, so this adds a new one with the same content. */
+/** Adds the food again, as in 11, and takes it out of the count. */
 const undo = handler<void, State>((_, s) => {
   const last = s.last;
   if (last === undefined) return;
