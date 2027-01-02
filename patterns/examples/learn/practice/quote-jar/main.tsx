@@ -33,7 +33,7 @@ import {
 interface State {
   quotes: Default<Quote[], StartingQuotes>;
 
-  /** What this tab has drawn. Absent means the sentence of the day. */
+  /** The slip on the table of this tab. Absent means the one of the day. */
   drawn: PerSession<Quote | undefined>;
 
   // The slip that this tab is writing.
@@ -59,26 +59,44 @@ const typeBy = handler<{ value: string }, State>((e, s) => {
   s.by = e.value;
 });
 
-const add = handler<void, State>((_, s) => {
-  const text = s.text.trim();
+const add = handler<{ text: string; by: string }, State>((e, s) => {
+  const text = e.text.trim();
   // The second of two quick presses finds both fields empty.
-  if (text === "" && s.by === "") return;
+  if (text === "" && e.by === "") return;
   if (text === "") throw new Error("Write the sentence first.");
   if (text.length > 300) {
     throw new Error("A slip has room for 300 characters.");
   }
-  s.quotes.push({ text, by: s.by.trim(), out: false });
+  s.quotes.push({ text, by: e.by.trim(), out: false });
   s.drawn = s.quotes.at(-1);
+});
+
+/** Empties the fields after `add`, or keeps them if `add` refuses them. */
+const clearFields = handler<void, State>((_, s) => {
+  const text = s.text.trim();
+  if (text === "" || text.length > 300) return;
   s.text = "";
   s.by = "";
 });
 
-const setOut = handler<{ quote: Quote; out: boolean }, State>((e) => {
-  e.quote.out = e.out;
+/**
+ * The slip stays on the table until the next one is drawn. If another slip took
+ * its place at once, the second press of a double click would take that one out.
+ */
+const takeOut = handler<{ quote: Quote }, State>(({ quote }, s) => {
+  quote.out = true;
+  s.drawn = quote;
 });
 
-const throwAway = handler<{ quote: Quote }, State>(({ quote }, s) => {
-  s.quotes.remove(quote);
+const putBack = handler<void, State>((_, s) => {
+  for (const quote of s.quotes) quote.out = false;
+});
+
+const throwAway = handler<void, State>((_, s) => {
+  for (const quote of s.quotes.filter((quote) => quote.out)) {
+    s.quotes.remove(quote);
+  }
+  s.drawn = undefined;
 });
 
 export default pattern((s: PatternState<State>, { utcDay }) => {
@@ -88,7 +106,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
   // The remainder gives each day the next place in the list. When a slip is
   // added or taken out, today can get another sentence.
   const ofTheDay = count === 0 ? undefined : inside[utcDay % count];
-  const shown = s.drawn !== undefined && !s.drawn.out ? s.drawn : ofTheDay;
+  const shown = s.drawn ?? ofTheDay;
   const places = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
   return {
     shown: shown?.text,
@@ -150,21 +168,20 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                   )}
                 </div>
               )}
-            {shown !== undefined && (
+            {shown !== undefined && !shown.out && (
               <cf-button
                 variant="ghost"
                 color="neutral"
-                onClick={() => setOut(s)({ quote: shown, out: true })}
+                onClick={() => takeOut(s)({ quote: shown })}
               >
                 Take this one out of the jar
               </cf-button>
             )}
           </section>
-          {/* With two fields, Enter needs a submit button. A cf-button is none. */}
           <form
             role="form"
             aria-label="Write a slip"
-            onSubmit={add(s)}
+            onSubmit={clearFields(s)}
             style="flex:1 0 100%;display:grid;gap:0.5rem;justify-items:start"
           >
             <input
@@ -181,7 +198,13 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
               value={s.by}
               onInput={typeBy(s)}
             />
-            <button type="submit" style={submitStyle}>Put it in the jar</button>
+            <button
+              type="submit"
+              style={submitStyle}
+              onClick={() => add(s)({ text: s.text, by: s.by })}
+            >
+              Put it in the jar
+            </button>
           </form>
           {outside.length > 0 && (
             <section
@@ -190,29 +213,22 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
             >
               <h2 style="margin:0 0 0.5rem;font-size:1rem">Beside the jar</h2>
               {outside.map((quote) => (
-                <div style="display:flex;flex-wrap:wrap;align-items:center;gap:0 0.5rem">
-                  <span style="flex:1 1 14rem;min-width:0;overflow-wrap:anywhere;font-family:Georgia, serif">
-                    {quote.text}
-                  </span>
-                  <div style="display:flex;margin-left:auto">
-                    <cf-button
-                      variant="ghost"
-                      aria-label={`Put back: ${quote.text}`}
-                      onClick={() => setOut(s)({ quote, out: false })}
-                    >
-                      Put back
-                    </cf-button>
-                    <cf-button
-                      variant="ghost"
-                      color="neutral"
-                      aria-label={`Throw away: ${quote.text}`}
-                      onClick={() => throwAway(s)({ quote })}
-                    >
-                      Throw away
-                    </cf-button>
-                  </div>
-                </div>
+                <p style="margin:0 0 0.5rem;overflow-wrap:anywhere;font-family:Georgia, serif">
+                  {quote.text}
+                </p>
               ))}
+              <div style="display:flex;flex-wrap:wrap;gap:0.5rem">
+                <cf-button variant="outline" onClick={putBack(s)}>
+                  Put back in the jar
+                </cf-button>
+                <cf-button
+                  variant="ghost"
+                  color="neutral"
+                  onClick={throwAway(s)}
+                >
+                  Throw away
+                </cf-button>
+              </div>
             </section>
           )}
         </div>

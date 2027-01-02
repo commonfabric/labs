@@ -48,13 +48,13 @@ export type StartingQuotes = [
   },
 ];
 
-/** Long sentences get smaller letters, so that the slip stays a slip. */
+/** Long sentences get smaller letters, so that the slip stays small. */
 export function textStyle(text: string): string {
   const size = text.length < 50 ? 2 : text.length < 140 ? 1.5 : 1.125;
   return `margin:0;font-family:Georgia, serif;font-size:${size}rem;line-height:1.35;overflow-wrap:anywhere`;
 }
 
-/** Paper is light in a dark room too, so it brings its own ink. */
+/** The slip is light on a dark page too, so it has its own text color. */
 export const slipStyle =
   "display:grid;gap:1rem;box-sizing:border-box;width:100%;padding:2rem 1.5rem;transform:rotate(-1.5deg);background-color:#fff7df;color:#3b2a1f;box-shadow:0 4px 14px #0003";
 
