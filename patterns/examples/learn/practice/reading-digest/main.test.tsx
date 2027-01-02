@@ -196,6 +196,9 @@ export const longText = test("divides a long page", (t) => {
       { title: 120, given: 3999, rest: 6000, summary: 500 },
     ]),
     ada.sends(long.save, { word: " word", times: 2000 }).refused("handler"),
+    // The part after the cut also loses what nobody can see.
+    ada.sends(long.save, { word: " wor\u202ed", times: 1500 }),
+    ada.sees(long.sizes, (sizes) => sizes[2].given + sizes[2].rest === 7501),
   ];
 });
 

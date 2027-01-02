@@ -57,18 +57,16 @@ export function instructions(): string {
  * hidden in a text, and what the model writes stays a claim.
  */
 function visible(text: string): string {
-  return text
-    .replace(
-      // deno-lint-ignore no-control-regex
-      /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0e\ufeff\uffa0\ufff9-\ufffb\u{e0000}-\u{e0fff}]/gu,
-      "",
-    )
-    .trim();
+  return text.replace(
+    // deno-lint-ignore no-control-regex
+    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0e\ufeff\uffa0\ufff9-\ufffb\u{e0000}-\u{e0fff}]/gu,
+    "",
+  );
 }
 
 /** Puts a text on one line, so that it cannot look like other parts of a page. */
 function oneLine(text: string, longest: number): string {
-  const line = visible(text).replace(/\s+/g, " ");
+  const line = visible(text).trim().replace(/\s+/g, " ");
   return line.length > longest ? `${cut(line, longest)}…` : line;
 }
 
@@ -117,7 +115,7 @@ export function pageFrom(page: NewPage) {
   }
   const text = page.text.trim();
   const start = cut(text, GIVEN);
-  const given = visible(start);
+  const given = visible(start).trim();
   if (given === "") throw new Error("Paste the text of the page.");
   const title = oneLine(page.title, 120);
   return {
@@ -126,7 +124,7 @@ export function pageFrom(page: NewPage) {
       : title,
     address: "",
     given,
-    rest: text.slice(start.length),
+    rest: visible(text.slice(start.length)),
     attempt: page.ask ? 1 : 0,
     waiting: page.ask,
     summary: "",
