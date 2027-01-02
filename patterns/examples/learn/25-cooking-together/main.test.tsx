@@ -42,9 +42,43 @@ export const reader = test("lets a reader look and not change", (t) => {
   return [
     cleo.presses(button("Knead the dough")),
     cleo.lacks(button("This is done")),
+    cleo.presses(button("Salt the cabbage, done")),
+    cleo.lacks(button("Not done yet")),
     cleo.sends(kitchen.nextBatch, undefined).refused("role"),
     ada.sees(kitchen.left, 6),
     ada.sees(control("note", "Cleo, step 2").count, 0),
+  ];
+});
+
+export const batches = test("takes a step back, and starts again", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const cleo = t.reader("Cleo");
+  const kitchen = CookingTogether({});
+  return [
+    ben.presses(button("Salt the cabbage, done")),
+    ben.presses(button("Not done yet")),
+    ada.sees(kitchen.left, 7),
+
+    ben.presses(button("This is done")),
+    ben.presses(button("Knead the dough")),
+    ben.presses(button("This is done")),
+    ben.presses(button("Mix the filling")),
+    ben.presses(button("This is done")),
+    ben.presses(button("Stir the dipping sauce")),
+    ben.presses(button("This is done")),
+    ben.presses(button("Roll the wrappers")),
+    ben.presses(button("This is done")),
+    ben.presses(button("Fold the dumplings")),
+    ben.presses(button("This is done")),
+    ada.lacks(button("Start another batch")),
+    ben.presses(button("Fry and steam")),
+    ben.presses(button("This is done")),
+    ada.sees(kitchen.left, 0),
+
+    cleo.lacks(button("Start another batch")),
+    ada.presses(button("Start another batch")),
+    ben.sees(kitchen.left, 7),
   ];
 });
 
@@ -58,7 +92,7 @@ export const typed = test("cooks under a typed name beside a profile", (t) => {
 
     // Without a name, a cook can read the steps and has no mark.
     ben.presses(button("Mix the filling", kitchen)),
-    ada.sees(control("note", "Benny, step 3", kitchen).count, 0),
+    ada.sees(control("note", ", step 3", kitchen).count, 0),
     ben.sends(kitchen.join, { name: "Benny" }),
     ben.presses(button("Mix the filling", kitchen)),
     ada.sees(control("note", "Benny, step 3", kitchen).count, 1),

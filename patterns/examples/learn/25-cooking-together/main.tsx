@@ -90,6 +90,9 @@ interface Kitchen extends People {
   /**
    * Every open page has its own value, and every page can read all of them.
    * The value is gone when its page is closed. Nothing is stored.
+   *
+   * For now a page that opens later can miss the cooks who are already there.
+   * It shows each of them from their next step on.
    */
   place: Presence<Place>;
 
