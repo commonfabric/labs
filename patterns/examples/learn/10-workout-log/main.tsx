@@ -208,12 +208,20 @@ export default pattern((s: PatternState<State>) => {
               aria-label={exercise.name}
               style="display:grid;grid-template-columns:minmax(0, 1fr);gap:1.5rem"
             >
-              <input
-                aria-label="Name of this exercise"
-                style={nameStyle}
-                value={exercise.name}
-                onChange={(e) => rename(s)({ exercise, name: e.value })}
-              />
+              {
+                /* A list with one member, so that each exercise has a field of
+                  its own. Otherwise a name that somebody is typing stays in the
+                  field when another person removes the exercise, and then goes
+                  to the next one. */
+              }
+              {s.exercises.filter((row) => row === exercise).map((row) => (
+                <input
+                  aria-label="Name of this exercise"
+                  style={nameStyle}
+                  value={row.name}
+                  onChange={(e) => rename(s)({ exercise: row, name: e.value })}
+                />
+              ))}
               <div
                 role="group"
                 aria-label="Chart of the latest sets"
