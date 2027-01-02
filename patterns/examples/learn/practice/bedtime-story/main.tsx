@@ -260,9 +260,13 @@ export default pattern((s: PatternState<State>) => {
             )}
             {ready && canTell && (
               <div style={rowStyle}>
+                {/* Without aria-label a screen reader keeps the first text. */}
                 <cf-button
                   color="primary"
                   variant="solid"
+                  aria-label={problem !== undefined
+                    ? "Try again"
+                    : "Let the model go on"}
                   onClick={() => goOn(s)({ attempt: s.attempt })}
                 >
                   {problem !== undefined ? "Try again" : "Let the model go on"}
