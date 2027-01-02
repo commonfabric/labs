@@ -32,6 +32,26 @@ export const packs = test("adds a thing to the open bag", (t) => {
   ];
 });
 
+export const together = test("two people pack the same thing", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const list = PackingList({
+    things: [{ name: "Passport", bag: "Carry-on", packed: false }],
+  });
+  return [
+    // Both pages showed an empty box when Ada and Ben pressed it.
+    ada.sends(list.pack, ({ read }) => ({
+      thing: read(list.things)[0],
+      packed: true,
+    })),
+    ben.sends(list.pack, ({ read }) => ({
+      thing: read(list.things)[0],
+      packed: true,
+    })),
+    ben.sees(list.packed, 1),
+  ];
+});
+
 export const wayHome = test("unpacks every bag at once", (t) => {
   const ada = t.owner("Ada");
   const list = PackingList({});

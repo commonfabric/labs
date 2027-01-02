@@ -59,8 +59,8 @@ const add = handler<{ name: string; bag: Bag }, State>((event, s) => {
   s.things.push({ name, bag: event.bag, packed: false });
 });
 
-const pack = handler<{ thing: Thing }, State>(({ thing }) => {
-  thing.packed = !thing.packed;
+const pack = handler<{ thing: Thing; packed: boolean }, State>((event) => {
+  event.thing.packed = event.packed;
 });
 
 const leaveAtHome = handler<{ thing: Thing }, State>(({ thing }, s) => {
@@ -164,7 +164,7 @@ export default pattern((s: PatternState<State>) => {
                   role="checkbox"
                   aria-label={thing.name}
                   checked={thing.packed}
-                  onClick={() => packThing({ thing })}
+                  onClick={() => packThing({ thing, packed: !thing.packed })}
                 >
                   {thing.name}
                 </cf-checkbox>
