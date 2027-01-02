@@ -189,6 +189,8 @@ const decline = handler<RequiresOwner<{ ask: Ask }>, State>(({ ask }) => {
  */
 const approve = handler<RequiresOwner<{ ask: Ask }>, State>(
   ({ ask }, s, { issuer }) => {
+    // Another parent may have approved it in the same moment.
+    if (ask.given) return;
     const parent = s.people.find((person) => person.principal === issuer);
     if (ask.cents > total(s.deposits) - total(s.purchases)) {
       throw new Error("There is not enough money in the jar.");
