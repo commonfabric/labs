@@ -14,7 +14,7 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_store::{
-    binding::{Error, Reader, Result, Row, Snapshot, linked_plans},
+    binding::{Error, Reader, Result, Row, Snapshot, creation_indexes, linked_plans},
     schema::{Index, RelationKey, Value},
 };
 use std::{
@@ -161,8 +161,8 @@ impl Layout {
         relation: RelationKey,
         plan: &ExecutablePlan,
     ) -> std::result::Result<Self, ReasonClass> {
-        let indexes = Snapshot::creation_indexes(plan, relation.relation)
-            .map_err(|_| ReasonClass::Invalid)?;
+        let indexes =
+            creation_indexes(plan, relation.relation).map_err(|_| ReasonClass::Invalid)?;
         Ok(Self {
             indexes,
             relation,

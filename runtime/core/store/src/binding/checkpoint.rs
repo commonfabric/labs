@@ -16,8 +16,8 @@ use std::{
 use rusqlite::{ErrorCode, OpenFlags};
 
 use super::{
-    Error, Result,
-    connection::{BUSY_TIMEOUT, Database, Work},
+    Error, Result, Work,
+    connection::{BUSY_TIMEOUT, Database},
 };
 
 pub(super) const CHECKPOINT_PAGES: u32 = 128;

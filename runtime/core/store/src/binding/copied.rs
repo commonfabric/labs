@@ -13,9 +13,8 @@ use rusqlite::{
 };
 
 use super::{
-    Database, Error, Reader, Result, Snapshot, Store, TextMerges, Work, next_unlogged,
+    Database, Error, Reader, Result, Snapshot, Store, TextMerges, Work, ended_reads, next_unlogged,
     read_gate::{Held, ReadGate},
-    unwanted,
 };
 use crate::image::Positions;
 
@@ -86,7 +85,7 @@ impl Copied {
     /// Runs `read`, and ends it with [`Error::ReadEnded`] when a commit needs the
     /// room in the log or the space closes.
     pub fn during<T>(&self, read: impl FnOnce() -> T) -> Result<T> {
-        unwanted::read_until(&self.0.held.ended, read)
+        ended_reads::read_until(&self.0.held.ended, read)
     }
 
     /// Makes the copy's reads end.
@@ -117,14 +116,9 @@ impl Copied {
         store: &Store,
         query: impl FnOnce(&Snapshot<'_>) -> Result<T>,
     ) -> Result<(T, Work)> {
-        store.db.request_work(|| {
-            query(&Snapshot {
-                combined: None,
-                observe: None,
-                db: &store.db,
-                catalog: &store.catalog,
-            })
-        })
+        store
+            .db
+            .request_work(|| query(&Snapshot::new(&store.db, &store.catalog)))
     }
 
     pub(super) fn refuse_write<T>(&self, what: &str) -> Result<T> {
@@ -179,13 +173,7 @@ impl Database {
         db.let_reads_end()?;
         // The snapshot begins with the first statement that reads, not here.
         db.batch("BEGIN DEFERRED")?;
-        let positions = Snapshot {
-            combined: None,
-            observe: None,
-            db: &db,
-            catalog: &store.catalog,
-        }
-        .image_positions()?;
+        let positions = Snapshot::new(&db, &store.catalog).image_positions()?;
         db.only_reads(refusal.clone())?;
         Ok((db, positions))
     }

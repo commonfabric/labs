@@ -44,6 +44,8 @@ pub mod signers;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod space;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub mod tables;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod two_commit;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod vectors;

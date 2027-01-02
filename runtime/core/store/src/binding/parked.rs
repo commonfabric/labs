@@ -66,12 +66,7 @@ impl ParkedRead {
     }
 
     pub fn snapshot(&self) -> Snapshot<'_> {
-        Snapshot {
-            combined: None,
-            observe: None,
-            db: &self.db,
-            catalog: &self.catalog,
-        }
+        Snapshot::new(&self.db, &self.catalog)
     }
 
     pub fn head(&self) -> &SpacePositions {
