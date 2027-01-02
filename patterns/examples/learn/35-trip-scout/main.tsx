@@ -220,7 +220,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
     [TITLE]: `A trip to ${s.place}`,
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#a34a1e", dark: "#f3a77c" } }}>
-        <main style="display:grid;gap:1.75rem;box-sizing:border-box;width:100%;max-width:48rem;margin:0 auto;padding:1rem 1rem 3rem">
+        <div style="display:grid;gap:1.75rem;box-sizing:border-box;width:100%;max-width:48rem;margin:0 auto;padding:1rem 1rem 3rem">
           <header style="display:grid;gap:1rem">
             <Coast sailing={looking} />
             <div style="display:flex;flex-wrap:wrap;align-items:end;gap:0.75rem 1.5rem">
@@ -344,13 +344,19 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     {idea.why}
                   </div>
                 </div>
-                <cf-button
-                  variant="ghost"
-                  aria-label={`Remove ${idea.title}`}
-                  onClick={() => drop({ idea })}
-                >
-                  Remove
-                </cf-button>
+                {/* Closed, so that a double click removes one idea. */}
+                <details style="align-self:start;text-align:right">
+                  <summary style="color:var(--cf-theme-color-text-muted)">
+                    More
+                  </summary>
+                  <cf-button
+                    variant="outline"
+                    aria-label={`Remove ${idea.title}`}
+                    onClick={() => drop({ idea })}
+                  >
+                    Remove
+                  </cf-button>
+                </details>
               </article>
             ))}
             <cf-message-input
@@ -389,7 +395,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
               )}
             </section>
           )}
-        </main>
+        </div>
       </cf-theme>
     ),
   };
