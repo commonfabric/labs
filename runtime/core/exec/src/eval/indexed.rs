@@ -1096,8 +1096,8 @@ pub(super) struct PublicPrefix {
 }
 
 /// A directory instance may narrow the mounted scan, but must never pass a
-/// shared relation to whole-relation shortcuts such as grouped counts.
-// The queries of a page read the rows of its world, and nothing from a mount.
+/// shared relation to whole-relation shortcuts such as grouped counts. In a
+/// browser the queries read the rows of the page's world, and nothing from a mount.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Clone, Copy)]
 pub(crate) struct Mount<'a> {

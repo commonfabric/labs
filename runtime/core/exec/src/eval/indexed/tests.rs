@@ -41,14 +41,16 @@ fn plan() -> ExecutablePlan {
 /// Row `id` has one of five numbers and one of two classes. A higher `id` comes
 /// earlier in the list. Every seventh row has expired.
 fn row(id: u8) -> tables::Row {
-    let class = CLASSES[usize::from(id % 3 == 0)];
+    let class = CLASSES[usize::from(id.is_multiple_of(3))];
     tables::Row {
         id: [id; 32],
         partition: 0,
         owner: [9; 32],
         issuer: None,
         labels: Default::default(),
-        expiry: (id % 7 == 0).then_some(commonfabric_core_store::TimestampSecs(PAST)),
+        expiry: id
+            .is_multiple_of(7)
+            .then_some(commonfabric_core_store::TimestampSecs(PAST)),
         version: 0,
         occurrence: Some(vec![ROWS - id]),
         fields: [(fixture::KEY.0, Value::Int(number(id)))].into(),
@@ -153,7 +155,7 @@ fn the_first_rows_of_groups_come_from_tables_without_a_log() {
             .filter_map(|n| (1..=ROWS).rfind(|&id| present(id) && number(id) == n))
             .collect::<BTreeSet<_>>()
     };
-    let readable = |id: u8| id % 3 != 0 && id % 7 != 0;
+    let readable = |id: u8| !id.is_multiple_of(3) && !id.is_multiple_of(7);
     assert_eq!(read(CLASSES[0]), expected(&readable));
 
     // Without a log, the second read cannot use the order of the first one.
