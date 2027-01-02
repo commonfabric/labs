@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use commonfabric_core_ir::plan::{ExecutablePlan, FunctionId, Operation, TypeDef};
-pub use commonfabric_core_verify::Needs;
+pub use commonfabric_core_verify::{Needs, member_fields};
 
 /// Reads the bodies of `functions` and of the functions that they call.
 pub fn needs(plan: &ExecutablePlan, functions: impl IntoIterator<Item = FunctionId>) -> Needs {

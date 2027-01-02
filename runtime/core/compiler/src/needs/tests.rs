@@ -62,8 +62,9 @@ fn a_handler_needs_what_its_list_calls_need() {
 }
 
 #[test]
-fn only_a_value_of_another_instance_is_elsewhere() {
+fn a_value_of_another_instance_is_a_member() {
     let of = |shown| needs_of("s.address = \"here\";", shown)[1];
-    assert!(!of("item.title").elsewhere);
-    assert!(of("item.other?.value ?? 0").elsewhere);
+    assert!(!of("item.title").members);
+    let field = of("item.other?.value ?? 0");
+    assert!(field.members && !field.elsewhere, "{field:?}");
 }

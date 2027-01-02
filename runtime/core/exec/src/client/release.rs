@@ -232,6 +232,14 @@ pub struct CheckedFrame<'a> {
     labels: &'a [(u32, Label)],
     next: Recipient,
     views: views::Frames,
+    changed: BTreeMap<u32, Changed>,
+}
+
+/// What changes in the parts of a policy that a page keeps.
+#[derive(Default)]
+pub struct Changed {
+    pub links: views::Links,
+    pub looked_up: lookups::LookedUp,
 }
 
 impl<'a> CheckedFrame<'a> {
@@ -241,6 +249,11 @@ impl<'a> CheckedFrame<'a> {
 
     pub fn views(&self) -> &views::Frames {
         &self.views
+    }
+
+    /// What changes for each subscription in the parts that the page keeps.
+    pub fn changed(&self) -> &BTreeMap<u32, Changed> {
+        &self.changed
     }
 
     pub fn into_recipient(self) -> Recipient {
@@ -310,6 +323,10 @@ impl<'a> CheckedFrame<'a> {
             }
             if let Some(edits) = views.get(&sub) {
                 views::apply(Arc::make_mut(&mut state.views), edits)?;
+            }
+            let computed = |(view, _): &(ViewId, _)| policy.computed.contains(view);
+            if state.views.keys().any(computed) {
+                views::drop_computed(Arc::make_mut(&mut state.views), &policy.computed);
             }
             let mut edited = BTreeSet::new();
             for edit in &delta.edits {
@@ -381,6 +398,7 @@ impl<'a> CheckedFrame<'a> {
                 }
             }
         }
+        let mut changed = BTreeMap::new();
         let mut used = BTreeSet::new();
         let table = next
             .labels
@@ -404,6 +422,12 @@ impl<'a> CheckedFrame<'a> {
                 &table,
                 &mut used,
             )?;
+            let (old, new) = (&state.policy, release.policy);
+            let changes = Changed {
+                links: views::link_changes(&old.links, &new.links),
+                looked_up: lookups::changes(&old.looked_up, &new.looked_up),
+            };
+            changed.insert(sub, changes);
             state.policy = release.policy.clone();
         }
         check_table(labels, &used)?;
@@ -412,6 +436,7 @@ impl<'a> CheckedFrame<'a> {
             labels,
             next,
             views,
+            changed,
         })
     }
 }
@@ -766,6 +791,8 @@ impl Release<'_> {
                 )?;
             }
         }
+        lookups::check(&policy.looked_up, plan, clearances, &mut dictionary)?;
+        lookups::bind(&policy.looked_up, plan, &mut world, &mut dictionary)?;
         let identity = prediction_identity(&self.session.id);
         let sub = Subscription {
             space: request.space.clone(),

@@ -6,7 +6,6 @@ use super::*;
 /// The caller invalidates affected sessions on a target or authority change.
 pub trait LinkResolver: Send + Sync {
     fn inside(&self, actor: ActingSession, handle: [u8; 32]) -> Option<String>;
-    fn outside(&self, url: &str) -> bool;
 }
 
 type ReleasedRows = BTreeMap<Id, (views::Row, views::Row)>;
@@ -33,20 +32,17 @@ impl LinkWindow {
         self.release_checked(
             plan,
             actor,
-            resolver.is_some().then_some((
-                |handle| resolver?.inside(actor, handle),
-                |url: &str| resolver.is_some_and(|r| r.outside(url)),
-            )),
+            resolver.map(|resolver| move |handle| resolver.inside(actor, handle)),
             image,
             targets,
         );
     }
 
-    pub(super) fn release_checked(
+    pub(crate) fn release_checked(
         &mut self,
         plan: &ExecutablePlan,
         actor: ActingSession,
-        resolver: Option<(impl Fn([u8; 32]) -> Option<String>, impl Fn(&str) -> bool)>,
+        resolver: Option<impl Fn([u8; 32]) -> Option<String>>,
         image: &mut views::Image,
         targets: &mut BTreeSet<Target>,
     ) {
@@ -93,13 +89,9 @@ impl LinkWindow {
                 delta.existence = output.existence.clone();
                 delta.rows.push(raw.clone());
                 let mut delta = views::Image::from([(slot, delta)]);
-                views::release_links(
-                    plan,
-                    &viewer,
-                    &mut delta,
-                    |handle| (resolver.as_ref()?.0)(handle),
-                    |url| resolver.as_ref().is_some_and(|r| (r.1)(url)),
-                );
+                views::release_links(plan, &viewer, &mut delta, |handle| {
+                    resolver.as_ref()?(handle)
+                });
                 *row = delta.remove(&slot).unwrap().rows.pop().unwrap();
                 next.insert(row.id, (raw, row.clone()));
             }
@@ -108,10 +100,32 @@ impl LinkWindow {
             }
         }
     }
+
+    /// The addresses of the rows and instances to which the links lead that the
+    /// page draws in the views of `holds`. Only the server knows them.
+    pub(crate) fn addresses(&self, holds: &holds::Holds) -> views::Links {
+        let computed = self
+            .rows
+            .iter()
+            .filter(|((view, _), _)| holds.contains(*view));
+        let rows = computed.flat_map(|(_, (_, rows))| rows.values());
+        rows.flat_map(|(raw, shown)| {
+            raw.fields.iter().filter_map(|(field, raw)| {
+                let (Some(Stored::Ref(id)), Some(Stored::Opaque(address))) =
+                    (&raw.value, &shown.fields.get(field)?.value)
+                else {
+                    return None;
+                };
+                let address = String::from_utf8(address.clone()).ok()?;
+                (!address.is_empty()).then_some((Id::from_bytes(*id), address))
+            })
+        })
+        .collect()
+    }
 }
 
 impl ExecSpaceCore {
-    /// Installs the host's authority and URL checks for projection.
+    /// Installs the host's authority checks for projection.
     pub fn set_link_resolver(&mut self, resolver: Arc<dyn LinkResolver>) {
         self.bindings.links = Some(resolver);
         for peer in self.bindings.peers.values_mut() {

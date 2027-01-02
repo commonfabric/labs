@@ -543,7 +543,8 @@ pub(crate) struct Applied {
 }
 
 /// Follows only applications on the path of the pressed control. Each step
-/// has to name a row present in the view of the previous step.
+/// has to name a row present in the view of the previous step. `computes` says
+/// whether the browser can compute views.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn review_path(
     source: &mut impl Source,
@@ -554,6 +555,7 @@ pub(crate) fn review_path(
     labels: &mut LabelDictionary,
     roster: &Roster,
     path: &[commonfabric_core_protocol::place::Step],
+    computes: bool,
 ) -> Option<Applied> {
     let mut trail = Trail::new(request.instance.as_slice().try_into().ok()?);
     let mut applied: Option<Applied> = None;
@@ -576,10 +578,17 @@ pub(crate) fn review_path(
             (eval, request, image)
         };
         let template = TemplateId(step.template);
+        // A browser that computed the one row of the page's own view gave it
+        // another identifier (CLIENT-46).
+        let view = page.plan().templates.get(&template)?.view;
+        let only =
+            computes && view == request.view && client::views::single_summary(page.plan(), view);
         let mut owners = projected::owners(page, request, display.clone(), image, labels)
             .ok()?
             .into_iter()
-            .filter(|owner| owner.template == template && owner.row.id.as_bytes() == &step.row);
+            .filter(|owner| {
+                owner.template == template && (only || owner.row.id.as_bytes() == &step.row)
+            });
         let owner = owners.next()?;
         if owners.next().is_some() {
             return None;
@@ -1560,6 +1569,7 @@ pub(crate) fn captured_world(
         services: Default::default(),
         inputs: Default::default(),
         left_out: Default::default(),
+        looked_up: Default::default(),
         embeddings: parent.embeddings.clone(),
         partitions: parent.partitions.clone(),
         policies: Default::default(),

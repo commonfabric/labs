@@ -62,11 +62,14 @@ stored row. An input hold gives the page the complete inputs of that view.
 
 The server first decides which views it must compute (`Demand::new` in
 `runtime/core/server/src/exec_core/demand.rs`). The count below measures that
-decision before choosing input holds. An instance added to a space begins
-with finished views for the whole page. So does a root with a field private
-to one person, a computed link, title or image, a reviewed control, or a value
-of another instance. `exec_core/holds.rs` then tests which individual views can
-use rows.
+decision before choosing input holds, for a page of a version that computes no
+views. An instance added to a space begins with finished views for the whole
+page. So does a root with a field private to one person, a computed link, title
+or image, a reviewed control, or a value of another instance.
+`exec_core/holds.rs` then tests which individual views can use rows. A view with
+such an image or control stays finished, and the other views of its page can use
+rows. A view with such a link or title, or with a value of another instance,
+stays finished too if the page is of a version that cannot compute it.
 
 143 of the 186 entries have a page. The table counts the reasons for finished
 views on a page that is the root of its space:
@@ -138,8 +141,9 @@ already arrive as changes of single rows. So the message format stays. The
 server has to do these things:
 
 - **Decide for each view.** A shared list can be independent of the page's
-  private fields. A checked link can depend on a field of the same list,
-  so the server keeps the whole page in that case.
+  private fields. A checked link can depend on a field of the same list.
+  If the page is of a version that cannot compute links, the view with the link
+  stays finished, and another view of the list can use its rows.
   "Not the root of its space" protects values that are not in the instance's own
   rows. The pattern that creates an instance passes inputs to it, and a field
   can be linked to a value of another instance. The server adds an input where
@@ -147,10 +151,12 @@ server has to do these things:
   value with its label for this reader in the place of the stored one
   (`apply_references`, both in `exec_core/install.rs`). An instance can also
   lend a list. With the stored row of its fields alone, the browser would
-  compute from another value or from none. Lent lists and fields with supplied
-  or linked inputs stay on the server. Where no one supplied or linked an
-  input, a shared singleton can use its stored values and plan defaults.
-  The server checks every field before and after applying those defaults.
+  compute from another value or from none. A lent list stays on the server. So
+  does the row of the fields if one of its inputs is a link or a reference. If
+  all supplied inputs are plain values, the row goes to the browser with these
+  values and the plan defaults in it. An input with neither stays absent in the
+  row, so the browser finds no value where the server finds none. The server
+  checks every field before and after it fills them in.
   If the person loses access to an instance input, the server empties
   the whole page and keeps the subscription (`reader_policy` in
   `exec_core.rs`). It withdraws even the rows of independent lists in the
@@ -162,21 +168,26 @@ server has to do these things:
     stays a finished view, because a count over the other rows would be wrong.
   - The list is short. The bound follows from the measurement of the drawing,
     and not from the number of bytes alone.
-  - The view reads no other space, wish or search. A view that reads an
-    ordered index keeps its window even if a later installation removes
-    the index.
+  - The view reads no search and no list of another space. What a wish found
+    and the fields of other instances go as looked-up values (REPLICA-60), if the
+    page is of a version that can use them. Otherwise the view stays finished. A
+    view that reads an ordered index keeps its window even if a later
+    installation removes the index.
 - **Leave out the finished views** that read only such rows. This includes
-  ordinary native text fields such as `value={item.title}`. A component
-  that can require public text keeps the server's checked result.
+  text fields such as `value={item.title}`. If a component may not have the
+  text, the page leaves the text control or editor blank, by the same rule as
+  the server.
 
 The server keeps its projection for checking the next change. It considers
 holds for views that a predicted handler changes, including counts and lists
 outside the control's template. Unrelated lists keep their windows and
-delta resume. Pages with checked addresses, reviewed controls, projected parts or
-editors stay with the server for now. A tab keeps sending its selections for a collection even when
-its complete rows replace a window. Where the browser cannot identify
-all the controls needed for a later change of hold, the page keeps its
-finished windows.
+delta resume. A view with a file, a reviewed control or an editor of shared text stays
+with the server for now. So does a view with an embedded
+pattern if the server draws the parts of the page or the browser opens each of
+them by itself. A tab keeps sending its selections for a collection even when
+its complete rows replace a window. Where the browser cannot identify all the
+controls needed for a later change of hold, the views that read these controls
+keep their finished windows. If no view reads them, every view does.
 
 A reconnect tells the server the position of the page. That position
 cannot tell it whether an earlier frame replaced rows with a window.
@@ -203,10 +214,10 @@ row keeps the entire list on the server. The byte test comes after the
 clearance checks.
 
 If a later change breaks one of the conditions, the server sends finished views
-from then on. The owner decided on December 25, 2026 that it may do so without a
+until all of them hold again. The owner decided on December 25, 2026 that it may do so without a
 further rule. For example, Ada and Ben share a list, and Ben's ticks show at
 once. Ada adds an item that Ben may not read. Ben's page does not show it, but
-from then on each tick waits for the server. Ben can conclude that the list
+while the item is in the list each tick waits for the server. Ben can conclude that the list
 holds something withheld, but not what it is. REPLICA-10 permits this
 switch without any further refusal.
 

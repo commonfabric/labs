@@ -2,13 +2,10 @@
 //! the control does not show.
 
 use super::*;
-use commonfabric_core_abi::space::{Nonce, Review, TemplateReview};
-use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_kernel::trusted::SignedGesture;
 use commonfabric_core_server::protocol::Positions;
 use futures_util::{SinkExt, StreamExt};
-use socket::{hex, key};
-use std::time::{SystemTime, UNIX_EPOCH};
+use review::ReviewedPress;
+use socket::key;
 use tokio_tungstenite::tungstenite::Message;
 
 /// `Send` shows the name of an order and sends other fields of it as well. The
@@ -109,60 +106,14 @@ impl Press {
     }
 
     async fn sign(mut self, app: &mut Harness, inputs: serde_json::Value) -> Outcome {
-        let id = |bytes: &[u8]| <[u8; 32]>::try_from(bytes).unwrap();
         let event = self.submission.event.as_mut().expect("an event");
-        let instance = id(&event.instance);
-        let owning_row = event.owning_row.as_deref().map(id).unwrap_or(instance);
-        let template_hash = self.review["templateHash"].as_str().unwrap();
-        let node = self.review["node"].as_u64().unwrap();
-        let request = Review {
-            request_id: 5,
-            space_id: id(&event.space),
-            verb_id: event.handler,
-        };
-        let request = request.encode_template(
-            instance,
-            TemplateReview {
-                owning_row,
-                template_hash: id(&hex::decode(template_hash).unwrap()),
-                action_node: node.try_into().unwrap(),
-                positions: self.positions,
-            },
-        );
+        let press = ReviewedPress::new(event, self.review, self.positions);
         let (_, _, socket) = app.review(SENDER).unwrap();
-        let request = Message::Binary(request.unwrap().into());
+        let request = Message::Binary(press.request(event).into());
         socket.send(request).await.unwrap();
         let reply = socket.next().await.unwrap().unwrap().into_data();
-        let nonce = Nonce::decode(&reply).expect("a nonce").nonce;
-
-        let mut positions = json!({ "space": self.positions.space });
-        if let Some(user) = self.positions.user {
-            positions["user"] = json!(user);
-        }
-        let disclosed = self.review["disclosed"].as_object().unwrap();
-        let disclosed: Vec<_> = disclosed.iter().collect();
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let payload = json!({
-            "plan_hash": hex(&event.plan.unwrap()),
-            "template_hash": template_hash,
-            "action_node": node.to_string(),
-            "instance": hex(&instance),
-            "owning_row": hex(&owning_row),
-            "positions": positions,
-            "disclosed_digest": hex(&content_hash(&serde_json::to_vec(&disclosed).unwrap())),
-            "user_inputs": inputs,
-            "nonce": hex(&nonce),
-            "gesture_time": now.as_millis() as u64,
-        })
-        .to_string();
-        let key = key(SENDER as u8 + 1);
-        let signature = key.try_sign(&SignedGesture::to_be_signed(&payload));
-        let signed = SignedGesture {
-            payload,
-            key: key.public_key().to_vec(),
-            signature: signature.unwrap().to_vec(),
-        };
-        event.evidence = Some(signed.encode_evidence());
+        let nonce = ReviewedPress::nonce(&reply).expect("a nonce");
+        event.evidence = Some(press.sign(&key(SENDER as u8 + 1), nonce, inputs));
         app.settle(self.submission)
             .await
             .outcome

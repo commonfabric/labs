@@ -55,6 +55,9 @@ struct Open<'a> {
     plan: PlanHash,
     app: Space,
     view: u32,
+
+    /// How often the page has each address as a text.
+    texts: usize,
 }
 
 impl<'a> Open<'a> {
@@ -81,6 +84,7 @@ impl<'a> Open<'a> {
             plan: Described::decode(&reply).unwrap().plan_hash,
             app,
             view: lock.views.active[view],
+            texts: 1,
         }
     }
 
@@ -152,21 +156,34 @@ impl<'a> Open<'a> {
         outcomes
     }
 
+    /// Whether a link to the address opens. `None` if the page does not show it.
+    fn opens(&self, first: FirstMessage, url: &str) -> Option<bool> {
+        let first = ServerMessage::First(FirstMessage { seq: 1, ..first });
+        let mut core = commonfabric_core_abi::Core::default();
+        let reply = core.deliver(&first.encode().unwrap());
+        assert!(reply.starts_with(b"CRAB\x01\0"), "{}", reply.escape_ascii());
+        let drawn = core.tick(&[b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat());
+        let url: Vec<u8> = url.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let places = drawn.windows(url.len()).filter(|part| *part == url).count();
+        // The target of the link is one place more.
+        let links = places.checked_sub(self.texts)?;
+        assert!(links < 2, "{places}");
+        Some(links == 1)
+    }
+
     /// The page shows the address to `person`, and its link opens as `opens` says.
     async fn check(&self, person: u8, url: &str, opens: bool) {
         let (_page, first) = self.show(person).await;
-        assert_eq!(shows(first, url), (true, opens), "{person} {url}");
+        assert_eq!(self.opens(first, url), Some(opens), "{person} {url}");
+        // A page with an older core leaves the decision to the server.
+        let address = format!("ws://{}/ws", self.server.addr);
+        let features = vec!["base".into()];
+        let browser = socket::browser();
+        let (older, _) = socket::open_with_features(address, person, browser, None, features).await;
+        let (space, instance) = (self.app.0.to_vec(), self.app.1.to_vec());
+        let (_page, first) = socket::subscription(older, space, instance, false, self.view).await;
+        assert_eq!(self.opens(first, url), Some(opens), "older: {person} {url}");
     }
-}
-
-/// Whether the page has the address as a text, and whether a link in it opens.
-fn shows(first: FirstMessage, url: &str) -> (bool, bool) {
-    let bytes = ServerMessage::First(first).encode().unwrap();
-    let link = Value::Opaque(url.as_bytes().to_vec());
-    (
-        contains_value(&bytes, Value::text(&url.into())),
-        contains_value(&bytes, link),
-    )
 }
 
 async fn instantiate_page(server: &Server, source: &str) -> (FrameMessage, PlanLock, Space) {
@@ -262,9 +279,9 @@ async fn t_label_42_an_address_typed_on_a_branch_opens_if_the_space_has_its_clas
         Open::submit(&mut page, typed, branch).await;
         Open::committed(&mut page, 1).await;
         let (_reader, first) = open.show_on(1, branch).await;
-        assert_eq!(shows(first, url), (true, known));
+        assert_eq!(open.opens(first, url), Some(known));
         let (_reader, first) = open.show(1).await;
-        assert_eq!(shows(first, url), (false, false));
+        assert_eq!(open.opens(first, url), None);
         // The same handler is an exported verb. The recorded page press
         // still counts as typed when the branch runs again on the main page.
         if known {
@@ -312,7 +329,11 @@ async fn t_label_42_an_address_sent_from_the_box_of_bookmarks_opens() {
         Default::default()
     })
     .await;
-    let open = Open::new(&server, &created, "entry#Bookmarks.[UI]").await;
+    // The button that removes a bookmark also names its address.
+    let open = Open {
+        texts: 2,
+        ..Open::new(&server, &created, "entry#Bookmarks.[UI]").await
+    };
     let (mut page, _) = open.show(2).await;
     open.send(&mut page, "entry#add", " https://example.org/sent ", 1)
         .await;

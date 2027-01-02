@@ -685,6 +685,8 @@ pub struct World {
     pub cursors: PlanTable<Bytes, QueryCursor>,
     /// Authenticated non-caller parameters for queries in this snapshot.
     pub query_parameters: PlanTable<(QueryId, ParameterId), Datum>,
+    /// On a page, what the server found for the inputs that have a wish.
+    pub looked_up: PlanTable<InputId, Datum>,
     pub field_labels: Versioned<PlanTable<(RelationId, FieldId), TimedLabel>>,
     pub context: PlanTable<ContextValue, Datum>,
     pub reasons: PlanTable<ParameterId, Datum>,

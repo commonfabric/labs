@@ -518,17 +518,21 @@ async fn internal_links_use_each_subscribers_authority() {
         ))
         .await
         .unwrap();
-    for (tab, authority) in [(&mut author, addr.to_string()), (&mut other, alias)] {
+    let addresses = [addr.to_string(), alias];
+    let [first, second] = &addresses;
+    for (tab, authority, other_authority) in
+        [(&mut author, first, second), (&mut other, second, first)]
+    {
         let ServerMessage::Frame(frame) = socket::receive(tab).await else {
             panic!("missing publication")
         };
-        let delta = &frame.deltas[0].delta;
-        let prefix = format!("cf://{authority}/");
-        assert!(
-            delta.windows(prefix.len()).any(|s| s == prefix.as_bytes()),
-            "expected {prefix} in {}",
-            String::from_utf8_lossy(delta)
-        );
+        // The page computes the view, and gets the address beside its rows.
+        let sent = &frame.dictionaries.identifiers;
+        let [own, others] = [authority, other_authority].map(|authority| {
+            let prefix = format!("cf://{authority}/");
+            sent.windows(prefix.len()).any(|s| s == prefix.as_bytes())
+        });
+        assert!(own && !others, "{authority}: {}", sent.escape_ascii());
     }
     drop((author, other));
     stop.send(()).unwrap();
