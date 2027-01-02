@@ -5,9 +5,9 @@
  * Shows what subscriptions cost in a year, and what would be left without some
  * of them.
  *
- * New here: money as a whole number of cents, a tagged union for the result of
- * reading what a person typed, and a total for each group. `money.ts` has the
- * first two.
+ * New here: prices that are stored as whole cents, a tagged union for the result
+ * of reading what a person typed, and a total for each group. `money.ts` reads
+ * and writes prices.
  */
 
 import {
@@ -112,7 +112,9 @@ const add = handler<void, State>((_, s) => {
   if (name === "") throw new Error("Write what you pay for.");
   const price = readPrice(s.newPrice);
   if (price.kind !== "amount") {
-    throw new Error("Write an amount such as 12.99.");
+    // The text of an error has to be written here, so it cannot be
+    // `price.message`. The form shows that message while somebody types.
+    throw new Error("Write an amount up to 9,999.99, such as 12.99.");
   }
   s.subscriptions.push({
     name,
@@ -186,6 +188,7 @@ export default pattern((s: PatternState<State>) => {
       year: money(total(kept, group)),
     })),
     subscriptions: s.subscriptions,
+    listed: listed.map((row) => row.name),
     show: showGroup,
     tryWithout: leaveOut,
     remove: removeRow,

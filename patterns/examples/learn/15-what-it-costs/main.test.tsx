@@ -105,6 +105,16 @@ export const together = test("two people leave out the same row", (t) => {
   ];
 });
 
+export const sorts = test("lists the most expensive first", (t) => {
+  const ada = t.owner("Ada");
+  const costs = WhatItCosts({});
+  return [
+    ada.sends(costs.show, { group: "Home" }),
+    // Coffee costs less than the others each time, but it is paid each week.
+    ada.sees(costs.listed, ["Internet", "Coffee beans", "Phone"]),
+  ];
+});
+
 export const filters = test("lists one group", (t) => {
   const ada = t.owner("Ada");
   const costs = WhatItCosts({});

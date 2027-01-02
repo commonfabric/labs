@@ -22,6 +22,8 @@ export function readPrice(text: string): Reading {
   if (parts === null) {
     return { kind: "problem", message: "Write an amount such as 12.99." };
   }
+  // Parentheses in the pattern make a group. `parts[1]` is the text that the
+  // first group matched, and a group that starts with `?:` is not counted.
   const euros = Number(parts[1]);
   if (euros > 9999) {
     return { kind: "problem", message: "That is more than 9,999 euros." };
