@@ -13,6 +13,9 @@ interface Way {
   end: Point;
 }
 
+/** The line at 180 degrees, on both sides of three copies of the world. */
+export const DATE_LINE = "M-540 -90v180M-180 -90v180M180 -90v180M540 -90v180";
+
 /** The part of the world that the map shows. */
 export interface Frame {
   x: number;
@@ -65,6 +68,14 @@ export function frameOf(ways: readonly Way[]): Frame {
     width,
     height,
   };
+}
+
+/**
+ * How far the drawing of the world moves to be in the middle of the frame. A
+ * trip that goes around the world ends 360 degrees away from its start.
+ */
+export function worldAt(frame: Frame): number {
+  return 360 * Math.round((frame.x + frame.width / 2) / 360);
 }
 
 /** The lines of the legs. They bend, as the shortest ways on a globe do. */

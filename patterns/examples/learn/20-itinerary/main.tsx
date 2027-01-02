@@ -21,13 +21,16 @@ import {
 } from "@commonfabric/pattern-language";
 import { LAND } from "./land.ts";
 import {
+  DATE_LINE,
   dotsOf,
   endStyle,
   frameOf,
   linesOf,
   startStyle,
   waysOf,
+  worldAt,
 } from "./map.ts";
+import type { SpringTrip } from "./sample.ts";
 import {
   daysOf,
   inHours,
@@ -38,41 +41,7 @@ import {
 } from "./trip.ts";
 
 interface State {
-  // Each comment gives the times on the clocks of the two cities.
-  legs: Default<Leg[], [
-    // Leaves on March 11, 21:00, arrives on March 11, 09:10.
-    {
-      kind: "Flight";
-      from: "Tokyo";
-      leaves: 1804766400000;
-      to: "Honolulu";
-      lands: 1804792200000;
-    },
-    // Leaves on March 12, 13:00, arrives on March 12, 20:05.
-    {
-      kind: "Flight";
-      from: "Honolulu";
-      leaves: 1804892400000;
-      to: "San Francisco";
-      lands: 1804910700000;
-    },
-    // Leaves on March 13, 22:00, arrives on March 14, 15:40.
-    {
-      kind: "Train";
-      from: "San Francisco";
-      leaves: 1805004000000;
-      to: "Portland";
-      lands: 1805064000000;
-    },
-    // Leaves on March 17, 13:20, arrives on March 18, 16:00.
-    {
-      kind: "Flight";
-      from: "Portland";
-      leaves: 1805314800000;
-      to: "Tokyo";
-      lands: 1805353200000;
-    },
-  ]>;
+  legs: Default<Leg[], SpringTrip>;
 
   /** Whether the timeline also shows the clock at home. */
   showHome: PerUser<Default<boolean, false>>;
@@ -127,6 +96,9 @@ const add = handler<{ from: string }, State>(({ from }, s) => {
   if (lands <= leaves) {
     throw new Error("This arrives before it leaves. Check the days.");
   }
+  if (lands - leaves > 30 * 24 * 3_600_000) {
+    throw new Error("This takes more than 30 days. Check the dates.");
+  }
   s.legs.push({ kind: kindOf(s.kind), from, leaves, to, lands });
   s.from = "";
   s.to = "";
@@ -137,9 +109,6 @@ const add = handler<{ from: string }, State>(({ from }, s) => {
 const remove = handler<{ leg: Leg }, State>(({ leg }, s) => {
   s.legs.remove(leg);
 });
-
-/** A line at 180 degrees, as it appears in each copy of the world. */
-const DATE_LINE = "M-180 -90v180M180 -90v180M540 -90v180";
 
 const STOP =
   "display:grid;grid-template-columns:4.25rem 1fr;gap:0.75rem;align-items:baseline";
@@ -213,17 +182,19 @@ export default pattern((s: PatternState<State>) => {
                   viewBox={`${frame.x} ${frame.y} ${frame.width} ${frame.height}`}
                   width="100%"
                 >
-                  <g fill="currentColor" fill-opacity="0.2">
-                    <path d={LAND} transform="translate(-360 0)" />
-                    <path d={LAND} />
-                    <path d={LAND} transform="translate(360 0)" />
+                  <g transform={`translate(${worldAt(frame)} 0)`}>
+                    <g fill="currentColor" fill-opacity="0.2">
+                      <path d={LAND} transform="translate(-360 0)" />
+                      <path d={LAND} />
+                      <path d={LAND} transform="translate(360 0)" />
+                    </g>
+                    <path
+                      d={DATE_LINE}
+                      stroke="currentColor"
+                      stroke-opacity="0.5"
+                      stroke-width={frame.width / 500}
+                    />
                   </g>
-                  <path
-                    d={DATE_LINE}
-                    stroke="currentColor"
-                    stroke-opacity="0.5"
-                    stroke-width={frame.width / 500}
-                  />
                   <path
                     d={linesOf(ways)}
                     fill="none"

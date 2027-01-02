@@ -62,6 +62,14 @@ export const drawsOverTheDateLine = test("draws over the Pacific", (t) => {
   return [
     // Apia is at 171.8 degrees west, which is 188.2 degrees east.
     ada.sees(trip.lines, "M174.8 36.8Q181.5 28.0 188.2 13.8"),
+    // The way back starts at Apia, and then Auckland is further to the west.
+    ada.presses(button("Remove Auckland to Apia")),
+    ada.fills(control("combobox", "From"), "Apia"),
+    ada.fills(control("combobox", "To"), "Auckland"),
+    ada.fills(field("Departs"), "2027-02-01T10:00"),
+    ada.fills(field("Arrives"), "2027-02-01T14:00"),
+    ada.presses(button("Add to the trip")),
+    ada.sees(trip.lines, "M-171.8 13.8Q-178.5 28.0 -185.2 36.8"),
   ];
 });
 
@@ -119,6 +127,66 @@ export const clocksChange = test("reports a change of the clocks", (t) => {
   ];
 });
 
+export const hourTwice = test("takes the first of two equal times", (t) => {
+  const ada = t.owner("Ada");
+  const trip = Itinerary({ legs: [] });
+  return [
+    // At 03:00 the clocks in Paris go back to 02:00.
+    ada.fills(control("combobox", "From"), "Zurich"),
+    ada.fills(control("combobox", "To"), "Paris"),
+    ada.fills(field("Departs"), "2027-10-31T01:00"),
+    ada.fills(field("Arrives"), "2027-10-31T02:30"),
+    ada.presses(button("Add to the trip")),
+    ada.fills(control("combobox", "To"), "Zurich"),
+    ada.fills(field("Departs"), "2027-10-31T02:50"),
+    ada.fills(field("Arrives"), "2027-10-31T03:10"),
+    ada.presses(button("Add to the trip")),
+    ada.sees(trip.timeline, [
+      { arrives: "02:30", minutes: 90 },
+      {
+        before: "20 min in Paris.",
+        arrives: "03:10",
+        minutes: 80,
+        notes: "The clocks in Zurich go back by 1 h on the way.",
+      },
+    ]),
+  ];
+});
+
+export const warnsAboutOverlap = test("finds legs that overlap", (t) => {
+  const ada = t.owner("Ada");
+  const trip = Itinerary({
+    legs: [
+      {
+        // May 1, from 10:00 to 11:40. Kathmandu is at a quarter of an hour.
+        kind: "Flight",
+        from: "Delhi",
+        leaves: 1809145800000,
+        to: "Kathmandu",
+        lands: 1809150900000,
+      },
+      {
+        // May 1, from 11:00 to 11:15.
+        kind: "Bus",
+        from: "Kathmandu",
+        leaves: 1809148500000,
+        to: "Delhi",
+        lands: 1809150300000,
+      },
+    ],
+  });
+  return [
+    ada.sees(trip.timeline, [
+      { minutes: 85, notes: "Kathmandu is 15 min ahead of Delhi." },
+      {
+        before: "This leaves before you arrive. Check the times.",
+        minutes: 30,
+        notes: "Delhi is 15 min behind Kathmandu.",
+      },
+    ]),
+  ];
+});
+
 export const addsALeg = test("adds a leg and finds a gap", (t) => {
   const ada = t.owner("Ada");
   const trip = Itinerary({});
@@ -128,6 +196,9 @@ export const addsALeg = test("adds a leg and finds a gap", (t) => {
     ada.fills(field("Departs"), "2027-03-20T17:00"),
     // Tokyo is an hour ahead of Singapore, so this is the moment of departure.
     ada.fills(field("Arrives"), "2027-03-20T16:00"),
+    ada.presses(button("Add to the trip")).refused("handler"),
+    // A wrong year.
+    ada.fills(field("Arrives"), "2028-03-20T23:20"),
     ada.presses(button("Add to the trip")).refused("handler"),
     ada.fills(field("Arrives"), "2027-03-20T23:20"),
     ada.presses(button("Add to the trip")),

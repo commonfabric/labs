@@ -32,6 +32,10 @@ export interface Entry {
  * The point in time at which the clock of a city shows a text such as
  * "2027-03-11T21:00". This is a lot of work for the runtime. So a handler does
  * it once, and the page only goes the other way, with `atCity`.
+ *
+ * In the night when the clocks go back, a clock shows some times twice. This
+ * takes the first of the two. In the night when they go forward, some times are
+ * left out, and 02:30 then counts as 03:30.
  */
 export function pointInTime(time: string, city: string): number {
   return Temporal.PlainDateTime.from(time)
