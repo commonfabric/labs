@@ -245,41 +245,47 @@ export default pattern((s: PatternState<State>) => {
               ))}
             </div>
           )}
-          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:0.5rem">
-            {s.lastPoints > 0 && (
-              <cf-button
-                color="neutral"
-                aria-label={`Undo ${s.lastPoints} for ${nameOf(s.lastSide)}`}
-                onClick={undo(s)}
-              >
-                Undo {s.lastPoints} for {nameOf(s.lastSide)}
-              </cf-button>
-            )}
-            {s.asking
-              ? (
-                <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:0.5rem">
-                  <span>Clear everything?</span>
-                  <cf-button color="primary" onClick={clearPad(s)}>
-                    Yes, clear
-                  </cf-button>
+          {s.asking
+            ? (
+              // The question takes the place of "Clear the pad", so the second
+              // press of a double click reaches no answer.
+              <div style="display:flex;flex-wrap:wrap;justify-content:center;gap:0.5rem">
+                <p style="flex:1 0 100%;margin:0;line-height:2.25rem;text-align:center">
+                  Clear everything?
+                </p>
+                <cf-button color="primary" onClick={clearPad(s)}>
+                  Yes, clear
+                </cf-button>
+                <cf-button
+                  color="neutral"
+                  onClick={() =>
+                    setAsking({ asking: false })}
+                >
+                  Keep it
+                </cf-button>
+              </div>
+            )
+            : (
+              <div style="display:flex;flex-wrap:wrap;justify-content:center;gap:0.5rem">
+                {s.lastPoints > 0 && (
                   <cf-button
                     color="neutral"
-                    onClick={() =>
-                      setAsking({ asking: false })}
+                    aria-label={`Undo ${s.lastPoints} for ${
+                      nameOf(s.lastSide)
+                    }`}
+                    onClick={undo(s)}
                   >
-                    Keep it
+                    Undo {s.lastPoints} for {nameOf(s.lastSide)}
                   </cf-button>
-                </div>
-              )
-              : (
+                )}
                 <cf-button
                   variant="ghost"
                   onClick={() => setAsking({ asking: true })}
                 >
                   Clear the pad
                 </cf-button>
-              )}
-          </div>
+              </div>
+            )}
         </section>
       </cf-theme>
     ),
