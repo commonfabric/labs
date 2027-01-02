@@ -74,6 +74,14 @@ export const refuses = test("refuses a blank name and odd amounts", (t) => {
       thing: read(home.things)[0],
       worth: "",
     })).refused("handler"),
+    ada.sends(home.setWorth, ({ read }) => ({
+      thing: read(home.things)[0],
+      worth: "10000001",
+    })).refused("handler"),
+    ada.sends(home.rename, ({ read }) => ({
+      thing: read(home.things)[0],
+      name: "  ",
+    })).refused("handler"),
     ada.sees(home.things, [{ name: "Oven", worth: 700 }]),
   ];
 });

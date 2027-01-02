@@ -5,7 +5,7 @@
  * A floor plan that knows what is in which room, what it is worth, and where
  * the receipt is. For the day when the insurance asks.
  *
- * Practice for level 2. Uses what 06, 07 and 08 show. `home.ts` has the
+ * Practice for level 2. Uses what 06, 07, 08 and 10 show. `home.ts` has the
  * starting things and the look of the plan.
  */
 
@@ -128,6 +128,7 @@ export default pattern((s: PatternState<State>) => {
     total,
     missing,
     add: add(s),
+    rename: rename(s),
     setWorth: setWorth(s),
     [TITLE]: "Home inventory",
     [UI]: (
@@ -172,7 +173,7 @@ export default pattern((s: PatternState<State>) => {
             </div>
           </section>
           <section aria-label="Things">
-            <h2 style="margin:0;font-size:1.25rem">
+            <h2 style="margin:0 0 0.5rem;font-size:1.25rem">
               {room === "" ? "Without a receipt" : room}
             </h2>
             {shown.map((thing) =>
