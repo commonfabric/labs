@@ -154,8 +154,7 @@ export const settles = test("the host settles the date", (t) => {
     // The second of two quick presses does not move the date.
     ada.sends(page.settle, { day: 19679 }),
     ben.sees(page.settled, "Friday, November 17"),
-    ben.lacks(button("No: Friday, November 17")),
-    ben.sends(page.answer, { day: 19678, can: "no" }).refused("handler"),
+    ben.sends(page.answer, { day: 19679, can: "no" }).refused("handler"),
     ben.sends(page.takeBack, { day: 19679 }).refused("handler"),
     ada.sends(page.takeOff, { day: 19678 }).refused("handler"),
     ben.sends(page.reopen, undefined).refused("role"),
@@ -165,6 +164,78 @@ export const settles = test("the host settles the date", (t) => {
     ada.presses(button("Look for another evening")),
     ben.sees(page.settled, ""),
     ben.sees(page.evenings, [{ yes: "Ada" }, { yes: "Ben" }]),
+  ];
+});
+
+export const replies = test("friends answer on the invitation", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const cleo = t.writer("Cleo");
+  const page = FindADate({});
+  return [
+    ada.sends(page.join, { name: "Ada" }),
+    ben.sends(page.join, { name: "Ben" }),
+    ada.presses(button("Propose: Friday, November 17")),
+    ada.presses(button("Settle on Friday, November 17")),
+    ben.presses(button("If need be: Friday, November 17")),
+    // Cleo joins only now, and Ada cannot come after all.
+    cleo.lacks(button("Yes: Friday, November 17")),
+    cleo.sends(page.join, { name: "Cleo" }),
+    cleo.presses(button("Yes: Friday, November 17")),
+    ada.presses(button("No: Friday, November 17")),
+    ben.sees(page.evenings, [{ yes: "Cleo", maybe: "Ben", no: "Ada" }]),
+    // The date stays when everybody leaves who has answered.
+    ben.presses(button("Take me off")),
+    cleo.presses(button("Take me off")),
+    ada.presses(button("Take me off")),
+    ben.sends(page.join, { name: "Ben" }),
+    ben.presses(button("No: Friday, November 17")),
+    ada.sees(page.evenings, [{ when: "Friday, November 17", no: "Ben" }]),
+    // Three days after the dinner, there is nothing to answer.
+    wait({ hours: 144 }),
+    ben.lacks(button("Yes: Friday, November 17")),
+    ben.sends(page.answer, { day: 19678, can: "yes" }).refused("handler"),
+  ];
+});
+
+export const withdraws = test("a proposal goes with its answer", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const cleo = t.writer("Cleo");
+  const page = FindADate({});
+  return [
+    ben.sends(page.join, { name: "Ben" }),
+    cleo.sends(page.join, { name: "Cleo" }),
+    ben.presses(button("Propose: Friday, November 17")),
+    ben.presses(button("Take back: Friday, November 17")),
+    cleo.presses(button("Propose: Friday, November 17")),
+    ada.sees(page.evenings, [{ yes: "Cleo", waiting: "Ben" }]),
+  ];
+});
+
+export const passes = test("an evening passes during the search", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const page = FindADate({});
+  return [
+    ada.sends(page.join, { name: "Ada" }),
+    ben.sends(page.join, { name: "Ben" }),
+    ada.presses(button("Propose: Friday, November 17")),
+    ben.presses(button("I can: Friday, November 17")),
+    ada.presses(button("Month after")),
+    ada.presses(button("Month after")),
+    ada.presses(button("Propose: Friday, January 5")),
+    ada.sees(page.best, "Friday, November 17"),
+    wait({ hours: 120 }),
+    ada.sees(page.best, "Friday, January 5"),
+    ada.sees(page.evenings, [{ when: "Friday, January 5" }]),
+    // The next answer removes what is stored about the evening that is over.
+    ben.presses(button("If need be: Friday, January 5")),
+    ada.sees(page.answers, [{ can: "yes" }, { can: "maybe" }]),
+    // A page that was open all night could still send this.
+    ada.sends(page.settle, { day: 19678 }).refused("handler"),
+    ada.presses(button("Settle on Friday, January 5")),
+    ben.sees(page.settled, "Friday, January 5"),
   ];
 });
 

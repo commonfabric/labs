@@ -27,7 +27,10 @@ function forgetOld(s: PatternState<State>, utcDay: number) {
  */
 export const answer = handler<{ day: number; can: Can }, State>(
   ({ day, can }, s, { issuer, utcDay }) => {
-    if (s.settled !== undefined) throw new Error("The date is settled.");
+    // Friends still say whether they come on the day that the host has settled.
+    if (s.settled !== undefined && day !== s.settled) {
+      throw new Error("The date is settled.");
+    }
     if (!s.people.some((p) => p.principal === issuer)) {
       throw new Error("Say who you are first.");
     }
@@ -56,7 +59,10 @@ export const answer = handler<{ day: number; can: Can }, State>(
   },
 );
 
-/** Takes back a proposal of the sender, as long as nobody else has answered. */
+/**
+ * Takes back a proposal of the sender, and their answer with it, as long as
+ * nobody else has answered.
+ */
 export const takeBack = handler<{ day: number }, State>(
   ({ day }, s, { issuer }) => {
     if (s.settled !== undefined) throw new Error("The date is settled.");
@@ -67,6 +73,9 @@ export const takeBack = handler<{ day: number }, State>(
       throw new Error("Others have answered. Ask the host to take it off.");
     }
     evening.off = true;
+    for (const mine of s.answers.filter((a) => a.day === day)) {
+      s.answers.remove(mine);
+    }
   },
 );
 
@@ -81,9 +90,10 @@ export const takeOff = handler<RequiresOwner<{ day: number }>, State>(
 
 /** Ends the search. From here on the page is the invitation. */
 export const settle = handler<RequiresOwner<{ day: number }>, State>(
-  ({ day }, s) => {
+  ({ day }, s, { utcDay }) => {
     // The second of two quick presses must not change the date.
     if (s.settled !== undefined) return;
+    if (isOver(day, utcDay)) throw new Error("This evening is over.");
     const evening = s.evenings.find((e) => e.day === day);
     if (evening === undefined || evening.off === true) {
       throw new Error("This evening is off the list.");
@@ -105,12 +115,13 @@ export const reopen = handler<RequiresOwner<void>, State>(
 
 /**
  * Takes the sender and their answers off the page, and the evenings that nobody
- * else has answered for.
+ * else has answered for. A settled evening stays.
  */
 export const leave = handler<void, State>((_, s, { issuer }) => {
   const mine = s.answers.filter((a) => a.by === issuer);
   for (const evening of s.evenings) {
     const day = evening.day;
+    if (day === s.settled) continue;
     const others = s.answers.some((a) => a.day === day && a.by !== issuer);
     if (!others && mine.some((a) => a.day === day)) evening.off = true;
   }

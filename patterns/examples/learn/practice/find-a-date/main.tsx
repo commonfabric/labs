@@ -5,7 +5,8 @@
  * Friends look for an evening for a dinner. A tap on a day of the calendar says
  * "I can", and proposes the day if it is new. The page shows which evening suits
  * most, who is missing on it, and who has not answered. When the host settles the
- * date, the page turns into the invitation.
+ * date, the page turns into the invitation, on which each friend can still say
+ * whether they come.
  *
  * Practice for level 5. Uses what 11, 12, 21 and 22 show, and the stored groups
  * of `day-plan`. An owner of the space is the host. Nobody can change the answers
@@ -15,8 +16,8 @@
  * What does not work, or is not protected:
  * - Everybody in the space sees all answers.
  * - People choose their own names, so somebody could call themselves Ben.
- * - After the date is settled, nobody can change an answer. Somebody who cannot
- *   come after all can leave the page, or ask the host to open the search again.
+ * - The host cannot take a person off the page. Somebody who never answers stays
+ *   in "No answer yet".
  * - Days are counted in UTC. So that nobody loses an evening too early, each one
  *   stays on the list for one day longer.
  */
@@ -87,7 +88,8 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   const canWrite = role === "owner" || role === "writer";
   // Somebody who can only read now may have joined before. They get no controls.
   const joined = canWrite && s.people.some((p) => p.principal === viewer);
-  const searching = s.settled === undefined;
+  const settled = s.settled;
+  const searching = settled === undefined;
   const cans: Can[] = ["yes", "maybe", "no"];
 
   // How many people have said what about which day, such as 3 for "19678 yes".
@@ -105,6 +107,10 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   const leading = bestDays(evenings, s.answers);
   const best = leading.at(0);
   const waiting = evenings.filter((e) => !mine.some((a) => a.day === e.day));
+
+  // After the host has settled the date, friends answer only for that evening.
+  const canAnswer = settled === undefined || !isOver(settled, utcDay);
+  const saidSettled = mine.find((a) => a.day === settled)?.can;
 
   // Late in a month, the calendar opens on the next one.
   const month = s.month ?? monthOf(utcDay + 7);
@@ -132,7 +138,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
       waiting: namesWaiting(s.people, s.answers, e.day),
     })),
     best: leading.map((day) => inWords(day)).join(" or "),
-    settled: s.settled === undefined ? "" : inWords(s.settled),
+    settled: settled === undefined ? "" : inWords(settled),
     month: `${monthName(month)} ${Math.floor(month / 12)}`,
     answers: s.answers,
     join: joinHere,
@@ -158,22 +164,45 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
             </header>
           )}
 
-          {s.settled !== undefined && (
-            <Invitation
-              title={s.title}
-              where={s.where}
-              day={s.settled}
-              people={s.people}
-              answers={s.answers}
-            />
-          )}
-
-          {searching && (
+          {canAnswer && (
             <Join
               why="Say who you are to answer. The others see your name."
               people={s.people}
               profile={s.profile}
               join={joinHere}
+            />
+          )}
+
+          {
+            /* This stands above the invitation, which changes its height with
+            an answer. The buttons would move under the next tap. */
+          }
+          {settled !== undefined && canAnswer && joined && (
+            <section aria-label="Your answer" style={section}>
+              <h2 style={heading}>Can you come on {inWords(settled)}?</h2>
+              <div style="display:flex;gap:0.375rem">
+                {cans.map((can) => (
+                  <button
+                    type="button"
+                    aria-label={`${labelOf(can)}: ${inWords(settled)}`}
+                    aria-pressed={saidSettled === can}
+                    style={choice(can, saidSettled === can)}
+                    onClick={() => say({ day: settled, can })}
+                  >
+                    {labelOf(can)}
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {settled !== undefined && (
+            <Invitation
+              title={s.title}
+              where={s.where}
+              day={settled}
+              people={s.people}
+              answers={s.answers}
             />
           )}
 
@@ -191,7 +220,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                       type="button"
                       aria-label="Month before"
                       disabled={month <= monthOf(utcDay)}
-                      style={turnStyle}
+                      style={turnStyle(month <= monthOf(utcDay))}
                       onClick={() => turnBy({ shown: month, by: -1 })}
                     >
                       ‹
@@ -203,7 +232,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                       type="button"
                       aria-label="Month after"
                       disabled={month >= monthOf(utcDay) + 11}
-                      style={turnStyle}
+                      style={turnStyle(month >= monthOf(utcDay) + 11)}
                       onClick={() =>
                         turnBy({ shown: month, by: 1 })}
                     >

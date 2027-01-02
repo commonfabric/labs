@@ -25,8 +25,13 @@ export const card =
 /** The colored strip by which a calendar hangs on the wall. */
 export const binding =
   "display:flex;align-items:center;justify-content:space-between;padding:0 0.25rem;background-color:var(--cf-theme-color-primary);color:var(--cf-theme-color-primary-foreground)";
-export const turnStyle =
-  "width:3rem;height:3rem;border:0;background:transparent;color:inherit;font-family:inherit;font-size:1.5rem;cursor:pointer";
+
+/** An arrow beside the month. It is faint where the calendar ends. */
+export function turnStyle(disabled: boolean): string {
+  const fade = disabled ? "opacity:0.4;" : "";
+  return `${fade}width:3rem;height:3rem;border:0;background:transparent;color:inherit;font-family:inherit;font-size:1.5rem;cursor:pointer`;
+}
+
 export const week =
   "display:grid;grid-template-columns:repeat(7, minmax(0, 1fr));gap:0.25rem;padding:0.5rem";
 export const weekday =
