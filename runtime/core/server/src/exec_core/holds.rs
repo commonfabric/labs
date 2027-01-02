@@ -28,40 +28,7 @@ impl Holds {
         demand: &Demand,
     ) -> Self {
         let plan = verified.executable();
-        // A checked destination can share its source with another view.
-        // A finished window alone would leave the source in that other copy.
-        if demand::checked_destinations(plan)
-            || plan.templates.iter().any(|(&id, t)| {
-                t.has_reviewed_event()
-                    || t.holes.values().any(|h| match &h.sink {
-                        SinkClass::Trusted { .. } => true,
-                        SinkClass::ComponentProperty { property } => {
-                            commonfabric_core_verify::emptied_property(property.index_key())
-                        }
-                        _ => false,
-                    })
-                    || checked_value(&t.root, &|hole| {
-                        // A verified draft is read only from this session.
-                        !verified.text_editor(id, hole).is_some_and(|editor| {
-                            policy.inputs.get(&editor.input).is_some_and(|field| {
-                                field.field == editor.field
-                                    && plan.relations[&field.relation].scope == Scope::PerSession
-                            })
-                        })
-                    })
-            })
-            || demand.project_children
-            || demand.opens_parts
-            || !demand.member_interfaces.is_empty()
-            || demand.join_responses
-            || !demand.projected_editors.is_empty()
-            || !demand.prediction.is_empty()
-            || !demand.targets.is_empty()
-            || !plan.interface.reviewed_writers.is_empty()
-            || !plan.interface.text_contracts.is_empty()
-            || !plan.interface.text_editors.is_empty()
-            || plan.views[&demand.subscription.view].template.is_none()
-        {
+        if plan.views[&demand.subscription.view].template.is_none() {
             return Self::default();
         }
         let mut browser = cursor::BrowserInputs::default();
@@ -71,7 +38,8 @@ impl Holds {
         }
         let mut holds = BTreeMap::new();
         let affected = affected_views(plan, policy, demand, &browser.handlers);
-        for &id in &demand.remote {
+        let checked = checked_views(verified, policy, demand);
+        for &id in demand.remote.difference(&checked) {
             // Keep unrelated lists as windows. A control can change several
             // views, including a list outside the template of the button.
             let predicts =
@@ -83,30 +51,32 @@ impl Holds {
                 holds.insert(id, inputs);
             }
         }
-        let controllers = views::controllers(
-            plan,
-            demand.subscription.view,
-            demand.remote.iter().copied(),
-        );
-        // A withdrawal must see the tab's current selection. Keep the
-        // window if the browser cannot tell which controls to send once
-        // the inputs replace their windows.
-        let known = views::browser_controllers(
-            plan,
-            policy,
-            demand.subscription.view,
-            demand
-                .remote
-                .iter()
-                .copied()
-                .filter(|id| !holds.contains_key(id)),
-        );
-        let fields = views::session_fields(plan, policy, known.into_iter());
-        if views::session_fields(plan, policy, controllers.into_iter())
-            .iter()
-            .any(|field| !fields.contains(field))
-        {
-            return Self::default();
+        // A withdrawal must see the tab's current selection. A view keeps its
+        // window if the browser cannot tell which controls to send for it once
+        // the inputs replace the windows.
+        let root = demand.subscription.view;
+        let controllers = views::controllers(plan, root, demand.remote.iter().copied());
+        let controls = views::session_fields(plan, policy, controllers.into_iter());
+        loop {
+            let finished = demand.remote.iter().copied();
+            let finished = finished.filter(|id| !holds.contains_key(id));
+            let known = views::browser_controllers(plan, policy, root, finished);
+            let known = views::session_fields(plan, policy, known.into_iter());
+            if controls.iter().all(|field| known.contains(field)) {
+                break;
+            }
+            let count = holds.len();
+            holds.retain(|&id, _| {
+                views::session_fields(plan, policy, std::iter::once(id))
+                    .iter()
+                    .all(|field| known.contains(field))
+            });
+            if holds.len() == count {
+                // No view reads the control itself. It selects a region with
+                // a list, and only a window says that the list is there.
+                holds.clear();
+                break;
+            }
         }
         Self {
             views: holds,
@@ -118,6 +88,11 @@ impl Holds {
         self.views.is_empty()
     }
 
+    #[cfg(feature = "measure")]
+    pub fn contains(&self, view: ViewId) -> bool {
+        self.views.contains_key(&view)
+    }
+
     pub fn relations(&self) -> impl Iterator<Item = RelationId> + '_ {
         self.views.values().flatten().copied()
     }
@@ -127,7 +102,7 @@ impl Holds {
     }
 
     /// Rechecks the complete input set at the same cut as the finished views.
-    /// A missing input withdraws all rows, including those of independent lists.
+    /// A missing input withdraws the views that read it.
     // SPEC-PENDING https://github.com/commonfabric/specs/pull/143
     pub fn deliver(
         &mut self,
@@ -283,6 +258,47 @@ impl Holds {
             .flatten()
             .collect())
     }
+}
+
+/// The views with a value that only the server checks or adds, such as the
+/// address of a link. The browser gets them finished. Another view can still
+/// get the rows that such a view reads, because each of these rows needs the
+/// clearance of the person and of the display.
+fn checked_views(
+    verified: &commonfabric_core_exec::VerifiedPlan,
+    policy: &BrowserPolicy,
+    demand: &Demand,
+) -> BTreeSet<ViewId> {
+    let plan = verified.executable();
+    let templates = plan.templates.iter().filter(|&(&id, template)| {
+        template.has_reviewed_event()
+            || template.holes.keys().any(|&hole| plan.shared_editor(id, hole).is_some())
+            || template.holes.values().any(|hole| match &hole.sink {
+                SinkClass::Trusted { .. } => true,
+                SinkClass::ComponentProperty { property } => {
+                    commonfabric_core_verify::emptied_property(property.index_key())
+                }
+                sink => demand::checked_destination(sink),
+            })
+            || checked_value(&template.root, &|hole| {
+                // A verified draft is read only from this session.
+                !verified.text_editor(id, hole).is_some_and(|editor| {
+                    policy.inputs.get(&editor.input).is_some_and(|field| {
+                        field.field == editor.field
+                            && plan.relations[&field.relation].scope == Scope::PerSession
+                    })
+                })
+            })
+            // The server draws the parts of this page, or the browser opens
+            // each of them by itself.
+            || (demand.project_children || demand.opens_parts)
+                && !client::projected::sites(&template.root).is_empty()
+    });
+    let mut views: BTreeSet<_> = templates.map(|(_, template)| template.view).collect();
+    let mounted = demand.mounted.iter().copied();
+    views.extend(mounted.filter(|&id| window::needs_responses(plan, id)));
+    views.extend(plan.interface.text_editors.keys());
+    views
 }
 
 /// The stored values that a handler can change.
@@ -464,6 +480,11 @@ fn inputs(
             | ViewInput::TimeBucket { .. } => continue,
             _ => return None,
         };
+        // The page gets some rows of these relations by another way, and its
+        // copy of a row can lack fields.
+        if demand.targets.contains(&relation) || demand.edits(relation) {
+            return None;
+        }
         let def = &plan.relations[&relation];
         let personal = def.scope == Scope::PerUser
             && policy

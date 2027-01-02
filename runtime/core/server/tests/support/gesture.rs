@@ -1343,6 +1343,7 @@ impl Harness {
     pub fn make(&mut self, actor: usize, gesture: Gesture<'_>) -> Made {
         let viewer = &mut self.viewers[actor];
         let request = viewer.renderer.request(b'G', &gesture.select(&viewer.view));
+        assert!(!request.is_empty(), "Expected one bound gesture");
         let page = viewer.paint_count;
         viewer.queued.push(page);
         Made {
@@ -1394,6 +1395,7 @@ impl Harness {
     pub fn submit_at(&mut self, actor: usize, gesture: Gesture<'_>, millis: f64) -> Submission {
         let viewer = &mut self.viewers[actor];
         let mut encoded = viewer.renderer.request(b'G', &gesture.select(&viewer.view));
+        assert!(!encoded.is_empty(), "Expected one bound gesture");
         encoded.splice(5..5, millis.to_le_bytes());
         self.submit_timed(actor, encoded)
     }

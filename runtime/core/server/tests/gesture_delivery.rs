@@ -44,8 +44,14 @@ mod part_inputs;
 mod private_conditions;
 #[path = "gesture_delivery/private_presses.rs"]
 mod private_presses;
+#[path = "gesture_delivery/revealed_parts.rs"]
+mod revealed_parts;
+#[path = "support/review.rs"]
+mod review;
 #[path = "gesture_delivery/reviewed_arguments.rs"]
 mod reviewed_arguments;
+#[path = "gesture_delivery/row_references.rs"]
+mod row_references;
 #[path = "gesture_delivery/shown_tab_lists.rs"]
 mod shown_tab_lists;
 #[path = "gesture_delivery/tab_lists.rs"]
@@ -2864,7 +2870,8 @@ interface State"#)
     let args = event_arguments(&event.arguments, &LabelDictionary::new().public()).unwrap();
     assert!(matches!(&*args.value, Value::Record(fields)
         if matches!(&*fields[&0].value, Value::Reference(Reference::Row(_)))));
-    assert_eq!(rows(&result.submission.predicted), ["A:0", "A:0"]);
+    // The list is beside the frame, so the browser computes it.
+    assert_eq!(rows(&result.submission.predicted), ["A:0", "A:1"]);
     assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
     assert_eq!(rows(app.view(0)), ["A:0", "A:1"]);
     app.reload(1).await;
