@@ -160,6 +160,23 @@ export const byHand = test("takes a line without a model", (t) => {
   ];
 });
 
+export const thousands = test("does not guess where an amount begins", (t) => {
+  const ada = t.owner("Ada");
+  const page = Receipts({ book: [] });
+  return [
+    ada.sends(page.writeDown, { line: "Oven 1 234,50", category: "home" })
+      .refused("handler"),
+    ada.sends(page.writeDown, { line: "Oven 1234,50", category: "home" }),
+    ada.sends(page.writeDown, { line: "Oven 1: 234,50", category: "home" }),
+    ada.sends(page.writeDown, { line: "Stamps 10 12.50", category: "other" }),
+    ada.sees(page.book, [
+      { item: "Oven", cents: 123450 },
+      { item: "Oven 1:", cents: 23450 },
+      { item: "Stamps 10", cents: 1250 },
+    ]),
+  ];
+});
+
 export const quick = test("asks once for two quick presses", (t) => {
   const ada = t.owner("Ada");
   const page = Receipts({});

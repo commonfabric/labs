@@ -114,6 +114,12 @@ const writeDown = handler<{ line: string; category: Category }, State>(
     if (parts === null) {
       throw new Error("Write a name and an amount, such as Bread 3.40.");
     }
+    // In "Oven 1 234,50", the 1 can belong to the name or to the amount.
+    if (/(^| )\d{1,3}$/.test(parts[1]) && parts[2].length === 3) {
+      throw new Error(
+        "Write 1 234.50 as 1234.50. After a number in a name, write a colon.",
+      );
+    }
     s.book.push({
       item: parts[1],
       cents: Number(parts[2]) * 100 + Number(parts[3]),
