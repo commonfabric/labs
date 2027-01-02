@@ -34,6 +34,24 @@ export const grows =
     ];
   });
 
+export const joins = test("waters with and without a name", (t) => {
+  const ada = t.owner("Ada");
+  const cleo = t.reader("Cleo");
+  const garden = HabitGarden({
+    habits: [{ name: "Floss", kind: "tulip", earlier: 12 }],
+  });
+  return [
+    ada.sends(
+      garden.water,
+      ({ read }) => ({ habit: read(garden.habits)[0] }),
+    ),
+    ada.sees(garden.summary, "0 of 1 in bloom"),
+    ada.sends(garden.join, { name: "Mom" }),
+    ada.sees(garden.people, [{ name: "Mom" }]),
+    cleo.sends(garden.join, { name: "Cleo" }).refused("role"),
+  ];
+});
+
 export const droops = test("a plant is thirsty after three dry days", (t) => {
   const ada = t.owner("Ada");
   const garden = HabitGarden({

@@ -7,14 +7,14 @@
  *
  * New here: a pattern made of other patterns. `Plant` and `Flower` are patterns
  * in files of their own, and this page uses them as elements. Values go in as
- * attributes, and a press comes back through a verb. All the data stays here. In
- * 27-trip-binder, each part is an instance that keeps its own data.
+ * attributes, and a press comes back through a verb. `Join` is one more, which
+ * several examples share. All the data stays here. In 27-trip-binder, each part
+ * is an instance that keeps its own data.
  */
 
 import {
   type Default,
   handler,
-  type InstanceRef,
   myRole,
   pattern,
   type PatternState,
@@ -22,9 +22,9 @@ import {
   type Principal,
   TITLE,
   UI,
-  type Wish,
 } from "@commonfabric/pattern-language";
-import { nameIn, type ProfileView } from "../people.ts";
+import { Join } from "../join.tsx";
+import { join, nameOf, type People, type Person } from "../people.ts";
 import { BLOOM, Flower, type Kind } from "./flower.tsx";
 import { type Habit, Plant } from "./plant.tsx";
 
@@ -33,12 +33,9 @@ interface Watering {
   habit: Habit;
   day: number;
   by: Principal;
-
-  /** The profile of that person, if they have one. */
-  who?: InstanceRef<ProfileView>;
 }
 
-interface State {
+interface State extends People {
   habits: Default<Habit[], [
     { name: "Walk after dinner"; kind: "sunflower"; earlier: 19 },
     { name: "Read before bed"; kind: "tulip"; earlier: 9 },
@@ -46,7 +43,6 @@ interface State {
     { name: "Stretch in the morning"; kind: "tulip"; earlier: 4 },
   ]>;
   waterings: Default<Watering[], []>;
-  profile?: Wish<InstanceRef<ProfileView>, "home", "profile">;
 
   /** The seeds that this person has chosen in this tab. */
   seeds: PerSession<Default<Kind, "sunflower">>;
@@ -63,7 +59,7 @@ const water = handler<{ habit: Habit }, State>(
     if (mine !== undefined) {
       s.waterings.remove(mine);
     } else {
-      s.waterings.push({ habit, day: utcDay, by: issuer, who: s.profile });
+      s.waterings.push({ habit, day: utcDay, by: issuer });
     }
   },
 );
@@ -91,12 +87,15 @@ const tidy = handler<void, State>((_, s) => {
   s.tidying = !s.tidying;
 });
 
-/** The people behind some waterings, such as "Ada and Ben". */
-function namesIn(waterings: Watering[]): string {
+/**
+ * The people behind some waterings, such as "Ada and Ben". Somebody who has not
+ * joined can water too, and has no name here.
+ */
+function namesIn(waterings: Watering[], people: Person[]): string {
   const names: string[] = [];
   for (const one of waterings) {
-    const name = nameIn(one.who, one.by);
-    names.push(name === "" ? "somebody" : name);
+    const person = people.find((p) => p.principal === one.by);
+    names.push(person === undefined ? "somebody" : nameOf(person));
   }
   return names.join(" and ");
 }
@@ -146,6 +145,7 @@ function packetStyle(chosen: boolean): string {
 export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   const role = myRole();
   const canTend = role === "owner" || role === "writer";
+  const joinHere = join(s);
   const waterPlant = water(s);
   const dig = digUp(s);
   const take = takeSeeds(s);
@@ -155,6 +155,8 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   return {
     habits: s.habits,
     summary,
+    people: s.people.map((person) => ({ name: nameOf(person) })),
+    join: joinHere,
     water: waterPlant,
     sow: plant,
     digUp: dig,
@@ -186,10 +188,10 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                     habit={habit}
                     times={habit.earlier + all.length}
                     thirsty={isThirsty(all.map((one) => one.day), utcDay)}
-                    keepers={namesIn(today)}
                     watered={today.some((one) => one.by === viewer)}
                     canWater={canTend}
                     water={waterPlant}
+                    keepers={namesIn(today, s.people)}
                   />
                   {s.tidying && (
                     <div style="display:flex;justify-content:center">
@@ -208,6 +210,12 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
               );
             })}
           </ul>
+          <Join
+            why="Join, and the others see your name under what you water."
+            people={s.people}
+            profile={s.profile}
+            join={joinHere}
+          />
           {canTend && (
             <section style="display:grid;gap:0.75rem;max-width:28rem">
               <h2 style="margin:0;font-size:1.125rem">Sow a habit</h2>
