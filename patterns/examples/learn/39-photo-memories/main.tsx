@@ -21,6 +21,7 @@ import { nameOf } from "../people.ts";
 import {
   addMoment,
   addPhotos,
+  clearDraft,
   close,
   look,
   type Moment,
@@ -43,6 +44,10 @@ const PHOTOS =
   "display:grid;gap:1.25rem;align-items:start;grid-template-columns:repeat(auto-fill,minmax(17rem,1fr))";
 const PRINT =
   "display:grid;gap:0.6rem;width:100%;padding:0.7rem 0.7rem 0.9rem;text-align:left;color:inherit;border:1px solid var(--cf-theme-color-border);border-radius:4px;background-color:var(--cf-theme-color-surface);box-shadow:0 2px 8px rgba(0,0,0,0.12)";
+
+/** A form submits only with a native button. */
+const SUBMIT =
+  "justify-self:start;min-height:2.125rem;padding:0 0.75rem;border:0;border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-primary);color:var(--cf-theme-color-primary-foreground);font-family:inherit;font-size:0.8125rem;cursor:pointer";
 
 function counted(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`;
@@ -108,7 +113,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
     [TITLE]: s.name,
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#2f6673", dark: "#8ecbd8" } }}>
-        <main style="display:grid;gap:1.25rem;box-sizing:border-box;width:100%;max-width:62rem;margin:0 auto;padding:1.25rem 1rem 3rem">
+        <div style="display:grid;gap:1.25rem;box-sizing:border-box;width:100%;max-width:62rem;margin:0 auto;padding:1.25rem 1rem 3rem">
           <header style="display:flex;flex-wrap:wrap;gap:0.75rem;align-items:center;justify-content:space-between">
             <div>
               <h1 style="margin:0;font-size:1.6rem">{s.name}</h1>
@@ -206,15 +211,19 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                       <div style={ROW}>
                         {/* With `src`, the same control offers a download. */}
                         <cf-file src={photo.file} name={photo.name} />
+                        {/* Closed, so that a double click removes one photo. */}
                         {photo.by.principal === viewer && (
-                          <cf-button
-                            size="sm"
-                            variant="ghost"
-                            aria-label={label}
-                            onClick={() => dropPhoto({ photo })}
-                          >
-                            Remove
-                          </cf-button>
+                          <details>
+                            <summary style={QUIET}>More</summary>
+                            <cf-button
+                              size="sm"
+                              variant="outline"
+                              aria-label={label}
+                              onClick={() => dropPhoto({ photo })}
+                            >
+                              Remove
+                            </cf-button>
+                          </details>
                         )}
                       </div>
                     </article>
@@ -247,25 +256,30 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                 </article>
               ))}
               {me !== undefined && writing && (
-                <div style="display:grid;gap:0.6rem;max-width:34rem">
+                <form
+                  role="form"
+                  aria-label="Story"
+                  onSubmit={clearDraft(s)}
+                  style="display:grid;gap:0.6rem;max-width:34rem"
+                >
                   <cf-textarea
                     aria-label="Your story"
                     placeholder="What do you remember?"
                     rows={3}
                     value={text}
-                    oncf-input={(e) =>
-                      typeStory(s)({ value: e.value })}
+                    oncf-input={(e) => typeStory(s)({ value: e.value })}
                   />
-                  <div>
-                    <cf-button
-                      color="primary"
-                      variant="solid"
-                      onClick={() => keep({ moment: open, text })}
-                    >
-                      Save your story
-                    </cf-button>
-                  </div>
-                </div>
+                  {/* Nothing is left to save after the first of two quick presses. */}
+                  <button
+                    type="submit"
+                    disabled={s.draft === undefined}
+                    style={SUBMIT}
+                    onClick={() =>
+                      keep({ moment: open, text })}
+                  >
+                    Save your story
+                  </button>
+                </form>
               )}
               {me !== undefined && photos.length === 0 && told.length === 0 && (
                 <div>
@@ -282,7 +296,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
               )}
             </section>
           )}
-        </main>
+        </div>
       </cf-theme>
     ),
   };

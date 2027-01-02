@@ -177,6 +177,15 @@ export const tell = handler<{ moment: Moment; text: string }, State>(
     } else {
       mine.text = words;
     }
-    s.draft = undefined;
   },
 );
+
+/**
+ * Closes the form after a press on "Save your story". If `tell` did this, it would
+ * come from the server, so late that it takes away what the person types next.
+ * This handler changes only what belongs to the tab, so it runs in the browser at
+ * once.
+ */
+export const clearDraft = handler<void, State>((_, s) => {
+  s.draft = undefined;
+});

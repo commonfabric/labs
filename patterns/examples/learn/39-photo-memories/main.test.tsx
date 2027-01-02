@@ -2,6 +2,7 @@
 
 import {
   button,
+  control,
   field,
   mockFile,
   test,
@@ -19,14 +20,18 @@ export const stories = test("tells one moment in the words of two", (t) => {
     ada.presses(button("Open Soup after the rain")),
     ada.fills(field("Your story"), "The pot fell over twice."),
     ada.presses(button("Save your story")),
+    // A browser submits the form with the same press, and that closes it.
+    ada.presses(control("form", "Story")),
     ben.presses(button("Open Soup after the rain")),
     ben.fills(field("Your story"), "It was the best soup ever."),
     ben.presses(button("Save your story")),
+    ben.presses(control("form", "Story")),
     // A second story of the same person replaces the first.
     ada.lacks(field("Your story")),
     ada.presses(button("Change")),
     ada.fills(field("Your story"), "The pot fell over once."),
     ada.presses(button("Save your story")),
+    ada.presses(control("form", "Story")),
     ben.sees(album.stories, [
       { text: "The pot fell over once." },
       { text: "It was the best soup ever." },
@@ -91,6 +96,7 @@ export const keeps = test("keeps a moment that somebody added to", (t) => {
     ada.presses(button("Open Fog on the first morning")),
     ada.fills(field("Your story"), "We saw nothing at all."),
     ada.presses(button("Save your story")),
+    ada.presses(control("form", "Story")),
     ben.sends(album.removeMoment, ({ read }) => ({
       moment: read(album.moments)[0],
     })).refused("handler"),
@@ -98,6 +104,7 @@ export const keeps = test("keeps a moment that somebody added to", (t) => {
     ada.presses(button("Change")),
     ada.fills(field("Your story"), ""),
     ada.presses(button("Save your story")),
+    ada.presses(control("form", "Story")),
     ben.sees(album.stories, []),
     ada.sends(album.addPhotos, {
       files: [{ name: "fog.png", file: mockFile("image/png", "fog") }],
