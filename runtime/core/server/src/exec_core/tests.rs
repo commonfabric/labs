@@ -941,9 +941,10 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
         ));
         assert_eq!(count(&core), 40);
         let work = sequencer.store().take_work();
-        // The reference projection can read the rows a second time.
+        // The reference projection must decode its own copy of every row.
         // Neither projection needs a separate scan for the IDs.
-        assert!(work.rows_decoded >= 40, "{work:?}");
+        let copies = if cursor::check_loads() { 2 } else { 1 };
+        assert!(work.rows_decoded >= copies * 40, "{work:?}");
         assert!(work.rows_read < work.rows_decoded + 40, "{work:?}");
         assert!(
             core.image

@@ -175,10 +175,10 @@
   "budget-tracker": {
     "load": {
       "bytes": 158354,
-      "rows": 59,
+      "rows": 16,
       "syncs": 0,
       "transactions": 0,
-      "readSteps": 3425
+      "readSteps": 1136
     },
     "presses": {
       "Add Expense": {
@@ -210,7 +210,8 @@
         "bytes": 5910,
         "rows": 8,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 7
       },
       "Reopen Project 3": {
         "local": true,
@@ -234,7 +235,8 @@
         "bytes": 12357,
         "rows": 9,
         "syncs": 1,
-        "transactions": 1
+        "transactions": 1,
+        "firstRows": 8
       },
       "Reset Game": {
         "local": true,
@@ -300,10 +302,10 @@
   "long-list": {
     "load": {
       "bytes": 79694,
-      "rows": 32,
+      "rows": 12,
       "syncs": 0,
       "transactions": 0,
-      "readSteps": 1352
+      "readSteps": 792
     },
     "presses": {
       "Mark 1.3": {

@@ -1045,7 +1045,7 @@ impl Projected<'_> {
             demand::include_targets(self.plan, &mut fallback);
             fallback
                 .retain(|r| !projection.loaded.contains(r) && !projection.activated.contains(r));
-            self.activate(query, fallback, projection::ProjectionMode::Live)?;
+            self.activate(query, fallback)?;
         }
         Ok(())
     }
@@ -1056,7 +1056,6 @@ impl Projected<'_> {
         &mut self,
         query: &projection::Read,
         relations: BTreeSet<RelationId>,
-        mode: projection::ProjectionMode,
     ) -> HostResult<()> {
         let policy = query.policy;
         let mut reader = query.host.reader(query.actor.principal, policy.instance);
@@ -1130,7 +1129,7 @@ impl Projected<'_> {
                         })
                 };
                 // The reference projection reads an independent copy from SQLite.
-                if mode == projection::ProjectionMode::Live {
+                if query.mode == projection::ProjectionMode::Live {
                     s.scan_collection(key(plan, r), scope, consume)?;
                 } else {
                     s.scan_selected(key(plan, r), Some(scope), consume)?;

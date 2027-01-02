@@ -2383,6 +2383,7 @@ impl BrowserBindings {
         let deferred = demand.deferred.values().flatten().copied();
         demand.optional = deferred.filter(|r| !required.contains(r)).collect();
         let mut query = projection::Read {
+            mode: projection::ProjectionMode::Live,
             roots: &self.roots,
             sites: &self.sites,
             assets: &self.assets,
@@ -2908,6 +2909,7 @@ impl BrowserBindings {
                 }
                 let mut reset = removed.then_some(Reset::Retire);
                 let read = projection::Read {
+                    mode: projection::ProjectionMode::Live,
                     roots: &self.roots,
                     sites: &self.sites,
                     assets: &self.assets,

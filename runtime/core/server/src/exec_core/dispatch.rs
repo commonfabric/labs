@@ -1273,6 +1273,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
 
         drop(projection);
         let query = projection::Read {
+            mode: projection::ProjectionMode::Live,
             host,
             roots: &host.roots,
             sites: &host.sites,

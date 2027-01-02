@@ -81,6 +81,9 @@ pub(super) struct Basis {
 }
 
 pub(super) struct Read<'a> {
+    /// Provider reads replace the policy and inherit the caller's mode,
+    /// including the independent reads of the reference projection.
+    pub mode: ProjectionMode,
     pub roots: &'a roots::Roots,
     pub sites: &'a text::Sites,
     pub assets: &'a PlanAssets,
@@ -548,6 +551,7 @@ impl Read<'_> {
             members_changed: _,
         } = demand;
         let Read {
+            mode: _,
             roots,
             host,
             // The basis has the positions in these, and the policy.
@@ -682,12 +686,11 @@ impl Read<'_> {
         )?;
         cold.controls.clone_from(&demand.controls);
         cold.deferred.clone_from(&demand.deferred);
-        self.project_at(
-            verified,
-            &mut cold,
-            &mut Worlds::default(),
-            ProjectionMode::Reference,
-        )
+        Self {
+            mode: ProjectionMode::Reference,
+            ..*self
+        }
+        .project_at(verified, &mut cold, &mut Worlds::default())
     }
 
     pub fn project(
@@ -700,9 +703,7 @@ impl Read<'_> {
             || self.departed(),
             || {
                 let offers = cursor::check_loads().then(|| self.roots.home_offers(self.actor));
-                let actual = self.to_recipient(|| {
-                    self.project_at(verified, demand, worlds, ProjectionMode::Live)
-                });
+                let actual = self.to_recipient(|| self.project_at(verified, demand, worlds));
                 let expected = offers.map(|before| {
                     let fresh = self.to_recipient(|| self.fresh(verified, demand));
                     (before, fresh)
@@ -745,7 +746,6 @@ impl Read<'_> {
         verified: &commonfabric_core_exec::VerifiedPlan,
         demand: &mut Demand,
         worlds: &mut Worlds,
-        mode: ProjectionMode,
     ) -> HostResult<world::Output> {
         self.check_existence()?;
         if demand.remote.is_empty() {
@@ -791,7 +791,7 @@ impl Read<'_> {
                 &Trail::new(self.policy.instance),
             )?;
         }
-        if mode != ProjectionMode::Historical && !demand.deferred.is_empty() {
+        if self.mode != ProjectionMode::Historical && !demand.deferred.is_empty() {
             let missing: BTreeSet<_> = demand
                 .deferred
                 .values()
@@ -799,8 +799,8 @@ impl Read<'_> {
                 .copied()
                 .filter(|r| !projection.loaded.contains(r) && !projection.activated.contains(r))
                 .collect();
-            if mode == ProjectionMode::Reference {
-                projection.activate(self, missing, mode)?;
+            if self.mode == ProjectionMode::Reference {
+                projection.activate(self, missing)?;
             } else {
                 projection.inspect(self, missing)?;
             }
@@ -808,14 +808,14 @@ impl Read<'_> {
         loop {
             let mut needed = BTreeSet::new();
             let (current, worlds) = projection.split();
-            let output = self.evaluate_at(verified, demand, current, worlds, mode, &mut needed);
+            let output = self.evaluate_at(verified, demand, current, worlds, &mut needed);
             if needed.is_empty() {
                 return output;
             }
             // The short read can have put a missing-input result in this
             // subscription's cache. Retry against complete collections.
             demand.cache.park();
-            projection.activate(self, needed, mode)?;
+            projection.activate(self, needed)?;
         }
     }
 
@@ -828,14 +828,7 @@ impl Read<'_> {
     ) -> HostResult<world::Output> {
         self.check_existence()?;
         demand.begin(self.policy.time);
-        self.evaluate_at(
-            verified,
-            demand,
-            projection,
-            worlds,
-            ProjectionMode::Live,
-            &mut BTreeSet::new(),
-        )
+        self.evaluate_at(verified, demand, projection, worlds, &mut BTreeSet::new())
     }
 
     fn evaluate_at(
@@ -844,9 +837,9 @@ impl Read<'_> {
         demand: &mut Demand,
         projection: &mut world::Projection,
         worlds: &mut Worlds,
-        mode: ProjectionMode,
         needed: &mut BTreeSet<RelationId>,
     ) -> HostResult<world::Output> {
+        let mode = self.mode;
         let historical = mode == ProjectionMode::Historical;
         demand.read = None;
         if demand.position != self.policy.position || demand.policies != self.policy.bindings {
@@ -1896,6 +1889,7 @@ impl ExecSpaceCore {
             return Err("A period ended since the retained position".into());
         }
         let read_old = Read {
+            mode: ProjectionMode::Historical,
             roots: &host.roots,
             sites: &host.sites,
             assets: &host.assets,
@@ -1936,12 +1930,8 @@ impl ExecSpaceCore {
                 }
             }
         }
-        let (views, applied, mounts) = read_old.project_at(
-            &verified,
-            &mut demand,
-            &mut Worlds::default(),
-            ProjectionMode::Historical,
-        )?;
+        let (views, applied, mounts) =
+            read_old.project_at(&verified, &mut demand, &mut Worlds::default())?;
         mounts::Places::deliver(mounts, &mut policy);
         let inputs = policy.inputs.clone();
         let mut rows = host.reader_rows(
