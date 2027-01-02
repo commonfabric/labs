@@ -369,7 +369,7 @@ it, or if this view needs something that the browser does not have:
 | --- | --- |
 | A file | The view that has it, until R2.10 |
 | A reviewed control or a trusted surface | The view that has it |
-| Embedded patterns | The view that shows the pattern, if the server draws it or a value chooses it |
+| Embedded patterns | The view that shows the pattern, if the server draws it, a value chooses it or the page is of a version that does not learn which views it computes |
 | Embedded instances and member interfaces | The view that shows the instance. 12.5 removes most of this |
 | Answers to requests | The view that reads the answer |
 | Shared text and its editors | The view with the editor |

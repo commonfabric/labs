@@ -1808,13 +1808,13 @@ impl Runner<'_> {
             &snap.display,
         ) {
             Ok((run, d)) => {
-                for (&id, made) in &run.observations.allocations {
-                    let place = (made.site, made.ordinal);
-                    self.created.entry(place).or_insert(id);
-                }
                 if client::tab_lists::leaves_row(&plan, &run) {
                     self.store.0.admission_mut().release(&admission);
                     return Ok(refused(ReasonClass::Invalid));
+                }
+                for (&id, made) in &run.observations.allocations {
+                    let place = (made.site, made.ordinal);
+                    self.created.entry(place).or_insert(id);
                 }
                 if let Some(firing) = firing {
                     let result = commonfabric_core_exec::firing::returned(

@@ -1755,7 +1755,7 @@ export class Renderer {
       for (const { subId, path } of this.#instances.values()) {
         if (subId !== item.subId) continue;
         for (const step of path) {
-          if (step.row === change.from) step.row = String(change.to);
+          if (step.row === String(change.from)) step.row = String(change.to);
         }
       }
       return;

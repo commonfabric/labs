@@ -62,14 +62,14 @@ stored row. An input hold gives the page the complete inputs of that view.
 
 The server first decides which views it must compute (`Demand::new` in
 `runtime/core/server/src/exec_core/demand.rs`). The count below measures that
-decision before choosing input holds. An instance added to a space begins
-with finished views for the whole page. So does a root with a field private
-to one person, a computed link, title or image, a reviewed control, or a value
-of another instance. `exec_core/holds.rs` then tests which individual views can
-use rows. A view with such an image or control stays finished, and the other views
-of its page can use rows. A view with such a link or title, or with a value of
-another instance, stays finished too if the page is of a version that cannot
-compute it.
+decision before choosing input holds, for a page of a version that computes no
+views. An instance added to a space begins with finished views for the whole
+page. So does a root with a field private to one person, a computed link, title
+or image, a reviewed control, or a value of another instance.
+`exec_core/holds.rs` then tests which individual views can use rows. A view with
+such an image or control stays finished, and the other views of its page can use
+rows. A view with such a link or title, or with a value of another instance,
+stays finished too if the page is of a version that cannot compute it.
 
 143 of the 186 entries have a page. The table counts the reasons for finished
 views on a page that is the root of its space:
@@ -175,7 +175,8 @@ server has to do these things:
     installation removes the index.
 - **Leave out the finished views** that read only such rows. This includes
   text fields such as `value={item.title}`. If a component may not have the
-  text, the page leaves the control blank, by the same rule as the server.
+  text, the page leaves the text control or editor blank, by the same rule as
+  the server.
 
 The server keeps its projection for checking the next change. It considers
 holds for views that a predicted handler changes, including counts and lists

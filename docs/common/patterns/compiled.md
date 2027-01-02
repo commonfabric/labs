@@ -3106,13 +3106,14 @@ new value wait for confirmation. So does a link to a row that the press adds or
 to an address that the person just typed. Until then the page shows its
 children.
 
-A write to a field with `Confidential` or `MaxConfidentiality` shows at once if
-the readers of the new value fit the field. If they do not, the page shows
-nothing and the server decides about the write. A write waits for the server if
-the field records who wrote it or for whom (`AuthoredByCurrentUser`,
-`AuthoredForCurrentUser`), limits which handlers may write it
-(`WriteAuthorizedBy`) or asks for other evidence about its value
-(`RequiresIntegrity`).
+A field with `Confidential` limits who may read it, and one with
+`MaxConfidentiality` limits how confidential the values written to it may be. A
+write to either shows at once if the new value keeps to that limit. If it does
+not, the page shows nothing and the server decides about the write. A write
+waits for the server if the field records who wrote it or for whom
+(`AuthoredByCurrentUser`, `AuthoredForCurrentUser`), limits which handlers may
+write it (`WriteAuthorizedBy`) or asks for other evidence about its value
+(`RequiresIntegrity`), also beside one of these limits.
 
 A handler can use `ctx.time` (whole seconds) or `Date.now()` (those seconds
 times 1,000). The page uses the time of the press on its clock. The server
