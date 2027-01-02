@@ -167,7 +167,7 @@ fn display_plan(tag: &str, name: &str, sink: SinkClass) -> (ExecutablePlan, Rela
 #[test]
 fn private_selection_requires_both_clearances_for_every_local_writer() {
     use SinkClass::*;
-    use commonfabric_core_exec::cfc::{Cause, diagnose};
+    use commonfabric_core_exec::cfc::diagnose;
     let property = |name: &str| ComponentProperty {
         property: name.into(),
     };
@@ -318,10 +318,8 @@ fn private_selection_requires_both_clearances_for_every_local_writer() {
                         );
                     }
                 } else {
-                    assert_eq!(
-                        (result, cause),
-                        (Err(Refusal::Refused), Some(Cause::Clearance))
-                    );
+                    assert!(matches!(result, Err(Refusal::Denied(_))));
+                    assert_eq!(cause, None);
                     assert!(matches!(delivery.deltas.as_slice(), [Delta::Refused]));
                     assert_eq!(
                         delivery.render.changes,
@@ -333,9 +331,88 @@ fn private_selection_requires_both_clearances_for_every_local_writer() {
     }
 }
 
+/// Local rendering checks each destination separately. A readable text hole
+/// keeps its field even if a copy button cannot take it. Releasing a button
+/// selected by a private row still fails.
 #[test]
-fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinates() {
-    use commonfabric_core_exec::cfc::{Cause, SinkKind, diagnose};
+fn a_private_row_keeps_its_readable_text_but_cannot_release_a_copy_button() {
+    let (mut plan, relation) = display_plan(
+        "cf-copy-button",
+        "text",
+        SinkClass::ComponentProperty {
+            property: "text".into(),
+        },
+    );
+    let template = plan.templates.get_mut(&TemplateId(0)).unwrap();
+    let mut text = template.holes[&HoleId(0)].clone();
+    text.sink = SinkClass::Text;
+    template.holes.insert(HoleId(1), text);
+    template.root = TemplateNode::Fragment {
+        children: vec![
+            template.root.clone(),
+            TemplateNode::Hole { hole: HoleId(1) },
+        ],
+    };
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("owner".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let identity = SpaceIdentity::new(&[1; 32]);
+    let reader = session(&labels, "owner", 1);
+    let mut data = world(&labels);
+    let line = Value::Text("private".into());
+    insert_ordered(
+        &mut data,
+        relation,
+        &identity,
+        &labels,
+        1,
+        [(KEY, line.clone())],
+    );
+    data.existence.insert(relation, private.clone());
+    data.field_labels.insert((relation, KEY), private);
+    let inputs = Default::default();
+    let authority = Default::default();
+    let eval = Evaluator::new(&verified, &data, &reader, &identity, &inputs, &authority);
+    let delivery = SubscriptionManager::default()
+        .subscribe(
+            0,
+            request(&verified, reader.clone()),
+            &eval,
+            &mut labels,
+            &mut Default::default(),
+            65536,
+        )
+        .unwrap();
+    let filled: Vec<_> = delivery
+        .render
+        .changes
+        .iter()
+        .filter_map(|change| match change {
+            Change::SetHole { hole, value, .. } => Some((*hole, &*value.value)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(filled, [(HoleId(1), &line)]);
+    assert_eq!(
+        views::check(
+            eval,
+            &baseline(&plan).subscription,
+            reader.clearance().clone(),
+            &Default::default(),
+            &mut labels,
+        ),
+        Err(Refusal::Unavailable)
+    );
+}
+
+#[test]
+fn release_blanks_private_component_properties_and_refuses_unsafe_fetches_and_styles() {
+    use commonfabric_core_exec::cfc::{Cause, SinkKind, diagnose, withheld_properties};
     let mut labels = LabelDictionary::new();
     let reader = session(&labels, "owner", 1);
     let private = labels
@@ -372,6 +449,24 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
             "content",
             SinkClass::ComponentProperty {
                 property: "content".into(),
+            },
+            SinkKind::Property,
+            "private",
+        ),
+        (
+            "cf-message-input",
+            "value",
+            SinkClass::ComponentProperty {
+                property: "value".into(),
+            },
+            SinkKind::Property,
+            "private",
+        ),
+        (
+            "cf-submit-input",
+            "value",
+            SinkClass::ComponentProperty {
+                property: "value".into(),
             },
             SinkKind::Property,
             "private",
@@ -432,7 +527,7 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
             [(KEY, Value::Text(text.into()))],
         );
         data.field_labels.insert((relation, KEY), private.clone());
-        let (result, cause) = diagnose(|| {
+        let check = || {
             views::check(
                 Evaluator::new(
                     &verified,
@@ -447,8 +542,15 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
                 &Default::default(),
                 &mut labels,
             )
-        });
-        assert_eq!(result, Err(Refusal::Refused));
+        };
+        let ((result, cause), named) = withheld_properties(|| diagnose(check));
+        if kind == SinkKind::Property && !matches!(tag, "cf-message-input" | "cf-submit-input") {
+            assert_eq!(result, Ok(()));
+            assert_eq!(named, [(verified.hash(), (tag.into(), name.into()))].into());
+        } else {
+            assert_eq!(result, Err(Refusal::Unavailable));
+            assert!(named.is_empty());
+        }
         assert_eq!(
             cause,
             Some(Cause::SinkCheck {

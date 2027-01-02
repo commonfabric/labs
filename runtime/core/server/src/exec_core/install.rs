@@ -1112,13 +1112,12 @@ impl BrowserBindings {
             }
             for (input, _) in directory.external() {
                 if let Some(field) = inputs.get(input).or_else(|| state.inputs.get(input)) {
-                    self.revisions.insert(
-                        RelationKey {
-                            lineage: state.lineage,
-                            relation: field.relation,
-                        },
-                        report.durable.batch,
-                    );
+                    let relation = RelationKey {
+                        lineage: state.lineage,
+                        relation: field.relation,
+                    };
+                    self.revisions.insert(relation, report.durable.batch);
+                    self.reshaped.insert(relation, report.durable.batch);
                 }
             }
             state.inputs = inputs;
@@ -1574,7 +1573,11 @@ pub fn authorize_pattern_upgrade(
                 release: proof.digest(),
             })
         }
-        _ => Err(RefusalReason::class(ReasonClass::Policy)),
+        Offer::Direct(_) => Err(RefusalReason::from(ReasonClass::missing_role(
+            role(actor, &space.roles),
+            Role::Owner,
+        ))),
+        Offer::Follow(_) => Err(RefusalReason::from(ReasonClass::Evidence)),
     }
 }
 
@@ -1856,7 +1859,7 @@ mod storage_tests {
         assert!(first.registered.is_empty());
         store.take_work();
         assert!(plans.imports(&store, hash).unwrap().registered.is_empty());
-        assert_eq!(store.take_work().rows_read, 1);
+        assert_eq!(store.take_work().rows_read, 0);
         let position = store.plan_cache_position().unwrap();
         let record = Installation {
             owner: [41; 32],

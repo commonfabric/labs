@@ -227,7 +227,8 @@ impl Window {
         let disclose = narrowed
             && result
                 .1
-                .is_some_and(|(error, visible)| visible && error.bound.is_some());
+                .as_ref()
+                .is_some_and(|(error, visible)| *visible && error.bound.is_some());
         let compare = || check_loads() && comparable(&result.2);
         if narrowed && (compare() || disclose) {
             let full = compute(None);
@@ -238,7 +239,7 @@ impl Window {
                 // depends on the visibility of the full scan.
                 let checked = if let Some(reference) = reference
                     && compare()
-                    && full.1.is_some_and(|(error, _)| {
+                    && full.1.as_ref().is_some_and(|(error, _)| {
                         matches!(
                             error.bound,
                             Some((
@@ -261,8 +262,8 @@ impl Window {
                 }
                 let checked = checked.as_ref().unwrap_or(&full);
                 assert_eq!(
-                    result.1.map(|f| f.0),
-                    checked.1.map(|f| f.0),
+                    result.1.as_ref().map(|f| f.0.comparison()),
+                    checked.1.as_ref().map(|f| f.0.comparison()),
                     "CF_CHECK_LOADS: refusal {:?}",
                     self.slot
                 );
@@ -472,13 +473,29 @@ pub(crate) struct Rendered {
     pub providers: BTreeMap<[u8; 32], PlanHash>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ReadFailure {
     pub cause: commonfabric_core_exec::Refusal,
     pub bound: Option<(crate::protocol::call::Limit, u64)>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReadCause<'a> {
+    Denied(commonfabric_core_kernel::Check),
+    Other(&'a commonfabric_core_exec::Refusal),
+}
+
 impl ReadFailure {
+    // The index and the full scan each assign their own label IDs. The
+    // window keeps the failed check and the bound, and shows no label.
+    fn comparison(&self) -> (ReadCause<'_>, Option<(call::Limit, u64)>) {
+        let cause = match &self.cause {
+            commonfabric_core_exec::Refusal::Denied(denied) => ReadCause::Denied(denied.check()),
+            other => ReadCause::Other(other),
+        };
+        (cause, self.bound)
+    }
+
     // Which bound was reached depends on every row given to the evaluation.
     pub(crate) fn visible(
         &self,
@@ -831,6 +848,8 @@ pub(super) struct Page {
 
 pub(crate) struct Inputs {
     pub rows: Vec<client::ConfirmedRow>,
+    /// The relations in which the load checked every stored reference.
+    pub stored_targets: BTreeSet<RelationId>,
     pub classes: BTreeMap<u32, commonfabric_core_kernel::TimedLabel>,
 }
 
@@ -851,7 +870,11 @@ impl super::Worlds {
     ) -> Option<Result<views::Image, (ReadFailure, bool)>> {
         let verified = installed.verified();
         let plan = verified.executable();
-        let Inputs { mut rows, classes } = inputs;
+        let Inputs {
+            mut rows,
+            stored_targets,
+            classes,
+        } = inputs;
         // Only public scalar pages with no time-sensitive facts can
         // preserve decoded values across label dictionaries.
         let retain = !check_loads()
@@ -909,16 +932,22 @@ impl super::Worlds {
                 .filter(|r| prior.remove(&(r.relation, r.row.id)) != Some(&r.row))
                 .cloned()
                 .collect::<Vec<_>>();
-            for (relation, id) in prior
+            let gone = prior
                 .into_keys()
-                .chain(changed.iter().map(|r| (r.relation, r.row.id)))
-            {
+                .map(|(relation, id)| (relation, id, false));
+            let time = policy.time;
+            let replaced = changed
+                .iter()
+                .map(|r| (r.relation, r.row.id, r.placed(time)));
+            for (relation, id, placed) in gone.chain(replaced) {
                 let key = commonfabric_core_exec::RowKey {
                     relation,
                     id: commonfabric_core_ir::identity::Id::from_bytes(id),
                 };
                 old.world.rows.remove(&key);
-                old.world.row_order.remove(&key);
+                if !placed {
+                    old.world.row_order.remove(&key);
+                }
                 old.world.partitions.remove(&key);
             }
             labels = std::mem::take(&mut old.labels);
@@ -940,7 +969,12 @@ impl super::Worlds {
             } else {
                 std::mem::take(&mut rows)
             };
-            client::materialize(&policy, plan, input, &mut labels, &classes).ok()?
+            let (caller, _) = policy.session(&session, 0, &labels).ok()?;
+            let missing = client::MissingTarget::Gone {
+                loaded: &|r| stored_targets.contains(&r),
+                reader: caller.clearance(),
+            };
+            client::materialize_with(&policy, plan, input, &mut labels, &classes, missing).ok()?
         };
         crate::directory::application::inputs::attach(plan, &policy, &mut world)?;
         super::composition::Frame::prepare(plan, &mut world, &mut labels).ok()?;
@@ -964,7 +998,10 @@ impl super::Worlds {
         }
         let image = match view_image(plan, &request, &eval, &display, &mut labels, project, None) {
             Ok(image) => image,
-            Err(error) => return Some(Err((error, error.visible(&world, &display, &mut labels)))),
+            Err(error) => {
+                let visible = error.visible(&world, &display, &mut labels);
+                return Some(Err((error, visible)));
+            }
         };
         if browser {
             let check = if project {
@@ -975,6 +1012,9 @@ impl super::Worlds {
             if let Err(cause) = check(eval, &request, display, &image, &mut labels) {
                 return Some(Err((ReadFailure { cause, bound: None }, false)));
             }
+        }
+        if retain && world.projection_bytes() > PAGE_BYTES {
+            world.forget_filters();
         }
         if retain && world.member_queries.is_empty() && world.projection_bytes() <= PAGE_BYTES {
             if self.windows.len() == 4 {

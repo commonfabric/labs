@@ -1,3 +1,10 @@
+---
+status: historical
+created: 2026-12-23
+archived: 2027-01-01
+reason: "Executed plan; the CFS daemon runs on `cf session`, and its own row client is deleted (commonfabric/cfs#13848)."
+---
+
 # One session process for host applications
 
 ## Orientation
@@ -7,13 +14,13 @@ child process that holds the signed connection and exchanges one JSON object
 per line. Two programs do this:
 
 - `cf session`, in
-  [`runtime/core/cf/src/session.rs`](../../runtime/core/cf/src/session.rs).
-  The [Topics client](../../tasks/topics/README.md) uses it.
+  [`runtime/core/cf/src/session.rs`](../../../runtime/core/cf/src/session.rs).
+  The [Topics client](../../../tasks/topics/README.md) uses it.
 - `cfs-row-client`, in `src/row-client/` on the `row-runtime` branch of
   `commonfabric/cfs`. The CFS daemon starts it from `src/lib/row_client.py`.
 
 Both are built on the client crate in
-[`runtime/core/client`](../../runtime/core/client/src/lib.rs). This plan extends
+[`runtime/core/client`](../../../runtime/core/client/src/lib.rs). This plan extends
 `cf session` until the CFS daemon can use it, then deletes `cfs-row-client`.
 `row_client.py` stays in CFS as the daemon's typed interface.
 
@@ -101,7 +108,7 @@ Move the CFS tests for these behaviors into the crate with the code.
       event ID, as `call` does.
 - [x] Event recovery: `replay`, `probe`, `pending`, `clear`, and `retire`.
 - [x] Local files: `bundle`, using
-      [`bundle.rs`](../../runtime/core/cf/src/bundle.rs). CFS has a copy of it.
+      [`bundle.rs`](../../../runtime/core/cf/src/bundle.rs). CFS has a copy of it.
 - [x] Options: `labeled` on reads, follows and outcomes, and `compact` to leave
       out the hex `projection`, `identifiers` and `labels`.
 - [x] The `failed` field from decision 5.
@@ -114,9 +121,9 @@ miss, and writes a line with a one-use challenge. The caller stores what it
 needs and returns the challenge, and the process then deletes the entry. If
 standard input closes first, the entry stays.
 
-Update the `cf session` section of the [CLI manual](../development/cf.md) in the
+Update the `cf session` section of the [CLI manual](../../development/cf.md) in the
 same change. Extend the session test in
-[`runtime/core/cf/tests/directory.rs`](../../runtime/core/cf/tests/directory.rs).
+[`runtime/core/cf/tests/directory.rs`](../../../runtime/core/cf/tests/directory.rs).
 
 ## Stage 3: recovery
 
@@ -151,7 +158,7 @@ reply it depends on. A caller that already waits needs no change.
 
 A reviewed action, such as granting access to a space, needs a person's
 decision on a surface that showed them its exact terms
-([SPACE-18 and SPACE-25](../specs/compiled-row-runtime/21-spaces-and-membership.md)).
+([SPACE-18 and SPACE-25](../../specs/compiled-row-runtime/21-spaces-and-membership.md)).
 The server cannot check that a person made the decision. The evidence states
 that the client showed the terms, so the program that holds the key is trusted
 to do it.
@@ -168,7 +175,7 @@ to do it.
 
 The `native` surface is proposed in the specification and waits for its open
 question Q22. Follow the
-[CFC correspondence procedure](../development/cfc-spec-correspondence.md) before
+[CFC correspondence procedure](../../development/cfc-spec-correspondence.md) before
 the first change in this stage. It classifies the change and says whether a
 specification pull request comes first.
 
@@ -191,12 +198,12 @@ specification pull request comes first.
 - [x] Limit the requests of a session that wait for an answer. A server ends a
       session whose mailbox of 32 messages is full, and requests run
       concurrently.
-- [ ] Move the CFS Labs pin to a commit that has the changes above.
-- [ ] Change `row_client.py` to start `cf session --recover --relay-review` and
+- [x] Move the CFS Labs pin to a commit that has the changes above.
+- [x] Change `row_client.py` to start `cf session --recover --relay-review` and
       use its line format. Its public methods keep their signatures.
-- [ ] Run the CFS tests in `tests/row_client/` against it. They cut connections,
+- [x] Run the CFS tests in `tests/row_client/` against it. They cut connections,
       restart the server and kill the process during a call.
-- [ ] Delete `src/row-client/` and its build, publication, attestation and
+- [x] Delete `src/row-client/` and its build, publication, attestation and
       host-bundle entries.
 
 The journal format does not change, so events that are pending at the upgrade
@@ -212,7 +219,7 @@ replace, and says what to change. `cfs-row-client` has a similar check, which CF
 keeps when it moves to `cf session` in stage 5.
 
 - [x] Check the opened file and every directory on the way to it in
-      [`keys.rs`](../../runtime/core/cf/src/keys.rs).
+      [`keys.rs`](../../../runtime/core/cf/src/keys.rs).
 - [x] Confirm that deployments which mount a key as a secret still start. The
       server reads its own seed in `launch.rs`, which this check does not cover.
 

@@ -331,7 +331,7 @@ impl UndoReport {
     ) -> Result<bool> {
         match result {
             Ok(()) if policy.failures.is_empty() => return Ok(true),
-            Ok(()) | Err(Error::WriteDenied(_)) => (),
+            Ok(()) | Err(Error::WriteDenied(_) | Error::Label(..)) => (),
             Err(error) => return Err(error),
         }
         policy.discard_since(staged);

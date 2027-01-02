@@ -120,7 +120,7 @@ pub(crate) enum TraversalError {
 impl TraversalError {
     pub fn refusal(self) -> crate::Refusal {
         match self {
-            Self::Policy => crate::Refusal::Refused,
+            Self::Policy => crate::Refusal::Unavailable,
             _ => crate::Refusal::Limit,
         }
     }

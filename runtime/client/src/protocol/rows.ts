@@ -515,7 +515,7 @@ function mountedWindows(r: FrameReader): DeliveredMount[] {
     r.blob();
   });
   // Reserved input counts introduce the viewer role, space members,
-  // undrawn slots and mounted views, in that order.
+  // undrawn slots, removed rows and mounted views, in that order.
   let count = r.u32();
   if (count === 0xffff_fffe) {
     r.u8();
@@ -530,6 +530,10 @@ function mountedWindows(r: FrameReader): DeliveredMount[] {
   }
   if (count === 0xffff_fffc) {
     r.list(() => r.bytes(44));
+    count = r.u32();
+  }
+  if (count === 0xffff_fffb) {
+    r.list(() => r.bytes(32));
     count = r.u32();
   }
   const mounts = count === 0xffff_ffff

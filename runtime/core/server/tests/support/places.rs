@@ -29,7 +29,7 @@ use commonfabric_core_protocol::{
 use commonfabric_core_server::{
     directory::sharded_path,
     interconnect::SessionDelegation,
-    peer_protocol::consumer::{Limits, RemoteExports},
+    peer_protocol::consumer::{LEASE, Limits, RemoteExports},
     protocol::{Disposition, Outcome, ReasonClass, Refusal, ServerMessage},
 };
 use commonfabric_core_store::schema::Value;
@@ -341,6 +341,9 @@ struct Stage {
     /// Whether a page ended as not found although the value was only on its way
     /// from the other server. The next page of that person showed it.
     late: Cell<bool>,
+    /// When the pattern last got a new version. It can withhold a value that another
+    /// server still shows (XSPACE-50).
+    saved: Option<Instant>,
 }
 
 async fn page_host(dir: tempfile::TempDir, place: Place) -> (Arc<Cluster>, Host) {
@@ -397,6 +400,7 @@ impl Stage {
             events: 0,
             nudges: 0,
             late: Cell::new(false),
+            saved: None,
         };
         if place != Alone {
             let answer = stage.show(outputs, watched).await;
@@ -634,7 +638,7 @@ impl Stage {
             if self.has_stored(&control, Duration::from_secs(1)).await {
                 return Ok(match self.rule_error(output).await.as_deref() {
                     None => Shown(Json::Null),
-                    Some("policy") => Refused(ReasonClass::Policy),
+                    Some("label") => Refused(ReasonClass::Label),
                     Some(other) => return Err(format!("the rule failed with {other}")),
                 });
             }
@@ -717,6 +721,7 @@ impl Stage {
         };
         let saved = owner.send_save(&pattern.base, save).await.unwrap();
         assert_eq!(saved["status"], "committed", "{saved}");
+        self.saved = Some(Instant::now());
         Done
     }
 
@@ -727,7 +732,7 @@ impl Stage {
         let mut session = self.session(step.person, at_page, kind).await;
         let verb = session.export(step.export);
         let fields = match &verb.event {
-            Some(ty @ Type::Record(_)) => argument(ty, event),
+            Some(ty @ Type::Record(_)) => argument(ty, event, self.at(at_page).1.row()),
             _ => Argument::Record(BTreeMap::new()),
         };
         let Argument::Record(fields) = fields else {
@@ -773,7 +778,7 @@ impl Stage {
                 let mut message = session.next().await;
                 if let ServerMessage::Refusal(refusal) = &message {
                     let refused = Refused(match refusal.reason {
-                        Refusal::Refused => ReasonClass::Policy,
+                        Refusal::Refused => ReasonClass::Label,
                         Refusal::NotFound | Refusal::NoView => ReasonClass::NotFound,
                         Refusal::Busy { .. } | Refusal::NotSupported | Refusal::Unavailable => {
                             ReasonClass::Unavailable
@@ -821,11 +826,17 @@ impl Stage {
                         _ => continue,
                     }
                     // Nobody may see a withheld value, not even before the reason
-                    // or beside it.
+                    // or beside it. But a server can learn of a new version later
+                    // than the one that holds the pattern. Then the value goes.
                     if matches!(step.answer, Missing(_) | Refused(_))
                         && let Some(value) = rows.value()
                     {
-                        return Shown(value.clone());
+                        let shown = Shown(value.clone());
+                        if !self.may_lag() {
+                            return shown;
+                        }
+                        sees(shown);
+                        continue;
                     }
                     rows.answer(expected)
                 };
@@ -840,6 +851,12 @@ impl Stage {
             self.late.set(true);
         }
         found.map_err(|_| format!("expected {expected:?}, saw {seen:?}"))
+    }
+
+    /// Whether the server of the page can still show what it knew before the last
+    /// version was saved.
+    fn may_lag(&self) -> bool {
+        self.far.is_some() && self.saved.is_some_and(|saved| saved.elapsed() < LEASE)
     }
 
     async fn stop(self) {
@@ -964,19 +981,23 @@ fn json(value: &Value) -> Json {
     }
 }
 
-/// The value of a field of type `ty`.
-fn argument(ty: &Type, value: &Json) -> Argument {
+/// In an instance slot, `"page"` names the page that sends the call.
+fn argument(ty: &Type, value: &Json, page: [u8; 32]) -> Argument {
     match (ty, value) {
-        (Type::Optional(inner), _) => Argument::Some(Box::new(argument(inner, value))),
-        (Type::Array(item), Json::Array(items)) => {
-            Argument::Array(items.iter().map(|value| argument(item, value)).collect())
-        }
+        (Type::Instance(_), Json::String(name)) if name == "page" => Argument::Handle(page),
+        (Type::Optional(inner), _) => Argument::Some(Box::new(argument(inner, value, page))),
+        (Type::Array(item), Json::Array(items)) => Argument::Array(
+            items
+                .iter()
+                .map(|value| argument(item, value, page))
+                .collect(),
+        ),
         (Type::Record(fields), Json::Object(values)) => {
             let unknown = |name: &&String| !fields.iter().any(|field| field.name == **name);
             assert_eq!(values.keys().find(unknown), None, "{fields:?}");
             let given = fields.iter().filter_map(|field| {
                 let value = values.get(&field.name)?;
-                Some((field.id, argument(&field.ty, value)))
+                Some((field.id, argument(&field.ty, value, page)))
             });
             Argument::Record(given.collect())
         }
@@ -1108,6 +1129,7 @@ fn written(ty: &Type) -> String {
             });
             format!("{{ {} }}", fields.collect::<Vec<_>>().join("; "))
         }
+        Type::Instance(_) => "InstanceRef<{}>".into(),
         Type::Array(item) => format!("({})[]", written(item)),
         Type::Optional(inner) => format!("({} | undefined)", written(inner)),
         other => panic!("Give {other:?} a case here"),

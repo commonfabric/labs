@@ -8,7 +8,8 @@ use commonfabric_core_exec::{
     eval::{EvalCounters, EventOrigin, QueryOutput, event_fields},
     runtime::{Destination, Run, WritePolicy, collaborative::TextState},
 };
-use commonfabric_core_kernel::{LabelDictionary, MemoPosition, TimedLabel};
+use commonfabric_core_kernel::{Label, LabelDictionary, MemoPosition, TimedLabel};
+use commonfabric_core_store::schema::outcome::Disposition;
 use commonfabric_core_verify::upgrade::Arguments;
 
 mod members;
@@ -1181,7 +1182,7 @@ impl State {
     }
 }
 mod capture;
-pub use capture::Captured;
+pub use capture::{CaptureError, Captured};
 mod review;
 pub use review::{Challenge, Confirmation};
 mod setter;
@@ -1195,27 +1196,33 @@ pub(crate) fn mapped_edit(
     labels: &mut LabelDictionary,
     input: InputId,
     (base, changes): (u64, Vec<commonfabric_core_ir::collaborative::Change>),
-) -> Result<(Run, u64), crate::protocol::ReasonClass> {
-    use crate::protocol::ReasonClass;
+) -> Result<(Run, u64), Disposition> {
+    use commonfabric_core_store::schema::outcome::Reason;
+    let refused = |reason| Disposition::Refused { reason };
     use commonfabric_core_exec::runtime::collaborative::TextWrite;
     use commonfabric_core_ir::collaborative::Edit;
     let world = evaluator.world;
-    let address = world.inputs.get(&input).ok_or(ReasonClass::NotFound)?;
+    let address = world
+        .inputs
+        .get(&input)
+        .ok_or(refused(Reason::not_found()))?;
     let Value::Text(previous) = &*world.rows[&address.0].fields[&address.1].value else {
-        return Err(ReasonClass::Invalid);
+        return Err(refused(Reason::invalid()));
     };
-    let history = world.text.get(address).ok_or(ReasonClass::Invalid)?;
+    let history = world.text.get(address).ok_or(refused(Reason::invalid()))?;
     let prior = history.since(base).map_err(|error| match error {
-        commonfabric_core_ir::collaborative::Error::Stale => ReasonClass::Expired,
-        _ => ReasonClass::Invalid,
+        commonfabric_core_ir::collaborative::Error::Stale => refused(Reason::expired()),
+        _ => refused(Reason::invalid()),
     })?;
     let units = previous.to_utf16();
     let len = prior.first().map_or(units.len() as u32, Edit::input_len);
     let edit = Edit::new(len, changes)
         .and_then(|e| prior.iter().try_fold(e, |e, p| e.map(p, false)))
-        .map_err(|_| ReasonClass::Invalid)?;
-    let next = Text::from_utf16(&edit.apply(&units).map_err(|_| ReasonClass::Invalid)?);
-    let mut run = evaluator.text_run(input, next, labels)?;
+        .map_err(|_| refused(Reason::invalid()))?;
+    let next = Text::from_utf16(&edit.apply(&units).map_err(|_| refused(Reason::invalid()))?);
+    let mut run = evaluator
+        .text_run(input, next, labels)
+        .map_err(commonfabric_core_exec::Refusal::disposition)?;
     run.changes[0].text = Some(TextWrite::Edit(edit));
     Ok((run, history.version() + 1))
 }

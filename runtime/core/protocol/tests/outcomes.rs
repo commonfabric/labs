@@ -20,7 +20,7 @@ fn a_committed_reply_says_that_a_value_is_not_kept() {
             minted: vec![],
         },
     };
-    let encode = |receipt: &Outcome| Response::Settled(receipt.clone()).encode().unwrap();
+    let encode = |receipt: &ReceivedOutcome| Response::Settled(receipt.clone()).encode().unwrap();
     let bytes = encode(&receipt);
     // One extension with the tag 4 and no content.
     let (head, notice) = bytes.split_at(bytes.len() - 9);
@@ -113,7 +113,7 @@ fn a_refusal_without_detail_carries_only_the_disposition_label() {
         request: None,
         generation: 2,
         disposition: Disposition::Refused {
-            reason: Reason::new(ReasonClass::Policy),
+            reason: ReceivedReason::plain(ReasonClass::Label),
         },
     };
     let response = Response::Settled(receipt.clone());

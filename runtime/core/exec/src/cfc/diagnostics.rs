@@ -1,8 +1,11 @@
 //! Scoped, value-free diagnostics for trusted executor callers.
 
-use super::ir::{HoleId, SinkClass, TemplateId, ViewId};
+use super::ir::{HoleId, PlanHash, SinkClass, TemplateId, ViewId};
 use crate::Refusal;
-use std::cell::Cell;
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+};
 
 /// Only static coordinates and fixed categories can enter a diagnostic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,7 +16,6 @@ pub enum Cause {
         template: TemplateId,
         hole: HoleId,
     },
-    Clearance,
     Policy,
     Integrity,
     ChildInput,
@@ -47,8 +49,13 @@ impl From<&SinkClass> for SinkKind {
     }
 }
 
+/// A component and one of its properties, as a template names them.
+pub type ComponentProperty = (String, String);
+type Withheld = BTreeSet<(PlanHash, ComponentProperty)>;
+
 thread_local! {
     static FIRST: Cell<Option<Option<Cause>>> = const { Cell::new(None) };
+    static WITHHELD: RefCell<Option<Withheld>> = const { RefCell::new(None) };
 }
 
 /// Collects the first denied check within one synchronous operation, including
@@ -64,11 +71,34 @@ pub fn diagnose<T>(run: impl FnOnce() -> T) -> (T, Option<Cause>) {
     (run(), FIRST.get().flatten())
 }
 
+/// Collects the component properties that did not get their value within one
+/// synchronous operation, for the log of the trusted host.
+pub fn withheld_properties<T>(run: impl FnOnce() -> T) -> (T, Withheld) {
+    struct Restore(Option<Withheld>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WITHHELD.set(self.0.take());
+        }
+    }
+    let _scope = Restore(WITHHELD.replace(Some(BTreeSet::new())));
+    (run(), WITHHELD.take().unwrap_or_default())
+}
+
+/// Reports a component property that does not get its value. Finds its name only
+/// if somebody collects them.
+pub(crate) fn withhold_property(plan: PlanHash, name: impl FnOnce() -> Option<ComponentProperty>) {
+    WITHHELD.with_borrow_mut(|withheld| {
+        if let Some(withheld) = withheld {
+            withheld.extend(name().map(|property| (plan, property)));
+        }
+    });
+}
+
 impl Cause {
     pub(crate) fn refused(self) -> Refusal {
         if FIRST.get() == Some(None) {
             FIRST.set(Some(Some(self)));
         }
-        Refusal::Refused
+        Refusal::Unavailable
     }
 }

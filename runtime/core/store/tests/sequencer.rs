@@ -426,7 +426,7 @@ fn dirty_refusal(ingress: u64, outcome: EventOutcome) -> EventOverlay {
 #[test]
 fn t_call_8_durable_not_found_rejects_row_detail() {
     use commonfabric_core_store::schema::outcome::{Detail, Reason};
-    let reason = Reason::new(ReasonClass::NotFound);
+    let reason = Reason::not_found();
     let encoded = rmp_serde::to_vec(&reason).unwrap();
     assert_eq!(rmp_serde::from_slice::<Reason>(&encoded).unwrap(), reason);
     let malformed =
@@ -436,7 +436,7 @@ fn t_call_8_durable_not_found_rejects_row_detail() {
 
 #[test]
 fn t_call_23_replay_skips_refused_invocations_and_retains_their_receipts() {
-    use commonfabric_core_store::schema::outcome::{Detail, Disposition, Outcome, Reason, Shown};
+    use commonfabric_core_store::schema::outcome::{Disposition, Outcome, Reason, Shown};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("source");
     let mut store = installed(&path);
@@ -452,7 +452,7 @@ fn t_call_23_replay_skips_refused_invocations_and_retains_their_receipts() {
         }),
         applied,
     };
-    let thrown = Reason::detailed(Detail::Handler(vec![0xd800, 58, 0]));
+    let thrown = Reason::message(vec![0xd800, 58, 0]);
     let refused = |reason| invocation(Disposition::Refused { reason }, false);
     let mut run = |event: &QueuedEvent, _: &mut OverlayView<'_>| {
         let mut overlay = dirty_refusal(event.ingress, refused(thrown.clone()));
@@ -486,7 +486,7 @@ fn t_call_23_replay_skips_refused_invocations_and_retains_their_receipts() {
         report.outcomes,
         [
             (1, refused(thrown)),
-            (2, refused(Reason::new(ReasonClass::Guard))),
+            (2, refused(Reason::guard())),
             (3, invocation(Disposition::Undisclosed, false)),
         ]
     );
@@ -577,7 +577,7 @@ fn mixed(event: &QueuedEvent, view: &mut OverlayView<'_>) -> Result<EventOverlay
         7 => {
             overlay = dirty_refusal(
                 7,
-                EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget)),
+                EventOutcome::Refused(RefusalReason::from(ReasonClass::Budget)),
             )
         }
         8 => {
@@ -604,7 +604,7 @@ fn batch_matches_sequential_effects_with_versions_assigned_per_partition_batch()
     let mut sequential_store = installed(&sequential_path);
     let mut check = |event: &QueuedEvent, _: &OverlayView<'_>, _: &EventOverlay| {
         if event.ingress == 5 {
-            Err(RefusalReason::class(ReasonClass::Policy))
+            Err(private_write())
         } else {
             Ok(())
         }
@@ -640,16 +640,13 @@ fn batch_matches_sequential_effects_with_versions_assigned_per_partition_batch()
         &[
             (
                 4,
-                EventOutcome::Refused(RefusalReason::class(ReasonClass::Guard))
+                EventOutcome::Refused(RefusalReason::from(ReasonClass::Guard))
             ),
-            (
-                5,
-                EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
-            ),
+            (5, EventOutcome::Refused(private_write())),
             (6, EventOutcome::Refused(RefusalReason::Fault)),
             (
                 7,
-                EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget))
+                EventOutcome::Refused(RefusalReason::from(ReasonClass::Budget))
             ),
         ]
     );
@@ -754,7 +751,7 @@ fn version_guards_require_an_unchanged_pre_batch_observation() {
             BatchOptions::default(),
         )
         .unwrap();
-    let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Guard));
+    let refused = EventOutcome::Refused(RefusalReason::from(ReasonClass::Guard));
     assert_eq!(
         report.outcomes[4..8],
         [8, 9, 10, 11].map(|n| (n, refused.clone()))
@@ -854,7 +851,7 @@ fn a_file_of_another_space_refuses_only_the_event_that_stores_it() -> Result<()>
         &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlays.next().unwrap()),
         BatchOptions::default(),
     )?;
-    let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Unsupported(
+    let refused = EventOutcome::Refused(RefusalReason::from(ReasonClass::Unsupported(
         Unsupported::File,
     )));
     let stored = EventOutcome::Accepted(vec![1]);
@@ -947,7 +944,7 @@ fn refuses_unfit_rows(plan: &ExecutablePlan, limits: Option<SenderLimits>) -> Re
         BatchOptions::default(),
     )?;
     let class = ReasonClass::Unsupported(Unsupported::Tables);
-    let refused = EventOutcome::Refused(RefusalReason::class(class));
+    let refused = EventOutcome::Refused(RefusalReason::from(class));
     let outcomes = (1..=8).map(|n| match n {
         1 | 8 => (n, EventOutcome::Accepted(vec![1])),
         _ => (n, refused.clone()),
@@ -993,7 +990,7 @@ fn version_guard_refuses_a_version_ahead_of_its_partition() {
         report.outcomes,
         [(
             2,
-            EventOutcome::Refused(RefusalReason::class(ReasonClass::Guard))
+            EventOutcome::Refused(RefusalReason::from(ReasonClass::Guard))
         )]
     );
     assert_eq!(rows(seq.store())[&RELATION][&id(1)], future);
@@ -1052,7 +1049,7 @@ fn one_hundred_events_commit_with_one_sync_before_and_after_park() {
     }
 
     let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
-    let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
+    let refused = EventOutcome::Refused(RefusalReason::from(ReasonClass::Budget));
     let report = sequencer
         .submit(
             vec![event(201)],
@@ -1984,7 +1981,7 @@ fn logged_evidence_replays_across_plan_hashes_with_canonical_errors() {
         }
         let mut check = |event: &QueuedEvent, _: &OverlayView<'_>, _: &EventOverlay| {
             if event.ingress == 3 {
-                Err(RefusalReason::class(ReasonClass::Policy))
+                Err(private_write())
             } else {
                 Ok(())
             }
@@ -2151,7 +2148,7 @@ fn logged_evidence_replays_across_plan_hashes_with_canonical_errors() {
     }
     assert_eq!(rows(chained.store()), rows(&store));
 
-    let mut verdict = EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget))
+    let mut verdict = EventOutcome::Refused(RefusalReason::from(ReasonClass::Budget))
         .encode()
         .unwrap();
     let tag = verdict
@@ -2714,7 +2711,7 @@ fn derived_reads_flush_predecessors_and_only_final_derivation_is_durable() {
                 }
                 if event.ingress == 3 {
                     overlay.commit_decision =
-                        EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
+                        EventOutcome::Refused(RefusalReason::from(ReasonClass::Budget));
                 }
                 Ok(overlay)
             },
@@ -4462,7 +4459,7 @@ fn t_store_25_text_history_and_positions_share_the_commit_and_replay() {
                 BatchOptions {
                     check: Some(
                         &mut |_: &QueuedEvent, _: &OverlayView<'_>, _: &EventOverlay| {
-                            Err(RefusalReason::class(ReasonClass::Policy))
+                            Err(private_write())
                         },
                     ),
                     ..Default::default()
@@ -4657,3 +4654,17 @@ fn a_store_with_many_events_gets_the_index_of_waiting_events_when_it_opens() {
 
 #[path = "sequencer/bulk.rs"]
 mod bulk;
+
+fn private_write() -> commonfabric_core_store::log::RefusalReason {
+    let private = commonfabric_core_kernel::Label {
+        confidentiality: vec![vec![]],
+        ..Default::default()
+    };
+    let reason = commonfabric_core_store::schema::outcome::Reason::check_bound(
+        Some(&private),
+        &Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    commonfabric_core_store::log::RefusalReason::Denied(reason)
+}

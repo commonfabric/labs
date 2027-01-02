@@ -189,7 +189,7 @@ async fn t_effect_25_one_harness_of_the_person_carries_out_a_request() {
     // person's own values writes nothing.
     let mut private = asked.worker(5, 1, &[1]).await;
     for verb in ["claim-request", "cancel-request", "remove-request"] {
-        assert_eq!(asked.send(&mut private, verb, json!({})).await, "policy");
+        assert_eq!(asked.send(&mut private, verb, json!({})).await, "label");
     }
 
     let mut first = asked.worker(2, 1, &[]).await;
@@ -286,7 +286,7 @@ async fn t_effect_26_a_session_sees_and_does_only_what_its_delegation_covers() {
     assert_eq!(claimed, "committed");
     let mut run = asked.worker(2, 1, &[1]).await;
     let claimed = asked.send(&mut run, "claim-request", json!({})).await;
-    assert_eq!(claimed, "policy");
+    assert_eq!(claimed, "label");
     let half = json!({"message": "read your mail"});
     let reported = asked.send(&mut run, "report-request", half).await;
     assert_eq!(reported, "committed");
@@ -322,7 +322,7 @@ async fn t_effect_26_a_session_sees_and_does_only_what_its_delegation_covers() {
     };
     hides_the_run(asked.seen(&public).await.unwrap());
     let removed = asked.send(&mut public, "remove-request", json!({})).await;
-    assert_eq!(removed, "policy");
+    assert_eq!(removed, "not-found");
 
     // The same holds for a session of Ada herself that reads only public
     // values.
@@ -334,7 +334,7 @@ async fn t_effect_26_a_session_sees_and_does_only_what_its_delegation_covers() {
     let mut herself = scoped(dir, addr, 1, 1, Some(&[]), only_public).await;
     hides_the_run(asked.seen(&herself).await.unwrap());
     let removed = asked.send(&mut herself, "remove-request", json!({})).await;
-    assert_eq!(removed, "policy");
+    assert_eq!(removed, "not-found");
     drop(herself);
     drop((owner, run, public, reader));
 

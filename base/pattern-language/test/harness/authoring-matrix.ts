@@ -352,6 +352,19 @@ export const allAuthoringMatrix: readonly AuthoringCase[] = [
     `),
   },
   {
+    exports: "createSpace",
+    test: typed(`
+      import { createSpace, type Default, type InstanceRef, pattern, type PatternState } from "@commonfabric/pattern-language";
+      const Room = pattern((state: PatternState<{ seats: Default<number, 0> }>) => ({ seats: state.seats }));
+      const Listing = pattern(({ title }: { title: string }) => ({ title }));
+      export function probe(): InstanceRef<{ seats: number }> {
+        // @ts-expect-error A new space has no title to give.
+        createSpace(Listing);
+        return createSpace(Room);
+      }
+    `),
+  },
+  {
     exports: "Principal space",
     test: typed(`
       import { type Principal, space } from "@commonfabric/pattern-language";

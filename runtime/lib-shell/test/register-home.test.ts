@@ -279,7 +279,7 @@ function personalSpace(
               kind: "refused",
               clientEventId,
               generation: 1n,
-              reason: { class: "policy" },
+              reason: { class: "label" },
             }
             : put
             ? { kind: "busy", clientEventId, retryAfterMs: 250 }
@@ -619,7 +619,7 @@ describe("registerHome()", () => {
   const refusals: [string, string][] = [
     ["resolve ~space", "Request refused"],
     ["view 2", "This page does not exist, or you cannot open it."],
-    ["event 25", "Home setup refused 25 refused policy"],
+    ["event 25", "Home setup refused 25 refused label"],
     ["source", "Request refused"],
   ];
   for (const [refused, message] of refusals) {

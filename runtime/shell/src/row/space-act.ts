@@ -728,10 +728,8 @@ async function driveRoom(
   if (initial) {
     room.subjects.forEach((g, i) => proofs.set(g.subject, initial[i]));
   }
-  // Only individual principals have a Home to receive an offer.
-  const recipients = [...grants.keys()].filter((s) => s !== "everyone");
   try {
-    await createRoom(home, runId, recipients, {
+    await createRoom(home, runId, [...grants.keys()], {
       async create() {
         const connection = await connect(principal);
         const response = await connection.exchange({
@@ -1411,12 +1409,9 @@ export async function proposeSpaceAct(
   await callback(connect, proposal);
   const home = await directoryFor(connect, principal);
   if (proposal.act === "create") {
-    const proofs = await confirmRoom(
-      device,
-      proposal,
-      proposal.subjects,
-      true,
-    );
+    const proofs = proposal.subjects.length
+      ? await confirmRoom(device, proposal, proposal.subjects, true)
+      : [];
     try {
       await home.startSpaceAct(runId, encode(proposal));
       await driveRoom(device, connect, home, runId, proposal, proofs);

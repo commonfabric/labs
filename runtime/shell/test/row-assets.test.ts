@@ -819,6 +819,49 @@ it("T-CLIENT-27 discloses and changes access for everyone in Chrome", () =>
     }
   }, true));
 
+it("SPACE-4 New room lists the root and delivers its invitation in one press", () =>
+  withPatterns(async ({ page, install, open }) => {
+    const file = await Deno.makeTempFile({ suffix: ".tsx" });
+    try {
+      await Deno.writeTextFile(
+        file,
+        `
+        import { createSpace, handler, pattern, type Default, type InstanceRef, type PatternState, type Verb, UI } from "@commonfabric/pattern-language";
+        type RoomState = { invitations: Default<{ guest: string }[], []> };
+        const invite = handler<{ name: string }, RoomState>(({ name }, s) => {
+          s.invitations.push({ guest: name });
+        });
+        export const Room = pattern((s: PatternState<RoomState>) => ({
+          invite: invite(s), count: s.invitations.length, [UI]: <p>{s.invitations.length}</p>
+        }));
+        type RoomRef = InstanceRef<{ invite: Verb<{ name: string }>; count: number }>;
+        type List = { rooms: Default<{ room: RoomRef }[], []> };
+        const add = handler<void, List>((_, s) => {
+          const room: RoomRef = createSpace(Room);
+          room.invite({ name: "Ben" });
+          s.rooms.push({ room });
+        });
+        export default pattern((s: PatternState<List>) => ({
+          add: add(s),
+          [UI]: <div>
+            <button onClick={add(s)}>New room</button>
+            {s.rooms.map((entry) => <strong>Invitations {entry.room.count}</strong>)}
+          </div>
+        }));`,
+      );
+      await open(await install(file, "root"));
+      await page.getByRole("button", { name: "New room" }).click();
+      const rooms = page.locator("strong").filter({ hasText: "Invitations 1" });
+      await rooms.waitFor({ timeout: 15000 });
+      expect(await page.getByRole("dialog").count()).toBe(0);
+      await page.reload();
+      await rooms.waitFor({ timeout: 15000 });
+      expect(await rooms.count()).toBe(1);
+    } finally {
+      await Deno.remove(file);
+    }
+  }));
+
 it("T-CLIENT-27 creates a room with everyone and a named principal in Chrome", () =>
   withPatterns(async ({ page, cli, install, open, recipient }) => {
     const file = await Deno.makeTempFile({ suffix: ".tsx" });
@@ -1372,9 +1415,9 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         expect(await ada.getByRole("dialog").count()).toBe(0);
         await settled(ada);
         await ada.locator("cf-space-act button").click();
-        await approve(ada, source, group, '"grants": []');
         const address = ada.locator("main").getByText(/^cf:\/\/.*\/~root$/);
         const room = (await address.innerText({ timeout: 45000 })).trim();
+        expect(await ada.getByRole("dialog").count()).toBe(0);
         expect(room).not.toBe(source);
         expect(room).not.toBe(manager);
         const space = spaceDigest(room.split("/")[3]);
@@ -1923,6 +1966,155 @@ it("starts the worker before the first screen and waits to run the pattern", () 
     await page.getByText("Counter is the 1st number").waitFor();
     expect(await entries()).toBe(1);
   }, true));
+
+/** Its two buttons act on the first bill that nobody deferred. */
+const QUEUE = `
+import {
+  handler, pattern, UI, type Default, type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Bill { title: string; deferred: Default<boolean, false> }
+interface Queue {
+  bills: Default<Bill[], []>;
+  approved: Default<string, "">;
+  written: Default<string, "">;
+}
+
+const add = handler<{ titles: string[] }, Queue>(({ titles }, s) => {
+  for (const title of titles) s.bills.push({ title });
+});
+const defer = handler<void, Queue>((_, s) => {
+  const first = s.bills.find((bill) => !bill.deferred);
+  if (first !== undefined) first.deferred = true;
+});
+const approve = handler<{ bill: Bill }, Queue>(({ bill }, s) => {
+  s.approved = s.approved + " " + bill.title + ".";
+});
+const write = handler<{ title: string }, Queue>(({ title }, s) => {
+  s.written = s.written + " " + title + ".";
+});
+
+export default pattern((s: PatternState<Queue>) => {
+  const next = s.bills.find((bill) => !bill.deferred);
+  const yes = approve(s);
+  const note = write(s);
+  return {
+    add: add(s),
+    defer: defer(s),
+    [UI]: next === undefined ? <div>No bills</div> : (
+      <div>
+        <button type="button" onClick={() => yes({ bill: next })}>
+          Approve {next.title}
+        </button>
+        <button type="button" onClick={() => note({ title: next.title })}>
+          Write down {next.title}
+        </button>
+        <p>Approved:{s.approved}</p>
+        <p>Written down:{s.written}</p>
+      </div>
+    ),
+  };
+});
+`;
+
+type HeldPage = typeof globalThis & {
+  heldPaint: Promise<void>;
+  holdPaint(text: string): void;
+  releasePaint(): void;
+};
+
+/**
+ * Lets a test hold back the replies of the core's worker, starting with the
+ * first one that contains a text. The page then shows an earlier paint than
+ * the core, as it does for some milliseconds after each update.
+ */
+function holdPaints() {
+  const window = globalThis as HeldPage;
+  const held: (() => void)[] = [];
+  let wanted: string | undefined;
+  let holding = false;
+  let arrived = () => {};
+  window.holdPaint = (text) => {
+    wanted = text;
+    window.heldPaint = new Promise((resolve) => arrived = resolve);
+  };
+  window.releasePaint = () => {
+    wanted = undefined;
+    holding = false;
+    for (const deliver of held.splice(0)) deliver();
+  };
+  // Texts are UTF-16 at any offset, so the zero bytes are left out.
+  const paints = (reply: Record<string, unknown>) =>
+    Object.values(reply).some((bytes) =>
+      bytes instanceof Uint8Array &&
+      new TextDecoder().decode(bytes.filter((byte) => byte !== 0))
+        .includes(wanted!)
+    );
+  const own = Object.getOwnPropertyDescriptor(Worker.prototype, "onmessage")!;
+  Object.defineProperty(Worker.prototype, "onmessage", {
+    configurable: true,
+    get() {
+      return own.get!.call(this);
+    },
+    set(receive: ((event: MessageEvent) => void) | null) {
+      own.set!.call(
+        this,
+        receive && ((event: MessageEvent) => {
+          if (!holding && wanted !== undefined && paints(event.data ?? {})) {
+            holding = true;
+            arrived();
+          }
+          if (holding) held.push(() => receive.call(this, event));
+          else receive.call(this, event);
+        }),
+      );
+    },
+  });
+}
+
+it("sends what a button showed when an update is on its way to the page", () =>
+  withPatterns(async ({ page, install, writer, open, cli }) => {
+    const file = await Deno.makeTempFile({ suffix: ".tsx" });
+    let room: string;
+    try {
+      await Deno.writeTextFile(file, QUEUE);
+      room = await install(file, "root");
+    } finally {
+      await Deno.remove(file);
+    }
+    const titles = ["Bill 1", "Bill 2", "Bill 3"];
+    await cli("call", room + "/add", JSON.stringify({ titles }));
+    await writer(room);
+    await page.addInitScript(holdPaints);
+    await open(room);
+    const button = (name: string) =>
+      page.getByRole("button", { name, exact: true });
+    await button("Approve Bill 1").waitFor();
+    await settled(page);
+
+    // The core has painted the next bill, and the page still shows the first.
+    await page.evaluate(() => (globalThis as HeldPage).holdPaint("Bill 2"));
+    await cli("call", room + "/defer", "{}");
+    await withStuckNet(
+      page.evaluate(() => (globalThis as HeldPage).heldPaint),
+      "paint of the next bill",
+    );
+    await button("Approve Bill 1").click();
+    await button("Write down Bill 1").click();
+    await page.evaluate(() => (globalThis as HeldPage).releasePaint());
+
+    await button("Approve Bill 2").waitFor();
+    await settled(page);
+    const lines = page.locator("main p");
+    expect(await lines.allTextContents()).toEqual([
+      "Approved: Bill 1.",
+      "Written down: Bill 1.",
+    ]);
+    expect(await page.getByRole("alert").count()).toBe(0);
+
+    await button("Approve Bill 2").click();
+    await page.getByText("Approved: Bill 1. Bill 2.").waitFor();
+  }));
 
 describe("row-assets", () => {
   it("shares one engine session and recovers once when it restarts", () =>

@@ -1,0 +1,1 @@
+A function in a pattern or handler can use a value library on every call.

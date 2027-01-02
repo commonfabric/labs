@@ -217,7 +217,7 @@ describe("usagePage()", () => {
     expect(body).toContain("It started again at 2026-12-22 01:00 UTC");
     expect(body).toContain("It lost 3 lines");
     expect(body).toContain("1 line arrived damaged in 72 hours");
-    expect(pageOf(readOf([], [])).body).toContain("It has not reported today");
+    expect(pageOf(readOf([], [])).body).toContain("No line yet today");
   });
 
   it("says what clients met at the hosts of spaces", () => {
@@ -335,7 +335,7 @@ describe("refusals on the page", () => {
     const rows = hourOf(A, HOUR, 9);
     const read = readOf([
       ...rows,
-      report(A, HOUR, "principal", "refused-by-us", { scopes: 4 }),
+      report(A, HOUR, "principal", "counted-later", { scopes: 4 }),
     ]);
     expect(read.routers!.damaged).toEqual([]);
     expect(pageOf(read)).toEqual(pageOf(readOf(rows)));

@@ -32,8 +32,7 @@ import { signedSocket } from "../session.fixture.ts";
 import { readEnvelope } from "../../src/protocol/binary.ts";
 import { ReviewLabels, snapshotDigest } from "../../src/trusted/interaction.ts";
 import { gesturePayload } from "../../src/trusted/review.ts";
-import type { DomElement } from "../../src/render/dom.ts";
-import { testDom } from "../dom.ts";
+import { testDom, trusted } from "../dom.ts";
 import {
   binding,
   element,
@@ -182,19 +181,6 @@ interface Held {
   readonly positions: { readonly space: bigint; readonly user: bigint };
 }
 
-/** An event as the browser marks one that a person made. */
-function trusted(event: Event, target: DomElement | EventTarget): Event {
-  return new Proxy(event, {
-    get(source, name) {
-      if (name === "isTrusted") return true;
-      if (name === "eventPhase") return Event.AT_TARGET;
-      if (name === "composedPath") return () => [target];
-      const value = Reflect.get(source, name, source);
-      return typeof value === "function" ? value.bind(source) : value;
-    },
-  });
-}
-
 interface PageOptions {
   /** The core answers later. */
   readonly inWorker?: boolean;
@@ -278,6 +264,9 @@ async function page(
   const refusals: Reason[] = [];
   const errors: unknown[] = [];
   const made = new Map<string, number>();
+
+  /** How many pages old the oldest waiting gesture was at each paint. */
+  const waited: number[] = [];
   const frames = new Set<() => void>();
 
   /** What the page does 150 ms after a press, as long as it waits. */
@@ -477,6 +466,23 @@ async function page(
   const heldAt = new Map<string, Held>();
   let held: Held = { seq: 0n, positions: { space: 10n, user: 1n } };
 
+  const tick = (_now: number, behind = 0) => {
+    waited.push(behind);
+    return reply(take());
+  };
+
+  const deliver = (bytes: Bytes) => {
+    if (readEnvelope(bytes).kind === 4) {
+      const message = decodeServerMessage(bytes);
+      if (message.kind === "first") given.push(message.plans);
+    }
+    // A new session has no values of its own to return.
+    const taken = reply(
+      readEnvelope(bytes).kind === endSession ? undefined : { changes: [] },
+    );
+    return drawn ? worker.promise.then(() => taken) : taken;
+  };
+
   const host = new ObservedHost({
     document,
     root,
@@ -510,17 +516,15 @@ async function page(
       close() {},
     },
     core: {
-      deliver(bytes) {
-        if (readEnvelope(bytes).kind === 4) {
-          const message = decodeServerMessage(bytes);
-          if (message.kind === "first") given.push(message.plans);
+      deliver,
+      deliverAndTick: inWorker
+        ? async function (bytes, now, behind) {
+          return [
+            await deliver(bytes),
+            await tick(now, behind),
+          ];
         }
-        // A new session has no values of its own to return.
-        const taken = reply(
-          readEnvelope(bytes).kind === endSession ? undefined : { changes: [] },
-        );
-        return drawn ? worker.promise.then(() => taken) : taken;
-      },
+        : undefined,
       canPrepare: () => !!prepares,
       submit(_bytes, createdAtMs, mode, dispatched) {
         const event: EventMessage = {
@@ -545,7 +549,7 @@ async function page(
         });
         return replies ? replies.then(() => made) : made;
       },
-      tick: () => reply(take()),
+      tick,
       unsubscribe: () => reply({ changes: [] }),
     },
     codec: {
@@ -687,6 +691,7 @@ async function page(
     submitted,
     refusals,
     made,
+    waited,
     predictions,
     confirmations,
     dialogs,
@@ -821,10 +826,11 @@ async function page(
      * Presses the button, or a later one of the page, with what happens before
      * the person lets go.
      */
-    async press(meanwhile = () => {}, index = 0) {
+    async press(meanwhile: () => void | Promise<void> = () => {}, index = 0) {
       const target = root.elements("button")[index];
       pointer("pointerdown", target);
-      meanwhile();
+      const done = meanwhile();
+      if (done) await done;
       pointer("click", target);
       await settled();
     },
@@ -919,7 +925,7 @@ const refused = (n: number): EventOutcome => ({
   kind: "refused",
   clientEventId: eventId(n),
   generation: 1n,
-  reason: { class: "policy" },
+  reason: { class: "label" },
 });
 
 describe("a press on a reviewed control", () => {
@@ -972,6 +978,28 @@ describe("a press on a reviewed control", () => {
     f.expectSigned(f.sent[1], { 0: "Hello" });
     expect(f.sent[2].evidence).toBeUndefined();
     expect(f.field.value).toBe("Hello!");
+    expect(f.refusals).toEqual([]);
+  });
+
+  it("tells a core in a worker how old it is at each paint", async () => {
+    await using f = await page([0], "input", { inWorker: true });
+    f.type("Hello");
+    await f.press();
+    // Other changes give the page a new number before the answer arrives. The
+    // core gets and paints each one in a single call while no frame is due.
+    for (const price of ["$11", "$12"]) {
+      f.paint();
+      f.waited.length = 0;
+      f.change({ kind: "Baseline" });
+      f.deliver({ 1: price });
+      await f.settled();
+      expect(f.waited).toEqual([price === "$11" ? 0 : 1]);
+    }
+    f.deliver({ 0: "Hello" }, [committed(1)]);
+    await f.settled();
+    await f.settled();
+    expect(f.waited).not.toContain(0);
+    expect(f.sent).toHaveLength(2);
     expect(f.refusals).toEqual([]);
   });
 
@@ -1599,6 +1627,47 @@ describe("a press on a reviewed control", () => {
     await f.reconnect({ 0: "", 1: "$10" });
     await f.press();
     f.expectSigned(f.sent[0], { 1: "$10" });
+  });
+
+  for (const [price, sent] of [["$10", 1], ["$12", 0]] as const) {
+    it(`is ${sent ? "sent" : "refused"} when a new connection shows ${price} while the button is down`, async () => {
+      await using f = await page([1]);
+      f.deliver({ 0: "Hello" });
+      await f.press(async () => {
+        f.connected(false);
+        await f.reconnect({ 0: "Hello", 1: price });
+      });
+      expect(f.sent).toHaveLength(sent);
+      expect(f.refusals).toHaveLength(1 - sent);
+      if (sent) f.expectSigned(f.sent[0], { 1: price });
+    });
+  }
+
+  it("stays canceled when a later delivery restores the price", async () => {
+    await using f = await page([1]);
+    await f.press(() => {
+      f.deliver({ 1: "$12" }, [], { painted: false });
+      f.deliver({ 1: "$10" });
+    });
+    expect(f.sent).toEqual([]);
+    expect(f.refusals).toHaveLength(1);
+  });
+
+  it("returns confirmed text when the connection breaks in the queue", async () => {
+    await using f = await page([0], "input", {
+      withName: true,
+      confirmed: true,
+      inWorker: true,
+    });
+    const release = f.holdReplies();
+    f.unrelated();
+    let restored = 0;
+    await f.enter("New", () => restored++);
+    expect(restored).toBe(0);
+    f.connected(false);
+    release();
+    await f.settled();
+    expect(restored).toBe(1);
   });
 
   it("is refused when the connection breaks before the core takes it", async () => {

@@ -559,6 +559,69 @@ export const Topics = pattern((s:PatternState<Settings>)=>({
     task.await.unwrap().unwrap();
 }
 
+/// The server evaluates a page with an optional reference again when somebody
+/// removes a row that such a reference can name. Bob may not know of Ana's rows, so
+/// no frame tells Bob that something happened to one (DATA-15).
+#[tokio::test]
+async fn a_change_of_a_hidden_row_sends_nothing_to_the_other_page() {
+    let source = r#"
+import { handler, pattern, UI, type Confidential, type CurrentPrincipal,
+  type Default, type PatternState } from "@commonfabric/pattern-language";
+interface Task { title: string }
+interface Link { note: string; task?: Task }
+interface State {
+  tasks: Confidential<Default<Task[], []>, readonly [{
+    type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal
+  }]>;
+  links: Default<Link[], []>;
+}
+const add = handler<void, State>((_, s) => { s.tasks.push({ title: "first" }); });
+const edit = handler<void, State>((_, s) => {
+  for (const task of s.tasks) task.title = "second";
+});
+const remove = handler<void, State>((_, s) => {
+  const task = s.tasks.find((task) => task.title === "second");
+  if (task) s.tasks.remove(task);
+});
+const say = handler<void, State>((_, s) => { s.links.push({ note: "hello" }); });
+export const Topics = pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    {s.links.map((link) => <p>{link.note}: {link.task?.title ?? "none"}</p>)}
+    <button onClick={add(s)}>Add</button>
+    <button onClick={edit(s)}>Edit</button>
+    <button onClick={remove(s)}>Remove</button>
+    <button onClick={say(s)}>Say</button>
+  </div>
+}));
+"#;
+    let (dir, hash, lock) = seed_pattern(source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut ana, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let (mut bob, _) = socket::connect_view(addr, 7, hash, 2, false, view).await;
+    for (id, name) in (1..).zip(["say", "add", "edit", "remove", "say"]) {
+        let mut event = socket::browser_event(&ana, 7, hash, &[id; 32]);
+        event.arguments.clear();
+        event.handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
+        let outcome = settle(&mut ana, &event).await;
+        assert!(
+            matches!(outcome, Outcome::Committed { .. }),
+            "{name}: {outcome:?}"
+        );
+    }
+    for _ in 0..2 {
+        let ServerMessage::Frame(frame) = socket::receive(&mut bob).await else {
+            panic!("Expected a frame")
+        };
+        assert!(contains(&frame.deltas[0].delta, "hello"), "{frame:?}");
+    }
+    drop((ana, bob));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    // The third event did remove Ana's row.
+    assert!(stored(dir.path(), &lock, "title").is_empty());
+}
+
 #[tokio::test]
 async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
     let (dir, hash, lock, file_handler) = seed_board();
@@ -2292,7 +2355,7 @@ type Board = {
         let make = click(&author, hash, &lock, "make", 1);
         let refused = settle(&mut author, &make).await;
         assert!(
-            matches!(&refused, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+            matches!(&refused, Outcome::Refused { reason } if reason.class() == ReasonClass::Label),
             "{arguments}: {refused:?}"
         );
         drop(author);
@@ -3190,6 +3253,75 @@ async fn a_button_calls_the_instance_that_a_stored_reference_names() {
 }
 
 #[tokio::test]
+async fn the_person_who_called_a_shelf_sees_what_the_shelf_threw() {
+    use commonfabric_core_store::schema::outcome::Detail;
+    let shelves = Shelves::new(&SHELVES.replace(
+        r#"s.notes.push({ text: "Noted", caller: issuer });"#,
+        r#"if (s.notes.length === 0) throw new Error("Enter a title");
+        s.notes.push({ text: "Noted", caller: issuer });"#,
+    ))
+    .await;
+    let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+    let mut page = shelves.page(addr, 1).await;
+    let tell = shelves.press(&page, "entry#tell", 1);
+    for _ in 0..2 {
+        let outcome = settle(&mut page, &tell).await;
+        assert!(
+            matches!(&outcome, Outcome::Refused { reason }
+            if reason.detail() == Some(&Detail::Handler("Enter a title".encode_utf16().collect()))),
+            "{outcome:?}"
+        );
+    }
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert!(shelves.callers().is_empty());
+}
+
+#[tokio::test]
+async fn a_called_shelf_keeps_the_text_of_a_private_failure_from_another_person() {
+    use commonfabric_core_store::schema::outcome::Disposition;
+    let source = SHELVES
+        .replace(
+            "type PerUser,",
+            "type PerUser, type Confidential, type UserRole,",
+        )
+        .replace(
+            "type ShelfState = {",
+            r#"type ShelfState = {
+            reader: Principal;
+            secret: Confidential<string, readonly [UserRole<"reader">]>;"#,
+        )
+        .replace(
+            r#""shelves">>((_, s) => {
+  const shelf: InstanceRef<Shelf> = Cupboard({});"#,
+            r#""shelves">>((_, s, { issuer }) => {
+  const shelf: InstanceRef<Shelf> = Cupboard({reader:issuer,secret:"Private"});"#,
+        )
+        .replace(
+            r#"s.notes.push({ text: "Noted", caller: issuer });"#,
+            r#"if (s.secret === "Private") throw new Error("Enter a title");
+  s.notes.push({ text: "Noted", caller: issuer });"#,
+        );
+    let shelves = Shelves::new(&source).await;
+    let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+    let mut page = shelves.page(addr, 2).await;
+    let tell = shelves.press(&page, "entry#tell", 1);
+    for _ in 0..2 {
+        let outcome = settle(&mut page, &tell).await;
+        assert!(
+            matches!(&outcome, Outcome::Receipt(receipt)
+            if matches!(receipt.disposition, Disposition::Undisclosed)),
+            "{outcome:?}"
+        );
+    }
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert!(shelves.callers().is_empty());
+}
+
+#[tokio::test]
 async fn a_button_calls_the_instance_that_each_person_keeps() {
     let shelves = Shelves::new(SHELVES).await;
     let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
@@ -3473,7 +3605,7 @@ const forget ="#)
             )
             .await;
             assert!(
-                matches!(&public, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+                matches!(&public, Outcome::Refused { reason } if reason.class() == ReasonClass::Label),
                 "{public:?}"
             );
         }

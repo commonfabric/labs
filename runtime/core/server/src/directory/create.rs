@@ -1115,9 +1115,9 @@ pub(crate) struct Shared {
     /// reported `GateClosed { current: None }`; cleared when the space mounts,
     /// opens, or is admitted locally again.
     departed_consumers: Mutex<BTreeSet<SpaceId>>,
-    /// Spaces whose files this process has read for revocations and kept
+    /// The homes whose files this process has read for revocations and kept
     /// since. Empty at a start, for the files can have changed before it.
-    revocations_read: Mutex<BTreeSet<SpaceId>>,
+    pub(super) revocations_read: super::revocations::Known,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     /// The presses that began the changes of a space that its readers have not
     /// been told of yet, by the position of the change.
@@ -1590,7 +1590,7 @@ fn reconcile(
                 }
                 let journal = layout::locate(&root.join("restore"), id)?;
                 catalog.recover_revocations(id, &read_restore(&journal)?.revocations)?;
-                shared.revocations_read.lock().unwrap().insert(id);
+                shared.revocations_read.insert(id);
                 deadlines.extend(
                     live.application
                         .issue_deadlines
@@ -1650,6 +1650,16 @@ pub(super) fn checkpoint(root: &Path, id: SpaceId, store: &Store) -> HostResult<
     save(&path, &state)
 }
 
+pub(super) type InstallRoot<'a> =
+    Box<dyn FnOnce(&mut Live) -> Result<(), space_instance::AdminError> + 'a>;
+
+/// SPACE-6. Write the actual registration ahead of the root's first batch.
+/// Its atomic rename publishes the space and consumes the evidence that
+/// recovery can discard those batches.
+fn pending_root(record: &Path, id: SpaceId) -> PathBuf {
+    record.with_file_name(format!(".tmp-root-{}", hex(&id)))
+}
+
 fn publish(root: &Path, id: SpaceId, record: &Registration) -> HostResult<File> {
     let path = layout::locate(&root.join("records"), id)?;
     persist(&path, &serde_json::to_vec(record)?)
@@ -1667,15 +1677,23 @@ const CREATION_FILES: [&str; 5] = [
 
 /// Whether an unregistered space has only the files that its creation writes
 /// before it registers the space. The genesis key is kept once the creation
-/// has finished, the journal's entries begin with the first event, and the
-/// first batch moves the store's positions. A store that cannot be read is
-/// taken for a space in use.
+/// has finished. Only a pending registration accounts for journal entries
+/// and batches that install a root before publication.
 pub(super) fn unfinished(root: &Path, id: SpaceId) -> HostResult<bool> {
     let journal = layout::locate(&root.join("restore"), id)?;
-    for later in ["pub", "entries"] {
-        if journal.with_extension(later).try_exists()? {
-            return Ok(false);
-        }
+    if journal.with_extension("pub").try_exists()? {
+        return Ok(false);
+    }
+    let record = layout::locate(&root.join("records"), id)?;
+    let pending = pending_root(&record, id);
+    let installing = pending.try_exists()?
+        && pending.symlink_metadata()?.is_file()
+        && matches!(
+            serde_json::from_slice::<Registration>(&fs::read(pending)?),
+            Ok(Registration::Active { .. })
+        );
+    if !installing && journal.with_extension("entries").try_exists()? {
+        return Ok(false);
     }
     let path = layout::locate(&root.join("data"), id)?;
     if !path.try_exists()? {
@@ -1694,7 +1712,7 @@ pub(super) fn unfinished(root: &Path, id: SpaceId) -> HostResult<bool> {
     if !file.try_exists()? {
         return Ok(files == 0);
     }
-    Ok(is_unused(&file).unwrap_or(false))
+    Ok(installing || is_unused(&file).unwrap_or(false))
 }
 
 /// Removes every file of a space whose creation did not finish. The creation
@@ -1722,7 +1740,14 @@ pub(super) fn abandon_creation(root: &Path, id: SpaceId) -> HostResult<()> {
             fs::remove_file(file)?;
         }
     }
-    remove_data(root, id)
+    remove_data(root, id)?;
+    let record = layout::locate(&root.join("records"), id)?;
+    let pending = pending_root(&record, id);
+    if pending.try_exists()? {
+        fs::remove_file(&pending)?;
+        File::open(pending.parent().unwrap())?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// The files in the directory of an unfinished creation, in the order of their
@@ -2109,33 +2134,52 @@ impl SpaceSlot {
     }
 }
 
+/// A Home is registered to its own identity.
+fn registered_home(root: &Path, id: SpaceId) -> bool {
+    matches!(read_registration(root, id), Ok(Registration::Active { owner, .. }) if owner == id)
+}
+
 impl Shared {
+    /// Whether this server has the Home of `id`, even when it cannot read
+    /// the revocations there.
+    pub(super) fn has_home(&self, id: SpaceId) -> bool {
+        let Ok(_permit) = self.admit_local(id) else {
+            return false;
+        };
+        registered_home(&self.space_root(id), id)
+    }
+
     /// Whether this host answers for the revocations of `id`'s home. The first
-    /// answer after a start, an eviction or an unmount puts the revocations in
-    /// the home's files on record.
+    /// answer after a start, an eviction, an unmount or a revocation that
+    /// failed puts the revocations in the home's files on record.
+    ///
+    /// The space can be fenced. Every revocation of the home is on record
+    /// then too, because a fenced space commits none.
     pub(super) fn hosts_home(&self, id: SpaceId) -> bool {
         let Ok(_permit) = self.admit_local(id) else {
             return false;
         };
-        let root = self.space_root(id);
-        if !matches!(read_registration(&root, id), Ok(Registration::Active {owner,..}) if owner == id)
-        {
-            return false;
-        }
-        if !self.revocations_read.lock().unwrap().contains(&id) {
+        loop {
+            let state = self.revocations_read.state(id);
+            let root = self.space_root(id);
+            if !registered_home(&root, id) {
+                return false;
+            }
+            if state.known {
+                return true;
+            }
             let indexed = super::restore::recorded_revocations(&root, id)
                 .and_then(|proofs| self.catalog.index_revocations(id, &proofs));
             if let Err(error) = indexed {
                 crate::auth::log_error("Cannot read the revocations of a home", error);
                 return false;
             }
-            let mut read = self.revocations_read.lock().unwrap();
-            // An unmount does not wait for this permit.
-            if self.space_root(id) == root {
-                read.insert(id);
+            // An unmount or an uncertain commit can invalidate the read.
+            // Check again before using the absence of a revocation.
+            if self.space_root(id) == root && self.revocations_read.insert_since(id, state) {
+                return true;
             }
         }
-        !self.fenced(id)
     }
 
     /// A fenced slot stays resident even without a writer or reader.
@@ -2933,6 +2977,17 @@ impl Shared {
         turn: &mut Turn,
         reviews: Vec<commonfabric_core_store::space::ReviewNonce>,
     ) -> HostResult<CreateResult> {
+        self.create_prepared(actor, g, turn, reviews, None)
+    }
+
+    pub(super) fn create_prepared(
+        &self,
+        actor: PrincipalId,
+        g: &Genesis,
+        turn: &mut Turn,
+        reviews: Vec<commonfabric_core_store::space::ReviewNonce>,
+        install: Option<InstallRoot<'_>>,
+    ) -> HostResult<CreateResult> {
         use CreateResult::*;
         let id = g.space_id;
         let bytes = g.signing_bytes();
@@ -2955,7 +3010,7 @@ impl Shared {
                 known
             }
         } else {
-            self.create_new(actor, g, digest, slot, reviews)?
+            self.create_new(actor, g, digest, slot, reviews, install)?
         };
         if matches!(result, Created { .. }) {
             super::restore::remember_genesis(&self.space_root(id), g.space_id, &public)?;
@@ -2970,6 +3025,7 @@ impl Shared {
         digest: [u8; 32],
         slot: &mut SpaceSlot,
         reviews: Vec<commonfabric_core_store::space::ReviewNonce>,
+        install: Option<InstallRoot<'_>>,
     ) -> HostResult<CreateResult> {
         use CreateResult::*;
         let id = g.space_id;
@@ -2994,8 +3050,20 @@ impl Shared {
         }
         slot.shut();
         let initialize = || {
-            let (record, live) = self.initialize(actor, g, digest, reviews)?;
-            let directory = publish(&root, id, &record)?;
+            let (record, mut live) = self.initialize(actor, g, digest, reviews)?;
+            let directory = if let Some(install) = install {
+                let path = layout::locate(&root.join("records"), id)?;
+                let pending = pending_root(&path, id);
+                let parent = persist(&pending, &serde_json::to_vec(&record)?)?;
+                parent.sync_all()?;
+                install(&mut live)?;
+                checkpoint(&root, id, live.core.store())?;
+                File::open(layout::locate(&root.join("data"), id)?)?.sync_all()?;
+                fs::rename(pending, path)?;
+                parent
+            } else {
+                publish(&root, id, &record)?
+            };
             HostResult::Ok((record, live, directory))
         };
         let (record, live, directory) = match initialize() {
@@ -3316,7 +3384,7 @@ impl Shared {
             // hold before the gate admits it.
             let proofs = super::restore::recorded_revocations(&root, id)?;
             self.catalog.recover_revocations(id, &proofs)?;
-            self.revocations_read.lock().unwrap().insert(id);
+            self.revocations_read.insert(id);
         } else if !mounted {
             return Err("The space is open: evict it first".into());
         }
@@ -3352,7 +3420,7 @@ impl Shared {
         self.catalog.credit(id)?;
         turn.slot.record = Registration::Unknown;
         self.space_roots.write().unwrap().remove(&id);
-        self.revocations_read.lock().unwrap().remove(&id);
+        self.revocations_read.forget(id);
         self.failed_effects.lock().unwrap().remove(&id);
         self.mark_departed(id);
         Ok(())
@@ -3376,7 +3444,7 @@ impl Shared {
 
     pub(super) fn close(self: &Arc<Self>, mut turn: Turn) -> HostResult<()> {
         let id = turn.id;
-        self.revocations_read.lock().unwrap().remove(&id);
+        self.revocations_read.forget(id);
         let slot = &mut turn.slot;
         // A delivery's next turn would find the space reopened under it.
         if let Some(delivery) = slot.delivery.take() {

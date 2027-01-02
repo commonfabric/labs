@@ -20,6 +20,7 @@ const REQUESTS: [&str; 9] = [
 #[derive(Clone)]
 pub(super) struct Application {
     pub site: String,
+    pub new_space: bool,
     pub target: String,
     pub inputs: Fields,
     pub contract: Option<Ty>,
@@ -778,6 +779,7 @@ pub(super) fn declarations<'a>(
             applications.insert(
                 (body_file.clone(), *start),
                 Application {
+                    new_space: false,
                     has_view: false,
                     contract: None,
                     handler_fields: Set::new(),
@@ -961,7 +963,9 @@ pub(super) fn declarations<'a>(
                     interface::declare(&Ty::Instance(o.clone()), decl)?;
                 }
                 if let Some(target) = graph.facts.applications.get(&(module.clone(), key.1))
-                    && (matches!(ty, Ty::Pattern(..)) || matches!(ty,Ty::Method(_,n) if n=="bind"))
+                    && (matches!(ty, Ty::Pattern(..))
+                        || matches!(ty,Ty::Method(_,n) if n=="bind")
+                        || matches!(ty, Ty::Author(n) if n == "createSpace"))
                 {
                     let Some(Expression::CallExpression(declaration)) = graph.initializer(target)
                     else {
@@ -978,11 +982,17 @@ pub(super) fn declarations<'a>(
                     let arguments = site.arguments.as_slice();
                     // The entry holds only the pattern, and each place has its
                     // inputs in the plan, so all places share the entry.
-                    let site = format!("{name}/instance:{target}");
+                    let new_space = matches!(ty, Ty::Author(n) if n == "createSpace");
+                    let site = if new_space {
+                        format!("{name}/space:{target}")
+                    } else {
+                        format!("{name}/instance:{target}")
+                    };
                     if !decl.derived_sites.contains(&site) {
                         decl.derived_sites.push(site.clone());
                     }
                     let inputs = match ty {
+                        Ty::Author(_) => Fields::default(),
                         Ty::Pattern(i, _) => i
                             .fields()
                             .ok_or_else(|| error("PLAN-14", "expected a record".into()))?
@@ -1035,6 +1045,7 @@ pub(super) fn declarations<'a>(
                     applications.insert(
                         (module.clone(), key.1),
                         Application {
+                            new_space,
                             site,
                             target,
                             inputs,
@@ -1350,12 +1361,14 @@ impl<'a> Lower<'a, '_> {
             return Err(f.fail("pass an input record"));
         };
         let key = (f.file.clone(), c.span.start);
-        let app = if title {
-            self.applications.get(&key).cloned()
-        } else {
-            self.applications.remove(&key)
-        }
-        .ok_or_else(|| f.fail("bind the library result to a constant"))?;
+        // A function that is called again reads the same application.
+        let app = self.applications.get(&key).cloned().ok_or_else(|| {
+            f.fail(
+                "A function outside the pattern cannot use a pattern to compute a value, and \
+                     neither can another pattern that only computes one. Use it in the pattern or \
+                     the handler that needs the value, or in a function declared there.",
+            )
+        })?;
         let mut captures = Map::new();
         let mut values = Map::new();
         for prop in &record.properties {
@@ -1658,12 +1671,14 @@ impl<'a> Lower<'a, '_> {
             .lock
             .site_id(&app.site)
             .map_err(|_| f.fail("missing instance site"))?;
-        let [Argument::ObjectExpression(args)] = c.arguments.as_slice() else {
-            return Err(f.fail("expected named arguments"));
+        let (mode, properties) = match c.arguments.as_slice() {
+            [_] if app.new_space => (SubPlanMode::NewSpace, &[][..]),
+            [Argument::ObjectExpression(args)] => (SubPlanMode::Once, args.properties.as_slice()),
+            _ => return Err(f.fail("expected named arguments")),
         };
         let mut bindings = Map::new();
         let mut trace = Trace::new();
-        for property in &args.properties {
+        for property in properties {
             let ObjectPropertyKind::ObjectProperty(p) = property else {
                 return Err(f.fail("expected a named input"));
             };
@@ -1710,7 +1725,7 @@ impl<'a> Lower<'a, '_> {
                 site,
                 target: app.target,
                 bindings: Map::new(),
-                mode: SubPlanMode::Once,
+                mode,
                 element: None,
                 stored: vec![],
             },

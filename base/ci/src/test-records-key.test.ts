@@ -1078,16 +1078,22 @@ describe("test-records-key", () => {
     });
 
     it("stops the second to make a key, leaving the first's", async () => {
-      withWorld();
-      const results = await Promise.allSettled([
-        requestCommand(deps),
-        requestCommand(deps),
-      ]);
-      const failed = results.filter((result) => result.status === "rejected");
-      expect(failed.map(({ reason }) => reason.message)).toEqual([
-        expect.stringContaining("Another command just made a key"),
-      ]);
-      await read(pendingFile());
+      const world = withWorld();
+      // Both commands must see an empty directory. A command that finds a
+      // pending key on its first read can legitimately use it again.
+      const second: KeyToolDeps = {
+        ...deps,
+        async writeTextFile(path, text, options) {
+          await requestCommand(deps);
+          await Deno.writeTextFile(path, text, options);
+        },
+      };
+      await expect(requestCommand(second)).rejects.toThrow(
+        "Another command just made a key",
+      );
+      const pending = await read(pendingFile());
+      expect(world.dispatched.map((input) => input.certificate))
+        .toEqual([pending.certificate]);
     });
   });
 

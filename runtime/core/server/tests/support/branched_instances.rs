@@ -51,6 +51,9 @@ async fn a_verb_on_a_branch_reads_the_lists_of_the_root() {
         assert!(page_shows(&mut desk, &root, branch, "saw 2").await);
     }
     counted(&mut desk, &root, None, 1).await;
+    undone_rows::merge(&mut desk, removed, 1).await;
+    counted(&mut desk, &root, None, 2).await;
+    assert!(gets(&mut desk, root.address, "seen", None, "saw 2").await);
     desk.server.stop().await;
 }
 
@@ -112,12 +115,16 @@ async fn keeps_an_owned_field(mut desk: Desk, app: App) {
     let at = app.address;
     desk.add(&app).await;
     granted(&mut desk, OTHER, Role::Owner).await;
+    let mut own = None;
     for (person, texts) in [
         (1, ["not yet", "by the owner"]),
         (OTHER, ["by the owner"; 2]),
     ] {
         desk.owner = desk.server.connect(person).await;
         let branch = desk.branch().await;
+        if person == 1 {
+            own = Some(branch);
+        }
         for line in [None, Some(branch)] {
             assert!(
                 gets(&mut desk, at, "owned", line, texts[0]).await,
@@ -149,6 +156,10 @@ async fn keeps_an_owned_field(mut desk: Desk, app: App) {
         assert_eq!(answers, [person == OTHER; 2]);
         assert!(page_shows(&mut desk, &app, branch, texts[1]).await);
     }
+    desk.owner = desk.server.connect(1).await;
+    undone_rows::merge(&mut desk, own.unwrap(), 2).await;
+    shows(&mut desk, at, "count", None, 2).await;
+    assert!(gets(&mut desk, at, "owned", None, "by the owner").await);
     desk.server.stop().await;
 }
 

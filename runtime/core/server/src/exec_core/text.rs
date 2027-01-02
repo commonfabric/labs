@@ -2958,6 +2958,13 @@ pub(crate) mod tests {
                 };
                 let expected = read(None);
                 assert_eq!(expected.is_ok(), count.is_some());
+                if count.is_none() {
+                    assert!(matches!(
+                        &expected,
+                        Err(commonfabric_core_exec::Refusal::Denied(denied))
+                            if denied.check() == commonfabric_core_kernel::Check::Readers
+                    ));
+                }
                 assert_eq!(read(Some(&postings)), expected);
                 assert_eq!(read(Some(&fallback)), expected);
                 Ok(())

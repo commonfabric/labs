@@ -93,7 +93,6 @@ already forbids needs neither a ruling nor a marker.
 
    | With | Requirement | New text |
    | --- | --- | --- |
-   | 1.3 | LABEL-74 | A check that lacks an input ends with a fault, not with the reason `label` |
    | 3.4 | LABEL-98 | A press on a declared control can release a wished value |
    | 6.5 | TOOL-8, TOOL-44 | A setting does not lower a label. The kernel decides from evidence |
    | 8.2 | LABEL-54 | An agent's session gets changes when a person's does |
@@ -116,9 +115,10 @@ already forbids needs neither a ruling nor a marker.
    ms for one recipient, a quarter of a frame. Otherwise only give the refusal a
    reason. If it is done, everything after the first loop runs only under
    `CF_CHECK_LOADS`, where a refusal panics, as in `exec_core/window.rs:195`.
-   `testgen/tests/paired.rs` covers handlers only: add delivery, where two
-   states that differ in what the viewer may not read give equal bytes. One lane
-   of continuous integration runs the server's tests with `CF_CHECK_LOADS`. The
+   Two states that differ in what the viewer may not read must give equal bytes:
+   `testgen/tests/paired.rs` tests this for handlers, and
+   `server/tests/gesture_delivery/paired_pages.rs` for delivery. One lane of
+   continuous integration runs the server's tests with `CF_CHECK_LOADS`. The
    test at `exec/tests/execution.rs:4087` asks `admits`; the one at line 4160
    stays. Delete `Verified::read` and `Verified::event`, which only
    `server/tests/delegations.rs` calls. _A person notices:_ typing in a long

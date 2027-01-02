@@ -5,18 +5,18 @@
 
 use super::{lent::Lenders, *};
 use crate::directory::application::{context, inputs, pattern};
-use crate::exec_core::{columns, composition};
+use crate::exec_core::{columns, composition, observed};
 use commonfabric_core_exec::{
     Reference, RowKey, World,
     cfc::Session,
     client::{BrowserPolicy, BrowserSession},
     eval::EventAllocations,
     runtime::{
-        Staged,
+        Staged, caused_by,
         collaborative::{Address, TextWrite},
     },
 };
-use commonfabric_core_kernel::{Clearance, Label, TimedLabel};
+use commonfabric_core_kernel::{Clearance, TimedLabel};
 use commonfabric_core_store::schema::outcome::ObservationLabel;
 use std::{collections::BTreeSet, ops::Deref};
 
@@ -248,6 +248,8 @@ pub(super) struct Calls<'a> {
     /// the person states.
     pub carried: Option<(&'a columns::Carried, &'a TimedLabel)>,
     pub revision: u64,
+    /// What the handlers of the event read, if it runs again with their label.
+    pub together: Option<&'a TimedLabel>,
     /// Whether the event's own instance has all its rows loaded.
     pub full: bool,
 }
@@ -284,19 +286,6 @@ pub(super) enum Delivered {
     /// The verb belongs to the event's own instance, which has only the rows
     /// that its first handler reads.
     Reload,
-}
-
-/// What the caller learns with an outcome that has this label. `None` if they
-/// may not know it.
-fn observed(
-    labels: &mut LabelDictionary,
-    viewer: &Clearance,
-    label: &TimedLabel,
-) -> Option<ObservationLabel> {
-    let shown = labels.can_access_id(viewer, label) == Ok(true);
-    let label = shown.then(|| labels.resolve(label).ok())??;
-    let label = super::super::bindings::portable(label)?;
-    Some(ObservationLabel { id: 0, label })
 }
 
 impl Execution<'_> {
@@ -336,21 +325,29 @@ impl Execution<'_> {
         sent: &Sent<'_>,
         labels: &mut LabelDictionary,
         fuel: u64,
-    ) -> Result<Delivered, ReasonClass> {
+    ) -> Result<Delivered, Unprepared> {
         // What chose the receiver also decides why a call fails.
         let mut cause = None;
         let called = self.call(calls, participants, sent, labels, fuel, &mut cause);
+        // The error of a rule's event depends on it as well.
+        if matches!(calls.input, Input::Issue(..))
+            && !matches!(called, Ok(Delivered::Ran(_)))
+            && let Some(cause) = &cause
+        {
+            let cause = labels.resolve(cause).map_err(Unprepared::fault)?;
+            self.used.add(cause);
+        }
         match (called, cause) {
             // An event that waits for a space is sent again.
-            (Err(class), Some(cause))
-                if class != ReasonClass::Unavailable && !labels.is_public(&cause) =>
-            {
+            (Err(failure), Some(cause)) if !labels.is_public(&cause) => {
                 let observation = observed(labels, calls.viewer, &cause);
-                let disposition = match observation {
-                    Some(_) => Disposition::Refused {
-                        reason: call::Reason::new(class),
-                    },
-                    None => Disposition::Undisclosed,
+                let disposition = match failure {
+                    Unprepared::Refused(reason) if reason.class() == ReasonClass::Unavailable => {
+                        return Err(Unprepared::Refused(reason));
+                    }
+                    _ if observation.is_none() => Disposition::Undisclosed,
+                    Unprepared::Refused(reason) => Disposition::Refused { reason },
+                    Unprepared::Answer(disposition) => disposition,
                 };
                 Ok(Delivered::Refused(disposition, observation))
             }
@@ -366,14 +363,13 @@ impl Execution<'_> {
         labels: &mut LabelDictionary,
         fuel: u64,
         cause: &mut Option<TimedLabel>,
-    ) -> Result<Delivered, ReasonClass> {
-        let unlabeled = |_| ReasonClass::Policy;
+    ) -> Result<Delivered, Unprepared> {
         let Sent { from, entry, .. } = *sent;
         let Change::SendMember(target, interface, verb, _) = &entry.change else {
-            return Err(ReasonClass::Invalid);
+            return Err(ReasonClass::Invalid.into());
         };
         let (Some(live), Some(peer)) = (self.live, calls.peer) else {
-            return Err(ReasonClass::Unsupported(Unsupported::Call));
+            return Err(ReasonClass::Unsupported(Unsupported::Call).into());
         };
         let sender = &participants[from];
         let branch = sender
@@ -383,14 +379,14 @@ impl Execution<'_> {
             .map(|(view, _)| view.branch_id);
         let decided = labels
             .join_ids(&entry.label, &target.label)
-            .map_err(unlabeled)?;
+            .map_err(Unprepared::fault)?;
         *cause = Some(decided.clone());
         let Value::Reference(Reference::Handle(id)) = *target.value else {
-            return Err(ReasonClass::Invalid);
+            return Err(ReasonClass::Invalid.into());
         };
         if let Some(space) = sender.world.withheld.withheld_by(&id) {
             self.notes.busy_sources.borrow_mut().insert(space);
-            return Err(ReasonClass::Unavailable);
+            return Err(ReasonClass::Unavailable.into());
         }
         let child = sent.created.iter().find(|child| child.id() == id);
         let mut creation = None;
@@ -402,7 +398,7 @@ impl Execution<'_> {
         }
         // Only calls within this space join the caller's overlay.
         if self.outgoing_target(calls.known, id)?.is_some() {
-            return Err(ReasonClass::Unsupported(Unsupported::Call));
+            return Err(ReasonClass::Unsupported(Unsupported::Call).into());
         }
         let contract_verb = sender
             .installed
@@ -428,17 +424,19 @@ impl Execution<'_> {
         // The input that an instance passes the verb on through decides where the
         // receiver stores something, so everybody who may read that place would
         // learn which instance the input names (CFC §14.3.5).
-        let path = labels.intern(passed.label).map_err(unlabeled)?;
-        let decided = labels.join_ids(&decided, &path).map_err(unlabeled)?;
+        let path = labels.intern(passed.label).map_err(Unprepared::fault)?;
+        let decided = labels
+            .join_ids(&decided, &path)
+            .map_err(Unprepared::fault)?;
         *cause = Some(decided.clone());
         let (id, owner) = passed.owner.ok_or(ReasonClass::NotFound)?;
         let child = child.filter(|child| child.id().as_bytes() == &id);
         if self.application.supplied.contains(owner.hash) {
-            return Err(ReasonClass::Unsupported(Unsupported::Proposal));
+            return Err(ReasonClass::Unsupported(Unsupported::Proposal).into());
         }
         let mut routed = entry.clone();
         let Change::SendMember(member, ..) = &mut routed.change else {
-            return Err(ReasonClass::Invalid);
+            return Err(ReasonClass::Invalid.into());
         };
         *member = Datum::new(
             Value::Reference(Reference::Handle(Id::from_bytes(id))),
@@ -463,7 +461,7 @@ impl Execution<'_> {
                     labels,
                 )?;
                 let learned = participant.learn(sent.made, labels);
-                learned.map_err(|_| ReasonClass::Policy)?;
+                learned.map_err(Unprepared::fault)?;
                 participants.push(participant);
                 participants.len() - 1
             }
@@ -471,7 +469,7 @@ impl Execution<'_> {
 
         let receiver = destination
             .receiver(&source.declaration(), *interface, *verb)
-            .ok_or(ReasonClass::Policy)?;
+            .ok_or(ReasonClass::Invalid)?;
         let plan = participants[at].installed.plan.clone();
         let plan = &**plan;
         let verb = plan.handlers[&receiver.export.handler]
@@ -480,17 +478,19 @@ impl Execution<'_> {
         let actor = PrincipalId(calls.event.principal);
         let (handler, role) = live.verb_access(peer, verb.0, plan)?;
         if peer.access(live).is_none_or(|r| r < role) || !live.core.admits_verb(actor, Some(role)) {
-            return Err(peer.missing_role(live, role));
+            return Err(peer.missing_role(live, role).into());
         }
         if !receiver.fits {
-            let label = cause.as_ref().ok_or(ReasonClass::Policy)?;
+            let label = cause
+                .as_ref()
+                .ok_or_else(|| Unprepared::fault("Missing receiver label"))?;
             let observation = observed(labels, calls.viewer, label);
             return Ok(Delivered::Refused(Disposition::PlanChanged, observation));
         }
         // A press reviews what the page shows for the handler that it names. The
         // receiver has no gesture. Its field policies apply to its writes.
         if plan.interface.trusted_actions.contains_key(&handler) {
-            return Err(ReasonClass::Evidence);
+            return Err(ReasonClass::Evidence.into());
         }
 
         // The numbers of the patterns belong to the world of one instance.
@@ -521,7 +521,6 @@ impl Execution<'_> {
             calls.revision,
         );
         let argument = frame.receive(&source.declaration(), &destination, &routed, labels, number);
-        part.world = frame.world;
         match received {
             Some(origins) => {
                 part.origins = origins;
@@ -529,7 +528,7 @@ impl Execution<'_> {
             }
             None => part.origins = brought_from,
         }
-        let (_, mut argument) = argument.map_err(|_| ReasonClass::Policy)?;
+        let (_, mut argument) = argument.map_err(Unprepared::fault)?;
         let part = &mut participants[at];
         if known.is_some() {
             live.attach_root(
@@ -537,12 +536,20 @@ impl Execution<'_> {
                 &part.installed,
                 handler,
                 calls.written,
-                &mut part.world,
+                &mut frame.world,
                 labels,
             )?;
         }
-        self.show_argument(calls, (live, peer), part, handler, &mut argument, labels)?;
-        self.admit_calls(plan, handler, &mut part.world, labels)?;
+        self.show_argument(
+            (live, peer),
+            (&part.installed, handler),
+            &mut frame,
+            (calls.known, calls.carried.is_some()),
+            &mut argument,
+            labels,
+        )?;
+        part.world = frame.world;
+        self.admit_calls(plan, handler, &mut part.world, labels, calls.event)?;
         part.lenders.extend(self.lend(
             actor,
             (plan, handler),
@@ -552,14 +559,7 @@ impl Execution<'_> {
             labels,
         ));
 
-        // What the callers read decided that there is a call. That the handler
-        // ran shows it, even if it reads no argument.
-        let shape = labels.resolve(&argument.label).map_err(unlabeled)?;
-        let caused = Label {
-            confidentiality: shape.confidentiality().to_vec(),
-            ..Default::default()
-        };
-        let trigger = labels.intern(caused).map_err(unlabeled)?;
+        let trigger = caused_by(&argument.label, labels).map_err(Unprepared::fault)?;
         let (bindings, authority) = Default::default();
         let verified = destination.plan;
         let world = &part.world;
@@ -573,13 +573,16 @@ impl Execution<'_> {
         );
         evaluator.origin = EventOrigin::Engine;
         evaluator.allocations = Some(calls.allocations);
-        if !labels.is_public(&trigger) {
-            evaluator.trigger = Some(&trigger);
+        evaluator.trigger = Some(&trigger);
+        evaluator.together = calls.together;
+        if matches!(calls.input, Input::Issue(..)) {
+            self.used.begin();
+            evaluator.used = Some(&self.used);
         }
         let edits = self.edits_since(plan);
         evaluator.text_edits = Some(&edits);
         if !part.tab.may_name(&evaluator, labels) {
-            return Err(ReasonClass::NotFound);
+            return Err(ReasonClass::NotFound.into());
         }
         let mut given = super::calls::Given::new(&argument);
         let mut args = vec![argument];
@@ -598,7 +601,13 @@ impl Execution<'_> {
                 let observation = observed(labels, calls.viewer, &args[0].label);
                 return Ok(Delivered::Refused(refusal, observation));
             }
-            let value = value.map_err(|error| self.notes.unread(world, error.into()))?;
+            let value = value.map_err(|error| {
+                if world.withheld.read().is_some() {
+                    Unprepared::from(self.notes.unread(world, ReasonClass::Unavailable))
+                } else {
+                    Unprepared::from(error)
+                }
+            })?;
             let place = world.inputs.get(&input);
             // These can be values of the tab, or those that a caller without one
             // starts with. `Execution::call_page` says what they can hold.
@@ -623,7 +632,7 @@ impl Execution<'_> {
             calls.viewer,
         );
         if world.withheld.read().is_some() {
-            return Err(self.notes.unread(world, ReasonClass::Unavailable));
+            return Err(self.notes.unread(world, ReasonClass::Unavailable).into());
         }
         let (run, disposition) = match execution {
             Ok(ran) => ran,
@@ -644,7 +653,8 @@ impl Execution<'_> {
         }
         // What the verb did can depend on what it read.
         let refused = |class| {
-            let reason = call::Reason::new(class);
+            let reason = call::Reason::from_class(class)
+                .ok_or_else(|| Unprepared::fault("Missing call reason"))?;
             Ok(Delivered::Refused(
                 Disposition::Refused { reason },
                 observation.clone(),
@@ -689,7 +699,7 @@ impl Execution<'_> {
             &[commonfabric_core_kernel::FactoredLabel],
         )>,
         labels: &mut LabelDictionary,
-    ) -> Result<Participant<'static>, ReasonClass> {
+    ) -> Result<Participant<'static>, Unprepared> {
         let trail = match calls.carried {
             Some(_) => Trail::called(id),
             None => Trail::new(id),
@@ -705,7 +715,7 @@ impl Execution<'_> {
                 &trail,
                 ProjectionFor::Handler(PrincipalId(calls.event.principal), calls.written),
             )
-            .ok_or(ReasonClass::Policy)?;
+            .ok_or(ReasonClass::NotFound)?;
         *labels = std::mem::take(&mut projection.labels);
         let (mut caller, _) = projection.policy.session(&projection.session, 0, labels)?;
         if let Input::Call(call) = calls.input {
@@ -781,17 +791,20 @@ impl Execution<'_> {
     /// Lets a called handler read the instances that its argument and the values of
     /// its tab name. One that the person cannot read fails only a handler that
     /// reads it.
-    fn show_argument(
+    pub(super) fn show_argument(
         &self,
-        calls: &Calls<'_>,
         (live, peer): (&Live, &Peer),
-        part: &mut Participant<'_>,
-        handler: HandlerId,
+        (installed, handler): (&InstancePlan, HandlerId),
+        frame: &mut composition::Frame,
+        (known, carried): (
+            &BTreeMap<Id, commonfabric_core_store::instances::ExternalInstance>,
+            bool,
+        ),
         argument: &mut Datum,
         labels: &mut LabelDictionary,
-    ) -> Result<(), ReasonClass> {
+    ) -> Result<(), Unprepared> {
         use commonfabric_core_exec::{instances::visit_handles, issues::reads_instance};
-        let plan = part.installed.plan.clone();
+        let plan = installed.plan.clone();
         let definition = &plan.handlers[&handler];
         let mut edges = BTreeSet::new();
         visit_handles(
@@ -802,20 +815,22 @@ impl Execution<'_> {
                 edges.insert((id, interface));
             },
         )
-        .map_err(|_| ReasonClass::Policy)?;
-        for (key, row) in &part.world.rows {
-            let relation = &plan.relations[&key.relation];
-            if relation.scope != Scope::PerSession || calls.carried.is_none() {
-                continue;
-            }
-            for (id, value) in &row.fields {
-                let Some(def) = relation.fields.get(id) else {
+        .map_err(|_| ReasonClass::Invalid)?;
+        if carried {
+            for (key, row) in &frame.world.rows {
+                let relation = &plan.relations[&key.relation];
+                if relation.scope != Scope::PerSession {
                     continue;
-                };
-                visit_handles(&plan, def.ty.ty, value, &mut |id, interface| {
-                    edges.insert((id, interface));
-                })
-                .map_err(|_| ReasonClass::Policy)?;
+                }
+                for (id, value) in &row.fields {
+                    let Some(def) = relation.fields.get(id) else {
+                        continue;
+                    };
+                    visit_handles(&plan, def.ty.ty, value, &mut |id, interface| {
+                        edges.insert((id, interface));
+                    })
+                    .map_err(|_| ReasonClass::Invalid)?;
+                }
             }
         }
         edges.retain(|&(_, interface)| reads_instance(&plan, definition.function, interface));
@@ -824,29 +839,21 @@ impl Execution<'_> {
         }
         let assets = self
             .application
-            .assets(self.store, part.installed.hash)
+            .assets(self.store, installed.hash)
             .map_err(|_| ReasonClass::Invalid)?;
         let verified = assets
-            .root(part.installed.hash)
+            .root(installed.hash)
             .ok_or(ReasonClass::Invalid)?
             .installed
             .verified();
-        let mut frame = composition::Frame::directory(
-            part.installed.hash,
-            Id::from_bytes(part.instance),
-            calls.session.clone(),
-            part.caller.clone(),
-            std::mem::take(&mut part.world),
-            calls.revision,
-        );
-        let trail = Trail::argument(&part.installed);
+        let trail = Trail::argument(installed);
         let mut protected = BTreeMap::new();
         for (id, interface) in edges {
-            let target = self.foreign_instance(calls.known, id)?;
+            let target = self.foreign_instance(known, id)?;
             let mut audience = labels.public();
             let shown = live.project_handle(
                 peer,
-                &mut frame,
+                frame,
                 &verified,
                 (id, interface, &mut audience),
                 target,
@@ -861,9 +868,9 @@ impl Execution<'_> {
                 protected.insert(id, audience);
             }
         }
-        part.world = frame.world;
         if !protected.is_empty() {
-            inputs::observe_instances(argument, &protected, labels).ok_or(ReasonClass::Policy)?;
+            inputs::observe_instances(argument, &protected, labels)
+                .ok_or_else(|| Unprepared::fault("Missing argument label"))?;
         }
         Ok(())
     }

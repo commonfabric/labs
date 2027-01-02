@@ -472,9 +472,9 @@ communicate.
 - **XSPACE-69.** The called space learns who acted, with which session key,
   when, which verb, and the argument. Its retry key is a digest that includes
   a random value, so it does not name the calling space or its position. The
-  caller learns whether the call committed, or the class of the refusal. The
-  called space's refusal text stays there. The label of the result goes to the
-  calling space only if the called space shows the person the result. The
+  caller learns the disposition that the person may see. A result or refusal
+  detail, including the text of a handler error, goes to the calling space
+  with its label only if the called space shows it to the person. The
   called space keeps its retry record for two days. It
   looks for that record before it looks for the verb, so a call that committed
   is reported as committed after its instance was upgraded or removed. A call
@@ -509,11 +509,19 @@ communicate.
   those of VIEW-90. Opening either space continues a waiting call, including
   when the called space opens as a Home.
 
+  An argument can contain instance references and numeric vectors, including
+  inside records and arrays. XSPACE-68 applies to each value. The call records
+  the space and identity of each referenced instance. In that space it has its
+  local handle again. Elsewhere the receiving space binds the address to its
+  handle when it commits. Passing a reference gives no access to the target.
+  Reading through it uses the acting session's access (CFC §8.2.1).
+  A numeric vector keeps its component bits.
+
   The runtime does not support a call from an event with a paired edit, an
-  argument that holds a reference, a file, an opaque value, a vector or
-  reviewed text, a verb that needs a reviewed gesture, and a space that
-  this server does not hold. As after a
-  direct call, a called verb can call other instances of its space, read the
+  argument that holds another kind of reference, a file, an opaque value, a
+  model vector or reviewed text, a verb that needs a reviewed gesture, and a
+  space that this server does not hold. As after a direct call, a called
+  verb can call other instances of its space, read the
   exports of other instances, create instances, and store a pattern with
   arguments. A call to another instance of its space keeps the label of the
   argument and of what decided the call. For example, data that the calling

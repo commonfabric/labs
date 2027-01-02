@@ -655,7 +655,7 @@ fn an_older_server_keeps_the_values_that_are_in_use() {
 fn call_29_wal_guard_settles_an_invocation_and_redelivers_after_reopen() {
     use commonfabric_core_store::{
         events::{Admission, EventAdmission, EventTarget, PrincipalId},
-        schema::outcome::{Detail, Disposition, Limit, Outcome, Positions, Reason, Shown},
+        schema::outcome::{Disposition, Limit, Outcome, Positions, Reason, Shown},
     };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("invocation");
@@ -717,10 +717,7 @@ fn call_29_wal_guard_settles_an_invocation_and_redelivers_after_reopen() {
     };
     *applied = false;
     receipt.disposition = Disposition::Refused {
-        reason: Reason::detailed(Detail::Limit {
-            limit: Limit::CommitPages,
-            value: binding::COMMIT_PAGES as u64,
-        }),
+        reason: Reason::limited(Limit::CommitPages, binding::COMMIT_PAGES as u64),
     };
     assert_eq!(report.outcomes[0].1, decision);
     assert_eq!(report.accepted, 0);

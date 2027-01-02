@@ -24,7 +24,7 @@ pub(super) fn row_id(id: u16) -> Id {
 /// The first list of a pattern, evaluated for the user `alice`.
 pub(super) struct Tasks {
     pub plan: ExecutablePlan,
-    lock: commonfabric_core_compiler::PlanLock,
+    pub lock: commonfabric_core_compiler::PlanLock,
     pub world: World,
     pub labels: LabelDictionary,
 }
@@ -90,7 +90,7 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
     }
 
     /// The query of the list. A request in the list has views of its own.
-    fn query(&self) -> QueryId {
+    pub fn query(&self) -> QueryId {
         let views = self.lock.views.active.iter();
         let lists = views.filter(|(name, _)| name.starts_with("entry#Work."));
         let view = lists.map(|(_, &id)| id).min().unwrap();
@@ -319,6 +319,8 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         evaluator.repeated_calls = None;
         let expected = oracle_query(&evaluator, query, &[], &mut self.labels).result;
         match (&direct, expected) {
+            // The reference interpreter does not have every library operation.
+            (_, Err(failed)) if failed.fault == oracle::RunFault::UnknownLibraryOperation => {}
             (Ok(output), Ok(expected)) => {
                 let records = output.rows.iter().map(|row| row.record.clone()).collect();
                 let list =
@@ -434,7 +436,7 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
 
     /// Lists what a reader of public data learns from the rows. A value that
     /// the reader may not read is shown as `#`.
-    fn seen(&mut self) -> Vec<String> {
+    pub fn seen(&mut self) -> Vec<String> {
         let output = self.list().unwrap();
         let public = self.labels.public();
         let mut seen: Vec<_> = output

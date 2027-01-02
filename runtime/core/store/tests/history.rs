@@ -1117,7 +1117,7 @@ fn t_share_10_added_columns_charge_the_same_bytes_as_explicit_values() {
     };
     assert_eq!(
         submit(&mut s, 2, send(255)),
-        EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget))
+        EventOutcome::Refused(RefusalReason::from(ReasonClass::Budget))
     );
     assert!(submit(&mut s, 3, send(256)).applied());
 }
@@ -1132,7 +1132,7 @@ fn t_share_10_recovery_and_undo_restore_the_original_sender_charge() {
         ..Default::default()
     };
     let send = |id| sender(writes(vec![row(id, 1)], &[]), limits);
-    let budget = EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
+    let budget = EventOutcome::Refused(RefusalReason::from(ReasonClass::Budget));
     assert!(submit(&mut s, 1, send(1)).applied());
     assert!(submit(&mut s, 2, writes(vec![], &[1])).applied());
     undo(&mut s, 2, input(3)).unwrap();
@@ -1167,7 +1167,7 @@ fn t_share_10_updates_charge_the_live_size_and_refusal_discards_the_entire_overl
         r
     };
     let send = |rows| sender(writes(rows, &[]), limits);
-    let budget = EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
+    let budget = EventOutcome::Refused(RefusalReason::from(ReasonClass::Budget));
     assert!(submit(&mut s, 1, send(vec![sized(1, 600)])).applied());
     assert!(submit(&mut s, 2, send(vec![sized(1, 1200)])).applied());
     assert_eq!(submit(&mut s, 3, send(vec![sized(1, 1500)])), budget);
@@ -1221,10 +1221,11 @@ fn t_share_10_accepted_prefix_counts_once_and_replay_keeps_sender_origins() {
             BatchOptions::default(),
         )
         .unwrap();
-    let budget = EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
+    let budget = EventOutcome::Refused(RefusalReason::from(ReasonClass::Budget));
     assert_eq!(batch.outcomes[1].1, budget);
     assert_eq!(batch.accepted, 3);
     assert_eq!(batch.changed, [(R, [4; 32])]);
+    assert_eq!(batch.reshaped, [R].into());
     let mut replay = setup(&dir.path().join("replay"));
     store
         .read(|source| {
@@ -1793,7 +1794,7 @@ fn merge_replays_past_refusal() {
         .unwrap()
         .write(&mut s, |tx| tx.record_revocation(grant(3).id))
         .unwrap();
-    let denial = EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy));
+    let denial = EventOutcome::Refused(private_write());
     let result = merge_branch(&mut s, &b, input(5), |store, e| {
         assert_eq!(
             LabelStore::open(store).unwrap().policies()[&P],
@@ -2359,7 +2360,7 @@ fn a_branch_refuses_a_file_of_another_space() {
     assert!(branch.events()[0].outcome.applied());
     assert_eq!(
         branch.events()[1].outcome,
-        EventOutcome::Refused(RefusalReason::class(ReasonClass::Unsupported(
+        EventOutcome::Refused(RefusalReason::from(ReasonClass::Unsupported(
             Unsupported::File
         )))
     );
@@ -3041,4 +3042,18 @@ fn the_text_of_an_error_names_places_by_number_only() {
         }
         assert!(text.contains(' '), "{text}");
     }
+}
+
+fn private_write() -> commonfabric_core_store::log::RefusalReason {
+    let private = commonfabric_core_kernel::Label {
+        confidentiality: vec![vec![]],
+        ..Default::default()
+    };
+    let reason = commonfabric_core_store::schema::outcome::Reason::check_bound(
+        Some(&private),
+        &Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    commonfabric_core_store::log::RefusalReason::Denied(reason)
 }

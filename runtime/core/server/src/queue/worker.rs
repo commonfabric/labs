@@ -266,16 +266,19 @@ pub trait SpaceCore {
         outcome: &[u8],
     ) -> HostResult<Outcome> {
         Ok(match log::EventOutcome::decode(outcome)? {
-            log::EventOutcome::Invocation { receipt, .. } => Outcome::Receipt(receipt),
+            log::EventOutcome::Invocation { receipt, .. } => Outcome::receipt(*receipt),
             log::EventOutcome::Accepted(allocations) => Outcome::Committed { allocations },
-            log::EventOutcome::Refused(reason) => Outcome::Receipt(Box::new(call::Outcome {
-                not_kept: vec![],
-                observation: None,
-                event: Some(event.client_event_id.clone()),
-                request: None,
-                generation: 0,
-                disposition: reason.disposition(),
-            })),
+            log::EventOutcome::Refused(reason) => Outcome::Receipt(Box::new(
+                call::Outcome {
+                    not_kept: vec![],
+                    observation: None,
+                    event: Some(event.client_event_id.clone()),
+                    request: None,
+                    generation: 0,
+                    disposition: reason.disposition(),
+                }
+                .into(),
+            )),
         })
     }
 }

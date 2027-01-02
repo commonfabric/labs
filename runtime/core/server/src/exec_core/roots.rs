@@ -1,7 +1,9 @@
 //! Publishes committed root images to readers of the same principal.
 
 use super::*;
-use commonfabric_core_exec::{Datum, Refusal, RowKey, VerifiedPlan, World, wish, wish::Root as _};
+use commonfabric_core_exec::{
+    Datum, Refusal, RowKey, VerifiedPlan, World, cfc::Session, wish, wish::Root as _,
+};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::instances::{ExternalInstance, Instance};
 
@@ -504,7 +506,7 @@ impl WishInputs {
         &self,
         plan: &VerifiedPlan,
         world: &mut World,
-        caller: &commonfabric_core_exec::cfc::Session,
+        caller: &Session,
         identity: &SpaceIdentity,
         labels: &mut LabelDictionary,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
@@ -521,7 +523,7 @@ impl WishInputs {
         &self,
         plan: &VerifiedPlan,
         world: &mut World,
-        caller: &commonfabric_core_exec::cfc::Session,
+        caller: &Session,
         identity: &SpaceIdentity,
         labels: &mut LabelDictionary,
         selected: Option<&BTreeSet<InputId>>,
@@ -1198,8 +1200,16 @@ impl wish::Root for Snapshot {
     fn identity(&self) -> &SpaceIdentity {
         &self.identity
     }
-    fn materialize(&self, time: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
-        self.read_for(time, labels, |_| true)
+    fn materialize(
+        &self,
+        session: &Session,
+        labels: &mut LabelDictionary,
+    ) -> Result<World, Refusal> {
+        let time = session
+            .event_time()
+            .try_into()
+            .map_err(|_| Refusal::InvalidInput)?;
+        self.read_for(session, time, labels, |_| true)
     }
 
     fn handle(&self, reader: [u8; 32], id: Id) -> Id {
@@ -1226,6 +1236,7 @@ impl wish::Root for Snapshot {
 impl Snapshot {
     fn read_for(
         &self,
+        session: &Session,
         time: u64,
         labels: &mut LabelDictionary,
         admits: impl Fn(&FactoredLabel) -> bool,
@@ -1239,18 +1250,19 @@ impl Snapshot {
                     .map(|selected| (selected, reader))
             })
             .transpose()
-            .map_err(|_| Refusal::Refused)?;
+            .map_err(|_| Refusal::Unavailable)?;
         let mut classes = BTreeMap::from([(0, labels.public())]);
         let mut outside = BTreeSet::new();
         for (&id, label) in &self.classes {
-            let mut shape = FactoredLabel::try_from(label.clone()).map_err(|_| Refusal::Refused)?;
+            let mut shape =
+                FactoredLabel::try_from(label.clone()).map_err(|_| Refusal::Unavailable)?;
             if !admits(&shape) {
                 outside.insert(id);
                 shape = crate::directory::application::nobody()
                     .try_into()
-                    .map_err(|_| Refusal::Refused)?;
+                    .map_err(|_| Refusal::Unavailable)?;
             }
-            classes.insert(id, labels.intern(shape).map_err(|_| Refusal::Refused)?);
+            classes.insert(id, labels.intern(shape).map_err(Refusal::from)?);
         }
         let mut policy = self.policy.clone();
         policy.time = time;
@@ -1269,22 +1281,30 @@ impl Snapshot {
                     reader.as_ref().clone(),
                     relations.iter().copied(),
                 )
-                .map_err(|_| Refusal::Refused)?;
+                .map_err(|_| Refusal::Unavailable)?;
                 rows.extend(defaults.iter().cloned());
                 if let Some((directory, _)) = &inputs {
                     directory
                         .bind(&plan, &policy, &mut rows)
-                        .map_err(|_| Refusal::Refused)?;
+                        .map_err(|_| Refusal::Unavailable)?;
                 }
                 rows
             }
         };
         let unread = unread_calls(&plan, &rows, &outside);
-        let mut world = client::materialize(&policy, &plan, rows, labels, &classes)?;
+        let complete = |relation| match &self.rows {
+            SnapshotRows::Dynamic { .. } => true,
+            SnapshotRows::Resident { relations, .. } => relations.contains(&relation),
+        };
+        let missing = client::MissingTarget::Gone {
+            loaded: &complete,
+            reader: session.clearance(),
+        };
+        let mut world = client::materialize_with(&policy, &plan, rows, labels, &classes, missing)?;
         if let Some((directory, reader)) = &inputs {
             directory
                 .apply_references(&plan, *reader, &mut world, labels)
-                .map_err(|_| Refusal::Refused)?;
+                .map_err(|_| Refusal::Unavailable)?;
         }
         world.unread_states = unread.into();
         Ok(world)
@@ -1314,7 +1334,15 @@ impl wish::Root for SessionRoot {
         self.root.handle(reader, id)
     }
 
-    fn materialize(&self, time: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
+    fn materialize(
+        &self,
+        session: &Session,
+        labels: &mut LabelDictionary,
+    ) -> Result<World, Refusal> {
+        let time = session
+            .event_time()
+            .try_into()
+            .map_err(|_| Refusal::InvalidInput)?;
         let admits = local_admission(
             &self.auth,
             self.direct,
@@ -1322,8 +1350,9 @@ impl wish::Root for SessionRoot {
             self.root.policy.position,
             time,
         );
-        self.root
-            .read_for(time, labels, |shape| admits(shape).unwrap_or(false))
+        self.root.read_for(session, time, labels, |shape| {
+            admits(shape).unwrap_or(false)
+        })
     }
 }
 

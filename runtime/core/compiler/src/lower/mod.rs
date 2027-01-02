@@ -49,6 +49,7 @@ use function::{Binding, Captures, Frame, Value};
 
 // Input flows travel from callers to children. Hashes become available
 // in the other direction, after the child passes verification.
+#[derive(Clone)]
 struct PendingUse {
     site: SiteId,
     target: String,
@@ -60,6 +61,7 @@ struct PendingUse {
 }
 
 /// A field of a drawn pattern that a handler of it cannot use yet.
+#[derive(Clone)]
 struct StoredField {
     name: String,
     inputs: Vec<InputId>,
@@ -132,6 +134,9 @@ struct Lower<'a, 'b> {
     arguments: Map<InputId, Trace>,
     providers: schema::Providers,
     plan: ExecutablePlan,
+    /// Finds a constant of the plan. An entry can be out of date, because a loop
+    /// that is lowered again drops its constants from the plan.
+    constants: Map<Constant, ConstantId>,
     lock: PlanLock,
     operations: Map<FunctionId, (String, String)>,
     /// The functions of `dates.ts` in use, by name and types of arguments.
@@ -492,8 +497,12 @@ pub(crate) fn build(
     }
     let mut lock = lock;
     let mut implemented = Map::<String, Vec<Ty>>::new();
+    // Starting rows belong to entries. A linked declaration can supply
+    // them only if every use makes it the root of a new space.
+    let mut space_roots = Map::new();
     for pattern in patterns.values() {
         for (key, app) in &pattern.applications {
+            *space_roots.entry(app.target.clone()).or_insert(true) &= app.new_space;
             if let Some(contract) = &app.contract {
                 implemented
                     .entry(app.target.clone())
@@ -558,6 +567,7 @@ pub(crate) fn build(
             arguments: Map::new(),
             providers,
             plan: emit::new_plan(LineageId(bytes)),
+            constants: Map::new(),
             lock,
             operations: Map::new(),
             dates: Map::new(),
@@ -618,7 +628,8 @@ pub(crate) fn build(
                 .insert(key.clone(), HandlerId(l.lock.handlers.active[name]));
         }
         let declared = Span::new(origin.1, origin.1);
-        l.schema(&root, rows, &origin.0, declared)
+        let space_root = space_roots.get(&root).copied().unwrap_or(false);
+        l.schema(&root, rows, &origin.0, declared, space_root)
             .map_err(|error| l.locate(&origin.0, declared, error))?;
         if let Some(attr) = l.graph.facts.record_policies.get(&origin).cloned() {
             if !handlers.is_empty() {
@@ -766,7 +777,8 @@ pub(crate) fn build(
         for contract in implemented.remove(&root).unwrap_or_default() {
             l.provide(&root, &contract)?;
         }
-        // A title projection can share an application with the child view.
+        // A title can share an application with the child view, and several
+        // uses of a library share one.
         l.drop_used_applications();
         if let Some(((file, start), _)) = l.applications.first_key_value() {
             return Err(l.graph.error(
@@ -1056,10 +1068,13 @@ impl Lower<'_, '_> {
     }
 
     fn intern_constant(&mut self, c: Constant) -> ConstantId {
-        if let Some(i) = self.plan.constants.iter().position(|x| *x == c) {
-            return ConstantId(i as u32);
+        if let Some(&id) = self.constants.get(&c)
+            && self.plan.constants.get(id.0 as usize) == Some(&c)
+        {
+            return id;
         }
         let id = ConstantId(self.plan.constants.len() as u32);
+        self.constants.insert(c.clone(), id);
         self.plan.constants.push(c);
         id
     }

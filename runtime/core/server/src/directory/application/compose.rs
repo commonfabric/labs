@@ -109,8 +109,10 @@ fn leased_addresses_survive_a_row_commit_but_not_a_change_by_another_writer() ->
     Ok(())
 }
 
+/// What sessions read from instances of other spaces, by the session, the
+/// handle of the instance, and the plan and interface it was read for.
 pub(in crate::directory) type ForeignReads =
-    BTreeMap<(Space, Space, Id, PlanHash, InterfaceId), Foreign>;
+    BTreeMap<([u8; 32], Id, PlanHash, InterfaceId), Foreign>;
 
 /// A provider that could be read itself, but not the spaces behind it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -486,6 +488,7 @@ impl ReadNotes {
 /// Reader-specific bindings for one immutable source cut. A new source
 /// head invalidates both the authorization and the prepared inputs.
 pub(in crate::directory) struct Foreign {
+    pub(in crate::directory) space: Space,
     head: Weak<PublishedSpaceHead>,
     program: Program,
     identity: Arc<SpaceIdentity>,
@@ -493,6 +496,8 @@ pub(in crate::directory) struct Foreign {
     expiry: ProviderExpiry,
     exports: Option<PreparedExports>,
     rows: Vec<ProviderRow>,
+    /// The relations of which `rows` has every row that the reader can have.
+    complete: std::collections::BTreeSet<RelationId>,
     policy: BrowserPolicy,
     classes: BTreeMap<u32, Label>,
     members: Option<Vec<commonfabric_core_exec::runtime::SpaceMember>>,
@@ -554,6 +559,7 @@ impl PreparedExports {
                 worker
                     .directory
                     .upgrade()
+                    .filter(|directory| directory.admit_local(id).is_ok())
                     .and_then(|directory| directory.heads.get(id))
                     .is_some_and(|current| old.cut.is_head(&current))
             })
@@ -608,6 +614,12 @@ impl Foreign {
         })
     }
 
+    /// Whether it holds values, and not only what they depend on.
+    pub(in crate::directory) fn answers(&self) -> bool {
+        let exports = self.exports.as_ref();
+        exports.is_none_or(|exports| !exports.dependencies_only)
+    }
+
     pub(in crate::directory) fn current(&self, head: Option<&Arc<PublishedSpaceHead>>) -> bool {
         head.is_some_and(|head| self.head.ptr_eq(&Arc::downgrade(head)))
             && self.expiry.0.is_none_or(|end| end >= (now() / 1000) as i64)
@@ -629,16 +641,21 @@ impl Foreign {
             .iter()
             .map(|row| row.read(head))
             .collect::<Option<Vec<_>>>()?;
-        let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
-        let id = Id::from_bytes(policy.instance);
-        inputs::attach(plan, &policy, &mut world)?;
-        Frame::prepare(plan, &mut world, &mut labels).ok()?;
-        world.wishes.reset(head.space);
         let session = BrowserSession {
             principal: did(&peer.session.principal.0),
             id: peer.id.to_vec(),
         };
         let (caller, _) = policy.session(&session, 0, &labels).ok()?;
+        let missing = client::MissingTarget::Gone {
+            loaded: &|r| self.complete.contains(&r),
+            reader: caller.clearance(),
+        };
+        let mut world =
+            client::materialize_with(&policy, plan, rows, &mut labels, &classes, missing).ok()?;
+        let id = Id::from_bytes(policy.instance);
+        inputs::attach(plan, &policy, &mut world)?;
+        Frame::prepare(plan, &mut world, &mut labels).ok()?;
+        world.wishes.reset(head.space);
         Some((
             Frame::directory(
                 self.program.hash,
@@ -713,7 +730,7 @@ fn exported_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<&'a
     }) {
         return Some(root);
     }
-    lock.exports.active.iter().find_map(|(path, n)| {
+    let taken = lock.exports.active.iter().find_map(|(path, n)| {
         let rest = path
             .strip_prefix("verb:")
             .filter(|_| plan.interface.verbs.contains_key(&VerbId(*n)))
@@ -722,7 +739,14 @@ fn exported_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<&'a
                     .filter(|_| plan.inputs.contains_key(&InputId(*n)))
             })?;
         root_prefix(rest)
-    })
+    });
+    // A pattern can have no input and no verb. A plan has no view of another
+    // pattern that the lock names.
+    let drawn = |(path, n): (&'a String, &u32)| {
+        let has = plan.views.contains_key(&ViewId(*n));
+        has.then(|| root_prefix(path))?
+    };
+    taken.or_else(|| lock.views.active.iter().find_map(drawn))
 }
 
 fn declaration_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<&'a str> {
@@ -1217,13 +1241,7 @@ impl Live {
                 return ended();
             };
             notes.remote_dependencies.borrow_mut().insert(address.space);
-            let key = (
-                peer.id,
-                address.space,
-                address.instance,
-                reader.hash(),
-                interface,
-            );
+            let key = (peer.id, handle, reader.hash(), interface);
             let directory = worker.directory.upgrade()?;
             // The files of a space that left can still be open here.
             if directory.elsewhere(address.space) {
@@ -1241,11 +1259,12 @@ impl Live {
             if let Some(source) = notes.foreign.borrow().get(&key)
                 && let Some(head) = directory.heads.get(address.space)
                 && source.current(Some(&head))
-                && source.exports.as_ref().is_none_or(|exports| {
-                    !exports.dependencies_only
-                        && !exports.crosses(notes, trail)
-                        && exports.current(worker)
-                })
+                && source.answers()
+                && directory.admit_local(address.space).is_ok()
+                && source
+                    .exports
+                    .as_ref()
+                    .is_none_or(|exports| !exports.crosses(notes, trail) && exports.current(worker))
                 && (!reader.reads_space_members() || source.members.is_some())
             {
                 self.record_head(address.space, &head)?;
@@ -1425,7 +1444,7 @@ impl Live {
         target: commonfabric_core_store::instances::ExternalInstance,
         labels: &mut LabelDictionary,
     ) -> Result<(), crate::protocol::ReasonClass> {
-        use crate::protocol::ReasonClass::{Policy, Unavailable};
+        use crate::protocol::ReasonClass::Unavailable;
         let Some(image) = self.argument_image(directory, peer, reader, interface, target)? else {
             return Ok(());
         };
@@ -1442,7 +1461,10 @@ impl Live {
                 },
             )
             .ok_or(Unavailable)?;
-        let audience = labels.intern(image.audience.clone()).map_err(|_| Policy)?;
+        let audience = labels.intern(image.audience.clone()).map_err(|error| {
+            eprintln!("Cannot load the readers of a remote argument: {error:?}");
+            Unavailable
+        })?;
         let viewer = did(&peer.session.principal.0);
         host.world.instance_roles.insert(
             handle,
@@ -2077,6 +2099,7 @@ impl Live {
                 .map(|entry| ProviderRow::pin(&head, target.plan.header.lineage, entry))
                 .collect();
             let cached = Foreign {
+                space: address.space,
                 head: Arc::downgrade(&head),
                 program: provider.clone(),
                 identity: identity.clone(),
@@ -2084,14 +2107,13 @@ impl Live {
                 expiry: nested.provider_expiry,
                 exports: prepared.then_some(exports),
                 rows,
+                complete: nested.complete.clone(),
                 policy: nested.policy.clone(),
                 classes,
                 members: entries,
             };
-            self.notes.foreign.borrow_mut().insert(
-                (peer.id, address.space, id, reader.hash(), interface),
-                cached,
-            );
+            let key = (peer.id, handle, reader.hash(), interface);
+            self.notes.foreign.borrow_mut().insert(key, cached);
         }
         if !spread
             && (!prepared || queried)
@@ -4199,7 +4221,6 @@ pub(super) struct Effects {
         Option<commonfabric_core_store::schema::Value>,
         commonfabric_core_kernel::FactoredLabel,
     )>,
-    pub issue_failure: Option<commonfabric_core_store::schema::outcome::ReasonClass>,
     pub external: BTreeMap<Id, commonfabric_core_store::instances::ExternalInstance>,
     pub basis: Vec<commonfabric_core_store::log::RemoteBasisEntry>,
     pub removed_owners: Vec<Id>,
@@ -4862,11 +4883,7 @@ impl Child {
             &mut bindings,
             actor,
             classes,
-            |classes, label| {
-                classes
-                    .stage_class(label)
-                    .map_err(|_| crate::protocol::ReasonClass::Policy.into())
-            },
+            |classes, label| classes.stage_class(label).map_err(Into::into),
         )
         .ok()?;
         // DATA-32 admits first rows only in public lists with public fields.
@@ -4942,19 +4959,24 @@ pub(super) fn capture(
     origins: &pattern::Origins,
     labels: &mut LabelDictionary,
     class: impl Fn(&commonfabric_core_kernel::FactoredLabel) -> Option<u32>,
-) -> HostResult<Child> {
+) -> Result<Child, pattern::CaptureError> {
+    use pattern::CaptureError;
     let Change::CreateInstance { target, instance } = &entry.change else {
-        return Err("Missing application".into());
+        return Err(CaptureError::fault("Missing application"));
     };
     let Value::Reference(Reference::Pattern { use_id, bindings }) = &*target.value else {
-        return Err("Missing configuration".into());
+        return Err(CaptureError::fault("Missing configuration"));
     };
     let commonfabric_core_exec::runtime::Destination::Instance(site) = entry.destination else {
-        return Err("Missing creation site".into());
+        return Err(CaptureError::fault("Missing creation site"));
     };
-    let site = installed.plan.sub_plans.get(&site).ok_or("Missing site")?;
+    let site = installed
+        .plan
+        .sub_plans
+        .get(&site)
+        .ok_or_else(|| CaptureError::fault("Missing site"))?;
     let SubPlanTarget::Reference { interface } = site.target else {
-        return Err("Static target".into());
+        return Err(CaptureError::fault("Static target"));
     };
     // The creator supplies the inputs of its contract. The reference has the others.
     let supplied = &installed.plan.interface.requires[&interface].inputs;
@@ -4962,11 +4984,10 @@ pub(super) fn capture(
     let bound = bound.filter(|(input, _)| !supplied.contains_key(&ExportFieldId(input.0)));
     let own = (&**installed.plan, frame.instance);
     let origin = origins.find(*use_id, &bound.collect(), own);
-    let origin = origin.ok_or("Unknown configuration")?;
-    let host = Program::load(live, installed).ok_or("Missing host")?;
+    let origin = origin.ok_or(CaptureError::Invalid)?;
+    let host = Program::read(live, installed).map_err(CaptureError::fault)?;
     let mut patterns = pattern::Patterns::default();
-    let child = patterns.find(live, peer, &origin);
-    let child = child.ok_or("Unavailable configuration")?;
+    let child = patterns.resolve(live, peer, &origin)?;
     let child = child.declaration();
     let mut endpoints = BTreeMap::new();
     for (&input, v) in bindings {
@@ -4980,18 +5001,18 @@ pub(super) fn capture(
         if entry.bound_verbs.contains_key(&id) {
             continue;
         }
-        // `find` has checked the instances that the reference itself binds.
-        if !origin.bindings.contains_key(&input) && !patterns.fits(live, peer, &child, input, v) {
-            return Err("Unusable instance".into());
+        // `resolve` has checked the instances that the reference itself binds.
+        if !origin.bindings.contains_key(&input) {
+            patterns.fits(live, peer, &child, input, v)?;
         }
         let provider = live.instance_plan(peer, *id.as_bytes(), None);
-        endpoints.insert(id, provider.ok_or("Missing provider")?.hash);
+        endpoints.insert(id, provider.ok_or(CaptureError::Gone)?.hash);
     }
     let class = |shape: &_| -> HostResult<u32> {
         class(shape).ok_or_else(|| "Missing capture label".into())
     };
     if target.label != entry.label || instance.label != entry.label {
-        return Err("Inconsistent instance label".into());
+        return Err(CaptureError::fault("Inconsistent instance label"));
     }
     let captured = frame.capture(
         &host.declaration(),
@@ -5005,11 +5026,12 @@ pub(super) fn capture(
         label: class(
             labels
                 .resolve(&instance.label)
-                .map_err(|_| "Missing instance label")?,
-        )?,
+                .map_err(CaptureError::fault)?,
+        )
+        .map_err(CaptureError::fault)?,
         plan: child.plan.executable().clone(),
         instance: captured.instance,
-        places: places(&child, &captured.inputs)?,
+        places: places(&child, &captured.inputs).map_err(pattern::CaptureError::Fault)?,
         bindings: captured.inputs,
         rows: Default::default(),
         paths: paths(&child),
@@ -8263,13 +8285,7 @@ export default Page;
                     // after the first shelf contributes its cached position.
                     let (_, first) = cached
                         .iter()
-                        .min_by_key(|((_, space, instance, ..), _)| {
-                            commonfabric_core_store::instances::ExternalInstance {
-                                space: *space,
-                                instance: *instance,
-                            }
-                            .handle()
-                        })
+                        .min_by_key(|((_, handle, ..), _)| *handle)
                         .unwrap();
                     first
                         .exports
@@ -8787,6 +8803,44 @@ export const App = pattern((s: PatternState<Counter>) => ({
     assert_eq!(
         declaration_name(&child_plan, &compiled.updated_lock),
         Some("entry#Button")
+    );
+    // 5. A pattern that has only the view it draws, chosen by a handler.
+    let chosen = r#"
+import {UI, pattern, handler, type Default, type JSX, type PatternRef, type PatternState} from "@commonfabric/pattern-language";
+type Fixed = PatternRef<{}, {[UI]: JSX.Element}>;
+interface State { kinds: Default<{ kind: Fixed }[], []> }
+const Rule = pattern((_: PatternState<{}>) => ({ [UI]: <i>a rule</i> }));
+const Help = pattern((_: PatternState<{}>) => ({ [UI]: <b>some help</b> }));
+const add = handler<void, State>((_, s) => {
+    s.kinds.push({ kind: Rule.bind({}) });
+    s.kinds.push({ kind: Help.bind({}) });
+});
+export const App = pattern((s: PatternState<State>) => ({
+    add: add(s),
+    [UI]: <p>{s.kinds.map((k) => <k.kind />)}</p>,
+}));
+"#;
+    let response = compile_in_process(&CompileRequest {
+        modules: [("main.tsx".into(), chosen.into())].into(),
+        ..writable_req
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("failed to compile chosen patterns: {response:?}");
+    };
+    let mut names: Vec<_> = compiled
+        .links
+        .iter()
+        .map(|link| commonfabric_core_ir::plan::decode_executable(&link.plan_bytes).unwrap())
+        .map(|plan| declaration_name(&plan, &compiled.updated_lock).map(str::to_owned))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["entry#Help", "entry#Rule"].map(|name| Some(name.to_owned()))
     );
     Ok(())
 }

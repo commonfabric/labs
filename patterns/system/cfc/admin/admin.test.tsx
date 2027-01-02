@@ -19,7 +19,7 @@ export const identity = test("grants follow profile identity", (t) => {
     writer.sends(
       project.grant,
       ({ read }) => ({ subject: read(project.profiles)[0] }),
-    ).refused("policy"),
+    ).refused("evidence"),
     owner.sees(project.names, []),
     owner.sees(project.open, true),
     owner.sends(
@@ -92,10 +92,10 @@ export const certified =
       used: { subject: { name: "" }, displayName: "" },
     });
     return [
-      writer.sends(cert.grant, undefined).refused("policy"),
-      peer.sends(cert.grant, undefined).refused("policy"),
-      owner.sends(cert.otherWriter, undefined).refused("policy"),
-      owner.sends(cert.use, undefined).refused("policy"),
+      writer.sends(cert.grant, undefined).refused("evidence"),
+      peer.sends(cert.grant, undefined).refused("evidence"),
+      owner.sends(cert.otherWriter, undefined).refused("label"),
+      owner.sends(cert.use, undefined).refused("evidence"),
       owner.sees(cert.receipt, ""),
       owner.sees(cert.roleName, "Uncertified"),
       owner.sends(cert.grant, undefined),

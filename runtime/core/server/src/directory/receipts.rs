@@ -29,6 +29,16 @@ use commonfabric_core_store::{
     schema::Value,
 };
 
+/// Checks the envelope shared by all space verbs, including a revocation
+/// that a fenced space cannot yet commit.
+pub(super) fn valid_space_event(event: &EventMessage) -> bool {
+    event.plan.is_none_or(|hash| hash == super::views::plan().0)
+        && event.owning_row.is_none()
+        && event.dependencies.is_empty()
+        && event.client_event_id.len() >= 16
+        && matches!(event.session_values.as_slice(), [] | [0, 0, 0, 0])
+}
+
 pub(super) enum BranchOutcome {
     Install(Installation),
     Removal(u64, call::Outcome),
@@ -427,11 +437,11 @@ impl Live {
 
     // RULING-PENDING(IDENT-26) Recover the original creation label
     // for retries and outcome queries, independently of the new session.
-    pub(super) fn space_observation(
+    pub(super) fn space_observation<R: call::Redact>(
         &self,
         peer: &Peer,
         handler: u32,
-        receipt: &mut call::Outcome,
+        receipt: &mut call::Outcome<R>,
     ) -> HostResult<()> {
         if !peer
             .verified
@@ -523,14 +533,14 @@ impl Live {
                     return Ok(self.undisclosed(key));
                 }
                 receipt.generation = self.generation;
-                return Ok(SettledState::Found(*receipt));
+                return Ok(SettledState::Found((*receipt).into()));
             }
             Some(BranchOutcome::Removal(id, mut receipt)) => {
                 if !self.can_read_branch_receipt(peer, id) {
                     return Ok(self.undisclosed(key));
                 }
                 receipt.generation = self.generation;
-                return Ok(SettledState::Found(receipt));
+                return Ok(SettledState::Found(receipt.into()));
             }
             Some(BranchOutcome::Install(receipt)) => Some(receipt),
             None => None,
@@ -587,7 +597,8 @@ impl Live {
                     })
                 }
                 Err(AdminError::Save(reason)) => Some(call::Disposition::Refused {
-                    reason: call::Reason::new(reason.class()),
+                    reason: call::Reason::from_class(reason.class())
+                        .ok_or("Missing installation refusal")?,
                 }),
                 Ok(None) => None,
                 Err(AdminError::Refused(_)) => Some(call::Disposition::Undisclosed),
@@ -604,7 +615,7 @@ impl Live {
                 };
                 peer.verified
                     .bind_observation(&mut receipt, Default::default());
-                return Ok(SettledState::Found(receipt));
+                return Ok(SettledState::Found(receipt.into()));
             }
         }
         if let Some(handler) = self.space_handler(key.target)
@@ -620,7 +631,7 @@ impl Live {
                 receipt.disposition = call::Disposition::Undisclosed;
             }
             self.space_observation(peer, handler, &mut receipt)?;
-            return Ok(SettledState::Found(receipt));
+            return Ok(SettledState::Found(receipt.into()));
         }
         let mut state =
             self.application
@@ -664,7 +675,7 @@ impl Live {
                         None,
                     )?;
                 }
-                return Ok(SettledState::Found(receipt));
+                return Ok(SettledState::Found(receipt.into()));
             }
             return Ok(self.not_recorded(trimmed_before_ms));
         }
@@ -731,12 +742,7 @@ impl Live {
         verb: SpaceVerbId,
         presented: Option<Presentation>,
     ) -> HostResult<(Outcome, Option<bool>)> {
-        if m.plan.is_some_and(|hash| hash != super::views::plan().0)
-            || m.owning_row.is_some()
-            || !m.dependencies.is_empty()
-            || m.client_event_id.len() < 16
-            || !matches!(m.session_values.as_slice(), [] | [0, 0, 0, 0])
-        {
+        if !valid_space_event(m) {
             return Ok((rejected(ReasonClass::Invalid), None));
         }
         let actor = peer.session.principal;
@@ -748,7 +754,7 @@ impl Live {
                 .branch_receipt(actor, id, &m.client_event_id)
                 .map_err(|_| "Cannot read branch receipt")?
             {
-                return Ok((Outcome::Receipt(Box::new(r)), None));
+                return Ok((Outcome::receipt(r), None));
             }
         } else if verb != SpaceVerbId::Redeem
             && let Some(r) = self.core.store().space_receipt(
@@ -757,7 +763,7 @@ impl Live {
                 &m.client_event_id,
             )?
         {
-            return Ok((Outcome::Receipt(Box::new(r)), None));
+            return Ok((Outcome::receipt(r), None));
         }
         let guarded = branch.is_none() && matches!(m.handler, 1..=8 | 19 | 20);
         let previous = guarded
@@ -785,7 +791,12 @@ impl Live {
                 return Err(e.into());
             }
             Err(e) => {
+                let reason = match &e {
+                    AdminError::Denied(reason) => Some(reason.clone()),
+                    _ => None,
+                };
                 let class = match e {
+                    AdminError::Denied(reason) => reason.class(),
                     // Nothing of the commit remains (STORE-83).
                     AdminError::Store(_) | AdminError::History(history::Error::Store(_)) => {
                         ReasonClass::Budget
@@ -797,6 +808,9 @@ impl Live {
                     ) => ReasonClass::Unavailable,
                     _ => ReasonClass::Guard,
                 };
+                let reason = reason
+                    .or_else(|| call::Reason::from_class(class))
+                    .ok_or("Missing space refusal")?;
                 // Nothing is recorded for a provider that cannot be read, so
                 // the client can send the same event again.
                 if class == ReasonClass::Unavailable && !self.notes.busy_sources.borrow().is_empty()
@@ -810,7 +824,7 @@ impl Live {
                     || repeated
                     || matches!(class, ReasonClass::Invalid | ReasonClass::NotFound)
                 {
-                    return Ok((rejected(class), previous));
+                    return Ok((Outcome::rejected(reason), previous));
                 }
                 let recorded = self.core.store().space_receipt(
                     actor,
@@ -831,7 +845,7 @@ impl Live {
                         },
                         peer.verified.invocation_proof(m),
                     );
-                    let refusal = self.core.refuse(actor, verb, class, now() as i64);
+                    let refusal = self.core.refuse_reason(actor, verb, reason, now() as i64);
                     self.core.set_call(None);
                     refusal?
                 }
@@ -850,7 +864,7 @@ impl Live {
             }
         }
         self.position = positions.space_position + 1;
-        Ok((Outcome::Receipt(Box::new(receipt)), previous))
+        Ok((Outcome::receipt(receipt), previous))
     }
 
     fn execute_space(
@@ -930,10 +944,8 @@ impl Live {
                             time,
                         )?;
                         if let call::Disposition::Refused { reason } = &mut receipt.disposition {
-                            *reason = call::Reason::detailed(call::Detail::Limit {
-                                limit: call::Limit::DelegationLifetimeMs,
-                                value,
-                            });
+                            *reason =
+                                call::Reason::limited(call::Limit::DelegationLifetimeMs, value);
                         }
                         return Ok(receipt);
                     }
@@ -948,15 +960,7 @@ impl Live {
                     )?)
                 } else {
                     let proof = Revocation::decode(bytes).map_err(|_| invalid)?;
-                    // The issuer can sign a revocation for another session to
-                    // deliver. A device signature needs its representing chain.
-                    let chain = if commonfabric_core_identity::did_from_public_key(&proof.key)
-                        == proof.issuer
-                    {
-                        &[][..]
-                    } else {
-                        peer.verified.chain()
-                    };
+                    let chain = peer.revocation_chain(&proof);
                     if proof.issuer.digest() != actor.0
                         || proof.verify(chain, time as u64, |_| false).is_err()
                     {
@@ -1018,18 +1022,15 @@ impl Live {
                 let class = if target.is_none() {
                     if let Some(floor) = &floor {
                         let labels =
-                            commonfabric_core_store::labels::LabelStore::open(self.core.store())
-                                .map_err(|_| ReasonClass::Policy)?;
-                        let shape = labels
-                            .class_shape(existing.unwrap_or(0))
-                            .ok_or(ReasonClass::Policy)?;
+                            commonfabric_core_store::labels::LabelStore::open(self.core.store())?;
+                        let shape = labels.class_shape(existing.unwrap_or(0)).ok_or(
+                            commonfabric_core_store::binding::Error::Format("binding label"),
+                        )?;
                         let label = commonfabric_core_kernel::Label {
                             confidentiality: shape.confidentiality().to_vec(),
                             ..Default::default()
                         };
-                        if !commonfabric_core_kernel::can_write(floor, &label) {
-                            return Err(ReasonClass::Policy.into());
-                        }
+                        super::admin::check_bound(Some(floor), &label)?;
                     }
                     existing
                 } else if let Some(floor) = floor {

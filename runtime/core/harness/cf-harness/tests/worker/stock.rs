@@ -208,6 +208,8 @@ enum Scenario {
     Limit,
     Gateway,
     Canceled,
+    /// Each task starts a run, and the first run adds a task.
+    Chained,
     /// The profile admits only what everyone can read.
     PublicProfile,
     /// The topic decides which profile the request names.
@@ -313,6 +315,13 @@ async fn per_user_agent_issues_on_demand() {
 #[tokio::test]
 async fn reads_collection_by_handle_and_refuses_unavailable_row() {
     run_stock(Scenario::Inputs).await;
+}
+
+/// The harness states the count of its request when it opens a session, so the
+/// run that it causes is one step further from the person's act (VIEW-70).
+#[tokio::test]
+async fn a_run_counts_on_from_the_request_of_the_run_that_caused_it() {
+    run_stock(Scenario::Chained).await;
 }
 
 // The model learns both opaque handles only from this turn's prompt.
@@ -550,7 +559,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             | Scenario::PrivateKey
     );
     let request = match scenario {
-        Scenario::Inputs => r#"const run=s.tasks.map(task=>{
+        Scenario::Inputs | Scenario::Chained => r#"const run=s.tasks.map(task=>{
  const answer=agent<{answer:string}>({prompt:["Summarize",task.text,task.text+"!"],inputs:{list:s.tasks,task:task},progress:true,ceiling:[]});
  return {pending:answer.pending};});"#.to_owned(),
         Scenario::AboveCeiling => r#"const task=s.notes.at(0);
@@ -572,7 +581,8 @@ export const Work=pattern((s:PatternState<State>)=>{
             format!(r#"const run=agent<{result}>({{prompt:["Summarize",{command},s.command+"!"],inputs:{{list:s.tasks}},progress:true{options}}});"#)
         }
     };
-    let follow = !per_user && scenario != Scenario::Inputs;
+    let each_task = matches!(scenario, Scenario::Inputs | Scenario::Chained);
+    let follow = !per_user && !each_task;
     let source = source
         .replace("FOLLOW_OUTPUT", if follow { "follow" } else { "" })
         .replace(
@@ -698,7 +708,7 @@ const save="#)
         task.await.unwrap().unwrap();
         return;
     }
-    if scenario != Scenario::Inputs {
+    if !each_task {
         assert_eq!(fields(&pending)["1"], true, "{pending}");
     }
     let saved = owner.read(&view("saved"), Read::default()).await.unwrap();
@@ -717,6 +727,10 @@ const save="#)
         .iter()
         .find_map(|edit| edit["fields"].as_object())
         .unwrap();
+    if scenario == Scenario::Private {
+        // The count belongs to the request even when the result is private.
+        assert_eq!(asked["hops"], 1);
+    }
     let inputs: Json = serde_json::from_str(asked["inputs"].as_str().unwrap()).unwrap();
     assert!(inputs["list"]["collection"].is_number());
     assert!(inputs["list"]["instance"].is_string());
@@ -795,7 +809,7 @@ const save="#)
     // other writer gets the answer for a request that does not exist (DATA-61).
     for (signer, issuer, open, class) in [
         (3, 4, true, ReasonClass::NotFound),
-        (2, 1, false, ReasonClass::Policy),
+        (2, 1, false, ReasonClass::Label),
     ] {
         let mut denied = if open {
             writes_openly(dir, addr, signer, issuer).await
@@ -830,6 +844,13 @@ const save="#)
     }
     if read_note {
         steps.insert(0, calls("notes", json!({})));
+    }
+    if scenario == Scenario::Chained {
+        steps = vec![
+            calls("add", json!({"text":"next"})),
+            held(says("finished")),
+            held(says("finished")),
+        ];
     }
     let change = matches!(
         scenario,
@@ -881,12 +902,10 @@ const save="#)
         World::new(steps, accepts)
     };
     let endpoint = std::mem::take(&mut world.profile.providers);
-    if composed {
-        world.profile.enforcement = if scenario == Scenario::Observed {
-            EnforcementMode::Observe
-        } else {
-            EnforcementMode::EnforceExplicit
-        };
+    if scenario == Scenario::Observed {
+        world.profile.enforcement = EnforcementMode::Observe;
+    } else if composed {
+        world.profile.enforcement = EnforcementMode::EnforceExplicit;
     }
 
     let app = commonfabric_core_client::at(
@@ -904,6 +923,8 @@ const save="#)
         &app,
         if scenario == Scenario::Private {
             &["send", "notes", "fabric_read", "share", "hide"]
+        } else if scenario == Scenario::Chained {
+            &["add", "notes", "fabric_read"]
         } else {
             &["send", "notes", "fabric_read"]
         },
@@ -956,6 +977,40 @@ const save="#)
     let mut stream = owner.follow_handle(&run, Read::default()).await.unwrap();
     let serving = world.serve_command(command);
     use commonfabric_core_client::{TypedEdit, TypedValue as V};
+    if scenario == Scenario::Chained {
+        let mut listed = worker
+            .follow_handle(&requests, Read::default())
+            .await
+            .unwrap();
+        let counts = timeout(LIMIT, async {
+            let mut counts = std::collections::BTreeMap::new();
+            while counts.len() < 2 {
+                let delivery = listed.next().await.unwrap();
+                for edit in delivery.changes.into_values().flatten() {
+                    if let TypedEdit::Update(row) = edit {
+                        for field in row.fields {
+                            if field.field_id == 22
+                                && let Some(V::Int(hops)) = field.value
+                            {
+                                counts.insert(hex::encode(row.id), hops);
+                            }
+                        }
+                    }
+                }
+            }
+            counts
+        })
+        .await
+        .expect("the run causes a second request");
+        assert_eq!(counts[id], 1);
+        for (request, hops) in counts {
+            assert_eq!(hops, if request == id { 1 } else { 2 });
+        }
+        drop((listed, stream, serving, worker, owner));
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        return;
+    }
     if matches!(scenario, Scenario::Limit | Scenario::Gateway) {
         let class = if scenario == Scenario::Limit {
             AgentFailure::Limit
@@ -1261,8 +1316,7 @@ const save="#)
         );
         let shared = owner.read(&view("shared"), Read::default()).await.unwrap();
         assert!(!shared.to_string().contains("private pepper"), "{shared}");
-        // The server reports this refused append as a policy decision.
-        world.refused(3, r#"\"class\":\"policy\""#);
+        world.refused(3, r#"\"class\":\"label\""#);
     }
     if read_note {
         assert_eq!(

@@ -8,14 +8,14 @@ use commonfabric_core_exec::{
     eval::{EventAllocations, EventOrigin},
     members::Member,
     runtime::{
-        Run, Staged,
+        Run, Staged, Together, admit_calls, caused_by,
         collaborative::{TextWrite, durable},
     },
 };
 use commonfabric_core_ir::collaborative::{
     Change as Replacement, Edit as Mapping, Error as Invalid,
 };
-use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
 use std::{cell::RefCell, collections::VecDeque};
 
 pub(super) struct Edit<'a> {
@@ -127,6 +127,19 @@ impl std::fmt::Display for NewClasses {
 
 impl std::error::Error for NewClasses {}
 
+/// What decided an event whose handlers were not all checked against it. The space runs
+/// the event again with this label ([`Together`]).
+#[derive(Debug)]
+pub(super) struct Decided(pub FactoredLabel);
+
+impl std::fmt::Display for Decided {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("A called handler read more than its caller")
+    }
+}
+
+impl std::error::Error for Decided {}
+
 impl Edits {
     /// Stages a defaulted singleton on its first edit. The history writer
     /// needs the same predecessor and labels that the viewer received.
@@ -165,12 +178,10 @@ impl Edits {
     ) -> HostResult<()> {
         let mut reordered = BTreeSet::new();
         for entry in &run.changes {
-            if !world.scoped_fields.is_empty() {
-                if let Change::Set(row, field, _) = &entry.change {
-                    self.written.insert((row.clone(), *field));
-                } else {
-                    self.structural = true;
-                }
+            if let Change::Set(row, field, _) = &entry.change {
+                self.written.insert((row.clone(), *field));
+            } else {
+                self.structural = true;
             }
             if entry.text.is_some() || matches!(&entry.change, Change::Create(..)) {
                 self.text.push(entry.clone());
@@ -369,11 +380,12 @@ impl Edits {
                 .row_order
                 .get(&row_key)
                 .map(|(n, _)| n.to_be_bytes().to_vec());
-            let mut prior = std::mem::take(&mut row.fields);
+            row.rewrite(&plan.relations[&r], initial.contains_key(&row_key));
             for (field, value) in &data.fields {
                 // A borrowed value must not become local state when a
                 // handler updates another field of the same singleton.
                 if state.external(r, *field) {
+                    row.fields.remove(&field.0);
                     row.field_labels.remove(&field.0);
                     continue;
                 }
@@ -381,26 +393,15 @@ impl Edits {
                     relation: r,
                     field: *field,
                 };
+                let written = self.written.contains(&(row_key.clone(), *field));
                 if let Some(scope) = plan.interface.field_scopes.get(&column) {
                     let def = &plan.relations[&r].fields[field];
                     // The shared occurrence stores only the declared default.
-                    let constant = def.default.ok_or("Missing occurrence default")?;
-                    let Constant::Value {
-                        value: constant, ..
-                    } = &plan.constants[constant.0 as usize]
-                    else {
-                        return Err("Invalid occurrence default".into());
-                    };
-                    let default = commonfabric_core_exec::eval::constant_datum(
-                        constant,
-                        &dictionary.public(),
-                    );
-                    let default = checked(client::encode_field(plan, def.ty.ty, &default))?;
-                    let written = self.written.contains(&(row_key.clone(), *field));
+                    let default = checked(columns::default(plan, def))?;
                     if written || initial.contains_key(&row_key) {
                         let value = commonfabric_core_store::instances::Labeled {
                             label: resolve(&value.label)?,
-                            value: checked(client::encode_field(plan, def.ty.ty, value))?,
+                            value: checked(columns::encode(plan, def, value))?,
                         };
                         // Everyone reads the default, so a new row that has it
                         // needs no value of its creator.
@@ -438,23 +439,28 @@ impl Edits {
                             _ => return Err("Unbound occurrence field".into()),
                         }
                     }
-                    row.fields.insert(field.0, default);
-                    row.field_labels.insert(field.0, row.labels.existence);
+                    let stored = (&mut row.fields, &mut row.field_labels);
+                    let existence = row.labels.existence;
+                    columns::share(
+                        (*field, def),
+                        stored,
+                        &mut row.reference_labels,
+                        default,
+                        existence,
+                    );
                     continue;
                 }
-                // This run could not resolve the stored pattern. It keeps it with
-                // its label. A handler cannot read or write such a value.
-                if client::unresolved(plan, &column, value)
-                    && let Some(stored) = prior.remove(&field.0)
+                // The event may have read less than is stored: it reads a
+                // reference to a removed row as absent (DATA-15) and may
+                // lack the pattern a stored reference names (DATA-72).
+                if !written && row.has_stored(field.0, plan.relations[&r].fields[field].ty.optional)
                 {
-                    row.fields.insert(field.0, stored);
                     continue;
                 }
                 // Stage ordinary columns first. Each text edit consumes its
                 // predecessor's string, including a row created in this run.
                 let value = if edits.contains(&(&row_key, *field)) {
-                    if let Some(previous) = prior.remove(&field.0) {
-                        row.fields.insert(field.0, previous);
+                    if row.fields.contains_key(&field.0) {
                         continue;
                     }
                     initial
@@ -464,6 +470,8 @@ impl Edits {
                 } else {
                     value
                 };
+                row.fields.remove(&field.0);
+                row.reference_labels.remove(&field.0);
                 row.field_labels.insert(field.0, resolve(&value.label)?);
                 if !matches!(*value.value, Value::Undefined) {
                     row.fields.insert(
@@ -630,43 +638,52 @@ fn sends(
 impl Transaction<'_, '_> {
     /// Runs the member calls of `run`, and those that they cause. Returns the
     /// tab's values that they left, or the disposition of an event that it
-    /// refuses.
+    /// refuses. `together` has the run of the event's own handler. What `viewer`
+    /// learns of the outcome joins `observation`.
     ///
     /// A called verb runs in the tab of its caller. It reads the session fields
     /// that the server holds for the member, under those in `carried`, which the
     /// browser holds. No row of the store has what it changes there (CLIENT-54).
     /// The evaluator checks each write without a gesture (T-LABEL-38).
+    #[allow(clippy::too_many_arguments)]
     pub fn deliver(
         &self,
         worlds: &mut Worlds,
         (root, parent): (PlanHash, Participant),
-        run: Run,
+        (run, mut together): (Run, Together),
+        decided: Option<&FactoredLabel>,
         carried: Option<&columns::Carried>,
+        (viewer, observation): (&Clearance, &mut Option<ObservationLabel>),
         budget: u64,
         result: &mut EventOverlay,
-    ) -> HostResult<Result<Vec<Left>, Disposition>> {
+    ) -> HostResult<Delivery> {
+        let mut hidden = false;
         let host = self.host;
         let actor = self.request.session;
         let root = (self.request.target.instance, root);
         let mut participants = BTreeMap::from([(root, parent)]);
-        let mut fuel = budget
-            .checked_sub(run.fuel_used)
-            .ok_or("Member fuel exhausted")?;
+        // Without fuel the first step is refused, with its label.
+        let mut fuel = budget.saturating_sub(run.fuel_used.max(1));
         let mut pending = VecDeque::from_iter(sends(root, run));
         while let Some((hash, entry)) = pending.pop_front() {
             let reader = host.assets.entries[&hash.1].installed.verified();
             let Change::SendMember(target, interface, _, _) = &entry.change else {
                 continue;
             };
-            let Value::Reference(Reference::Handle(instance)) = *target.value else {
-                return Err("Invalid member handle".into());
+            let stopped = |error: commonfabric_core_exec::Refusal| {
+                Delivery::stopped(hidden, error.disposition())
             };
-            let plan = host
+            let Value::Reference(Reference::Handle(instance)) = *target.value else {
+                return Ok(stopped(commonfabric_core_exec::Refusal::InvalidInput));
+            };
+            let Some(plan) = host
                 .routes
                 .get(&(hash.0, *interface, instance))
                 .copied()
                 .flatten()
-                .ok_or("Unknown member")?;
+            else {
+                return Ok(stopped(commonfabric_core_exec::Refusal::Missing));
+            };
             let provider = host
                 .assets
                 .installed_plan(plan)
@@ -725,7 +742,7 @@ impl Transaction<'_, '_> {
                         dictionary,
                     );
                     if brought.is_none() {
-                        return Ok(Err(refused(ReasonClass::Invalid)));
+                        return Ok(Delivery::stopped(hidden, refused(ReasonClass::Invalid)));
                     }
                     tab.expect(host.session_lists(actor.id, destination, Some(self.overlay)));
                 }
@@ -737,14 +754,24 @@ impl Transaction<'_, '_> {
                 participants.insert(destination, participant);
             }
             let source = &mut participants.get_mut(&hash).unwrap().projection.dictionary;
-            let (handler, argument) = checked(
-                Member { instance, plan }.resolve_send(&reader, &provider, &entry, source),
-            )?;
+            let (handler, argument) = match (Member { instance, plan })
+                .resolve_send(&reader, &provider, &entry, source)
+            {
+                Ok(arguments) => arguments,
+                Err(error) => return Ok(stopped(error)),
+            };
+            // What chose the receiver also decides why a call fails.
+            let told = observed(source, viewer, &argument.label);
+            let mut learned = |more| {
+                let own = observation.take();
+                *observation = joined(own, more);
+            };
             let person = role(actor.principal, &host.roots.roles);
             if definition.interface.owner_handlers.contains(&handler) && person != Some(Role::Owner)
             {
                 let class = ReasonClass::missing_role(person, Role::Owner);
-                return Ok(Err(refused(class)));
+                learned(told);
+                return Ok(Delivery::stopped(hidden, refused(class)));
             }
             let mut target = participants.remove(&destination).unwrap();
             let projection = &mut target.projection;
@@ -752,14 +779,24 @@ impl Transaction<'_, '_> {
             let argument = if destination == hash {
                 argument
             } else {
-                checked(transfer(
+                match transfer(
                     &argument,
                     &participants[&hash].projection.dictionary,
                     dictionary,
-                ))?
+                ) {
+                    Ok(argument) => argument,
+                    Err(error) => return Ok(stopped(error)),
+                }
             };
-            let (mut session, display) =
-                checked(policy.session(&host.browser(actor), 0, dictionary))?;
+            let connection = host.browser(actor);
+            let (mut session, actor_display) = checked(policy.session(&connection, 0, dictionary))?;
+            let display = checked(super::told(
+                &policy,
+                host.roots.limit(actor),
+                &connection,
+                dictionary,
+            ))?
+            .unwrap_or(actor_display);
             if let Some(directory) = &host.installations[&policy.instance].selection.directory {
                 session.bind_owner(subject(directory.creator).as_str().into());
             }
@@ -767,6 +804,7 @@ impl Transaction<'_, '_> {
                 session.bind_session_key(auth.signer().as_str().into());
             }
             let world = &mut projection.world;
+            admit_calls(definition, handler, world, dictionary)?;
             let bindings = Default::default();
             let authority = Default::default();
             let mut evaluator = Evaluator::new(
@@ -779,24 +817,42 @@ impl Transaction<'_, '_> {
             );
             evaluator.origin = EventOrigin::Engine;
             evaluator.allocations = Some(self.allocations);
+            let trigger = caused_by(&argument.label, dictionary)?;
+            evaluator.trigger = Some(&trigger);
+            let decided = decided.map(|label| dictionary.intern(label.clone()));
+            let decided = decided.transpose()?;
+            evaluator.together = decided.as_ref();
             if !target.tab.may_name(&evaluator, dictionary) {
-                return Ok(Err(refused(ReasonClass::NotFound)));
+                learned(told);
+                return Ok(Delivery::stopped(hidden, refused(ReasonClass::NotFound)));
             }
             let handler_def = &definition.handlers[&handler];
             let mut args = vec![argument];
             for &id in handler_def.state.values() {
-                args.push(checked(evaluator.input(id, dictionary))?);
+                match evaluator.input(id, dictionary) {
+                    Ok(input) => args.push(input),
+                    Err(error) => return Ok(stopped(error)),
+                }
             }
-            let mut next = checked(evaluator.run_handler(
+            let (execution, outcome) = evaluator.invoke_labeled(
                 handler,
                 args,
                 self.request.ingress(),
                 dictionary,
                 fuel,
-            ))?;
-            fuel = fuel
-                .checked_sub(next.fuel_used.max(1))
-                .ok_or("Member fuel exhausted")?;
+                &display,
+            );
+            learned(outcome);
+            let mut next = match execution {
+                Ok((next, disposition)) => {
+                    hidden |= matches!(disposition, Disposition::Undisclosed);
+                    next
+                }
+                Err(disposition) => {
+                    return Ok(Delivery::stopped(hidden, disposition));
+                }
+            };
+            fuel = fuel.saturating_sub(next.fuel_used.max(1));
             // An event names each value that the tab has changed, unless the browser
             // is of an earlier build.
             let sessions = &host.roots.sessions;
@@ -804,23 +860,32 @@ impl Transaction<'_, '_> {
             let held = host.browser_holds(actor.id, destination.0, plan);
             let owner = (destination.0, policy.partition);
             if carried.is_some() && target.tab.lacks(definition, owner, &next, held, named) {
-                return Ok(Err(refused(ReasonClass::Unavailable)));
+                return Ok(Delivery::stopped(hidden, refused(ReasonClass::Unavailable)));
             }
             if client::tab_lists::leaves_row(definition, &next) {
-                return Ok(Err(refused(ReasonClass::Invalid)));
+                return Ok(Delivery::stopped(hidden, refused(ReasonClass::Invalid)));
             }
             let space = &host.roots.space;
             if let Some(disposition) =
                 next.refuse_foreign_files(space, definition, &display, dictionary)
             {
-                return Ok(Err(disposition));
+                return Ok(Delivery::stopped(hidden, disposition));
             }
+            together.ran(&next, dictionary)?;
             let left = target.tab.record(definition, handler, &mut next, |_| false);
             let partition = policy.partition.to_le_bytes();
             commonfabric_core_exec::runtime::apply_rows(world, left, &partition);
             target.edits.apply(world, policy.partition, &next, None)?;
             participants.insert(destination, target);
             pending.extend(sends(destination, next));
+        }
+        let root = participants.get_mut(&root).unwrap();
+        if let Some(more) = together.missing(&mut root.projection.dictionary)? {
+            // The second run gives every handler the label of all of them.
+            return Err(match decided {
+                None => Decided(more).into(),
+                Some(_) => "A change does not carry what the event's handlers read".into(),
+            });
         }
         let mut left = Vec::new();
         for (&(instance, hash), participant) in &mut participants {
@@ -832,7 +897,9 @@ impl Transaction<'_, '_> {
             let labels = &mut projection.dictionary;
             match host.left_in_tab(actor, instance, &plan, tab, world, labels)? {
                 Ok(of_instance) => left.push(of_instance),
-                Err(class) if carried.is_some() => return Ok(Err(refused(class))),
+                Err(class) if carried.is_some() => {
+                    return Ok(Delivery::stopped(hidden, refused(class)));
+                }
                 Err(_) => {}
             }
         }
@@ -850,7 +917,7 @@ impl Transaction<'_, '_> {
         if !new.is_empty() {
             return Err(NewClasses(new).into());
         }
-        Ok(Ok(left))
+        Ok(Delivery::Applied { hidden, left })
     }
 }
 
@@ -918,6 +985,22 @@ impl BrowserBindings {
     }
 }
 
+pub(super) enum Delivery {
+    Applied { hidden: bool, left: Vec<Left> },
+    Stopped(Disposition),
+}
+
+impl Delivery {
+    /// Withholds a failure that depends on an undisclosed call.
+    fn stopped(hidden: bool, disposition: Disposition) -> Self {
+        Self::Stopped(if hidden {
+            Disposition::Undisclosed
+        } else {
+            disposition
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -931,7 +1014,7 @@ mod tests {
     fn a_handler_and_two_editors_share_one_batch_and_restore_its_range() {
         let source = r#"
 import {handler,pattern,type PatternState,type Default,type Text,type TextRange,UI} from "@commonfabric/pattern-language";
-interface Note {body:Default<Text,"abc">;mark?:TextRange}
+interface Note {body:Default<Text,"abc">;mark?:TextRange;title:Default<string,"note">}
 const stamp=handler<void,Note>((_,s)=>{
   s.mark=s.body.range(1,2,0);
   s.body.applyChanges([{from:0,to:0,insert:"!"}]);
@@ -989,6 +1072,10 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
             .unwrap()
             .values()
             .next()
+            .unwrap();
+        let mut columns = plan.relations.values().flat_map(|r| &r.fields);
+        let (&title, _) = columns
+            .find(|(_, f)| f.storage == StorageClass::Column && f.default.is_some())
             .unwrap();
         let mut boot = Bootstrap::default();
         for (&id, def) in &plan.inputs {
@@ -1112,6 +1199,12 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                             .unwrap();
                         let mut edits = Edits::default();
                         edits.apply(world, policy.partition, &run, None).unwrap();
+                        // The title reads as absent, as a reference to a removed
+                        // row does. The handler does not write it.
+                        let absent = Datum::new(Value::Undefined, dictionary.public());
+                        for row in world.rows.values_mut() {
+                            row.fields.insert(title, absent.clone());
+                        }
                         edits
                             .persist_rows(
                                 &RowContext {
@@ -1163,6 +1256,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                 assert_eq!(text::version(snapshot, target)?, 3);
                 let row = snapshot.get(target.relation, &target.row)?.unwrap();
                 assert_eq!(row.fields[&target.field], Stored::Text(b"!ABabc".to_vec()));
+                assert_eq!(row.fields[&title.0], Stored::Text(b"note".to_vec()));
                 let positions = text::anchors(snapshot, target)?;
                 assert_eq!(
                     positions.iter().map(|a| a.offset).collect::<Vec<_>>(),
@@ -1239,6 +1333,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
             policy: &policy,
             identity: host.identity.as_ref().unwrap(),
             revisions: &host.revisions,
+            reshaped: &host.reshaped,
             store: &store,
         };
         let mut dictionary = LabelDictionary::default();

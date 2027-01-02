@@ -376,7 +376,14 @@ impl<'a> Frame<'a> {
     ) -> Result<(), Refusal> {
         let (commands, children) = (self.output.commands.len(), self.children.len());
         match self.draw(source, address.clone(), slot, owner, depth) {
-            Err(Refusal::Missing | Refusal::Refused | Refusal::InvalidInput) => {}
+            Err(
+                Refusal::Missing
+                | Refusal::Unavailable
+                | Refusal::Denied(_)
+                | Refusal::Evidence
+                | Refusal::Handler
+                | Refusal::InvalidInput,
+            ) => {}
             result => return result,
         }
         self.output.commands.truncate(commands);
@@ -445,6 +452,7 @@ impl<'a> Frame<'a> {
             Slot::Application(id, bindings) => {
                 let sub = &evaluator.plan().sub_plans[id];
                 let owner = match sub.mode {
+                    SubPlanMode::NewSpace => return Err(Refusal::Missing),
                     SubPlanMode::Once => None,
                     SubPlanMode::PerRow { .. } => Some(row.ok_or(Refusal::Missing)?.id),
                 };
@@ -475,10 +483,8 @@ impl<'a> Frame<'a> {
                     };
                     if let Some(pattern) = pattern {
                         let reference = row.ok_or(Refusal::Missing)?.field(pattern)?;
-                        if !cfc::readable(reference, evaluator.session.clearance(), self.labels)
-                            .map_err(|_| Refusal::Refused)?
-                        {
-                            return Err(Refusal::Refused);
+                        if !cfc::readable(reference, evaluator.session.clearance(), self.labels)? {
+                            return Err(Refusal::Unavailable);
                         }
                         if reference.reason().is_some() {
                             self.clear(&address, old);
@@ -579,7 +585,7 @@ impl<'a> Frame<'a> {
                     let resolved = evaluator
                         .plan()
                         .member_view(*interface, *view, &verified)
-                        .map_err(|_| Refusal::Refused)?;
+                        .map_err(|_| Refusal::Unavailable)?;
                     self.providers.insert(pair, resolved);
                     resolved
                 }
@@ -591,7 +597,7 @@ impl<'a> Frame<'a> {
                 if let SubPlanTarget::Plan { hash } = target
                     && *hash != verified.hash()
                 {
-                    return Err(Refusal::Refused);
+                    return Err(Refusal::Unavailable);
                 }
                 if let SubPlanTarget::Reference { interface } =
                     evaluator.plan().sub_plans[id].target
@@ -601,7 +607,7 @@ impl<'a> Frame<'a> {
                         !plan.interface.provides.contains_key(&interface)
                     }
                 {
-                    return Err(Refusal::Refused);
+                    return Err(Refusal::Unavailable);
                 }
                 if evaluator.plan().interface.ref_outputs.contains_key(id) {
                     let output = evaluator.plan().slot_output(*id, &verified);
@@ -641,18 +647,17 @@ impl<'a> Frame<'a> {
                 .or_else(|| evaluator.plan().interface.provides.get(&interface))
                 .ok_or(Refusal::Missing)?;
             let (field, text) = self.snapshot.minimum(interface, instance)?;
-            let column = contract.outputs.get(&field).ok_or(Refusal::Refused)?;
+            let column = contract.outputs.get(&field).ok_or(Refusal::Unavailable)?;
             let mut matches = plan.interface.provides[&interface]
                 .outputs
                 .values()
                 .filter(|f| f.name.accepts(&column.name));
-            let provided = matches.next().ok_or(Refusal::Refused)?;
+            let provided = matches.next().ok_or(Refusal::Unavailable)?;
             if matches.next().is_some()
                 || plan.types[provided.ty.ty.0 as usize] != TypeDef::String
                 || evaluator.plan().types[column.ty.ty.0 as usize] != TypeDef::String
                 || !matches!(*text.value, Value::Text(_))
-                || !cfc::readable(&text, evaluator.session.clearance(), self.labels)
-                    .map_err(|_| Refusal::Refused)?
+                || !cfc::readable(&text, evaluator.session.clearance(), self.labels)?
                 || !cfc::sink_allowed(
                     &SinkClass::Text,
                     false,
@@ -662,7 +667,7 @@ impl<'a> Frame<'a> {
                     self.labels,
                 )?
             {
-                return Err(Refusal::Refused);
+                return Err(Refusal::Unavailable);
             }
             if same.and_then(|old| old.minimum.as_ref()) != Some(&text) {
                 self.clear(&address, old);
@@ -866,10 +871,8 @@ impl<'a> Frame<'a> {
             }
             _ => self.snapshot.reference(request, row, input, binding)?,
         };
-        if !cfc::readable(&value, evaluator.session.clearance(), self.labels)
-            .map_err(|_| Refusal::Refused)?
-        {
-            return Err(Refusal::Refused);
+        if !cfc::readable(&value, evaluator.session.clearance(), self.labels)? {
+            return Err(Refusal::Unavailable);
         }
         Ok(value)
     }
@@ -914,9 +917,9 @@ impl Evaluator<'_> {
             return Err(cfc::query_fault(fault.fault.clone()));
         }
         cfc::event_admitted(&run, clearance, labels)?;
-        let value = run.result.map_err(|_| Refusal::Refused)?;
-        if !cfc::readable(&value, self.session.clearance(), labels).map_err(|_| Refusal::Refused)? {
-            return Err(Refusal::Refused);
+        let value = run.result.map_err(|_| Refusal::Unavailable)?;
+        if !cfc::readable(&value, self.session.clearance(), labels)? {
+            return Err(Refusal::Unavailable);
         }
         Ok(value)
     }

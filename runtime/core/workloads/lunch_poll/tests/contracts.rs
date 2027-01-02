@@ -323,8 +323,9 @@ fn every_check_rejects_an_empty_subject_for_its_stated_reason() {
         RESTART,
         "expected 1, got 0",
     );
-    let guest_failure = format!("expected {:?}, got Accepted",
-        Outcome::Refused(commonfabric_core_abi::outcome::Reason::detailed(
+    let guest_failure = format!(
+        "expected {:?}, got Accepted",
+        Outcome::Refused(commonfabric_core_abi::outcome::ReceivedReason::detailed(
             commonfabric_core_abi::outcome::Detail::Handler(
                 "Join the poll before voting.".encode_utf16().collect()
             )

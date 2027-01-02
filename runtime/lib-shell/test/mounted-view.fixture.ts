@@ -11,6 +11,7 @@ import {
   encodeMessage,
   encodeResolution,
   type EndSession,
+  type EventOutcome,
   FrameWriter,
   joseToBeSigned,
   jws,
@@ -25,11 +26,17 @@ import {
 import { decodeSigned } from "../../client/src/trusted/interaction.ts";
 import { testDom } from "../../client/test/dom.ts";
 import { spaceDigest } from "../src/row/device-identity.ts";
+import { unsavedTexts } from "../src/row/unsaved-texts.ts";
 import { boundWelcomeBytes, recordStore } from "./device.fixture.ts";
 
 const instance = "33".repeat(32);
 const plan = "44".repeat(32);
 const none = new Uint8Array();
+
+/** What the server says about an event. */
+type Answer = EventOutcome extends infer O
+  ? O extends unknown ? Omit<O, "clientEventId"> : never
+  : never;
 
 /** Lets the work that is ready run, up to the next timers. */
 export async function turns() {
@@ -147,8 +154,10 @@ class Worker {
       failed: false,
       close: () => closed.reject(new Error("Browser core worker shut down")),
       core: {
-        deliver: () =>
+        deliver: (bytes) =>
           Promise.resolve(reply((w) => {
+            // A new session asks what the views held for the tab: nothing.
+            if (bytes[5] === 0x47) return;
             w.u64(++this.#ordinal);
             w.u32(0);
           })),
@@ -182,6 +191,7 @@ class Worker {
               sessionValues: none,
             }));
             w.u32(0);
+            w.bool(false);
           });
         },
       },
@@ -241,6 +251,9 @@ export class ServedPage implements Disposable {
   /** Resolves when the server receives an event. */
   received = Promise.withResolvers<void>();
 
+  /** Resolves when a page asks for the outcome of an earlier event. */
+  readonly asked = Promise.withResolvers<void>();
+
   constructor(person: SigningKey) {
     this.#person = person;
     this.worker = new Worker(spaceDigest(person.did));
@@ -254,10 +267,16 @@ export class ServedPage implements Disposable {
         defaultView: globalThis,
         getElementById: () => null,
         querySelector: () => null,
+        addEventListener() {},
+        removeEventListener() {},
       }),
       indexedDB: recordStore(new Map()),
       location: new URL("https://server.invalid/"),
-      HTMLElement: class extends EventTarget {},
+      HTMLElement: root.constructor,
+      ResizeObserver: class {
+        observe() {}
+        disconnect() {}
+      },
       KeyboardEvent: class extends Event {},
       MouseEvent: class extends Event {},
       PointerEvent: class extends Event {},
@@ -374,6 +393,55 @@ export class ServedPage implements Disposable {
     return !!this.#button;
   }
 
+  /**
+   * Leaves `text` in the storage of the tab, as an earlier page does whose
+   * editor had not sent it. The next page that opens sends it.
+   */
+  keepText(text: string) {
+    const space = spaceDigest(this.#person.did);
+    const texts = unsavedTexts(this.#key.did, this.#person.did)!;
+    texts.keep("earlier", {
+      typed: {
+        version: 1n,
+        length: 0,
+        waiting: [{ from: 0, to: 0, insert: text }],
+        next: "ee".repeat(16),
+      },
+      place: {
+        space,
+        instance,
+        path: [],
+        planHash: plan,
+        view: 0,
+        template: 1,
+      },
+      hole: 0,
+      generation: 1n,
+      typedAtMs: Date.now(),
+    });
+    texts.release("earlier");
+  }
+
+  /** Confirms the last event. */
+  confirm() {
+    this.#answer({
+      kind: "committed",
+      generation: 1n,
+      positions: { space: 1n, user: 0n },
+      result: { kind: "value", value: { kind: "text", value: "" } },
+      minted: [],
+    });
+  }
+
+  /** Refuses the last event. */
+  refuse() {
+    this.#answer({
+      kind: "refused",
+      reason: { class: "label" },
+      generation: 1n,
+    });
+  }
+
   /** Ends the current session. */
   end(message: EndSession) {
     this.#deliver(encodeControl(message));
@@ -409,11 +477,24 @@ export class ServedPage implements Disposable {
         identity: key.did,
         nonce,
         time: now,
-        offers: ["base", "d52-compact"],
+        offers: ["base", "d52-compact", "editor-occurrence"],
         requires: [],
       }))
     );
     return socket;
+  }
+
+  /** Answers the last event. */
+  #answer(answer: Answer) {
+    this.#deliver(encodeMessage({
+      kind: "frame",
+      seq: ++this.#seq,
+      plans: none,
+      identifiers: none,
+      labels: none,
+      deltas: [],
+      outcomes: [{ ...answer, clientEventId: this.events.at(-1)! }],
+    }));
   }
 
   #receive(sent: Bytes, nonce: Bytes) {
@@ -426,7 +507,7 @@ export class ServedPage implements Disposable {
       this.#deliver(boundWelcomeBytes(
         {
           kind: "welcome",
-          offers: ["base", "d52-compact"],
+          offers: ["base", "d52-compact", "editor-occurrence"],
           principal: did,
           expires: BigInt(Date.now() + 600_000),
           renewalNonce: nonce,
@@ -483,29 +564,15 @@ export class ServedPage implements Disposable {
           rows: { kind: "record", fields: [] },
         }],
       }));
+    } else if (kind === 24) {
+      this.asked.resolve();
     } else if (kind === 41) {
       const event = decodeSigned(sent);
       if (event.kind !== "event") throw new Error("Expected an event");
       const clientEventId = event.clientEventId.toHex();
       this.events.push(clientEventId);
       this.received.resolve();
-      if (!this.confirms) return;
-      this.#deliver(encodeMessage({
-        kind: "frame",
-        seq: ++this.#seq,
-        plans: none,
-        identifiers: none,
-        labels: none,
-        deltas: [],
-        outcomes: [{
-          kind: "committed",
-          clientEventId,
-          generation: 1n,
-          positions: { space: 1n, user: 0n },
-          result: { kind: "value", value: { kind: "text", value: "" } },
-          minted: [],
-        }],
-      }));
+      if (this.confirms) this.confirm();
     } else {
       const request = decodeClientMessage(sent);
       if (request.kind !== "subscribe") return;

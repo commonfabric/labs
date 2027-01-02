@@ -1113,7 +1113,7 @@ pub(super) fn stage_engine_intent(
         params![
             head.generation,
             head.space_position,
-            rmp_serde::to_vec(writer)?,
+            writer.encode()?,
             rmp_serde::to_vec(targets)?
         ],
     )?;
@@ -1343,6 +1343,7 @@ impl IssueWriter {
             actor: self.actor,
             session: self.session,
             proof: self.proof.clone(),
+            hops: 0,
             presses: vec![],
             // Who refuses the event needs only their name.
             limits: None,
@@ -2562,6 +2563,8 @@ mod tests {
                 fs::write(&journal, b"{")?;
                 assert_eq!(revoked(link), None);
                 assert_eq!(revoked([6; 16]), None);
+                assert!(policy.revocations.has_home(home.did()));
+                assert!(!policy.revocations.has_home(delegate.did()));
                 fs::write(&journal, saved)?;
                 assert_eq!(revoked([6; 16]), Some(false));
                 assert!(AUXILIARY_IO.get() > before);

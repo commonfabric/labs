@@ -32,7 +32,7 @@ impl Root for Source {
     fn identity(&self) -> &SpaceIdentity {
         &self.identity
     }
-    fn materialize(&self, _time: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
+    fn materialize(&self, _: &Session, labels: &mut LabelDictionary) -> Result<World, Refusal> {
         let mut data = world(labels);
         if let Some((n, label)) = &self.value {
             let mut row = key(&self.identity, 1);
@@ -341,7 +341,7 @@ fn t_label_33_a_home_cannot_speak_for_a_different_principal() {
             );
             assert_eq!(
                 evaluator.input(ID, &mut labels).unwrap_err(),
-                Refusal::Refused
+                Refusal::Evidence
             );
         }
     }
@@ -1047,8 +1047,12 @@ impl Root for Flagged {
     fn identity(&self) -> &SpaceIdentity {
         self.0.identity()
     }
-    fn materialize(&self, time: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
-        let mut data = self.0.materialize(time, labels)?;
+    fn materialize(
+        &self,
+        session: &Session,
+        labels: &mut LabelDictionary,
+    ) -> Result<World, Refusal> {
+        let mut data = self.0.materialize(session, labels)?;
         let own = labels.intern(readers(&["Bob"])).unwrap();
         let public = labels.public();
         labels.join_ids(&public, &own).unwrap();
@@ -1208,7 +1212,7 @@ export const Page = pattern((s: PatternState<State>) => ({ loud: LOUD }));
         for _ in 0..3 {
             let (read, trace) = labels
                 .traced(|labels| eval.query(query, &[], labels, 65_536, &mut Default::default()));
-            assert!(matches!(read, Err(Refusal::Refused)), "{loud}");
+            assert!(matches!(read, Err(Refusal::Denied(_))), "{loud}");
             assert_eq!(
                 labels.met(&trace, viewer.clearance()).unwrap(),
                 both,

@@ -352,7 +352,7 @@ Import `controlTest` from the test module to type a test with reviewed buttons.
 It declares a native `test` with two additional step forms.
 
 - `ada.presses(button("Save"))` signs a paired button's projected disclosures.
-  `ada.presses(button("Shortcut")).refused("policy")` checks that an ordinary
+  `ada.presses(button("Shortcut")).refused("label")` checks that an ordinary
   button bound to the protected handler cannot write.
 - `ada.reviews(button("Save"), "Save", "Review", ["Review"])` signs an
   activation with Ada's test identity. The selected button must be enabled, have
@@ -383,8 +383,11 @@ providers for the same writable input requires separate declarations.
 
 For a pure value library, pass scalar inputs or constants in a record. The
 compiler projects the library result in the caller and also emits the library
-plan. D18 checks each plan and follows argument influences through nested
-applications.
+plan. A function in the pattern or in a handler can use a library, and can be
+called in several places. A function outside of them cannot. A pattern can also
+pass such an instance to one part, which shows the values that its `InstanceRef`
+names. The `InstanceRef` declares `[UI]?`, because the library has no view. D18
+checks each plan and follows argument influences through nested applications.
 
 ## Survey coverage
 
@@ -583,8 +586,8 @@ dynamic or retain its proposed bound. Source annotations are diagnostic
 evidence. The verifier checks executable claims, while names and source
 correspondence remain unauthenticated. The report grants no authority. The
 kernel still checks live labels, grants and integrity. Analysis uses its own
-`work_budget` and `max_nesting_depth` limits. The default budget is 4,194,304
-work units and the maximum is 8,388,608. D16 discards the entire report on
+`work_budget` and `max_nesting_depth` limits. The default budget, which is also
+the maximum, is 8,388,608 work units. D16 discards the entire report on
 exhaustion.
 
 ## Measuring verifier demand

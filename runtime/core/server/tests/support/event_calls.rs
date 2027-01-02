@@ -254,8 +254,8 @@ export const Page = pattern((s: PatternState<State>) => {
 });
 "#;
 
-const OWNER: u8 = 1;
-const OTHER: u8 = 2;
+pub(super) const OWNER: u8 = 1;
+pub(super) const OTHER: u8 = 2;
 
 /// A board that refers to two shelves, in a space where another person can write.
 struct Shelves {
@@ -1001,7 +1001,7 @@ async fn what_a_bounded_agent_states_and_chooses_keeps_its_bound_in_the_called_i
     let stated = || ("text", Argument::Text("stated".into()));
     // The choice of the receiver shows where something is stored.
     let chosen = || ("to", Argument::Handle(shelves.b.1));
-    let policy = Some(ReasonClass::Policy);
+    let policy = Some(ReasonClass::Label);
     for (scope, verb, argument, class) in [
         (None, "freshRelay", stated(), None),
         (Some(&bounded), "freshRelay", stated(), policy),

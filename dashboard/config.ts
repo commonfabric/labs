@@ -172,6 +172,15 @@ export const USAGE_PERCENT_CLIENTS = 20;
 export const USAGE_HEAVY_PART = 0.5;
 export const USAGE_COMPARE_HOURS = 5;
 
+// From how many answers on the usage page gives percentiles of response times.
+export const USAGE_FEW_ANSWERS = 20;
+
+// The other clients are slower when 95 of 100 of their answers take this many times
+// as long as before. Of 100 answers, six have to be slow
+// for that. Of 20, two are enough, which one client can have by chance.
+export const USAGE_SLOWER = 2;
+export const USAGE_COMPARE_ANSWERS = 100;
+
 // How many hours of a day's AI use it takes to say where the use is going.
 export const USAGE_PROJECT_HOURS = 2;
 

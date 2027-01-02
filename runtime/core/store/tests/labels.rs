@@ -1021,13 +1021,186 @@ fn a_reader_reuses_only_the_durable_dictionary_at_its_sqlite_version() {
     assert!(!again.is_public(class));
     assert!(again.class_shape(staged).is_none());
     assert_ne!(first.label(class), again.label(class));
-    let warm = reader.take_work().rows_read;
-    assert!(warm < cold && warm <= 2, "{warm} of {cold}");
+    let warm = reader.take_work();
+    assert!(cold > 0);
+    assert_eq!(warm.rows_read, 0);
+    assert!(warm.read_steps < 30, "{warm:?}");
+    store.record_installation(LINEAGE, b"local").unwrap();
+    store.take_work();
+    reader
+        .read(|s| {
+            assert!(labels.current_for_event(s, &store));
+            Ok(())
+        })
+        .unwrap();
+    let validation = store.take_work();
+    assert_eq!(validation.rows_read, 0);
+    assert!(validation.read_steps < 30, "{validation:?}");
+    reader.take_work();
+    assert_eq!(
+        load(&mut reader).unwrap().class_shape(class),
+        labels.class_shape(class)
+    );
+    assert_eq!(reader.take_work().rows_read, 0);
     let other = Connection::open(path).unwrap();
     other
         .execute("UPDATE label_dict SET class=x'ff' WHERE id=?", [class])
         .unwrap();
+    // The heads still agree. This change has no corresponding local write.
+    reader
+        .read(|s| {
+            assert!(labels.current_at(s));
+            Ok(())
+        })
+        .unwrap();
     assert!(matches!(load(&mut reader), Err(Error::Decode(_))));
+}
+
+#[test]
+fn an_event_uses_the_dictionary_of_its_own_writer_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("writer");
+    for mut store in [
+        Store::open_in_memory().unwrap(),
+        Store::open(&path).unwrap(),
+    ] {
+        let mut labels = LabelStore::open(&store).unwrap();
+        let mut reader = store.reader().unwrap();
+        let id = labels
+            .write(&mut store, |tx| tx.intern_class(private("owner")))
+            .unwrap();
+        let current = |reader: &mut Reader, writer: &Store| {
+            reader
+                .read(|s| Ok(labels.current_for_event(s, writer)))
+                .unwrap()
+        };
+        assert!(current(&mut reader, &store));
+        assert_eq!(load(&mut reader).0.class_shape(id), labels.class_shape(id));
+        if store.path() == path {
+            let projection = store.projection_reader().unwrap();
+            assert!(!current(&mut reader, projection.store()));
+            drop(projection);
+            drop(reader);
+            drop(store);
+            let reopened = Store::open(&path).unwrap();
+            assert!(!current(&mut reopened.reader().unwrap(), &reopened));
+        }
+    }
+}
+
+#[test]
+fn a_publication_reads_only_new_label_records_after_a_local_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("publication")).unwrap();
+    let mut writer = LabelStore::open(&store).unwrap();
+    let last = writer
+        .write(&mut store, |tx| {
+            for i in 0..128 {
+                tx.intern_class(private(&format!("owner-{i}")))?;
+            }
+            tx.intern_class(private("last"))
+        })
+        .unwrap();
+    let mut reader = store.reader().unwrap();
+    let cold = reader
+        .read(|s| Ok(LabelStore::load_with_writer(s, &store)))
+        .unwrap()
+        .unwrap();
+    let mut read = |store: &Store| {
+        reader.take_work();
+        store.take_work();
+        let labels = reader
+            .read(|s| Ok(LabelStore::load_with_writer(s, store)))
+            .unwrap()
+            .unwrap();
+        let work = reader.take_work();
+        let check = store.take_work();
+        assert!(work.rows_read + check.rows_read <= 5);
+        assert!(work.read_steps + check.read_steps < 200);
+        labels
+    };
+    store.record_installation(LINEAGE, b"local").unwrap();
+    let warm = read(&store);
+    assert!(!warm.is_public(last));
+    assert_eq!(warm.class_shape(last), cold.class_shape(last));
+    assert_ne!(warm.label(last), cold.label(last));
+    let next = writer
+        .write(&mut store, |tx| tx.intern_class(private("next")))
+        .unwrap();
+    let extended = read(&store);
+    assert_eq!(extended.class_shape(next), writer.class_shape(next));
+    assert_eq!(extended.class_shape(last), cold.class_shape(last));
+}
+
+#[test]
+fn a_reader_rejects_a_rewritten_class_even_after_a_local_commit() {
+    for external_first in [true, false] {
+        for (check_writer, publication) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("classes");
+            let mut store = Store::open(&path).unwrap();
+            let mut labels = LabelStore::open(&store).unwrap();
+            let class = labels
+                .write(&mut store, |tx| tx.intern_class(private("owner")))
+                .unwrap();
+            let mut reader = store.reader().unwrap();
+            let load = |s: &commonfabric_core_store::binding::Snapshot<'_>, store: &Store| {
+                if publication {
+                    LabelStore::load_with_writer(s, store)
+                } else {
+                    LabelStore::load(s)
+                }
+            };
+            reader.read(|s| Ok(load(s, &store))).unwrap().unwrap();
+            let replace_class = || {
+                Connection::open(&path)
+                    .unwrap()
+                    .execute("UPDATE label_dict SET class=x'ff' WHERE id=?", [class])
+                    .unwrap();
+            };
+            if external_first {
+                replace_class();
+            }
+            store.record_installation(LINEAGE, b"local").unwrap();
+            if !external_first {
+                replace_class();
+            }
+            reader
+                .read(|s| {
+                    if check_writer {
+                        assert!(!labels.current_for_event(s, &store));
+                    }
+                    assert!(matches!(load(s, &store), Err(Error::Decode(_))));
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_local_append_does_not_hide_a_rewritten_class_from_a_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("classes");
+    let mut store = Store::open(&path).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let first = labels
+        .write(&mut store, |tx| tx.intern_class(private("first")))
+        .unwrap();
+    let mut reader = store.reader().unwrap();
+    let (before, _) = load(&mut reader);
+    assert_eq!(before.class_shape(first), labels.class_shape(first));
+    labels
+        .write(&mut store, |tx| tx.intern_class(private("second")))
+        .unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE label_dict SET class=x'ff' WHERE id=?", [first])
+        .unwrap();
+    let result = reader.read(|s| Ok(LabelStore::load(s))).unwrap();
+    assert!(matches!(result, Err(Error::Decode(_))));
 }
 
 #[test]
@@ -1100,6 +1273,16 @@ fn load(reader: &mut Reader) -> (LabelStore, u64) {
 #[test]
 fn a_reader_loads_only_the_label_records_that_follow_its_last_load() {
     let directory = tempfile::tempdir().unwrap();
+    // The writer vouches for the prefix across commits. Within a snapshot
+    // the reader can reuse the same records on its own.
+    let read = |reader: &mut Reader, store: &Store| {
+        reader.take_work();
+        let loaded = reader
+            .read(|s| Ok(LabelStore::load_with_writer(s, store)))
+            .unwrap()
+            .unwrap();
+        (loaded, reader.take_work().rows_read)
+    };
     let mut again = vec![];
     for classes in [3, 60] {
         let path = directory.path().join(classes.to_string());
@@ -1114,7 +1297,7 @@ fn a_reader_loads_only_the_label_records_that_follow_its_last_load() {
             })
             .unwrap();
         let mut reader = store.reader().unwrap();
-        let (_, first) = load(&mut reader);
+        let (_, first) = read(&mut reader, &store);
         assert!(first > classes, "{first}");
         let (_, second) = load(&mut reader);
 
@@ -1126,7 +1309,7 @@ fn a_reader_loads_only_the_label_records_that_follow_its_last_load() {
                 Ok((factored_private("new"), id))
             })
             .unwrap();
-        let (current, third) = load(&mut reader);
+        let (current, third) = read(&mut reader, &store);
         assert_eq!(current.position(), labels.position());
         assert_eq!(*current.shapes(), *labels.shapes());
         assert_eq!(current.find_class(&class), Some(id));

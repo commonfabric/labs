@@ -701,7 +701,10 @@ and the server treats its events as it treats any session's.
   person who asked takes it from the space that asked. A lease is a row of the
   space's store beside the outbox request. It records who holds the request and
   until when, how often it was claimed, the holder's latest milestone, and the
-  result. The space instance shows the leases in the view `requests` and
+  result. The outbox request carries the number of rule firings that led
+  to it (VIEW-70). The `requests` view shows this number as `hops` under the
+  request label. An older request without a count has zero.
+  The space instance shows the leases in the view `requests` and
   changes them with these verbs:
 
   | Verb | Arguments | Admitted |
@@ -782,8 +785,10 @@ and the server treats its events as it treats any session's.
 
   | Reply | When |
   | --- | --- |
-  | `not-found` | The request does not exist, was removed, is somebody else's, or is one that the session may not read, or the delegation does not admit the verb |
-  | `policy` | The session's read limits exceed the label of what it would write, the session would tell a state that it may not read, or the request no longer meets the rules of its sink |
+  | `not-found` | The request does not exist, was removed, is somebody else's, the session may not read it or the state that removal would reveal, or the delegation does not admit the verb |
+  | `label` | The session's read limits exceed the label of what it would write, or the kernel refuses delivery to the sink |
+  | `unavailable` | The sink is missing |
+  | `role` | The requester lacks the writer role that the sink requires |
   | `invalid` | The arguments do not have the declared form, or a lease is longer than 300,000 milliseconds |
   | `budget` | The result is larger than the sink's responses may be |
   | `guard` | The state of the request does not admit the step, or the time for an answer has passed |
@@ -795,7 +800,7 @@ and the server treats its events as it treats any session's.
   ([IDENT-17](22-identity-and-delegation.md#acting-for-a-principal)) does not
   have the view. It can still send the verbs, because a harness writes a public
   answer through a session with a public bound. Each outcome is `Undisclosed`
-  for it, and it gets `not-found` in place of `policy` and `budget`. Another
+  for it, and it gets `not-found` in place of `label` and `budget`. Another
   session of the harness, which reads for the person, looks up the outcome.
 
 ### Results that are large

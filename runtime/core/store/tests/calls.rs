@@ -144,6 +144,36 @@ fn a_sequence_is_not_reused() {
 }
 
 #[test]
+fn a_call_rolled_back_with_its_table_leaves_no_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    let event = cause(1, b"pair");
+    let aborted: Result<(), _> = store.write(|w| {
+        calls::insert(w, event, 0, &NEAR, b"first", None, None)?;
+        calls::insert(w, event, 1, &FAR, b"second", None, None)?;
+        Err(Error::Format("Aborted batch"))
+    });
+    assert!(matches!(aborted, Err(Error::Format("Aborted batch"))));
+    assert!(store.read(calls::routes).unwrap().is_empty());
+    assert_eq!(store.read(|s| calls::waiting(s, event)).unwrap(), None);
+
+    let first = store
+        .write(|w| {
+            let first = calls::insert(w, event, 0, &NEAR, b"first", None, None)?;
+            let second = calls::insert(w, event, 1, &FAR, b"second", None, None)?;
+            assert_eq!(second, first + 1);
+            calls::remove(w, first, false)?;
+            Ok(first)
+        })
+        .unwrap();
+    assert_eq!(store.read(calls::routes).unwrap(), [(FAR, event.principal)]);
+    assert_eq!(
+        store.read(|s| calls::waiting(s, event)).unwrap(),
+        Some(first)
+    );
+}
+
+#[test]
 fn a_call_is_removed_only_with_its_batch() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path().join("space")).unwrap();

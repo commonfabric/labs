@@ -59,7 +59,7 @@ const classes = [
   "expired",
   "dependency",
   "handler",
-  "policy",
+  "label",
   "guard",
   "evidence",
   "budget",
@@ -129,7 +129,7 @@ export type Reason =
     readonly detail?: string;
   }
   | {
-    readonly class: "policy";
+    readonly class: "label";
     readonly detail?: {
       readonly function: number;
       readonly instruction: number;
@@ -535,7 +535,7 @@ export function readReason(
     case "guard":
       reason = { class: code, detail: d.bytes(32).toHex() };
       break;
-    case "policy":
+    case "label":
       reason = {
         class: code,
         detail: {
@@ -596,7 +596,7 @@ function writeReason(
       case "guard":
         fixed(d, reason.detail);
         break;
-      case "policy":
+      case "label":
         d.u32(reason.detail.function);
         d.u32(reason.detail.instruction);
         d.u32(reason.detail.source);
