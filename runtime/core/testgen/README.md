@@ -43,9 +43,9 @@ compare two states that differ in what a reader may not see:
 
 - `exec/tests/execution/generated_lists.rs` evaluates random list expressions
   with the shortcuts of the evaluator and without them.
-- `server/tests/gesture_delivery/paired_pages.rs` presses buttons on two servers
-  and compares each message to an open page. It also compares a page that stayed
-  open with a new one, and each page with the one after a restart.
+- `server/tests/gesture_delivery/paired_pages.rs` sends the same events to two
+  servers and compares what each sends to an open page. It also compares a page
+  that stayed open with a new one, and each page with the one after a restart.
 
 A failure names its seeds and prints reduced cases. Run from `runtime/core`:
 
