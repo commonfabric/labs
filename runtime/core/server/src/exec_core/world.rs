@@ -4,6 +4,7 @@ use super::*;
 use commonfabric_core_exec::{RowKey, World};
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::{image, sequencer::RowKey as StoredKey};
+use std::{collections::HashMap, rc::Rc};
 
 #[cfg(test)]
 thread_local! {
@@ -338,6 +339,86 @@ impl PageRows {
     }
 }
 
+/// The label classes that each decoded row uses. `check_local` checks every
+/// class of a projection, so a class has to leave the projection together with
+/// its last row. Most rows use one of a few sets of classes, so the rows share
+/// the sets. `sets` has the number of rows of each set, and `classes` has the
+/// number of sets of each class.
+#[derive(Default)]
+struct ClassUses {
+    rows: HashMap<[u8; 32], Rc<[u32]>>,
+    sets: BTreeMap<Rc<[u32]>, usize>,
+    classes: BTreeMap<u32, usize>,
+    scratch: Vec<u32>,
+}
+
+impl ClassUses {
+    fn record(&mut self, row: &image::Row) {
+        self.scratch.clear();
+        self.scratch.extend(row_classes(row));
+        if self.scratch.is_empty() {
+            self.release(&row.id);
+            return;
+        }
+        self.scratch.sort_unstable();
+        self.scratch.dedup();
+        let set = match self.sets.get_key_value(&self.scratch[..]) {
+            Some((set, _)) => set.clone(),
+            None => {
+                for &class in &self.scratch {
+                    *self.classes.entry(class).or_default() += 1;
+                }
+                Rc::from(&self.scratch[..])
+            }
+        };
+        *self.sets.entry(set.clone()).or_default() += 1;
+        if let Some(old) = self.rows.insert(row.id, set) {
+            self.leave(&old);
+        }
+    }
+
+    /// Removes a row, and returns the classes that no other row uses.
+    fn release(&mut self, id: &[u8; 32]) -> Vec<u32> {
+        match self.rows.remove(id) {
+            Some(set) => self.leave(&set),
+            None => vec![],
+        }
+    }
+
+    fn leave(&mut self, set: &[u32]) -> Vec<u32> {
+        let count = self.sets.get_mut(set).expect("counted set");
+        *count -= 1;
+        if *count > 0 {
+            return vec![];
+        }
+        self.sets.remove(set);
+        let mut unused = set.to_vec();
+        unused.retain(|class| {
+            let count = self.classes.get_mut(class).expect("counted class");
+            *count -= 1;
+            let last = *count == 0;
+            if last {
+                self.classes.remove(class);
+            }
+            last
+        });
+        unused
+    }
+
+    fn bytes(&self) -> usize {
+        // Include an allowance for the empty slots of the table and for the
+        // tree nodes.
+        self.rows.capacity() * 64
+            + self.scratch.capacity() * size_of::<u32>()
+            + self.classes.len() * 128
+            + self
+                .sets
+                .keys()
+                .map(|set| 128 + size_of_val(&**set))
+                .sum::<usize>()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Projection {
     pub(super) pages: PageRows,
@@ -367,9 +448,9 @@ pub(super) struct Projection {
     existence: BTreeSet<u32>,
     /// Whether a decoded row refers to another one.
     refers: bool,
-    // A session edit can retain its whole class set even when other
-    // collections carry unrelated private labels.
-    local_classes: BTreeMap<[u8; 32], BTreeSet<u32>>,
+    /// This leaves out the states of calls. A session checks the classes in
+    /// `states` for these, and the removal of a state loads the rows again.
+    class_uses: ClassUses,
     dirty: BTreeSet<StoredKey>,
     expiry: Option<i64>,
     pub expired: BTreeSet<RelationId>,
@@ -1277,6 +1358,15 @@ impl Worlds {
             .any(|(&(id, _), &key)| key == viewer && session.is_none_or(|current| current == id))
     }
 
+    /// Whether this state keeps a large projection that the session reads.
+    pub(super) fn keeps_large(&self, session: SessionId) -> bool {
+        self.active
+            .range((session, 0)..=(session, u32::MAX))
+            .flat_map(|(_, &viewer)| [(viewer, Some(session)), (viewer, None)])
+            .filter_map(|key| self.entries.get(&key))
+            .any(|entry| entry.reservation.is_some())
+    }
+
     pub(super) fn set_subscription(&mut self, sub: (SessionId, u32), viewer: Option<Viewer>) {
         let previous = match viewer {
             Some(key) => self.active.insert(sub, key),
@@ -1330,7 +1420,7 @@ impl Worlds {
             + projection.classes.len() * 128
             + projection.states.len() * size_of::<(RowKey, calls::Classes)>()
             + projection.others.len() * 16
-            + projection.local_classes.len() * 128;
+            + projection.class_uses.bytes();
         projection.retained_bytes = projection.world.projection_bytes() + beside;
         let fits =
             |bytes| rows <= MAX_CACHED_PROJECTION_ROWS && bytes <= MAX_CACHED_PROJECTION_BYTES;
@@ -1586,11 +1676,18 @@ impl Worlds {
         self.touched.clear();
     }
 
-    /// The rows of each kept copy with their positions, for a comparison.
+    /// The rows of each kept copy with their positions, and the label classes
+    /// that it checks, for a comparison.
     #[cfg(test)]
     pub(super) fn copies(&self) -> Vec<Vec<String>> {
         let rows = |entry: &Projection| {
-            let mut rows = vec![format!("{:?} {:?}", entry.references, entry.expired)];
+            let mut checked = entry.row_classes();
+            checked.retain(|&id| id != 0);
+            let missing: Vec<_> = entry.world.tombstones.keys().collect();
+            let mut rows = vec![format!(
+                "{:?} {:?} {checked:?} {:?} {missing:?}",
+                entry.references, entry.expired, entry.states
+            )];
             for relation in &entry.activated {
                 let stored = entry
                     .pages
@@ -1719,6 +1816,7 @@ impl Worlds {
             );
         }
         let mut changed = Vec::new();
+        let mut unused = BTreeSet::new();
         for &(k, id) in &entry.dirty {
             let shared =
                 required.contains(&k.relation) || (!rebuild && entry.loaded.contains(&k.relation));
@@ -1730,6 +1828,7 @@ impl Worlds {
                 id: Id::from_bytes(id),
             };
             let was_visible = entry.references.remove(&id).is_some();
+            unused.extend(entry.class_uses.release(&id));
             let prior = entry.world.rows.remove(&row_key);
             entry.world.partitions.remove(&row_key);
             let current = if self.touched.contains(&(k, id)) {
@@ -1765,17 +1864,15 @@ impl Worlds {
                     });
                 }
             }
-            // Other rows can still refer to a disappearing target. A replaced
-            // row can also be the last user of a class checked by check_local.
-            // Rehydrate when a row-level update cannot retire that state.
+            // Other rows can still refer to a disappearing target. Inspection
+            // takes classes from the store, where a scoped field has a label that
+            // no decoded row uses. Rehydrate when a row-level update cannot
+            // retire that state.
             if was_visible
                 && (current.is_none()
-                    || (entry.classes.keys().any(|&class| class != 0)
-                        && !entry.local_classes.get(&id).is_some_and(|prior| {
-                            current
-                                .as_ref()
-                                .is_some_and(|row| prior.is_subset(&row_classes(row).collect()))
-                        }))
+                    || (entry.inspected.contains_key(&k.relation)
+                        && !cursor::local_fields(plan, k.relation)
+                        && entry.classes.keys().any(|&class| class != 0))
                     || entry.expired.contains(&k.relation))
             {
                 rebuild = true;
@@ -1818,6 +1915,33 @@ impl Worlds {
                 changed.push(row);
             }
         }
+        let directory = reader
+            .selection
+            .directory
+            .as_ref()
+            .filter(|_| changed_input);
+        if !rebuild {
+            if let Some(directory) = directory {
+                // Binding fills missing fields and appends synthetic defaults
+                // for absent singletons. Keep only the actual replacements.
+                let count = changed.len();
+                directory.bind(plan, policy, &mut changed)?;
+                changed.truncate(count);
+            }
+            viewer.restore(plan, Some(verified.hash()), policy.instance, &mut changed)?;
+            // Both steps can replace the label of a field, so only their result
+            // tells whether a class has lost its last use.
+            for row in &changed {
+                if calls::caller(plan, row.relation).is_none() {
+                    for class in row_classes(&row.row) {
+                        unused.remove(&class);
+                    }
+                }
+            }
+            rebuild = unused
+                .iter()
+                .any(|class| !policy.bindings.values().any(|bound| bound == class));
+        }
         if rebuild {
             // The new copy has only the shared relations that the caller needs.
             changed.retain(|row| required.contains(&row.relation));
@@ -1849,19 +1973,6 @@ impl Worlds {
                     &mut entry.world,
                 ))?;
             }
-            let directory = reader
-                .selection
-                .directory
-                .as_ref()
-                .filter(|_| changed_input);
-            if let Some(directory) = directory {
-                // Binding fills missing fields and appends synthetic defaults
-                // for absent singletons. Keep only the actual replacements.
-                let count = changed.len();
-                directory.bind(plan, policy, &mut changed)?;
-                changed.truncate(count);
-            }
-            viewer.restore(plan, Some(verified.hash()), policy.instance, &mut changed)?;
             let ranges = entry.share(plan, reader, root, &missing)?;
             entry.register(&changed)?;
             entry.update(plan, policy, labels, changed, true)?;
@@ -2150,9 +2261,8 @@ impl Projection {
     ) -> HostResult<()> {
         for row in &changed {
             self.existence.insert(row.row.labels.existence);
-            if incremental && plan.relations[&row.relation].scope != Scope::PerSpace {
-                self.local_classes
-                    .insert(row.row.id, row_classes(&row.row).collect());
+            if incremental && calls::caller(plan, row.relation).is_none() {
+                self.class_uses.record(&row.row);
             }
             if let Some(t) = row.row.expiry {
                 if t >= policy.time as i64 {
@@ -2429,6 +2539,49 @@ export const Links = pattern((s: PatternState<State>) => ({
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_class_is_unused_when_its_last_row_leaves() {
+        let mut uses = ClassUses::default();
+        let row = |id: u8, classes: &[u32]| {
+            let mut row = fixture::confirmed(1, 1).row;
+            row.id = [id; 32];
+            row.labels = Default::default();
+            row.field_labels = (1..).zip(classes.iter().copied()).collect();
+            row
+        };
+        uses.record(&row(1, &[7, 5, 7]));
+        uses.record(&row(2, &[5, 7]));
+        uses.record(&row(3, &[7, 9]));
+        assert_eq!(uses.sets.len(), 2);
+        assert!(uses.release(&[1; 32]).is_empty());
+        assert!(uses.release(&[1; 32]).is_empty());
+        // Another set still has class 7.
+        assert_eq!(uses.release(&[2; 32]), [5]);
+        // A new version of a row replaces the classes of the old one.
+        uses.record(&row(3, &[9]));
+        assert_eq!(uses.release(&[3; 32]), [9]);
+        assert!(uses.sets.is_empty() && uses.classes.is_empty());
+    }
+
+    #[test]
+    fn the_size_of_the_class_uses_follows_the_classes_of_each_set() {
+        let mut uses = ClassUses::default();
+        let mut row = fixture::confirmed(1, 1).row;
+        row.field_labels = (1..=1000).map(|id| (id, id)).collect();
+        uses.record(&row);
+        let classes = uses.rows[&row.id].len();
+        assert!(classes >= 1000);
+        let bytes = uses.bytes();
+        let scratch = uses.scratch.capacity();
+        assert!(scratch >= classes);
+        assert_eq!(
+            bytes,
+            uses.rows.capacity() * 64 + (1 + classes) * 128 + (classes + scratch) * 4
+        );
+        uses.record(&row);
+        assert_eq!(uses.bytes(), bytes);
     }
 
     #[test]
@@ -3088,6 +3241,134 @@ export const Links = pattern((s: PatternState<State>) => ({
                 );
                 policy.position.grants += 1;
             }
+        }
+        Ok(())
+    }
+
+    /// A call's state and another row can have the same class. The class leaves
+    /// the checks of the other rows together with the last of these.
+    #[test]
+    fn the_class_of_a_call_does_not_stay_with_the_other_rows() -> HostResult<()> {
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {rooms:Default<{name:string}[],[]>; marks:Default<number,0>}
+const mark=handler<{by:number},State>(({by},s)=>{s.marks+=by;});
+export const Page=pattern((s:PatternState<State>)=>{
+ const marking=mark(s);
+ return {marking,rooms:s.rooms,pending:once(marking,{by:1}).pending};
+});"#;
+        let compiled = compile_in_process(&CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), code.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        });
+        let CompileResponse::Analyzed {
+            executable: Some(bundle),
+            ..
+        } = compiled
+        else {
+            panic!("{compiled:?}")
+        };
+        let source = commonfabric_core_ir::plan::decode_executable(&bundle.plan_bytes).unwrap();
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let relation = |state: bool| {
+            let mut relations = source.relations.iter().filter(|(id, relation)| {
+                calls::caller(&source, **id).is_some() == state
+                    && relation
+                        .fields
+                        .values()
+                        .all(|field| field.default.is_none())
+            });
+            *relations.next().unwrap().0
+        };
+        let (calls, rooms) = (relation(true), relation(false));
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("db"))?;
+        let mut labels = LabelStore::open(&store)?;
+        let by = |name: &str| client::supplied_label(name.into());
+        let interned = labels.intern_labels(&mut store, &[by("ana"), by("bo")])?;
+        let [ana, bo] = interned[..] else {
+            panic!("Missing class")
+        };
+        let instance = [7; 32];
+        let policy = BrowserPolicy {
+            instance,
+            position: labels.position(),
+            ..Default::default()
+        };
+        let row = |id: u8, relation: RelationId, version, class| {
+            let mut row = image::Row {
+                id: [id; 32],
+                owner: instance,
+                version,
+                ..Default::default()
+            };
+            row.labels.existence = class;
+            for (field, def) in &source.relations[&relation].fields {
+                let value = match &source.types[def.ty.ty.0 as usize] {
+                    _ if def.ty.optional => continue,
+                    TypeDef::Bytes => Stored::Bytes(instance.to_vec()),
+                    TypeDef::String => Stored::Text("hall".into()),
+                    _ => Stored::Int(1),
+                };
+                row.fields.insert(field.0, value);
+            }
+            row
+        };
+        let mut worlds = Worlds::default();
+        // The classes of the room and of the call, those that a session checks
+        // for the rooms, and how often the page loads its rows.
+        for (batch, (room, call, checked, loads)) in (1..).zip([
+            (ana, ana, vec![ana], 1),
+            (bo, ana, vec![bo], 1),
+            (bo, bo, vec![bo], 0),
+            (bo, ana, vec![bo], 0),
+        ]) {
+            let head = image::Positions {
+                batch,
+                ..Default::default()
+            };
+            let mut image = MemoryImage::new(head.clone());
+            for &id in source.relations.keys() {
+                let rows = match id {
+                    id if id == rooms => vec![row(1, rooms, batch as i64, room)],
+                    id if id == calls => vec![row(2, calls, batch as i64, call)],
+                    _ => vec![],
+                };
+                let columns = client::storage_columns(&source, id).unwrap();
+                let data = (image.accounting()).build_relation(key(&source, id), &columns, rows)?;
+                image.install_relation(data, &head, &[])?;
+            }
+            let read = |worlds: &mut Worlds| -> HostResult<_> {
+                LOADS.set(0);
+                let mut viewer = columns::Viewer::from(PrincipalId([9; 32]));
+                viewer.reader.instance = Some(instance);
+                let root = image.sequenced();
+                let guard = worlds.project(&plan, viewer, &policy, &labels, root, None)?;
+                let mut classes = guard.row_classes();
+                classes.retain(|&class| class != 0);
+                assert_eq!(guard.states.len(), 1);
+                drop(guard);
+                Ok((classes, worlds.copies(), LOADS.get()))
+            };
+            let (classes, kept, loaded) = read(&mut worlds)?;
+            let (_, fresh, _) = read(&mut Worlds::default())?;
+            assert_eq!(classes, checked, "{batch}");
+            assert_eq!(kept, fresh, "{batch}");
+            assert_eq!(loaded, loads, "{batch}");
+            let edited = [
+                (key(&source, rooms), [1; 32]),
+                (key(&source, calls), [2; 32]),
+            ];
+            worlds.mark_changed(edited.into_iter());
+            worlds.settle();
+            worlds.advance(0, batch + 1);
         }
         Ok(())
     }

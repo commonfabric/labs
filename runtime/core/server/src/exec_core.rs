@@ -4472,8 +4472,9 @@ impl BrowserBindings {
             }
             jobs.push((id, replies.remove(&id).unwrap_or_default()));
         }
-        // Local views need no server projection. Keep the first projection
-        // on the space thread to reuse the engine's thread-local worlds.
+        // Local views need no server projection. The space thread has the
+        // engine's thread-local worlds, so it prepares each peer with a large
+        // kept copy, or else the first peer.
         let parallel = jobs.len() > 1
             && jobs
                 .iter()
@@ -4482,9 +4483,6 @@ impl BrowserBindings {
         let width = pool.map_or(1, |p| p.current_num_threads() + 1);
         for group in jobs.chunks_mut(width) {
             let store = resources.sequencer.store();
-            let mut readers = (1..group.len())
-                .map_while(|_| store.projection_reader().ok())
-                .collect::<Vec<_>>();
             let mut work = group
                 .iter_mut()
                 .map(|(id, settlements)| PeerProjection {
@@ -4510,8 +4508,19 @@ impl BrowserBindings {
                     &mut job.ends,
                 ));
             };
+            // Only the owner thread can use the kept copies. Changing a large one
+            // takes less time than another thread needs to load it again.
+            let (mut local, mut remote): (Vec<_>, Vec<_>) = work
+                .iter_mut()
+                .partition(|job| resources.worlds.keeps_large(job.peer.actor.id));
+            if local.is_empty() {
+                local.push(remote.remove(0));
+            }
+            let mut readers = (0..remote.len())
+                .map_while(|_| store.projection_reader().ok())
+                .collect::<Vec<_>>();
             // A space without separate readers stays on the owner thread.
-            let (local, remote) = work.split_at_mut(group.len() - readers.len());
+            local.extend(remote.drain(readers.len()..));
             let mut here = || {
                 for job in local.iter_mut() {
                     project(job, store, resources.worlds);
@@ -4521,7 +4530,7 @@ impl BrowserBindings {
                 && !remote.is_empty()
             {
                 pool.in_place_scope(|scope| {
-                    for (job, reader) in remote.iter_mut().zip(&mut readers) {
+                    for (job, reader) in remote.into_iter().zip(&mut readers) {
                         let project = &project;
                         let source = client::member::worker_source();
                         scope.spawn(move |_| {
