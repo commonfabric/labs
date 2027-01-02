@@ -72,7 +72,7 @@ fn prepare(db: &Database) -> Result<()> {
     // column names SQLite gives a fresh statement without scanning the table.
     let numbered = db.run(|connection| {
         let columns = connection.prepare("SELECT * FROM outgoing_calls")?;
-        Ok(columns.column_names().contains(&"ordinal"))
+        Ok(columns.column_names().any(|name| name == "ordinal"))
     })?;
     if !numbered {
         db.batch("ALTER TABLE outgoing_calls RENAME TO unnumbered_calls")?;

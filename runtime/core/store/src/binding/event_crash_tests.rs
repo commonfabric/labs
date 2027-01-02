@@ -154,15 +154,19 @@ fn events_crash_child() {
         return;
     };
     let point = std::env::var(CRASH_POINT).unwrap();
-    let store = Store::open(dir.join("space.sqlite")).unwrap();
+    let mut store = Store::open(dir.join("space.sqlite")).unwrap();
     let armed = Arc::new(AtomicBool::new(false));
     let crash_at_commit = armed.clone();
-    store.db.db.commit_hook(Some(move || {
-        if crash_at_commit.load(Ordering::Relaxed) {
-            await_crash();
-        }
-        false
-    }));
+    store
+        .db
+        .db
+        .commit_hook(Some(move || {
+            if crash_at_commit.load(Ordering::Relaxed) {
+                await_crash();
+            }
+            false
+        }))
+        .unwrap();
     let mut journal = OpenOptions::new()
         .append(true)
         .open(dir.join("restore.journal"))

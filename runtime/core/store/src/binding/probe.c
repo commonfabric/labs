@@ -16,7 +16,7 @@
 
 /* SQLite's file-control interface exposes sqlite3_file, but no Unix fd.
  * This prefix of the bundled unixFile must match the pinned amalgamation. */
-#if SQLITE_VERSION_NUMBER != 3046000
+#if SQLITE_VERSION_NUMBER != 3055000
 #error Recheck the bundled SQLite unixFile layout before upgrading
 #endif
 typedef struct {
@@ -276,16 +276,23 @@ static int Read(sqlite3_file *file, void *buffer, int size, sqlite3_int64 offset
 
 enum { WAL_HEADER_SIZE = 32, WAL_FRAME_HEADER_SIZE = 24 };
 
+/* The place of the first frame of a transaction, from its first write. SQLite
+ * writes the page of a frame before the header. */
+static sqlite3_int64 first_frame(int size, sqlite3_int64 offset) {
+    return offset < WAL_HEADER_SIZE || size == WAL_FRAME_HEADER_SIZE
+        ? offset : offset - WAL_FRAME_HEADER_SIZE;
+}
+
 static int exceeds_wal_budget(ObservedFile *file, const unsigned char *buffer,
                               int size, sqlite3_int64 offset) {
     if (file->wal_frame_size == 0 || offset < WAL_HEADER_SIZE) return 0;
-    if (file->wal_first_frame == 0) file->wal_first_frame = offset;
+    if (file->wal_first_frame == 0) file->wal_first_frame = first_frame(size, offset);
 
     sqlite3_int64 end = offset + size;
-    // With cache spill off, SQLite writes consecutive frames. A nonzero
-    // database size in the frame header marks the commit. Reserve any sector
-    // padding before publishing that header, so rejection can only leave
-    // uncommitted frames in the WAL. Padding repeats the commit mark.
+    // With cache spill off, SQLite writes consecutive frames, each with its
+    // page first. A nonzero database size in the frame header marks the commit.
+    // Reserve any sector padding before publishing that header, so rejection can
+    // only leave uncommitted frames in the WAL. Padding repeats the commit mark.
     if (!file->wal_commit_reserved && size == WAL_FRAME_HEADER_SIZE &&
         (offset - WAL_HEADER_SIZE) % file->wal_frame_size == 0 &&
         (buffer[4] || buffer[5] || buffer[6] || buffer[7])) {
@@ -419,33 +426,34 @@ static int Write(sqlite3_file *file, const void *buffer, int size, sqlite3_int64
     if (observed->passthrough)
         return observed->methods->xWrite(underlying(file), buffer, size, offset);
 #endif
-    if (exceeds_wal_budget(observed, buffer, size, offset)) {
-        observed->wal_limit_hit = 1;
-        return SQLITE_FULL;
-    }
     sqlite3_file *inner = underlying(file);
     int starts_cycle = offset == 0 && size == WAL_HEADER_SIZE;
     // A connection without a guard is checked only at its first write.
     int starts_transaction = observed->wal_frame_size != 0
-        ? offset == observed->wal_first_frame : !observed->has_written;
+        ? observed->wal_first_frame == 0 && !starts_cycle : !observed->has_written;
+    if (exceeds_wal_budget(observed, buffer, size, offset)) {
+        observed->wal_limit_hit = 1;
+        return SQLITE_FULL;
+    }
     if (observed->is_wal && (starts_cycle || starts_transaction)) {
         // A new header starts a cycle after SQLite has checkpointed the old
         // one. A transaction's first frame follows the last commit, and a
         // transaction that failed can have left frames there. Remove the old
         // frames before any offset can be partly overwritten. A commit mark
         // above an old page would read as damage after a crash.
+        sqlite3_int64 start = first_frame(size, offset);
         sqlite3_int64 length = 0;
         int rc = observed->methods->xFileSize(inner, &length);
         if (rc != SQLITE_OK) return rc;
-        if (length > offset) {
+        if (length > start) {
 #if defined(__APPLE__) || defined(__linux__)
             // SQLite keeps the salts when the first transaction of a cycle
             // failed. Otherwise the record still describes the old cycle.
             rc = !starts_cycle || (length >= size && same_cycle(observed, buffer))
-                ? cut_wal(observed, offset)
-                : observed->methods->xTruncate(inner, offset);
+                ? cut_wal(observed, start)
+                : observed->methods->xTruncate(inner, start);
 #else
-            rc = observed->methods->xTruncate(inner, offset);
+            rc = observed->methods->xTruncate(inner, start);
 #endif
             if (rc != SQLITE_OK) return rc;
         }
@@ -465,9 +473,9 @@ static int Write(sqlite3_file *file, const void *buffer, int size, sqlite3_int64
             // The first write under the WAL writer lock gives the logical
             // end of the prior log. A restarted WAL begins at offset zero.
             if (observed->wal_write_end == 0) {
-                observed->last_synced_wal_size = offset;
+                observed->last_synced_wal_size = first_frame(size, offset);
 #ifdef __linux__
-                observed->wal_portion_start = offset;
+                observed->wal_portion_start = observed->last_synced_wal_size;
 #endif
             }
             if (offset + size > observed->wal_write_end) {
@@ -477,7 +485,9 @@ static int Write(sqlite3_file *file, const void *buffer, int size, sqlite3_int64
 #endif
 #ifdef __linux__
         if (observed->copying) return copy_in_portions(observed, size, offset);
-        if (observed->wal_frame_size != 0 && observed->wal_unsynced_commit == 0)
+        // A frame is complete once it has its header.
+        if (observed->wal_frame_size != 0 && observed->wal_unsynced_commit == 0 &&
+            size == WAL_FRAME_HEADER_SIZE)
             return log_in_portions(observed);
 #endif
     }

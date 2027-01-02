@@ -84,8 +84,8 @@ pub fn is_unwanted() -> bool {
 }
 
 /// Makes the statements of a reader's connection ask while they run.
-pub(super) fn watch(db: &Connection) {
-    db.progress_handler(STEPS, Some(is_unwanted));
+pub(super) fn watch(db: &mut Connection) -> Result<()> {
+    Ok(db.progress_handler(STEPS, Some(is_unwanted))?)
 }
 
 /// Asks between two statements, which can each be shorter than [`STEPS`].

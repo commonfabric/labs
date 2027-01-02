@@ -187,7 +187,7 @@ impl Query {
             // Use the binding's observed mapped reads for bulk scans. SQLite
             // serves newer pages from the WAL in the same snapshot.
             if db.is_readonly(MAIN_DB)? {
-                db.pragma_update(Some(MAIN_DB), "mmap_size", 256 * 1024 * 1024)?;
+                db.pragma_update(Some("main"), "mmap_size", 256 * 1024 * 1024)?;
             }
             let table = index.table(origin);
             Some(db.prepare_cached(&format!(

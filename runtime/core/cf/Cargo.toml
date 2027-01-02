@@ -50,4 +50,4 @@ harness-fabric = { path = "../harness/fabric" }
 harness-kit = { path = "../harness/kit" }
 harness-loop = { path = "../harness/loop" }
 harness-records = { path = "../harness/records" }
-rusqlite = { version = "0.32.1", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }

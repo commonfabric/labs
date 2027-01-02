@@ -172,7 +172,7 @@ impl Database {
     pub(crate) fn connect(path: &Path, flags: OpenFlags) -> Result<Self> {
         probe::register()?;
         let before = probe::io_counts()[0];
-        let db = Connection::open_with_flags_and_vfs(path, flags, probe::VFS)?;
+        let mut db = Connection::open_with_flags_and_vfs(path, flags, probe::VFS)?;
         // A bulk transition alternates row, history, blob and FTS statements.
         // Keep their prepared forms together for the next row.
         db.set_prepared_statement_cache_capacity(64);
@@ -191,7 +191,7 @@ impl Database {
                 }
             }
             Authorization::Allow
-        }));
+        }))?;
         Ok(Self {
             changed_groups: Default::default(),
             reader_version: Default::default(),
@@ -279,9 +279,9 @@ impl Database {
 
     /// Makes the statements ask whether the read of their thread has to end,
     /// before they start and while they run.
-    pub(super) fn let_reads_end(&self) {
+    pub(super) fn let_reads_end(&mut self) -> Result<()> {
         self.can_end.set(true);
-        super::unwanted::watch(&self.db);
+        super::unwanted::watch(&mut self.db)
     }
 
     pub(super) fn keep_wal_on_close(&self) -> Result<()> {
