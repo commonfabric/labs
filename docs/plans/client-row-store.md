@@ -528,11 +528,11 @@ computed. So the page also names the file, and the server looks for it in the ro
 the looked-up values and the finished views that it sent to this page. It checks
 this again when it reads the bytes, as it does for a place. A name alone gives no
 access: the server refuses a file that it did not send to the page. A press that
-moves or copies a picture shows it at once. The bytes of a picture that the person
-just added can be read only once its event is saved, so this picture appears with
-the answer. A guest still asks for a file by its place, and the server finishes the
-view of such a guest. Most lists with pictures also read names from Home. This
-change comes after R2.3 for that reason: alone it completes 10 of the 849 controls.
+moves or copies a picture shows it at once. An event that brings a file from the
+device still waits for the server, which checks that the file was uploaded. A guest
+still asks for a file by its place, and the server finishes the view of such a
+guest. Most lists with pictures also read names from Home. This change comes after
+R2.3 for that reason: alone it completes 10 of the 849 controls.
 
 ### R3. One store in memory
 
@@ -910,7 +910,6 @@ needs another one names it in its pull request.
 | --- | --- | --- |
 | Wait | A part that a press opens stays closed until the answer if it has a value that only the server can compute, in a view that the server finishes | R1.4 |
 | Wait | A link to a row that the press adds, or to an address that was just typed, shows as its text until the answer. Before, its whole view waited | R2.2 |
-| Wait | A file that the person just added appears with the answer. Before, its whole view waited | R2.10 |
 | Wait | An event is sent after it is saved on disk (REPLICA-33). The result is on the page before that | R4.6 |
 | Wait | A press waits if it puts an instance into a row and the page lacks a field of it that a view reads. Before, such a view waited at every press | R2.3 |
 | Wait | A press or typed text that a pattern inside a view handles itself waits for the answer that saves the row which it names or is in. Before, the whole view waited | R2.12 |

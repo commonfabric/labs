@@ -7,6 +7,10 @@ import {
   Renderer,
   type RenderEvent,
 } from "../../../../client/src/render/mod.ts";
+import {
+  type FileSession,
+  fileSession,
+} from "../../../../client/src/render/files.ts";
 import { compileTemplate } from "../../../../client/src/render/template.ts";
 import { bumpSecond } from "../../../../client/test/guest/compiled.ts";
 import { testDom } from "../../../../client/test/dom.ts";
@@ -20,8 +24,37 @@ let outcome: ReturnType<typeof bumpSecond> | undefined;
 const events: RenderEvent[] = [];
 let review: unknown;
 let title: string | undefined;
+
+/** The requests of the page for files. The test passes them to the server. */
+const requests: { request: Request; answer: (response: Response) => void }[] =
+  [];
+globalThis.fetch = (url, init) => {
+  const request = new Request(url, init);
+  const reply = Promise.withResolvers<Response>();
+  const entry = { request, answer: reply.resolve };
+  requests.push(entry);
+  request.signal.addEventListener("abort", () => {
+    if (requests.includes(entry)) requests.splice(requests.indexOf(entry), 1);
+    reply.reject(request.signal.reason);
+  });
+  return reply.promise;
+};
+let token = "";
+let files: FileSession | undefined;
+/** What the page does with files now. */
+const transfers: Promise<unknown>[] = [];
+function transfer<T>(result: Promise<T>): Promise<T> {
+  transfers.push(result);
+  return result;
+}
 const renderer = new Renderer(document, root, {
   components: componentBindings,
+  files: () =>
+    files && {
+      upload: (file, signal) => transfer(files!.upload(file, signal)),
+      add: (address, signal) => transfer(files!.add(address, signal)),
+      read: (location, signal) => transfer(files!.read(location, signal)),
+    },
   onEvent: (event) => events.push(event),
   onTitleChange: (shown) => title = shown,
   onReview: ({ templateHash, node, disclosed }) => (event) => {
@@ -83,6 +116,31 @@ function properties(element: typeof root): Record<string, unknown> {
   );
 }
 
+/** Describes the elements of the page for assertions. */
+function shown() {
+  return elements(root).map((element) => ({
+    number: numberOf(element),
+    tag: element.localName,
+    text: element.textContent,
+    attributes: Object.fromEntries(element.attributes),
+    value: element.value,
+    events: [...element.listeners.keys()],
+    cell: Reflect.get(element, "cell"),
+    own: ownText(element),
+    properties: properties(element),
+    checked: element.checked,
+  }));
+}
+
+function writeJson(value: unknown) {
+  write(new TextEncoder().encode(JSON.stringify(value)));
+}
+
+/** Waits until the page has done all that it can do without an answer. */
+function rest() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 /** Sends a snapshot for assertions and the optional CRAB event for the socket. */
 function paint(batch: SubmitResult) {
   for (const { key, definition, constants } of batch.templates ?? []) {
@@ -112,20 +170,9 @@ function paint(batch: SubmitResult) {
     wait: "wait" in batch ? batch.wait : undefined,
     unreturned: batch.changes.some((change) => change.kind === "Unreturned"),
     title,
-    elements: elements(root).map((element) => ({
-      number: numberOf(element),
-      tag: element.localName,
-      text: element.textContent,
-      attributes: Object.fromEntries(element.attributes),
-      value: element.value,
-      events: [...element.listeners.keys()],
-      cell: Reflect.get(element, "cell"),
-      own: ownText(element),
-      properties: properties(element),
-      checked: element.checked,
-    })),
+    elements: shown(),
   };
-  write(new TextEncoder().encode(JSON.stringify(view)));
+  writeJson(view);
   const restated = batch.changes.find((change) => change.kind === "Restated");
   const event = batch.event ?? restated?.event;
   write(event ? encodeMessage(event) : new Uint8Array());
@@ -141,6 +188,11 @@ function dispatch(bytes: Uint8Array) {
     new TextDecoder().decode(bytes),
   );
   const target = elements(root)[index];
+  if (detail?.files) {
+    detail.files = detail.files.map((file: { name: string; text: string }) =>
+      new File([file.text], file.name, { type: "image/png" })
+    );
+  }
   if (typeof value === "boolean") target.checked = value;
   else if (value !== undefined) target.value = value;
   review = undefined;
@@ -190,6 +242,46 @@ while (Deno.stdin.readSync(op) !== null) {
     case "G":
       dispatch(payload);
       break;
+    case "I": {
+      const opened = JSON.parse(new TextDecoder().decode(payload));
+      token = opened.token;
+      files ??= fileSession(
+        new URL("http://page.invalid/"),
+        () => token,
+        opened.space,
+        opened.instance,
+        () => true,
+      );
+      write(new Uint8Array());
+      break;
+    }
+    case "F":
+      await rest();
+      writeJson(
+        await Promise.all(requests.map(async ({ request }) => ({
+          path: new URL(request.url).pathname,
+          headers: [...request.headers],
+          body: [...await request.bytes()],
+        }))),
+      );
+      break;
+    case "A": {
+      const answers = JSON.parse(new TextDecoder().decode(payload));
+      for (const { status, mediaType, body } of answers) {
+        requests.shift()!.answer(
+          new Response(Uint8Array.from(body), {
+            status,
+            headers: { "Content-Type": mediaType },
+          }),
+        );
+      }
+      await Promise.allSettled(transfers.splice(0));
+      await rest();
+      writeJson(shown());
+      const picked = events.pop();
+      write(picked ? browserCoreCodec.encodeGesture(picked) : new Uint8Array());
+      break;
+    }
     case "S":
       paint(browserCoreCodec.decodeSubmit(payload));
       break;

@@ -692,7 +692,10 @@ async fn open(addr: SocketAddr, n: u8, instance: [u8; 32]) -> Socket {
         .headers_mut()
         .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
     let (inner, _) = connect_async(request).await.unwrap();
-    let mut s = Socket { inner, instance };
+    let mut s = Socket {
+        instance,
+        ..Socket::new(inner)
+    };
     let Some(Control::Challenge {
         identity,
         nonce,

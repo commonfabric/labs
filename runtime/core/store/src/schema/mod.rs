@@ -91,16 +91,6 @@ pub struct BlobRef {
     pub upload: Option<Box<Upload>>,
 }
 
-impl BlobRef {
-    /// Whether both refer to the same file, whoever uploaded it.
-    pub fn same(&self, other: &Self) -> bool {
-        self.space == other.space
-            && self.hash == other.hash
-            && self.media_type == other.media_type
-            && self.size == other.size
-    }
-}
-
 /// A present row value. Missing fields are omitted from records and rows.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(any(feature = "server", test), derive(Serialize, Deserialize))]

@@ -450,7 +450,9 @@ impl Machine<'_, '_, '_> {
                 Value::Bool(self.meets_requirement(*requirement, &value.label)?)
             }
             BlobType { .. } | BlobSize { .. } => {
-                let file = value.value.file().ok_or_else(Failure::invalid_value)?;
+                let Value::Blob(file) = &*value.value else {
+                    return Err(Failure::invalid_value());
+                };
                 if matches!(op, BlobSize { .. }) {
                     numeric::number(file.size as f64)
                 } else {
@@ -507,9 +509,10 @@ impl Machine<'_, '_, '_> {
         use Operation::*;
         let (left, right) = (self.arg_ref(frame, left)?, self.arg_ref(frame, right)?);
         if matches!(op, BlobEq { .. }) {
-            let files = left.value.file().zip(right.value.file());
-            let (left, right) = files.ok_or_else(Failure::invalid_value)?;
-            return Ok(Value::Bool(left.same(right)));
+            let (Value::Blob(_), Value::Blob(_)) = (&*left.value, &*right.value) else {
+                return Err(Failure::invalid_value());
+            };
+            return Ok(Value::Bool(left.value.same_key(&right.value)));
         }
         if matches!(op, BoolEq { .. } | EnumEq { .. }) {
             // A comparison with a value that is not available has no answer. In

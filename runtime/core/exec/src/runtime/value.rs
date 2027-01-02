@@ -645,16 +645,6 @@ impl Value {
         value
     }
 
-    /// The file that this value refers to. A browser can know a file that the
-    /// person just added only as an upload.
-    pub(crate) fn file(&self) -> Option<&commonfabric_core_store::schema::BlobRef> {
-        match self {
-            Self::Blob(file) => Some(file),
-            Self::Upload(input) => Some(&input.0),
-            _ => None,
-        }
-    }
-
     /// Compares key contents with SameValueZero, and does not compare labels.
     /// A caller whose result depends on the comparison observes them itself.
     /// Ordinary datum equality still distinguishes labels and signed zeros.
@@ -704,7 +694,12 @@ impl Value {
                         .zip(y)
                         .all(|(u, v)| f32::from_bits(u.bits()) == f32::from_bits(v.bits()))
             }
-            (Self::Blob(a), Self::Blob(b)) => a.same(b),
+            (Self::Blob(a), Self::Blob(b)) => {
+                a.space == b.space
+                    && a.hash == b.hash
+                    && a.media_type == b.media_type
+                    && a.size == b.size
+            }
             (left, right) => left == right,
         }
     }

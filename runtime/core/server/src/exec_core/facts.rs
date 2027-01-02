@@ -35,7 +35,7 @@ pub enum Need {
     /// It reads a relation for which the page has [`Finished::Private`]. Other
     /// rows can have labels of their own.
     Private,
-    /// It shows a file, such as an image.
+    /// It gives a file to a guest.
     File,
     /// It has a control that releases what it shows.
     Review,
@@ -374,8 +374,7 @@ impl Facts<'_> {
             needs.insert(Need::Mounts);
         }
         for template in plan.templates.values().filter(|t| t.view == id) {
-            let mut holes = template.holes.values();
-            if holes.any(|hole| hole.sink == SinkClass::BlobSource) || template.root.gives_files() {
+            if template.root.gives_files() {
                 needs.insert(Need::File);
             }
             if template.has_reviewed_event() {

@@ -945,9 +945,7 @@ the only source of confirmed state.
     server if it puts an instance into a row whose fields the page lacks.
   - To a session that also names the feature `computed-files`, a view with files
     can go as rows, unless a guest gets one of the files. The page then names
-    the file when it asks for the bytes (EFFECT-59). A file that the person just
-    added has no bytes to fetch until its event is saved. The page shows its
-    element without a source until the answer.
+    the file when it asks for the bytes (EFFECT-59).
   - To a session with the feature `looked-up-values`, a view that came finished
     can go back to the page with its inputs, once the page may have all of them
     again. Both sides then drop the finished window. On another page, a view that

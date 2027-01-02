@@ -157,10 +157,7 @@ impl Server {
             PROTOCOL
         };
         assert_eq!(response.headers()["sec-websocket-protocol"], selected);
-        Socket {
-            inner,
-            instance: [0; 32],
-        }
+        Socket::new(inner)
     }
     async fn challenge_for(&self, server: &str, authority: &str) -> (Socket, Open) {
         let mut socket = self.upgrade().await;

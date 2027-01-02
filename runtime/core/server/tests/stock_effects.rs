@@ -505,10 +505,7 @@ async fn signed_socket(addr: SocketAddr, signer: u8) -> Socket {
         .headers_mut()
         .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
     let (inner, _) = connect_async(request).await.unwrap();
-    let mut socket = Socket {
-        inner,
-        instance: [0; 32],
-    };
+    let mut socket = Socket::new(inner);
     let challenge = socket.next().await.unwrap().unwrap().into_data();
     let Control::Challenge {
         identity, nonce, ..

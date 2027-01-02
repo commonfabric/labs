@@ -61,12 +61,11 @@ mod native {
     type Counts = BTreeMap<String, usize>;
 
     /// What the browser learns to compute, in the order of the plan.
-    const ABILITIES: [(&str, &[Need]); 3] = [
+    const ABILITIES: [(&str, &[Need]); 2] = [
         (
             "Every view that needs only rows and looked-up values",
             &[Need::Wish, Need::Instances],
         ),
-        ("Views with files", &[Need::File]),
         ("Views with other instances", &[Need::Mounts]),
     ];
 

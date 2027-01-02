@@ -89,8 +89,8 @@ impl Server {
             .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
         let (inner, _) = connect_async(request).await.unwrap();
         let mut socket = Socket {
-            inner,
             instance: self.instance,
+            ..Socket::new(inner)
         };
         let Some(Control::Challenge {
             identity,

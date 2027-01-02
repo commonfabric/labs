@@ -132,18 +132,11 @@ fn only_slices_with_literals_bound_a_list() {
 }
 
 #[test]
-fn a_picture_finishes_the_page_but_only_its_own_view_needs_that() {
-    let page = page_of(
-        "{s.notes.map((note) => <img src={note.photo} alt={note.text} />)}{s.items.map((item) => <p>{item.title}</p>)}",
-    );
+fn a_picture_finishes_the_page_but_no_view_needs_that() {
+    let page = page_of("{s.notes.map((note) => <img src={note.photo} alt={note.text} />)}");
     assert_eq!(page.finished, [Finished::Destination].into());
     let list = &page.views[&page.lists[0].view];
     assert!(list.reads_rows && list.follows_from_rows());
-    let others = page.views.values().filter(|view| !view.follows_from_rows());
-    assert_eq!(
-        others.map(|view| view.needs.clone()).collect::<Vec<_>>(),
-        [BTreeSet::from([Need::File])]
-    );
 }
 
 /// A guest asks for a file by its place in the view, and the server finds the
@@ -189,14 +182,14 @@ export interface Contract { inputs: {card: CARD}; verbs: {} }"#;
     }
 }
 
-/// The server finishes the list with the pictures. The list beside it goes to the
-/// browser as rows.
+/// The server finishes the list with the instances. The list beside it goes to
+/// the browser as rows.
 #[test]
 fn a_view_that_needs_the_server_keeps_no_other_view_there() {
     let page = page_of(
-        "{s.notes.map((note) => <img src={note.photo} alt={note.text} />)}\
-         {s.notes.map((note) => <p>{note.text}</p>)}\
-         <button onClick={forget(s)}>Forget</button>",
+        "{s.items.map((item) => <p>{item.counter}</p>)}\
+         {s.items.map((item) => <p>{item.title}</p>)}\
+         <button onClick={clear(s)}>Clear</button>",
     );
     let (local, finished): (Vec<_>, Vec<_>) = page.views.values().partition(|view| view.local);
     assert!(local.iter().any(|view| view.reads_rows));
@@ -206,21 +199,17 @@ fn a_view_that_needs_the_server_keeps_no_other_view_there() {
 }
 
 #[test]
-fn a_picture_holds_back_what_a_control_changes_in_the_same_view() {
-    for (beside, shown, held_by) in [
-        (
-            "<img src={note.photo} alt={note.text} />",
-            Shown::None,
-            [Need::File].into(),
-        ),
-        ("<a href={note.text}>Open</a>", Shown::All, BTreeSet::new()),
+fn a_picture_or_a_link_holds_nothing_back() {
+    for beside in [
+        "<img src={note.photo} alt={note.text} />",
+        "<a href={note.text}>Open</a>",
     ] {
         let page = page_of(&format!(
             "{{s.notes.map((note) => <p>{{note.text}}{beside}</p>)}}\
              <button onClick={{forget(s)}}>Forget</button>"
         ));
-        assert_eq!(page.controls[0].shown, shown, "{beside}");
-        assert_eq!(page.controls[0].held_by, held_by, "{beside}");
+        assert_eq!(page.controls[0].shown, Shown::All, "{beside}");
+        assert!(page.controls[0].held_by.is_empty(), "{beside}");
     }
 }
 

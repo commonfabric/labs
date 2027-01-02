@@ -59,7 +59,10 @@ pub(super) async fn open_with(
         .headers_mut()
         .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
     let (inner, _) = connect_async(request).await.unwrap();
-    let mut s = Socket { inner, instance };
+    let mut s = Socket {
+        instance,
+        ..Socket::new(inner)
+    };
     let Some(Control::Challenge {
         identity,
         nonce,

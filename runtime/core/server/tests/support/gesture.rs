@@ -240,6 +240,33 @@ pub struct Delivery {
     pub answer: Option<FrameMessage>,
 }
 
+/// A request of a page for files.
+#[derive(Deserialize)]
+struct FileRequest {
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl FileRequest {
+    /// Returns the status of the server's answer, and the answer for the page.
+    async fn send(&self, addr: SocketAddr) -> (u16, Value) {
+        let mut headers = format!("Content-Length: {}\r\n", self.body.len());
+        for (name, value) in &self.headers {
+            headers.push_str(&format!("{name}: {value}\r\n"));
+        }
+        let answer = request_with(addr, "POST", &self.path, &headers, &self.body).await;
+        let (status, headers, body) = answer;
+        let mut lines = headers.lines().filter_map(|line| line.split_once(": "));
+        let media_type = lines.find(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+        let media_type = media_type.map_or("", |(_, value)| value);
+        (
+            status,
+            json!({ "status": status, "mediaType": media_type, "body": body }),
+        )
+    }
+}
+
 struct Renderer(Child);
 
 impl Renderer {
@@ -372,9 +399,25 @@ impl Viewer {
             provided: None,
             restated: None,
         };
+        viewer.identify();
         viewer.offer_event_values(3);
         viewer.deliver(&ServerMessage::First(first), 0);
         viewer
+    }
+
+    /// Gives the page what it needs to ask for files in this session.
+    fn identify(&mut self) {
+        let Socket {
+            token,
+            space,
+            instance,
+            ..
+        } = &self.socket;
+        let session = json!({
+            "token": hex(token), "space": hex(space), "instance": hex(instance),
+        });
+        let session = serde_json::to_vec(&session).unwrap();
+        assert!(self.renderer.request(b'I', &session).is_empty());
     }
 
     /// Says to the core whether the server offers `called-values` (1), and also
@@ -1372,6 +1415,56 @@ impl Harness {
         }
     }
 
+    /// Passes the requests of a page for files to the server, and the answers to
+    /// the page. Returns the status of each answer.
+    #[allow(dead_code)]
+    pub async fn transfer(&mut self, actor: usize) -> Vec<u16> {
+        self.exchange(actor).await.0
+    }
+
+    /// Also returns the gesture of a person whose files the server has now.
+    async fn exchange(&mut self, actor: usize) -> (Vec<u16>, Vec<u8>) {
+        let viewer = &mut self.viewers[actor];
+        let requests = viewer.renderer.request(b'F', &[]);
+        let requests: Vec<FileRequest> = serde_json::from_slice(&requests).unwrap();
+        let mut answers = vec![];
+        for request in &requests {
+            answers.push(request.send(self.addr).await);
+        }
+        let (statuses, answers): (Vec<_>, Vec<_>) = answers.into_iter().unzip();
+        let answers = serde_json::to_vec(&answers).unwrap();
+        let elements = viewer.renderer.request(b'A', &answers);
+        viewer.view.elements = serde_json::from_slice(&elements).unwrap();
+        (statuses, viewer.renderer.read())
+    }
+
+    /// Picks pictures with these names and texts in the page's file control, and
+    /// hands the core the press that follows once the server has them.
+    #[allow(dead_code)]
+    pub async fn pick(&mut self, actor: usize, pictures: &[(&str, &str)]) -> Submission {
+        let files = pictures
+            .iter()
+            .map(|(name, text)| json!({ "name": name, "text": text }));
+        let files = json!({ "files": files.collect::<Vec<_>>() });
+        let viewer = &mut self.viewers[actor];
+        let gesture = on("cf-file", "cf-files", files).select(&viewer.view);
+        assert!(viewer.renderer.request(b'G', &gesture).is_empty());
+        let mut request = vec![];
+        for _ in pictures {
+            let (statuses, gesture) = self.exchange(actor).await;
+            assert_eq!(statuses, [200]);
+            request = gesture;
+        }
+        assert!(!request.is_empty(), "Expected one bound gesture");
+        let page = self.viewers[actor].paint_count;
+        self.viewers[actor].queued.push(page);
+        self.submit_made(Made {
+            actor,
+            request,
+            page,
+        })
+    }
+
     /// Hands the core a gesture that a person can have made on an earlier page.
     pub fn submit_made(&mut self, made: Made) -> Submission {
         let Made {
@@ -1860,7 +1953,9 @@ impl Harness {
         let viewer = &mut self.viewers[index];
         viewer.connected = true;
         socket.instance = viewer.socket.instance;
+        socket.space = std::mem::take(&mut viewer.socket.space);
         viewer.socket = socket;
+        viewer.identify();
         viewer.offer_event_values(event_values);
     }
 

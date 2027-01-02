@@ -334,9 +334,11 @@ impl Renderer {
         };
         if !previous.is_some_and(|old| Rc::ptr_eq(&old.holes, &node.holes)) {
             for (&hole, value) in node.holes.iter() {
+                // The page gets the value without its own label. A picture that the
+                // page is given again would be fetched again.
                 if previous
                     .and_then(|old| old.holes.get(&hole))
-                    .is_none_or(|old| old != value)
+                    .is_none_or(|old| old.value != value.value)
                 {
                     set_hole(hole, value.clone());
                 }
