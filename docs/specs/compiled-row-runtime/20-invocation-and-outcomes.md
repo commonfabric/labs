@@ -112,7 +112,9 @@ a restart and through a restore that the restore journal covers
   Calls within one space commit with the event. A verb called on an instance
   that the event creates reads its initial inputs and the changes of earlier
   calls. A failure of a local call leaves the instance and the event's other
-  writes uncommitted.
+  writes uncommitted. So each change of the event, and each call into another
+  space, is checked against what all of its handlers in this space read
+  (LABEL-132).
   An outcome never changes after it is recorded. A verb's _argument
   contract_ is its event type and the requirements a caller has to meet
   (PLAN-51). Where the plan an event states (CALL-2) is not the plan its
@@ -266,8 +268,8 @@ enum Shown<T> { Value(T), Withheld }
   | --- | --- |
   | `branch` | Record this change in a rehearsal branch, or carry it out in a merge |
   | `call` | Call another instance in the same space from a response handler, or make a call between spaces that XSPACE-70 excludes |
-  | `argument` | Send a reference, a file or a vector to another space |
-  | `tab-value` | Use a session value without a tab, or write a session field of a list that another instance owns |
+  | `argument` | Send an argument that XSPACE-70 excludes, such as a row reference or a file |
+  | `tab-value` | Use a value of a tab in an event that no page of the instance sent |
   | `file` | Store a file that belongs to another space |
   | `linked` | Change a field or a collection that belongs to another instance, or link an input to a field in the user or the session scope (DATA-23) |
   | `instance` | Create an instance from a rule or a response |

@@ -164,6 +164,13 @@ impl PreparedBatch {
                 }))
                 .copied()
                 .collect(),
+            reshaped: self
+                .rows
+                .changes
+                .iter()
+                .filter(|(_, change)| change.reshapes())
+                .map(|((relation, _), _)| *relation)
+                .collect(),
             removed: self
                 .rows
                 .changes

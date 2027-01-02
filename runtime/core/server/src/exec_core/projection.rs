@@ -92,6 +92,7 @@ pub(super) struct Read<'a> {
     pub policy: &'a BrowserPolicy,
     pub identity: &'a SpaceIdentity,
     pub revisions: &'a revisions::Revisions,
+    pub reshaped: &'a BTreeMap<RelationKey, u64>,
     pub store: &'a Store,
 }
 
@@ -383,7 +384,19 @@ impl Read<'_> {
 
     fn positions(&self, plan: &ExecutablePlan, demand: &Demand, view: ViewId) -> Positions {
         let pos = self.root.positions();
-        let revision = |r| self.revision(plan, r);
+        // An optional reference depends on whether its row is there, and not on
+        // the fields of that row.
+        let reshaped = |targets: Option<&BTreeSet<RelationId>>| {
+            let batches = targets.into_iter().flatten().map(|&target| {
+                let changed = self.reshaped.get(&key(plan, target)).copied();
+                changed.unwrap_or(0).max(self.host.loaded)
+            });
+            batches.max().unwrap_or(0)
+        };
+        let revision = |r| {
+            self.revision(plan, r)
+                .max(reshaped(demand.optional_targets.get(&r)))
+        };
         let inputs = demand::dependencies(plan, plan.views[&view].inputs.iter().cloned())
             .iter()
             .map(|input| {
@@ -400,10 +413,11 @@ impl Read<'_> {
                     ViewInput::GrantPosition => self.policy.position.grants,
                     ViewInput::Binding { input } => {
                         self.policy.inputs.get(input).map_or(pos.batch, |field| {
-                            demand
+                            let own = demand
                                 .controls
                                 .get(field)
-                                .map_or_else(|| revision(field.relation), |v| v.0)
+                                .map_or_else(|| revision(field.relation), |v| v.0);
+                            own.max(reshaped(demand.optional_values.get(field)))
                         })
                     }
                     ViewInput::ThroughField { field, target } => {
@@ -494,12 +508,24 @@ impl Read<'_> {
             withdrawn: _,
             cache: _,
             read: _,
-            // These follow from the plan and the subscription.
+            // These decide which rows the page is told are missing. The caller
+            // makes that list before it asks `unchanged`, and the list is a part
+            // of the policy.
+            chosen: _,
+            carried: _,
+            rights: _,
+            reference_expiry: _,
+            loaded: _,
+            // These follow from the plan and the subscription. The basis has the
+            // positions of the lists that the optional references name.
+            optional_targets: _,
+            optional_values: _,
             subscription: _,
             request_id: _,
             parameters: _,
             relations: _,
             targets: _,
+            tab_targets: _,
             deferred: _,
             optional: _,
             children: _,
@@ -527,6 +553,7 @@ impl Read<'_> {
             // The basis has the positions in these, and the policy.
             root: _,
             revisions: _,
+            reshaped: _,
             labels: _,
             policy: _,
             store: _,
@@ -865,6 +892,8 @@ impl Read<'_> {
         )?;
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
+        let mut replaced = vec![];
+        let (loaded, activated) = (&projection.loaded, &projection.activated);
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
         let homes = self.roots.attach(self.actor, plan, world);
@@ -873,6 +902,7 @@ impl Read<'_> {
             demand.cache.park();
         }
         let result = (|| -> HostResult<world::Output> {
+            let (session, display) = checked(self.policy.session(self.session, 0, dictionary))?;
             for (field, (_, packed)) in &demand.controls {
                 let key = client::session_key(
                     self.policy.instance,
@@ -883,14 +913,20 @@ impl Read<'_> {
                 let value = packed.restore(plan, ty, dictionary).map_err(|e| {
                     Failure::new("restore_control", e).at("editor", demand.subscription.view)
                 })?;
-                let row = world
-                    .rows
-                    .get_mut(&key)
-                    .ok_or("Missing session singleton")?;
-                saved.entry(key).or_insert_with(|| row.clone());
-                row.fields.insert(field.field, value);
+                let row = world.rows.get(&key).ok_or("Missing session singleton")?;
+                saved.entry(key.clone()).or_insert_with(|| row.clone());
+                let value = checked(client::SessionValue::new(
+                    world,
+                    plan,
+                    ty,
+                    value,
+                    session.clearance(),
+                    &|relation| loaded.contains(&relation) || activated.contains(&relation),
+                    dictionary,
+                ))?;
+                let at = (plan, self.policy);
+                replaced.push(checked(value.store(world, at, &key, field.field))?);
             }
-            let (session, display) = checked(self.policy.session(self.session, 0, dictionary))?;
             let supplied = homes.bind_selected(
                 verified,
                 world,
@@ -1558,6 +1594,9 @@ impl Read<'_> {
         // This viewer's requests must not enter a reusable projection.
         world.requests = None;
         world.rows.extend(saved);
+        for replaced in replaced {
+            replaced.unbury(world);
+        }
         if mode == ProjectionMode::Live && result.is_ok() {
             demand.read = self.basis(plan, demand, &projection.classes)?;
         }
@@ -1775,6 +1814,17 @@ impl ExecSpaceCore {
         requested: crate::protocol::Positions,
         held: Option<&[[u8; 32]]>,
     ) -> HostResult<crate::protocol::FrameMessage> {
+        diagnostics::report_withheld(|| self.resume_delivery(read, actor, sub, requested, held))
+    }
+
+    fn resume_delivery(
+        &self,
+        read: CoreRead,
+        actor: ActingSession,
+        sub: u32,
+        requested: crate::protocol::Positions,
+        held: Option<&[[u8; 32]]>,
+    ) -> HostResult<crate::protocol::FrameMessage> {
         let host = &self.bindings;
         let peer = host
             .peers
@@ -1862,6 +1912,7 @@ impl ExecSpaceCore {
             policy: &policy,
             identity: host.identity.as_ref().ok_or("Missing identity")?,
             revisions: &host.revisions,
+            reshaped: &host.reshaped,
             store: read.store(),
         };
         // An evaluation at the current time also hides the rows that expired
@@ -1925,6 +1976,7 @@ impl ExecSpaceCore {
             old.sequenced(),
             plan,
             host.reader(actor.principal, policy.instance),
+            host.knows(actor, &peer.session, &policy, read.labels)?,
             &rows,
         )?;
         let mut classes = table(read.labels, &policy, &rows)?;
@@ -2040,6 +2092,7 @@ impl ExecSpaceCore {
         let shown = peer.recipient.policy(sub).ok_or("Missing current policy")?;
         policy.mounts = shown.mounts.clone();
         policy.undrawn = shown.undrawn.clone();
+        policy.removed = shown.removed.clone();
         host.bind_slots(&mut policy, current, &current.applied, &rows)?;
         let release = Release {
             plan: &verified,

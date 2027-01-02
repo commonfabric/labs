@@ -164,6 +164,10 @@ named features.
   the parts inside the other rows again. A first delivery establishes a new
   baseline and carries no references. A receipt replay without its delta
   discards the policy table.
+  With `removed-rows`, a browser's policy can name the removed rows that
+  optional references of the page lead to (DATA-15). A page without it goes
+  on showing such a reference as present, and so does a page whose session
+  another server routes.
   With `failed-parts`, the policy of a browser delivery also names the places
   of sub-patterns that the server could not draw
   ([CLIENT-41](09-client-and-rendering.md#sub-patterns-in-lists)). For a
@@ -461,7 +465,11 @@ closes that connection without an `open`.
   | `unavailable` | The server cannot open a session now, or the answer to its `challenge` did not come in time (CONN-10) | Waits and connects again. The wait is at least the stated time, and at least an interval that grows with each refusal up to 10 seconds. A random part is added |
 
   A principal the deployment's configuration does not admit gets
-  `authentication`. Nothing in a `refused` depends on a space.
+  `authentication`. A delegation or read grant needs a check of the issuer's
+  revocations (IDENT-20). If the server holds the issuer's home space but
+  cannot read the revocations it needs, it refuses with `unavailable`. A
+  fenced home whose revocations are on record still answers the check.
+  A missing home that leaves the check unanswered gives `authentication`.
 - **CONN-12.** A session is with a deployment and names no space. Every
   later message names its space, and the principal's role there is
   checked for each message

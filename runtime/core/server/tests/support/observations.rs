@@ -2254,29 +2254,36 @@ export const Board=pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
+/// Sends a request about a file of space 10.
+pub(super) async fn post(
+    addr: SocketAddr,
+    token: &[u8],
+    path: &str,
+    body: &[u8],
+) -> (u16, Vec<u8>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST /api/{path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nAuthorization: Bearer {}\r\nX-CF-Space: {}\r\nContent-Type: image/png\r\nConnection: close\r\n\r\n",
+        body.len(),
+        hex::encode(token),
+        hex::encode(id(10)),
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).await.unwrap();
+    let end = bytes.windows(4).position(|v| v == b"\r\n\r\n").unwrap() + 4;
+    let status = std::str::from_utf8(&bytes[9..12]).unwrap();
+    (status.parse().unwrap(), bytes[end..].to_vec())
+}
+
 /// A file is fetched over HTTP through a view the session was sent. The fetch
 /// tests the session's bound again.
 #[tokio::test]
 async fn a_public_bound_loses_a_delivered_file_when_the_space_becomes_private() {
     use commonfabric_core_protocol::argument::{Argument, BlobRef, encode_arguments};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    async fn post(addr: SocketAddr, token: &[u8], path: &str, body: &[u8]) -> (u16, Vec<u8>) {
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let head = format!(
-            "POST /api/{path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nAuthorization: Bearer {}\r\nX-CF-Space: {}\r\nContent-Type: image/png\r\nConnection: close\r\n\r\n",
-            body.len(),
-            hex::encode(token),
-            hex::encode(id(10)),
-        );
-        stream.write_all(head.as_bytes()).await.unwrap();
-        stream.write_all(body).await.unwrap();
-        let mut bytes = Vec::new();
-        stream.read_to_end(&mut bytes).await.unwrap();
-        let end = bytes.windows(4).position(|v| v == b"\r\n\r\n").unwrap() + 4;
-        let status = std::str::from_utf8(&bytes[9..12]).unwrap();
-        (status.parse().unwrap(), bytes[end..].to_vec())
-    }
 
     let dir = tempfile::tempdir().unwrap();
     let policy = serde_json::json!({

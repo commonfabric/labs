@@ -266,7 +266,7 @@ impl Session {
         ))
     }
 
-    pub(crate) fn event_time(&self) -> i64 {
+    pub fn event_time(&self) -> i64 {
         self.time
     }
 
@@ -457,20 +457,21 @@ pub(crate) fn membership(
 }
 
 /// The label of a read of one row. The read is refused if the host left out
-/// that row. Other rows do not matter.
+/// that row, unless this reader finds nothing there (DATA-15). Other rows do not
+/// matter.
 pub(crate) fn row_membership(
     world: &World,
     key: &RowKey,
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
-    if world.omitted.contains_key(key) {
+    if world.omitted.contains_key(key) && !world.tombstones.contains_key(key) {
         return Err(Refusal::Unavailable);
     }
     membership_bound(world, key.relation, labels)
 }
 
 /// Reads of present and absent rows use the same authenticated bound.
-fn membership_bound(
+pub(crate) fn membership_bound(
     world: &World,
     relation: ir::RelationId,
     labels: &mut LabelDictionary,
@@ -811,6 +812,16 @@ pub fn field_destination(
     Ok(crate::runtime::WritePolicy { ceiling, integrity })
 }
 
+/// Makes the module policies of a plan the ones that later label checks use.
+pub(crate) fn install_exchange(
+    plan: &ir::ExecutablePlan,
+    policy: &crate::client::BrowserPolicy,
+    labels: &mut LabelDictionary,
+) -> Result<(), Refusal> {
+    labels.install_exchange(exchange::records(plan, policy.policy_space)?);
+    Ok(())
+}
+
 /// Resolves static declarations locally and dynamic declarations from the
 /// authenticated bindings at this position. Missing evidence fails closed.
 /// Start with a fresh world or refresh the same declarations and bindings
@@ -823,8 +834,7 @@ pub fn resolve(
     world: &mut World,
 ) -> Result<(), Refusal> {
     use crate::runtime::{Destination, WritePolicy};
-    let records = exchange::records(plan, policy.policy_space)?;
-    labels.install_exchange(records);
+    install_exchange(plan, policy, labels)?;
     for (&id, def) in &plan.policies {
         // A dynamic binding supplies its own clause. Independent module
         // clauses still need to be present in the resolved conjunction.
@@ -958,7 +968,8 @@ pub use review::{
 };
 
 mod diagnostics;
-pub use diagnostics::{Cause, SinkKind, diagnose};
+pub(crate) use diagnostics::withhold_property;
+pub use diagnostics::{Cause, ComponentProperty, SinkKind, diagnose, withheld_properties};
 
 mod exchange;
 #[cfg(not(target_arch = "wasm32"))]

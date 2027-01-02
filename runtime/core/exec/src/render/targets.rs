@@ -106,6 +106,9 @@ fn fits_field(text: &TimedLabel, declared: &TimedLabel, labels: &mut LabelDictio
 /// The intersection of the destinations declared for a hole.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Target {
+    /// Only a component whose presence is public can leave a property
+    /// blank. Guest inputs share the sink class and require a strict check.
+    can_blank_property: bool,
     text_value: bool,
     author: bool,
     pub native: bool,
@@ -128,6 +131,30 @@ impl Target {
             && !self.local
             && matches!(&hole.sink, SinkClass::ComponentProperty { property } if property.index_key() == b"value")
             && plan.types[ty.0 as usize] == TypeDef::String
+    }
+
+    /// A blank property still reveals that the component is present. Its
+    /// rows and conditions must allow that observation (LABEL-30).
+    pub fn selected_by(mut self, selection: &[TimedLabel], labels: &LabelDictionary) -> Self {
+        if self.can_blank_property && !selection.iter().all(|label| labels.is_public(label)) {
+            self.can_blank_property = false;
+        }
+        self
+    }
+
+    /// A property that takes only public data stays empty when a value the
+    /// viewer may read cannot go there. Native controls and styles have
+    /// separate checks.
+    pub fn public_property(self, hole: &Hole) -> bool {
+        self.can_blank_property
+            && !self.native
+            && !self.local
+            && !self.style
+            && !self.entered
+            && !self.text_value
+            && matches!(&hole.sink, SinkClass::ComponentProperty { property }
+                if commonfabric_core_verify::safe_property(property)
+                    && property.index_key() != b"requiredTextIntegrity")
     }
 
     pub fn display(
@@ -204,6 +231,9 @@ impl Target {
                 hole: id,
             }
             .refused();
+            if self.public_property(hole) {
+                cfc::withhold_property(plan.hash(), || component_property(&def.root, id));
+            }
         }
         if allowed && self.author {
             let evidence = labels.resolve(&value.label)?;
@@ -235,6 +265,32 @@ pub(super) fn names_instance(def: &TemplateDef, id: HoleId) -> bool {
         && !hole_targets(&def.root).contains_key(&id)
 }
 
+/// The component property that a hole fills.
+fn component_property(node: &TemplateNode, id: HoleId) -> Option<crate::cfc::ComponentProperty> {
+    let children = match node {
+        TemplateNode::Component {
+            component,
+            properties,
+            children,
+            ..
+        } => {
+            let named = properties
+                .iter()
+                .find(|(_, value)| value.hole() == Some(id));
+            if let Some((property, _)) = named {
+                let text = |name: &Text| String::from_utf8_lossy(name.index_key()).into_owned();
+                return Some((text(component), text(property)));
+            }
+            children
+        }
+        TemplateNode::Element { children, .. } | TemplateNode::Fragment { children } => children,
+        _ => return None,
+    };
+    children
+        .iter()
+        .find_map(|child| component_property(child, id))
+}
+
 pub(crate) fn hole_targets(node: &TemplateNode) -> PlanTable<HoleId, Target> {
     let mut targets = PlanTable::new();
     target_holes(node, &mut targets);
@@ -263,12 +319,15 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
             return;
         }
         TemplateNode::Hole { hole } => {
-            targets.entry(*hole).or_default().text_value = false;
+            let target = targets.entry(*hole).or_default();
+            target.can_blank_property = false;
+            target.text_value = false;
             return;
         }
         _ => return,
     };
     if let Some((tag, attributes)) = attributes {
+        let component = matches!(node, TemplateNode::Component { .. });
         let native = node.uses_native_properties();
         for (name, attribute) in attributes {
             if let Some(hole) = attribute.hole() {
@@ -292,6 +351,7 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
                 };
                 if let Some(target) = targets.get_mut(&hole) {
                     debug_assert_eq!(target.author, author);
+                    target.can_blank_property &= component;
                     target.text_value &= text_value;
                     target.native |= native;
                     target.local &= local;
@@ -300,6 +360,7 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
                     targets.insert(
                         hole,
                         Target {
+                            can_blank_property: component,
                             author,
                             text_value,
                             native,

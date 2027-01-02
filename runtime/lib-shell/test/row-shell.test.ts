@@ -2299,6 +2299,8 @@ describe("Compiled-row shell", () => {
     }, browserSupport);
     const open = decodeControl(encodeControl(handshake.message));
     if (open.kind !== "open") throw new Error("Expected open");
+    expect(open.understands).toContain("removed-rows");
+    expect(open.understands).toContain("compact-views");
     expect(open.chain).toEqual(
       records.map((record) => detachDelegation(record).statement),
     );

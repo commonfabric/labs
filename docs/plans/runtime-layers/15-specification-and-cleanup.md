@@ -115,9 +115,10 @@ already forbids needs neither a ruling nor a marker.
    ms for one recipient, a quarter of a frame. Otherwise only give the refusal a
    reason. If it is done, everything after the first loop runs only under
    `CF_CHECK_LOADS`, where a refusal panics, as in `exec_core/window.rs:195`.
-   `testgen/tests/paired.rs` covers handlers only: add delivery, where two
-   states that differ in what the viewer may not read give equal bytes. One lane
-   of continuous integration runs the server's tests with `CF_CHECK_LOADS`. The
+   Two states that differ in what the viewer may not read must give equal bytes:
+   `testgen/tests/paired.rs` tests this for handlers, and
+   `server/tests/gesture_delivery/paired_pages.rs` for delivery. One lane of
+   continuous integration runs the server's tests with `CF_CHECK_LOADS`. The
    test at `exec/tests/execution.rs:4087` asks `admits`; the one at line 4160
    stays. Delete `Verified::read` and `Verified::event`, which only
    `server/tests/delegations.rs` calls. _A person notices:_ typing in a long

@@ -45,6 +45,9 @@ enum FailureKind {
     Bound(Limit, u64),
     /// An operand that did not produce a value.
     Unavailable(UnavailableReason),
+    /// A read through a reference to a row that is gone, or that the browser
+    /// does not have.
+    RemovedRow,
     Policy(PolicyError),
     Missing(&'static str),
     Denied(RunFault, commonfabric_core_kernel::Denied),
@@ -119,6 +122,7 @@ impl Failure {
             FailureKind::Unavailable(_) => crate::Refusal::Unavailable,
             FailureKind::Evidence(_) => crate::Refusal::Evidence,
             FailureKind::Handler => crate::Refusal::Handler,
+            FailureKind::RemovedRow => crate::Refusal::Missing,
             #[cfg(not(target_arch = "wasm32"))]
             FailureKind::Observed(reason) => crate::Refusal::Observed(Box::new(reason)),
             FailureKind::Run(_) => crate::Refusal::fault("observation"),
@@ -129,7 +133,7 @@ impl Failure {
     fn reason(&self) -> Option<UnavailableReason> {
         match &*self.0 {
             FailureKind::Unavailable(reason) => Some(*reason),
-            FailureKind::Handler => Some(UnavailableReason::Error),
+            FailureKind::Handler | FailureKind::RemovedRow => Some(UnavailableReason::Error),
             FailureKind::Run(fault) if fault.is_computation() => Some(UnavailableReason::Error),
             _ => None,
         }
@@ -152,6 +156,14 @@ impl Failure {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn read_refused() -> Self {
         RunFault::ReadRefused.into()
+    }
+
+    fn removed_row() -> Self {
+        Self(Box::new(FailureKind::RemovedRow))
+    }
+
+    fn is_removed_row(&self) -> bool {
+        matches!(*self.0, FailureKind::RemovedRow)
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -744,6 +756,7 @@ pub(crate) fn execute(
                     RunFault::CallDepth,
                     Some((Limit::CallDepth, MAX_CALLS as u64)),
                 ),
+                FailureKind::RemovedRow => (RunFault::MissingRow, None),
                 FailureKind::Run(fault) => (fault, None),
                 FailureKind::Bound(limit, value) => (RunFault::ResourceLimit, Some((limit, value))),
             };

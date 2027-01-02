@@ -150,29 +150,33 @@ pub(super) mod tests {
         sync::{Arc, atomic::Ordering},
     };
 
+    use commonfabric_core_abi::space::arguments;
     use commonfabric_core_exec::space_instance::{
-        Review, ReviewSurface, Role, SpaceVerb, Subject, space_review_signing_bytes,
+        Review, ReviewSurface, Role, SpaceVerb, SpaceVerbId, Subject, space_review_signing_bytes,
     };
-    use commonfabric_core_identity::SigningKey;
+    use commonfabric_core_identity::{DelegationId, Revocation, SigningKey, Target};
     use commonfabric_core_store::{binding::ParkedRead, events::PrincipalId};
 
     use super::*;
 
     use super::super::{
         CreationPolicy, DeliveryQueue, Directory, Peer, layout,
-        routing::tests::{connect, create_seeded, create_space},
+        routing::tests::{AuthorityCase, connect, connect_writer, create_seeded},
     };
     use crate::{
         HostResult,
         http::socket::Request,
-        lifecycle::{Deployment, Lease},
+        lifecycle::{Deployment, Lease, chain::Revocations},
         protocol::{
             ClientMessage, Describe, EventMessage, FrameMessage, Outcome, Refusal, ServerMessage,
-            SubscribeMessage, ViewWindow,
+            SubscribeMessage, ViewWindow, call::Value,
         },
     };
 
     const LIMIT: Duration = Duration::from_secs(20);
+
+    /// The seed of the key that `connect` signs in with.
+    const PERSON: u8 = 2;
 
     pub(in crate::directory) struct Fixture {
         pub(in crate::directory) directory: Directory,
@@ -182,11 +186,21 @@ pub(super) mod tests {
         output: DeliveryQueue,
         _lease: Lease,
         root: tempfile::TempDir,
+        revocations: Arc<dyn Revocations>,
     }
 
     impl Fixture {
         pub(in crate::directory) fn new() -> HostResult<Self> {
-            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            Self::with_key(3, AuthorityCase::Direct)
+        }
+
+        /// The space is the home of the person whose session is open.
+        fn home() -> HostResult<Self> {
+            Self::with_key(PERSON, AuthorityCase::Direct)
+        }
+
+        fn with_key(seed: u8, case: AuthorityCase) -> HostResult<Self> {
+            let mut host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
             let (lease, peer, output) = connect(&host);
             let root = tempfile::tempdir()?;
             let directory = Directory::open(
@@ -197,7 +211,14 @@ pub(super) mod tests {
                     ..Default::default()
                 },
             )?;
-            let (id, instance) = create_space(&directory, &peer)?;
+            let (id, instance) = create_seeded(&directory, &peer, seed)?;
+            let policy = host.config.delegations.as_mut().ok_or("No policy")?;
+            directory.install_revocations(policy, &host.sessions)?;
+            let revocations = policy.revocations.clone();
+            let (lease, peer, output) = match case {
+                AuthorityCase::Direct => (lease, peer, output),
+                _ => connect_writer(&host, case),
+            };
             Ok(Self {
                 directory,
                 id,
@@ -206,6 +227,7 @@ pub(super) mod tests {
                 output,
                 _lease: lease,
                 root,
+                revocations,
             })
         }
 
@@ -307,6 +329,34 @@ pub(super) mod tests {
                 arguments: commonfabric_core_abi::space::invitation_arguments(verb)
                     .unwrap_or_else(|| verb.arguments()),
                 evidence: Some(evidence),
+                session_values: vec![],
+                owning_row: None,
+                dependencies: vec![],
+                statement: vec![],
+            })
+        }
+
+        /// Whether the server takes the delegation `link` for revoked, or
+        /// `None` if it cannot tell.
+        fn revoked(&self, link: DelegationId) -> Option<bool> {
+            let [person, delegate] = [PERSON, 9].map(|n| SigningKey::from_seed(&[n; 32]));
+            self.revocations.revoked(person.did(), link, delegate.did())
+        }
+
+        /// The person's own event that revokes the delegation `link`.
+        fn revocation(&self, link: DelegationId) -> HostResult<EventMessage> {
+            let person = SigningKey::from_seed(&[PERSON; 32]);
+            let statement = Revocation::sign(&person, person.did().clone(), Target::Id(link))?;
+            Ok(EventMessage {
+                space: self.id.to_vec(),
+                instance: self.instance.to_vec(),
+                handler: SpaceVerbId::RevokeDelegation as u32,
+                client_event_id: link.repeat(2),
+                plan: None,
+                created_at_ms: crate::lifecycle::now() as f64,
+                arguments: arguments(&[(1, Value::Bytes(statement.encode()?))].into())
+                    .ok_or("Arguments")?,
+                evidence: None,
                 session_values: vec![],
                 owning_row: None,
                 dependencies: vec![],
@@ -742,6 +792,116 @@ pub(super) mod tests {
 
         journal.execute_batch("DROP TRIGGER full")?;
         let outcome = space.resend(&grant).await?;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        assert_eq!(space.batch()?, batch + 1);
+        Ok(())
+    }
+
+    /// A session under a delegation goes on while its issuer's home is closed.
+    #[tokio::test]
+    async fn a_fenced_home_still_answers_for_its_delegations() -> HostResult<()> {
+        let (revoked, held) = ([4; 16], [5; 16]);
+        let mut space = Fixture::home()?;
+        let outcome = space.send(&space.revocation(revoked)?).await?;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        space.fail(&damage()).await?;
+        assert!(space.directory.shared.fenced(space.id));
+        let answers = |space: &Fixture| (space.revoked(revoked), space.revoked(held));
+        assert_eq!(answers(&space), (Some(true), Some(false)));
+
+        // Without what the server knew, the files answer if it can read them.
+        let known = &space.directory.shared.revocations_read;
+        known.forget(space.id);
+        assert_eq!(answers(&space), (Some(true), Some(false)));
+        space.obstruct_journal()?;
+        known.forget(space.id);
+        let reading = known.state(space.id);
+        known.forget(space.id);
+        assert!(!known.insert_since(space.id, reading));
+        assert_eq!(answers(&space), (Some(true), None));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_revocation_that_failed_past_its_commit_holds_while_its_home_is_fenced()
+    -> HostResult<()> {
+        let (first, revoked, held) = ([4; 16], [5; 16], [6; 16]);
+        let mut space = Fixture::home()?;
+        // The first event opens the journal, which the next one then finds open.
+        let outcome = space.send(&space.revocation(first)?).await?;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        let batch = space.batch()?;
+        let journal = rusqlite::Connection::open(space.file("restore")?.with_extension("entries"))?;
+        journal.execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON retries
+             BEGIN SELECT RAISE(ABORT,'No space left'); END;",
+        )?;
+        space.send(&space.revocation(revoked)?).await.unwrap_err();
+        assert_eq!(space.batch()?, batch + 1);
+        assert!(space.directory.shared.fenced(space.id));
+        assert_eq!(space.revoked(revoked), Some(true));
+        assert_eq!(space.revoked(held), Some(false));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_fenced_home_ignores_a_signed_revocation_in_an_invalid_event() -> HostResult<()> {
+        let mut space = Fixture::home()?;
+        space.fail(&damage()).await?;
+        let link = [8; 16];
+        let event = space.revocation(link)?;
+        let mut malformed = event.clone();
+        malformed.client_event_id.truncate(15);
+        assert!(matches!(
+            space.send(&malformed).await?,
+            Outcome::Busy { .. }
+        ));
+        assert_eq!(space.revoked(link), Some(false));
+        assert!(matches!(space.send(&event).await?, Outcome::Busy { .. }));
+        assert_eq!(space.revoked(link), Some(true));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_fenced_home_accepts_what_the_issuer_signed_for_a_device_or_agent_to_deliver()
+    -> HostResult<()> {
+        for case in [AuthorityCase::Device, AuthorityCase::UnboundedDelegate] {
+            let mut space = Fixture::with_key(PERSON, case)?;
+            space.fail(&damage()).await?;
+            let link = [7; 16];
+            let mut event = space.revocation(link)?;
+            if space.peer.session.acts_for {
+                // An agent cannot present evidence of a person's gesture.
+                event.evidence = Some(vec![1]);
+                assert!(matches!(space.send(&event).await?, Outcome::Busy { .. }));
+                assert_eq!(space.revoked(link), Some(false));
+                event.evidence = None;
+            }
+            assert!(matches!(space.send(&event).await?, Outcome::Busy { .. }));
+            assert_eq!(space.revoked(link), Some(true), "{case:?}");
+        }
+        Ok(())
+    }
+
+    /// The server cannot store a revocation in a fenced home, but it holds the
+    /// revocation from then on, and the home stores it when it reopens.
+    #[tokio::test]
+    async fn a_revocation_sent_to_a_fenced_home_holds_at_once() -> HostResult<()> {
+        let link = [4; 16];
+        let mut space = Fixture::home()?;
+        let batch = space.batch()?;
+        let shared = space.directory.shared.clone();
+        shared.hold_fences.store(true, Ordering::Relaxed);
+        space.fail(&StoreError::WritePoisoned).await?;
+        assert_eq!(space.revoked(link), Some(false));
+        let event = space.revocation(link)?;
+        assert!(matches!(space.send(&event).await?, Outcome::Busy { .. }));
+        assert_eq!(space.revoked(link), Some(true));
+        assert_eq!(space.batch()?, batch);
+
+        shared.reopen_fenced(shared.turn(space.id).await?);
+        assert!(!shared.fenced(space.id));
+        let outcome = space.resend(&event).await?;
         assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
         assert_eq!(space.batch()?, batch + 1);
         Ok(())

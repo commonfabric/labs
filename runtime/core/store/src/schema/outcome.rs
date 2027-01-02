@@ -114,8 +114,8 @@ pub enum Unsupported {
     /// other changes (changes 2 and 3 of plan 9). Also a call from the handler of a
     /// response, or to an instance that the same event creates.
     Call = 1,
-    /// An argument of a call that is a reference, a file or a vector, or that has
-    /// declared readers (changes 4 and 5 of plan 9).
+    /// An argument the runtime cannot carry, such as a row reference
+    /// or a file in a call to another space (XSPACE-70).
     Argument = 2,
     /// A session value without a tab, or a write to a session field of a list
     /// that another instance owns.

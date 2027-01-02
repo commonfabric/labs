@@ -577,14 +577,20 @@ impl<'a> Frame<'a> {
                 if cfc::readable(value, viewer, self.labels)?
                     && cfc::readable(value, display, self.labels)?
                 {
-                    let mut allowed = true;
-                    let mut blank = true;
+                    // The renderer checks each hole again. A denied property
+                    // cannot erase text the same row shows in another hole.
+                    let mut shown = false;
+                    let mut withheld = false;
                     if let Some((template_id, template, targets)) = &template {
                         for (hole_id, hole) in
                             template.holes.iter().filter(|(_, hole)| hole.field.0 == id)
                         {
-                            let target = targets.get(hole_id).copied().unwrap_or_default();
-                            let shown = target.display(
+                            let target = targets
+                                .get(hole_id)
+                                .copied()
+                                .unwrap_or_default()
+                                .selected_by(std::slice::from_ref(&row.record.label), self.labels);
+                            let value_at_hole = target.display(
                                 *template_id,
                                 *hole_id,
                                 value,
@@ -592,16 +598,20 @@ impl<'a> Frame<'a> {
                                 display,
                                 self.labels,
                             )?;
-                            if shown.is_none() {
-                                allowed = false;
-                                blank &= target.text_control(evaluator.plan(), hole);
+                            if value_at_hole.is_some() {
+                                shown = true;
+                            } else if self.releasing
+                                && !target.text_control(evaluator.plan(), hole)
+                                && !target.public_property(hole)
+                            {
+                                return Err(Refusal::Unavailable);
+                            } else {
+                                withheld = true;
                             }
                         }
                     }
-                    if allowed {
+                    if shown || !withheld {
                         continue;
-                    } else if self.releasing && !blank {
-                        return Err(Refusal::Unavailable);
                     }
                 }
                 let fields = row.fields()?;
@@ -770,9 +780,10 @@ fn evaluate(
                 )
                 .map(Ok)
         },
-        &mut |template, id, target, datum| {
+        &mut |template, id, target, datum, selected_by| {
             let mut frame = frame.borrow_mut();
             let hole = &plan.templates[&template].holes[&id];
+            let target = target.selected_by(selected_by, frame.labels);
             if let Some(shown) = target.display(
                 template,
                 id,
@@ -790,7 +801,10 @@ fn evaluate(
                     )));
                 }
                 Ok(Some(shown))
-            } else if frame.releasing && !target.text_control(plan, hole) {
+            } else if frame.releasing
+                && !target.text_control(plan, hole)
+                && !target.public_property(hole)
+            {
                 Err(Refusal::Unavailable)
             } else {
                 Ok(None)

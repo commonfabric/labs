@@ -2860,6 +2860,64 @@ fn fabrichat_links_the_thread_editor_separately_from_the_room() {
     assert_eq!(linked(&req).0, a);
 }
 
+/// A required scoped field needs a notice when its readers can lack a value.
+#[test]
+fn a_scoped_field_of_a_row_without_a_default_gets_a_notice() {
+    let notices = |request: &CompileRequest| {
+        let notices = accepted(request).0.diagnostics.into_iter();
+        let notices = notices.filter(|d| d.rule == "DATA-23");
+        notices.map(|d| d.message).collect::<Vec<_>>()
+    };
+    let source = |field: &str| {
+        request(&format!(
+            r#"
+import {{pattern,type Default,type PatternState,type PerSession,type PerUser}} from '@commonfabric/pattern-language';
+type Item={{title:string;{field}}};
+export default pattern((s:PatternState<{{items:Default<Item[],[]>}}>)=>({{tags:s.items.map(i=>({{tag:i.tag}}))}}));
+"#
+        ))
+    };
+    for field in [
+        "tag:string",
+        "tag?:PerUser<string>",
+        "tag:PerSession<string|undefined>",
+        "tag:PerUser<Default<string,''>>",
+    ] {
+        assert!(notices(&source(field)).is_empty(), "{field}");
+    }
+    // An installation gives the state of an instance its values.
+    let state = request(
+        r#"
+import {pattern,type PatternState,type PerUser} from '@commonfabric/pattern-language';
+export default pattern((s:PatternState<{tag:PerUser<string>}>)=>({tag:s.tag}));
+"#,
+    );
+    assert!(notices(&state).is_empty());
+    for field in [
+        "tag:PerUser<string>",
+        "tag:PerSession<number|null>",
+        "tag:PerUser<{x:number}>",
+    ] {
+        let notices = notices(&source(field));
+        let [message] = notices.as_slice() else {
+            panic!("{field}: {notices:?}")
+        };
+        assert!(
+            message.contains("`tag` of the rows of `items`"),
+            "{message}"
+        );
+    }
+    // The provider of a wished list stores its rows.
+    let wished = request(
+        r#"
+import {pattern,UI,isReady,type PatternState,type PerUser,type Wish} from '@commonfabric/pattern-language';
+type Item={title:string;tag:PerUser<string>};
+export default pattern((s:PatternState<{items:Wish<Item[],'space','items'>}>)=>({[UI]:isReady(s.items)?<ul>{s.items.map(i=><li>{i.tag}</li>)}</ul>:<p>none</p>}));
+"#,
+    );
+    assert!(notices(&wished).is_empty());
+}
+
 /// A pattern whose handler `sort` has this body.
 fn sorts(body: &str) -> CompileRequest {
     request(&format!(
@@ -2893,6 +2951,99 @@ fn several_places_in_a_handler_can_use_one_value_library() {
         let (two, plan) = linked(&sorts(&[sorted_by("3"), sorted_by(second)].concat()));
         assert_eq!(two.updated_lock, one.updated_lock);
         assert_eq!(inputs(&plan), bound, "{second}");
+    }
+}
+
+/// Each call has its own code, and the plan has one entry for the library.
+#[test]
+fn a_function_with_a_value_library_can_be_called_again() {
+    let function = format!("const first=()=>{{ {} }};", sorted_by("3"));
+    let handler =
+        ["first();", "first();first();"].map(|calls| linked(&sorts(&[&*function, calls].concat())));
+    let by = "const by=(a:number,b:number)=>(b-a)*Scale({by:3}).result;";
+    let shared = ["s.first=s.ns.toSorted(by).at(0)??0;"; 2];
+    let comparator = [1, 2].map(|n| linked(&sorts(&[by, &shared[..n].concat()].concat())));
+    let pattern = ["{one:first()}", "{one:first(),two:first()}"].map(|result| {
+        linked(&request(&format!(
+            r#"
+import {{pattern,type Default,type PatternState}} from '@commonfabric/pattern-language';
+const Scale=pattern((s:PatternState<{{by:number}}>)=>({{result:s.by*2}}));
+export default pattern((s:PatternState<{{by:Default<number,1>}}>)=>{{
+    const first=()=>Scale({{by:s.by}}).result;
+    return {result};
+}});
+"#
+        )))
+    });
+    for [one, two] in [handler, comparator, pattern] {
+        let [first, second] = [&one, &two].map(|(build, _)| {
+            let sites = &build.updated_lock.derived_sites.active;
+            let sites = sites.iter().filter(|(name, _)| name.contains("Scale"));
+            sites.collect::<Vec<_>>()
+        });
+        assert!(!first.is_empty());
+        assert_eq!(second, first);
+        assert_eq!(two.1.sub_plans, one.1.sub_plans);
+    }
+}
+
+/// The instance has neither a view nor a title. The part allows for that.
+#[test]
+fn a_part_takes_an_instance_that_only_gives_values() {
+    let (_, plan) = linked(&request(
+        r#"
+import {pattern,UI,type InstanceRef,type JSX,type PatternState} from '@commonfabric/pattern-language';
+const Scale=pattern((s:PatternState<{by:number}>)=>({result:s.by*2}));
+const Shown=pattern((s:PatternState<{scale:InstanceRef<{result:number;[UI]?:JSX.Element}>}>)=>({[UI]:<p>{s.scale.result}</p>}));
+export default pattern((s:PatternState<{}>)=>{
+    const scale=Scale({by:3});
+    return {[UI]:<Shown scale={scale}/>};
+});
+"#,
+    ));
+    assert_eq!(plan.sub_plans.len(), 2);
+}
+
+#[test]
+fn an_instance_that_only_gives_values_goes_to_one_part() {
+    let source = request(
+        r#"
+import {pattern,UI,type InstanceRef,type JSX,type PatternState} from '@commonfabric/pattern-language';
+type Given={scale:InstanceRef<{result:number;[UI]?:JSX.Element}>};
+const Scale=pattern((s:PatternState<{by:number}>)=>({result:s.by*2}));
+const Shown=pattern((s:PatternState<Given>)=>({[UI]:<p>{s.scale.result}</p>}));
+const Other=pattern((s:PatternState<Given>)=>({[UI]:<b>{s.scale.result}</b>}));
+export default pattern((s:PatternState<{}>)=>{
+    const scale=Scale({by:3});
+    return {[UI]:<div><Shown scale={scale}/><Other scale={scale}/></div>};
+});
+"#,
+    );
+    refused_with(
+        &source,
+        "Create another instance for another part",
+        "two parts",
+    );
+}
+
+#[test]
+fn a_value_library_is_refused_in_an_outside_function_and_in_another_library() {
+    let function = "function other(by:number):number{ return Scale({by}).result; }";
+    let library =
+        "const Other=pattern((s:PatternState<{by:number}>)=>({result:Scale({by:s.by}).result+1}));";
+    for (other, used) in [
+        (function, "other(s.by)"),
+        (library, "Other({by:s.by}).result"),
+    ] {
+        let source = request(&format!(
+            r#"
+import {{pattern,type Default,type PatternState}} from '@commonfabric/pattern-language';
+const Scale=pattern((s:PatternState<{{by:number}}>)=>({{result:s.by*2}}));
+{other}
+export default pattern((s:PatternState<{{by:Default<number,1>}}>)=>({{one:{used}}}));
+"#
+        ));
+        refused_with(&source, "in a function declared there", used);
     }
 }
 
@@ -14922,6 +15073,27 @@ HELPERS
 const add = handler<void, State>((_, s) => { s.count = scan11(s.count); });
 export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
     accepted(&request(&source.replace("HELPERS", &helpers)));
+}
+
+#[test]
+fn a_text_of_sixty_lists_fits_the_default_work_budget() {
+    let source = r#"import {pattern, type PatternState} from '@commonfabric/pattern-language';
+type Row = { n: number; title: string };
+type State = { rows: Row[] };
+function report(rows: readonly Row[]): string {
+  let text = "";
+  LISTS
+  return text;
+}
+export default pattern((s: PatternState<State>) => ({ text: report(s.rows) }));"#;
+    let lists = (0..60)
+        .map(|i| {
+            format!(
+                "text += rows.filter(r => r.n > {i}).map(r => `${{r.title}} ${{r.n}}`).join(\", \");\n"
+            )
+        })
+        .collect::<String>();
+    accepted(&request(&source.replace("LISTS", &lists)));
 }
 
 #[test]

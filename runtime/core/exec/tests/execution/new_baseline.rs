@@ -212,15 +212,213 @@ fn a_press_that_an_update_overtook_sends_what_the_page_showed() {
         (false, vec![remove(1)], None),
         (false, vec![remove(1), remove(2)], None),
     ] {
-        let (mut core, button) = page(&cards(list), &before);
-        let case = format!("{list} {edits:?}");
-        core.frame(delta(2, edits)).unwrap();
-        let paint = core.tick(0.).unwrap();
-        let behind = paint.changes.contains(&Change::Baseline).into();
-        let submission = press(&mut core, button, behind);
-        assert_eq!(sent(&submission), expected, "{case}");
-        let row = submission.event.map(|event| event.owning_row.unwrap());
-        assert_eq!(row, expected.map(|_| [1; 32]), "{case}");
+        // An event of anybody can use up a claim, which advances the position of the
+        // grants. The person can still read what the page showed.
+        for (grants, painted) in [(0, true), (1, true), (1, false)] {
+            let (mut core, button) = page(&cards(list), &before);
+            let case = format!("{list} {edits:?} {grants} {painted}");
+            let mut update = delta(2, edits.clone());
+            let policy = update.deltas[0].policy.as_mut().unwrap();
+            policy.position.grants = grants;
+            core.frame(update).unwrap();
+            let behind = painted && {
+                let paint = core.tick(0.).unwrap();
+                paint.changes.contains(&Change::Baseline)
+            };
+            let submission = press(&mut core, button, behind.into());
+            assert_eq!(sent(&submission), expected, "{case}");
+            let row = submission.event.map(|event| event.owning_row.unwrap());
+            assert_eq!(row, expected.map(|_| [1; 32]), "{case}");
+        }
+    }
+}
+
+/// The row is still there with another number, but the person may no longer read
+/// the number that the page showed.
+#[test]
+fn a_press_does_not_send_a_number_that_the_person_may_no_longer_read() {
+    let owner = Atom::User("owner".into());
+    let label = Label {
+        confidentiality: vec![vec![owner.clone()]],
+        ..Default::default()
+    };
+    for list in [true, false] {
+        for (keeps, painted) in [(true, true), (true, false), (false, true), (false, false)] {
+            let plan = cards(list);
+            let mut first = view(&plan, 1, &[(1, 7)]);
+            first.rows[0].row.field_labels = [(KEY.0, 1)].into();
+            let access = &mut first.policy.access;
+            access.facts = vec![owner.clone()];
+            access.display = vec![owner.clone()];
+            let mut policy = first.policy.clone();
+            let mut core = BrowserCore::default();
+            core.first_with_labels(first, vec![(1, label.clone())])
+                .unwrap();
+            let button = hole(&core.tick(0.).unwrap(), 7);
+
+            policy.position.grants = 1;
+            if !keeps {
+                policy.access = Default::default();
+            }
+            let mut update = delta(2, vec![put(1, 8)]);
+            update.deltas[0].policy = Some(policy);
+            core.frame(update).unwrap();
+            if painted {
+                let paint = core.tick(0.).unwrap();
+                assert!(paint.changes.contains(&Change::Baseline));
+            }
+            let submission = press(&mut core, button, painted.into());
+            let case = format!("{list} {keeps} {painted}");
+            assert_eq!(sent(&submission), keeps.then_some(7), "{case}");
+        }
+    }
+}
+
+/// An audience that changes gets another label, and the person keeps the same
+/// facts. A press counts if the person is still in the audience.
+#[test]
+fn a_press_does_not_count_after_the_person_left_an_audience() {
+    let reader = baseline(&fixture()).session.principal.to_string();
+    let label = |names: &[&str]| Label {
+        confidentiality: vec![names.iter().map(|&it| Atom::User(it.into())).collect()],
+        ..Default::default()
+    };
+    let mut plan = cards(true);
+    let mut policy = review_policy(atom_kind::REVIEWED_HANDLER);
+    policy.authorized_writers = None;
+    plan.policies.insert(PolicyId(0), policy);
+    verify_plan(&plan).unwrap();
+    for (audience, expected) in [
+        (vec!["owner"], None),
+        (vec!["owner", "guest", reader.as_str()], Some(7)),
+    ] {
+        for (reconnects, painted) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut first = view(&plan, 1, &[(1, 7)]);
+            first.policy.bindings = [(PolicyId(0), 1)].into();
+            let mut policy = first.policy.clone();
+            let mut core = BrowserCore::default();
+            let before = label(&["owner", &reader]);
+            core.first_with_labels(first, vec![(1, before)]).unwrap();
+            let button = hole(&core.tick(0.).unwrap(), 7);
+
+            policy.position.policy = 1;
+            if reconnects {
+                // The new session gives the old number to the new audience.
+                core.reconnect();
+                let mut next = reconnected(&plan, &[(1, 8)]);
+                next.policy = policy;
+                core.first_with_labels(next, vec![(1, label(&audience))])
+                    .unwrap();
+            } else {
+                policy.bindings = [(PolicyId(0), 2)].into();
+                let mut update = delta(2, vec![put(1, 8)]);
+                update.deltas[0].policy = Some(policy);
+                core.frame_with_labels(update, vec![(2, label(&audience))])
+                    .unwrap();
+            }
+            if painted {
+                core.tick(0.).unwrap();
+            }
+            let submission = press(&mut core, button, painted.into());
+            let case = format!("{audience:?} {reconnects} {painted}");
+            assert_eq!(sent(&submission), expected, "{case}");
+        }
+    }
+}
+
+/// The rules of a module policy belong to one pattern. Another view of the page,
+/// painted later, has none.
+#[test]
+fn an_audience_with_a_module_policy_is_checked_with_the_rules_of_its_own_pattern() {
+    use commonfabric_core_ir::plan::{ExchangeGuard, ExchangeRule, ModulePolicy};
+    use commonfabric_core_store::schema::Role;
+    const SPACE: [u8; 32] = [7; 32];
+    let reader = baseline(&fixture()).session.principal.to_string();
+    let mut plan = cards(true);
+    let mut policy = review_policy(atom_kind::REVIEWED_HANDLER);
+    policy.authorized_writers = None;
+    plan.policies.insert(PolicyId(0), policy);
+    let module = ModulePolicy {
+        module: [6; 32],
+        symbol: "rules".into(),
+        rules: vec![ExchangeRule {
+            name: "readers".into(),
+            guard: ExchangeGuard::Reader {
+                variable: "reader".into(),
+            },
+        }],
+    };
+    let digest = module.digest().unwrap();
+    plan.interface.module_policies.insert(digest, module);
+    verify_plan(&plan).unwrap();
+    let rules = Atom::ModulePolicy(Box::new(commonfabric_core_kernel::PolicyRef {
+        module: [6; 32],
+        symbol: "rules".into(),
+        digest,
+        space: SPACE,
+    }));
+    let label = |names: &[&str]| Label {
+        confidentiality: vec![
+            names.iter().map(|&it| Atom::User(it.into())).collect(),
+            vec![rules.clone()],
+        ],
+        ..Default::default()
+    };
+    let page = |sequence, number| {
+        let mut first = view(&plan, sequence, &[(1, number)]);
+        first.subscription.space = SPACE.to_vec();
+        first.policy.viewer_role = Some(Role::Reader);
+        first.policy.bindings = [(PolicyId(0), sequence as u32)].into();
+        first.policy.position.policy = sequence;
+        first
+    };
+    for (audience, expected) in [
+        (vec!["owner"], None),
+        (vec!["owner", "guest", reader.as_str()], Some(7)),
+    ] {
+        let mut core = BrowserCore::default();
+        let before = label(&["owner", &reader]);
+        core.first_with_labels(page(1, 7), vec![(1, before)])
+            .unwrap();
+        let mut other = view(&cards(true), 2, &[(3, 5)]);
+        other.subscription.id = 2;
+        core.first(other).unwrap();
+        let button = hole(&core.tick(0.).unwrap(), 7);
+        core.first_with_labels(page(3, 8), vec![(3, label(&audience))])
+            .unwrap();
+        core.tick(0.).unwrap();
+        let submission = press(&mut core, button, 1);
+        assert_eq!(sent(&submission), expected, "{audience:?}");
+    }
+}
+
+#[test]
+fn a_press_counts_after_the_person_got_a_higher_role() {
+    use commonfabric_core_store::schema::Role;
+    for (before, after, expected) in [
+        (Role::Reader, Role::Writer, Some(7)),
+        (Role::Writer, Role::Reader, None),
+    ] {
+        for painted in [false, true] {
+            let plan = cards(true);
+            let mut first = view(&plan, 1, &[(1, 7)]);
+            first.policy.viewer_role = Some(before);
+            let mut policy = first.policy.clone();
+            let mut core = BrowserCore::default();
+            core.first(first).unwrap();
+            let button = hole(&core.tick(0.).unwrap(), 7);
+            policy.position.policy = 1;
+            policy.viewer_role = Some(after);
+            let mut update = delta(2, vec![put(1, 8)]);
+            update.deltas[0].policy = Some(policy);
+            core.frame(update).unwrap();
+            if painted {
+                core.tick(0.).unwrap();
+            }
+            let submission = press(&mut core, button, painted.into());
+            let case = format!("{before:?} {after:?} {painted}");
+            assert_eq!(sent(&submission), expected, "{case}");
+        }
     }
 }
 
@@ -688,8 +886,8 @@ fn a_press_in_an_embedded_view_acts_on_the_card_that_it_showed_or_on_none() {
         });
         Some(mount.into_iter().collect())
     };
-    let page = |sequence, card| {
-        let mut first = view(&parent, sequence, &[(1, 7)]);
+    let version = |parent, sequence, card| {
+        let mut first = view(parent, sequence, &[(1, 7)]);
         first.plans.push(PlanBytes {
             hash,
             bytes: encode_executable(&child).unwrap(),
@@ -697,6 +895,7 @@ fn a_press_in_an_embedded_view_acts_on_the_card_that_it_showed_or_on_none() {
         first.policy.mounts = mounts(card);
         first
     };
+    let page = |sequence, card| version(&parent, sequence, card);
     let shown = Some((7, Some(7)));
     for (after, expected) in [
         (shown, Some(7)),
@@ -752,6 +951,38 @@ fn a_press_in_an_embedded_view_acts_on_the_card_that_it_showed_or_on_none() {
     for (behind, expected) in [(0, Some(7)), (2, None)] {
         let submission = press(&mut core, button.unwrap(), behind);
         assert_eq!(sent(&submission), expected, "{behind}");
+    }
+    // The core forgets the pages of an earlier version of the outer pattern, also
+    // if that version is replaced again before the next paint.
+    let mut updated = parent.clone();
+    let verb = updated.interface.verbs.get_mut(&VerbId(0)).unwrap();
+    verb.name.current = "put".into();
+    for messages in [1, 2] {
+        for painted in [false, true] {
+            let mut core = BrowserCore::default();
+            core.first(page(1, shown)).unwrap();
+            let first = core.tick_composed(0.).unwrap();
+            let button = first.children.iter().find_map(|command| match command {
+                Command::MountSlot { instance, .. } => Some(*instance),
+                _ => None,
+            });
+            core.first(page(2, Some((7, Some(8))))).unwrap();
+            core.wait_for(0);
+            core.tick_composed(0.).unwrap();
+            assert_eq!(sent(&press(&mut core, button.unwrap(), 1)), Some(7));
+            for sequence in 3..3 + messages {
+                let mut next = version(&updated, sequence, shown);
+                next.request_id = sequence as u32;
+                core.first(next).unwrap();
+            }
+            if painted {
+                core.wait_for(1);
+                core.tick_composed(0.).unwrap();
+            }
+            let behind = 1 + u32::from(painted);
+            let submission = press(&mut core, button.unwrap(), behind);
+            assert_eq!(sent(&submission), None, "{messages} {painted}");
+        }
     }
 }
 

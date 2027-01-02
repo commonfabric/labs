@@ -24,7 +24,7 @@ use crate::{
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
-    RowKey, World,
+    Reference, RowKey, World,
     across::{
         page::{Inputs, Page, page},
         receiver::{Source, receivers},
@@ -35,7 +35,9 @@ use commonfabric_core_exec::{
     space_instance::{Busy, QueueSlot},
 };
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_kernel::{Label, LabelDictionary, LedBy, TimedLabel, join_confidentiality};
+use commonfabric_core_kernel::{
+    Clause, Label, LabelDictionary, LedBy, TimedLabel, join_confidentiality,
+};
 use commonfabric_core_store::{
     calls::{self as table, Cause},
     events::AdmissionConfig,
@@ -259,6 +261,18 @@ pub(in crate::directory::application) struct Outgoing {
     label: Label,
 }
 
+impl Outgoing {
+    /// Adds what the event's other handlers read, and the members of this space if a
+    /// handler used its data. The other space gets the call only if no handler failed
+    /// (LABEL-132).
+    pub(super) fn add(&mut self, limits: &[Clause]) {
+        let values = self.fields.values_mut();
+        for label in values.flat_map(|v| &mut v.labels).chain([&mut self.label]) {
+            label.confidentiality = join_confidentiality(&label.confidentiality, limits);
+        }
+    }
+}
+
 /// The call whose outcome a batch records.
 pub(in crate::directory::application) struct Settled {
     pub first: u64,
@@ -269,12 +283,18 @@ pub(in crate::directory::application) struct Settled {
     pub unknown: bool,
 }
 
+/// The address of each distinct instance handle in a packed value.
+/// A delivery can outlive the caller's bindings.
+type Addresses = BTreeMap<[u8; 32], (SpaceId, [u8; 32])>;
+
 /// A field of a call's argument, with the label of each value in it.
 #[derive(PartialEq, Serialize, Deserialize)]
 struct Argument {
     wrapped: bool,
     value: Option<Stored>,
     labels: Vec<Label>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    instances: Addresses,
 }
 
 /// A missing description of the session grants no access. A deployment
@@ -539,6 +559,7 @@ pub(in crate::directory::application) struct Received<'a> {
     pub key: &'a [u8],
     pub session_key: Option<&'a str>,
     pub argument: &'a Datum,
+    pub external: &'a BTreeMap<Id, ExternalInstance>,
     pub labels: &'a LabelDictionary,
 }
 
@@ -561,9 +582,31 @@ pub(super) fn receipt(
     }
 }
 
-/// Whether a value means the same in every space.
-fn portable(datum: &Datum) -> bool {
+/// Counts the handles that need addresses. Only instance slots can supply
+/// them. A row or field belongs to a relation of the calling plan, and a
+/// model vector belongs to the sink that produced it.
+fn argument_handles(datum: &Datum) -> Result<usize, ReasonClass> {
     match &*datum.value {
+        Value::Reference(Reference::Handle(_)) => Ok(1),
+        Value::Reference(_)
+        | Value::Trusted(..)
+        | Value::Blob(_)
+        | Value::Upload(_)
+        | Value::Opaque(_)
+        | Value::Vector {
+            origin: VectorOrigin::Model { .. },
+            ..
+        }
+        | Value::Reason(_) => Err(ReasonClass::Unsupported(Unsupported::Argument)),
+        Value::Some(_)
+        | Value::Union { .. }
+        | Value::Record(_)
+        | Value::Object(_)
+        | Value::Array(_)
+        | Value::Set(_)
+        | Value::Map(_) => datum
+            .children()
+            .try_fold(0, |n, item| Ok(n + argument_handles(item)?)),
         Value::Undefined
         | Value::Null
         | Value::Bool(_)
@@ -575,19 +618,54 @@ fn portable(datum: &Datum) -> bool {
         | Value::Principal(_)
         | Value::Time(_)
         | Value::Date(_)
-        | Value::Enum(_) => true,
-        Value::Some(value) | Value::Union { payload: value, .. } => portable(value),
-        Value::Record(fields) => fields.values().all(portable),
-        Value::Object(fields) => fields.iter().all(|(_, value)| portable(value)),
-        Value::Array(items) | Value::Set(items) => items.iter().all(portable),
-        Value::Map(entries) => entries.iter().all(|(k, v)| portable(k) && portable(v)),
-        Value::Trusted(..)
-        | Value::Blob(_)
-        | Value::Upload(_)
-        | Value::Opaque(_)
-        | Value::Reference(_)
-        | Value::Vector { .. }
-        | Value::Reason(_) => false,
+        | Value::Enum(_)
+        | Value::Vector {
+            origin: VectorOrigin::Numbers,
+            ..
+        } => Ok(0),
+    }
+}
+
+impl Argument {
+    /// Restores the labels and binds each instance in the receiving space.
+    /// An instance that comes home has its original identity there.
+    fn restore(
+        &self,
+        source: &ExecutablePlan,
+        ty: &FieldType,
+        space: SpaceId,
+        external: &mut BTreeMap<Id, ExternalInstance>,
+        labels: &mut LabelDictionary,
+    ) -> Option<Datum> {
+        let packed = Field {
+            wrapped: self.wrapped,
+            reason: None,
+            value: self.value.clone(),
+            labels: self.labels.clone(),
+            references: Default::default(),
+        };
+        let mut value = packed.restore(source, ty, labels).ok()?;
+        super::super::inputs::each_reference(&mut value, &mut |value| {
+            let Value::Reference(Reference::Handle(handle)) = &*value.value else {
+                return None;
+            };
+            let &(at, instance) = self.instances.get(handle.as_bytes())?;
+            let instance = Id::from_bytes(instance);
+            let id = if at == space {
+                instance
+            } else {
+                let address = ExternalInstance {
+                    space: at,
+                    instance,
+                };
+                let id = address.handle();
+                external.insert(id, address);
+                id
+            };
+            value.value = std::rc::Rc::new(Value::Reference(Reference::Handle(id)));
+            Some(())
+        })?;
+        Some(value)
     }
 }
 
@@ -616,6 +694,46 @@ impl Execution<'_> {
             .map_err(|_| ReasonClass::Unavailable)
     }
 
+    /// Resolves the handles of an argument together, including those
+    /// introduced by this event and still absent from the store.
+    fn argument_addresses(
+        &self,
+        known: &BTreeMap<Id, ExternalInstance>,
+        plan: &ExecutablePlan,
+        ty: &FieldType,
+        value: &Datum,
+    ) -> Result<Addresses, super::Unprepared> {
+        let count = argument_handles(value)?;
+        if count == 0 {
+            return Ok(Addresses::new());
+        }
+        let mut ids = Vec::with_capacity(count);
+        commonfabric_core_exec::instances::visit_handles(plan, ty.ty, value, &mut |id, _| {
+            ids.push(id);
+        })?;
+        // The same representation also holds plan-local handles, such
+        // as verbs, that the other space cannot interpret.
+        if ids.len() != count {
+            return Err(ReasonClass::Unsupported(Unsupported::Argument).into());
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let stored = self
+            .reader
+            .borrow_mut()
+            .read(|s| s.external_instances(&ids))
+            .map_err(|_| ReasonClass::Unavailable)?;
+        let mut addresses = Addresses::new();
+        for id in ids {
+            let address = known.get(&id).or_else(|| stored.get(&id));
+            let target = address.map_or((self.application.space_id, *id.as_bytes()), |at| {
+                (at.space, *at.instance.as_bytes())
+            });
+            addresses.insert(*id.as_bytes(), target);
+        }
+        Ok(addresses)
+    }
+
     /// Returns the destination only for a call that leaves this space.
     pub(super) fn outgoing_target(
         &self,
@@ -625,43 +743,6 @@ impl Execution<'_> {
         Ok(self
             .foreign_instance(known, handle)?
             .filter(|to| self.core.is_none_or(|core| core.space_id() != to.space)))
-    }
-
-    /// Lets a handler's calls take along the labels of what it read. The
-    /// field that receives a value decides whether it admits the label.
-    pub(super) fn admit_calls(
-        &self,
-        plan: &ExecutablePlan,
-        handler: HandlerId,
-        world: &mut World,
-        labels: &mut LabelDictionary,
-    ) -> Result<(), super::Unprepared> {
-        let definition = plan.handlers.get(&handler).ok_or(ReasonClass::Invalid)?;
-        let sends = &definition.effects.sends;
-        let calls = sends.iter().filter_map(|target| match target {
-            commonfabric_core_ir::plan::EventTarget::Member { interface, verb } => {
-                Some(Destination::Member(*interface, *verb))
-            }
-            _ => None,
-        });
-        let mut calls = calls.peekable();
-        if calls.peek().is_none() {
-            return Ok(());
-        }
-        // Every label is within a clause that nobody satisfies.
-        let ceiling = labels.intern(Label {
-            confidentiality: vec![vec![]],
-            integrity: vec![],
-        });
-        let ceiling = ceiling.map_err(super::Unprepared::fault)?;
-        for call in calls {
-            let policy = WritePolicy {
-                ceiling: ceiling.clone(),
-                integrity: None,
-            };
-            world.destinations.insert(call, policy);
-        }
-        Ok(())
     }
 
     /// The page supplied only the outer event. All local calls it makes
@@ -707,15 +788,47 @@ impl Execution<'_> {
         Ok(page(&installed.plan, &inputs, handler))
     }
 
-    /// Checks a send. A local receiver can pass the argument on, so it
-    /// also needs to know whether the caller used data of this space. `paired` is
-    /// true for an event that also carries an edit.
+    /// Whether a handler used data of this space. `called` is the instance that it
+    /// calls, which the call itself names.
+    pub(super) fn used_space(
+        &self,
+        plan: &ExecutablePlan,
+        page: Option<&Page>,
+        run: &Run,
+        given: &Given,
+        called: Option<Id>,
+        known: &BTreeMap<Id, ExternalInstance>,
+    ) -> Result<bool, ReasonClass> {
+        let reads = Reads {
+            given,
+            observed: &run.observations,
+            called,
+        };
+        let stored = given.stored
+            || reads.observed.stored
+            || reads.others()
+            || page.is_some_and(|page| {
+                page.argument || !reads.session(plan).is_disjoint(&page.session)
+            });
+        if stored {
+            return Ok(true);
+        }
+        for &id in reads.observed.members.keys() {
+            if self.foreign_instance(known, id)?.is_none() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Checks a send. Returns the call if it leaves this space. `paired` is true for an
+    /// event that also carries an edit. The label of the call still lacks what
+    /// [`Outgoing::add`] says.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn outgoing(
         &self,
         peer: Option<&Peer>,
         installed: &InstancePlan,
-        page: Option<&Page>,
         run: &Run,
         entry: &commonfabric_core_exec::runtime::Staged,
         given: &Given,
@@ -723,41 +836,27 @@ impl Execution<'_> {
         known: &BTreeMap<Id, ExternalInstance>,
         paired: bool,
         labels: &mut LabelDictionary,
-    ) -> Result<(Option<Outgoing>, bool), super::Unprepared> {
+    ) -> Result<Option<Outgoing>, super::Unprepared> {
         let Change::SendMember(target, interface, verb, event) = &entry.change else {
             return Err(ReasonClass::Invalid.into());
         };
         let Some(handle) = target.instance() else {
-            return Ok((None, true));
+            return Ok(None);
         };
         let plan = &installed.plan;
+        let Some(to) = self.outgoing_target(known, handle)? else {
+            return Ok(None);
+        };
         let reads = Reads {
             given,
             observed: &run.observations,
-            called: handle,
+            called: Some(handle),
         };
-        let to = self.outgoing_target(known, handle)?;
-        // A local receiver can forward the argument. Keep track of data
-        // from this space even when the call itself stays here.
-        let mut stored = given.stored
-            || reads.observed.stored
-            || reads.others()
-            || page.is_some_and(|page| {
-                page.argument || !reads.session(plan).is_disjoint(&page.session)
-            });
-        let mut returns_to = to.is_some() && !reads.observed.members.is_empty();
+        let mut returns_to = !reads.observed.members.is_empty();
         for (&id, &plain) in &reads.observed.members {
-            if stored && !returns_to {
-                break;
-            }
             let source = self.foreign_instance(known, id)?;
-            stored |= source.is_none();
-            returns_to &=
-                plain && source.is_some_and(|at| to.is_some_and(|to| at.space == to.space));
+            returns_to &= plain && source.is_some_and(|at| at.space == to.space);
         }
-        let Some(to) = to else {
-            return Ok((None, stored));
-        };
         let live = self
             .live
             .ok_or(ReasonClass::Unsupported(Unsupported::Call))?;
@@ -775,14 +874,16 @@ impl Execution<'_> {
             .get(interface)
             .and_then(|contract| contract.verbs.get(verb))
             .ok_or(ReasonClass::Invalid)?;
+        // As for a local call, move the label of an optional field's
+        // presence to its value before visiting its instance slots.
+        let mut argument = event.clone();
+        event_fields(plan, contract.argument_row_type, &mut argument, labels)?;
         let (TypeDef::Row { fields: types }, Value::Record(values)) = (
             &plan.types[contract.argument_row_type.0 as usize],
-            &*event.value,
+            &*argument.value,
         ) else {
             return Err(ReasonClass::Invalid.into());
         };
-
-        let added = stored.then(|| members_label(live));
 
         // An export that goes back to its space needs no label of that space.
         // Any other label with the same readers stays.
@@ -809,23 +910,17 @@ impl Execution<'_> {
             label
                 .confidentiality
                 .retain(|clause| !returned.contains(clause));
-            if let Some(space) = &added {
-                label.confidentiality =
-                    join_confidentiality(&label.confidentiality, &space.confidentiality);
-            }
             label
         };
         let mut fields = BTreeMap::new();
         for (&slot, value) in values.iter() {
             let ty = types.get(&FieldId(slot)).ok_or(ReasonClass::Invalid)?;
-            // References and files do not cross yet.
-            if !portable(value) {
-                return Err(ReasonClass::Unsupported(Unsupported::Argument).into());
-            }
+            let instances = self.argument_addresses(known, plan, ty, value)?;
             let packed = Field::pack(plan, ty, value, labels)?;
             fields.insert(
                 slot,
                 Argument {
+                    instances,
                     wrapped: packed.wrapped,
                     value: packed.value,
                     labels: packed.labels.into_iter().map(&carried).collect(),
@@ -844,17 +939,14 @@ impl Execution<'_> {
         let label = labels.resolve(&label).map_err(super::Unprepared::fault)?;
         let label =
             bindings::portable(label).ok_or_else(|| super::Unprepared::fault("call label"))?;
-        Ok((
-            Some(Outgoing {
-                plan: installed.hash,
-                to,
-                interface: *interface,
-                verb: *verb,
-                fields,
-                label: carried(label),
-            }),
-            stored,
-        ))
+        Ok(Some(Outgoing {
+            plan: installed.hash,
+            to,
+            interface: *interface,
+            verb: *verb,
+            fields,
+            label: carried(label),
+        }))
     }
 }
 
@@ -952,7 +1044,7 @@ struct Reads<'a> {
     given: &'a Given,
     observed: &'a Observations,
     /// The called instance. The call itself names it.
-    called: Id,
+    called: Option<Id>,
 }
 
 /// Whether a handler read fields of its session.
@@ -960,7 +1052,7 @@ pub(super) fn reads_session(plan: &ExecutablePlan, run: &Run, given: &Given) -> 
     let reads = Reads {
         given,
         observed: &run.observations,
-        called: Id::from_bytes([0; 32]),
+        called: None,
     };
     !reads.session(plan).is_empty()
 }
@@ -973,7 +1065,7 @@ impl Reads<'_> {
         let observed = observed.map(|(place, &id)| (Ok(place.clone()), id));
         let mut named: BTreeSet<_> = observed.collect();
         named.extend(self.given.instances.iter().cloned());
-        named.len() > 1 || named.iter().any(|(_, id)| *id != self.called)
+        named.len() > 1 || named.iter().any(|(_, id)| Some(*id) != self.called)
     }
 
     /// The fields of its session that the handler read.
@@ -998,6 +1090,8 @@ impl Call {
         source: &commonfabric_core_exec::VerifiedPlan,
         provider: &commonfabric_core_exec::VerifiedPlan,
         received: Arguments<'_>,
+        space: SpaceId,
+        external: &mut BTreeMap<Id, ExternalInstance>,
         labels: &mut LabelDictionary,
     ) -> Option<Datum> {
         let sent = Arguments::required(source, InterfaceId(self.interface), VerbId(self.verb))?;
@@ -1006,16 +1100,8 @@ impl Call {
         };
         let mut values = PlanTable::new();
         for (&slot, field) in &self.fields {
-            let packed = Field {
-                wrapped: field.wrapped,
-                reason: None,
-                value: field.value.clone(),
-                labels: field.labels.clone(),
-                references: Default::default(),
-            };
-            let value = packed
-                .restore(source, types.get(&FieldId(slot))?, labels)
-                .ok()?;
+            let ty = types.get(&FieldId(slot))?;
+            let value = field.restore(source, ty, space, external, labels)?;
             values.insert(slot, value);
         }
         let label = labels.intern(self.label.clone()).ok()?;
@@ -1930,7 +2016,15 @@ impl Live {
         }
         let mut labels = LabelDictionary::new();
         let received = receiver.arguments;
-        let argument = call.argument(&source.plan, &provider.plan, received, &mut labels);
+        let mut external = BTreeMap::new();
+        let argument = call.argument(
+            &source.plan,
+            &provider.plan,
+            received,
+            self.core.space_id(),
+            &mut external,
+            &mut labels,
+        );
         let Some(argument) = argument else {
             return Ok((self, Delivered::refused(ReasonClass::Invalid)));
         };
@@ -2002,6 +2096,7 @@ impl Live {
                 key: &delivery.key,
                 session_key: call.session_key.as_deref(),
                 argument: &argument,
+                external: &external,
                 labels: &labels,
             }),
             &installed,
@@ -2577,6 +2672,94 @@ impl Shared {
             Ok(Registration::Deleted | Registration::Unknown) => Err(ReasonClass::NotFound),
             Ok(Registration::Fenced) | Err(_) => Err(ReasonClass::Unavailable),
         }
+    }
+}
+
+#[test]
+fn qualifying_a_handle_requires_its_address_and_preserves_its_label() {
+    let (_, compiled) = crate::directory::remote::tests::compile(
+        r#"
+import {handler,pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type State = {saved?: InstanceRef<{}>};
+const keep = handler<{page:InstanceRef<{}>},State>(({page},s)=>{s.saved=page;});
+export const Shelf = pattern((s:PatternState<State>)=>({keep:keep(s)}));
+"#,
+    );
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let handler = plan
+        .handlers
+        .values()
+        .find(|h| h.exported_verb.is_some())
+        .unwrap();
+    let TypeDef::Row { fields } = &plan.types[handler.argument_row_type.0 as usize] else {
+        panic!("Expected a verb argument row");
+    };
+    let ty = fields.values().next().unwrap();
+    let mut labels = LabelDictionary::new();
+    let mut sent = authored(PrincipalId([2; 32]));
+    sent.confidentiality = vec![vec![commonfabric_core_kernel::Atom::User(did(&[3; 32]))]];
+    let id = Id::from_bytes([4; 32]);
+    let mut field = Argument {
+        wrapped: false,
+        value: Some(Stored::Ref(*id.as_bytes())),
+        labels: vec![sent.clone()],
+        instances: Addresses::new(),
+    };
+    let mut external = BTreeMap::new();
+    let here = [5; 32];
+    assert!(
+        field
+            .restore(&plan, ty, here, &mut external, &mut labels)
+            .is_none()
+    );
+    assert!(external.is_empty());
+    let target = ExternalInstance {
+        space: [6; 32],
+        instance: id,
+    };
+    field
+        .instances
+        .insert(*id.as_bytes(), (target.space, *id.as_bytes()));
+    let queued = persistence::encode(&field).unwrap();
+    let field: Argument = persistence::decode(&queued).unwrap();
+    let page = field
+        .restore(&plan, ty, here, &mut external, &mut labels)
+        .unwrap();
+    assert_eq!(
+        *page.value,
+        Value::Reference(Reference::Handle(target.handle()))
+    );
+    assert_eq!(external[&target.handle()], target);
+    assert_eq!(client::views::portable(&labels, &page.label).unwrap(), sent);
+}
+
+#[test]
+fn missing_arguments_differ_from_unavailable_and_plan_local_values() {
+    let labels = LabelDictionary::new();
+    let datum = |value| Datum::new(value, labels.public());
+    assert_eq!(argument_handles(&datum(Value::Undefined)), Ok(0));
+    let row = RowKey {
+        relation: RelationId(1),
+        id: Id::from_bytes([1; 32]),
+    };
+    for value in [
+        Value::Reference(Reference::Row(row.clone())),
+        Value::Reference(Reference::Field {
+            row,
+            field: FieldId(2),
+            writable: false,
+        }),
+        Value::Reason(UnavailableReason::Syncing),
+        Value::Vector {
+            origin: VectorOrigin::Model { digest: [3; 32] },
+            components: vec![Component::new(0.25).unwrap()],
+        },
+    ] {
+        let nested = datum(Value::Array(vec![datum(value)]));
+        assert_eq!(
+            argument_handles(&nested),
+            Err(ReasonClass::Unsupported(Unsupported::Argument))
+        );
     }
 }
 
