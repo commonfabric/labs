@@ -70,6 +70,8 @@ export const Board=pattern((s:PatternState<State>)=>({
 
 #[path = "support/board.rs"]
 mod board;
+#[path = "support/received.rs"]
+mod received;
 use board::seed;
 async fn bump(tab: &mut socket::Socket, hash: PlanHash, handler: u32, nonce: u8) {
     let mut event = socket::browser_event(tab, 7, hash, &[nonce; 32]);
@@ -101,16 +103,19 @@ fn values(bytes: &[u8], delta: bool) -> Vec<Value> {
 
 /// Returns the values that the view's edits carry. The delta for the tab that
 /// sent an event can also carry the values that the event left in the tab's
-/// own fields (CLIENT-54), in `returned` more entries.
+/// own fields (CLIENT-54), in `returned` more entries. Stored rows that the
+/// handlers of the page need come with them (CLIENT-49).
 fn view_values(bytes: &[u8], delta: bool, returned: u32) -> Vec<Value> {
     use commonfabric_core_exec::client::views::Edit;
     use commonfabric_core_protocol::payload;
     let mut input = commonfabric_core_protocol::wire::Reader::payload(bytes);
+    let changes = input.u32().unwrap();
     if delta {
-        assert_eq!(input.u32().unwrap(), 1 + returned);
         assert_eq!(input.byte().unwrap(), 3);
     } else {
-        assert_eq!(input.u32().unwrap(), 50);
+        for _ in 50..changes {
+            received::stored_row(&mut input);
+        }
         assert_eq!(board::check_window(&mut input), 10_000.0);
     }
     let edits =
@@ -118,6 +123,12 @@ fn view_values(bytes: &[u8], delta: bool, returned: u32) -> Vec<Value> {
     for _ in 0..returned {
         assert_eq!(input.byte().unwrap(), 4);
         payload::blob(&mut input).unwrap();
+    }
+    if delta {
+        for _ in 1 + returned..changes {
+            assert_eq!(input.byte().unwrap(), 0);
+            received::stored_row(&mut input);
+        }
     }
     input.finish().unwrap();
     edits
@@ -498,22 +509,24 @@ async fn private_draft_sends_zero_peer_frames_before_the_next_public_edit() {
 async fn ordinary_session_handler_sends_zero_peer_frames() {
     let data = tempfile::tempdir().unwrap();
     let source = r#"
-import {pattern, handler, UI, type Default, type PerSpace, type PerSession, type PatternState} from "@commonfabric/pattern-language";
+import {pattern, handler, UI, type BlobRef, type Default, type PerSpace, type PerSession, type PatternState} from "@commonfabric/pattern-language";
 type State = {
     count: PerSpace<Default<number,0>>;
-    hidden: PerSpace<Default<number,0>>;
+    files: PerSpace<Default<{file:BlobRef}[],[]>>;
+    hidden: PerSpace<Default<{rank:number}[],[]>>;
     draft: PerSession<Default<string,"draft">>;
 };
 const draft = handler<void,State>((_,s)=>{s.draft="private";});
-const hide = handler<void,State>((_,s)=>{s.hidden=1;});
+const hide = handler<void,State>((_,s)=>{s.hidden.push({rank:1});});
 const bump = handler<void,State>((_,s)=>{s.count=s.count+1;});
 export const Board=pattern((s:PatternState<State>)=>({
     [UI]:<div>
-        <a href="https://example.com">Link</a>
+        <cf-cfc-render-boundary maxConfidentiality={[]}>{s.count===0?"None":"Some"}</cf-cfc-render-boundary>
         <button onClick={draft(s)}>Edit</button>
         <button onClick={hide(s)}>Hide</button>
         <button onClick={bump(s)}>Bump</button>
         <span>{s.draft} {s.count}</span>
+        {s.files.map(item=><img src={item.file} alt="file"/>)}
     </div>
 }));
 "#;

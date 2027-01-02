@@ -10,13 +10,13 @@ serde = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
 commonfabric-core-cose = { path = "../cose" }
+http = "1"
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 
 # The native store persists labels even when it disables dependency defaults.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 hex = "0.4"
-http = "1"
 time = { version = "0.3", default-features = false, features = ["parsing"] }
 serde = { version = "1", features = ["derive"] }
 

@@ -183,11 +183,64 @@ fn session_identities(actors: &[Actor], sessions: &[usize]) -> Vec<Json> {
         .collect()
 }
 
+/// The space of a test before its instances exist.
+pub(super) enum Origin<'a> {
+    /// A new space, in memory or in a file.
+    New {
+        space_id: [u8; 32],
+        /// Names the store in the identifiers of the rows that it makes.
+        store_id: [u8; 32],
+        path: Option<&'a Path>,
+    },
+    /// A space that a server's directory has created for the test's owner.
+    Created { space_id: [u8; 32], path: &'a Path },
+}
+
+impl<'a> Origin<'a> {
+    pub fn seeded(seed: &[u8; 32], path: Option<&'a Path>) -> Self {
+        Self::New {
+            space_id: derive_child_seed(seed, "space"),
+            store_id: derive_child_seed(seed, "store"),
+            path,
+        }
+    }
+
+    fn space_id(&self) -> [u8; 32] {
+        match self {
+            Self::New { space_id, .. } | Self::Created { space_id, .. } => *space_id,
+        }
+    }
+
+    fn open(&self, first_owner: space::PrincipalId) -> Result<(SpaceInstance, u32)> {
+        let mut store = match self {
+            Self::New { store_id, path, .. } => seeded_store(*path, store_id)?,
+            Self::Created { path, .. } => Store::open(path).map_err(debug)?,
+        };
+        let public = LabelStore::open(&store)
+            .map_err(debug)?
+            .write(&mut store, |tx| tx.intern_class(Default::default()))
+            .map_err(debug)?;
+        let space = match self {
+            Self::New { space_id, .. } => {
+                let genesis = Genesis {
+                    space_id: *space_id,
+                    first_owner,
+                    root_lineage: None,
+                    created_at_ms: START,
+                };
+                SpaceInstance::create(store, genesis, true)
+            }
+            Self::Created { .. } => SpaceInstance::open(store, true),
+        };
+        Ok((space.map_err(debug)?, public))
+    }
+}
+
 pub(super) fn open<'a>(
     plan: &'a TestPlan,
     test: &Test,
     seed: [u8; 32],
-    path: Option<&Path>,
+    origin: Origin<'_>,
 ) -> Result<Runner<'a>> {
     // A principal has one signing key and one grant, even across sessions.
     let mut principals = Map::new();
@@ -208,19 +261,8 @@ pub(super) fn open<'a>(
         .position(|a| a.role == Role::Owner)
         .ok_or("missing owner")?;
     let founder = &actors[owner];
-    let space_id = derive_child_seed(&seed, "space");
-    let genesis = Genesis {
-        space_id,
-        first_owner: founder.session.principal,
-        root_lineage: None,
-        created_at_ms: START,
-    };
-    let mut store = seeded_store(path, &derive_child_seed(&seed, "store"))?;
-    let public = LabelStore::open(&store)
-        .map_err(debug)?
-        .write(&mut store, |tx| tx.intern_class(Default::default()))
-        .map_err(debug)?;
-    let mut space = SpaceInstance::create(store, genesis, true).map_err(debug)?;
+    let space_id = origin.space_id();
+    let (mut space, public) = origin.open(founder.session.principal)?;
     for (i, actor) in actors.iter().enumerate() {
         let role = match actor.role {
             Role::Owner if i == owner => continue,
@@ -511,6 +553,7 @@ pub(super) fn open<'a>(
         time: START,
         staged: Map::new(),
         toggled: Map::new(),
+        created: Map::new(),
     })
 }
 
@@ -587,17 +630,29 @@ fn seeded_store(path: Option<&Path>, seed: &[u8; 32]) -> Result<Store> {
         None => Store::open_in_memory(),
     }
     .map_err(debug)?;
+    connect(&store)?
+        .execute("UPDATE meta SET v=?1 WHERE k='store_instance_id'", [seed])
+        .map_err(debug)?;
+    Ok(store)
+}
+
+/// Opens a second connection to a store.
+fn connect(store: &Store) -> Result<rusqlite::Connection> {
     // Shared memory connections must use the same URI and VFS as the writer.
-    let db = rusqlite::Connection::open_with_flags_and_vfs(
+    rusqlite::Connection::open_with_flags_and_vfs(
         store.path(),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_URI,
         "cf_store_observed",
     )
-    .map_err(debug)?;
-    db.execute("UPDATE meta SET v=?1 WHERE k='store_instance_id'", [seed])
-        .map_err(debug)?;
-    drop(db);
-    Ok(store)
+    .map_err(debug)
+}
+
+/// Returns what names a store in the identifiers of the rows that it makes.
+pub(super) fn store_id(store: &Store) -> Result<[u8; 32]> {
+    let query = "SELECT v FROM meta WHERE k='store_instance_id'";
+    connect(store)?
+        .query_row(query, [], |row| row.get(0))
+        .map_err(debug)
 }
 
 fn save(

@@ -2,6 +2,7 @@
 //! Reading a card's export puts this page on the directory projection path.
 
 use super::{
+    received::Received,
     refused_plans::{App, Desk, PAGE},
     *,
 };
@@ -101,25 +102,25 @@ async fn open() -> (Desk, App, Socket) {
     (desk, app, tab)
 }
 
-/// Returns the row that displays the given value in a page update.
+/// Returns the row that has the given value in a page update, finished or stored.
 fn showing(frame: &FrameMessage, expected: Stored) -> [u8; 32] {
-    use commonfabric_core_exec::client::views::Edit;
-    let changes = commonfabric_core_abi::decode_projection(&frame.deltas[0].delta, true).unwrap();
-    changes
-        .values()
-        .flatten()
-        .find_map(|edit| match edit {
-            Edit::Update { id, fields, .. }
-                if fields
-                    .values()
-                    .flatten()
-                    .any(|f| f.value.as_ref() == Some(&expected)) =>
-            {
-                Some(*id.as_bytes())
-            }
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("Missing {expected:?} in {changes:?}"))
+    use commonfabric_core_protocol::payload::Edit;
+    let Received { edits, rows } = Received::read(&frame.deltas[0].delta, true);
+    let shown = edits.values().flatten().find_map(|edit| match edit {
+        Edit::Update { id, fields, .. }
+            if fields
+                .values()
+                .flatten()
+                .any(|f| f.value.as_ref() == Some(&expected)) =>
+        {
+            Some(*id.as_bytes())
+        }
+        _ => None,
+    });
+    let stored = rows.iter().find(|(_, values)| values.contains(&expected));
+    shown
+        .or(stored.map(|(id, _)| *id))
+        .unwrap_or_else(|| panic!("Missing {expected:?} in {edits:?} and {rows:?}"))
 }
 
 /// Checks the full reply, including the reason the browser receives.

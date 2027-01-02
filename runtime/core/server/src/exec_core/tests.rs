@@ -319,7 +319,15 @@ impl NestedProvider {
             window: Default::default(),
         };
         let policy = BrowserPolicy::default();
-        Demand::new(assets, &self.root, subscription, &policy, false, false).unwrap()
+        Demand::new(
+            assets,
+            &self.root,
+            subscription,
+            &policy,
+            false,
+            Default::default(),
+        )
+        .unwrap()
     }
 }
 
@@ -488,7 +496,15 @@ export default Page;
             window: Default::default(),
         };
         let policy = BrowserPolicy::default();
-        let demand = Demand::new(&assets, &page, subscription, &policy, false, false).unwrap();
+        let demand = Demand::new(
+            &assets,
+            &page,
+            subscription,
+            &policy,
+            false,
+            Default::default(),
+        )
+        .unwrap();
         let asset = &assets.entries[&hash];
         assert!(asset.parts.lookups.is_empty());
         (demand.project_children, asset.wishes().count())
@@ -2882,10 +2898,11 @@ export const Page = pattern((s: PatternState<State>) => ({
     Ok(())
 }
 
-/// A second view of a row must not send the source of a refused link.
-/// A component can require a public value even on the owner's page.
+/// A refused address stays out of the view that would lead there. Another view
+/// of the same row gets the row, because its reader may read every field. So
+/// does the view of a text control, which the browser can leave blank.
 #[test]
-fn a_short_list_keeps_checked_destinations_on_the_server() -> HostResult<()> {
+fn a_refused_address_keeps_only_its_own_view_on_the_server() -> HostResult<()> {
     for (body, protected) in [
         (
             r#"{s.items.map(i => <input value={i.name} />)}{s.items.map(i => <a href={i.url}>Open</a>)}"#,
@@ -2913,9 +2930,10 @@ export const Page = pattern((s: PatternState<State>) => ({
             .find(|(_, fields)| fields.active.contains_key("url"))
             .unwrap();
         let list = key(&plan, RelationId(number));
+        let root = lock.views.active["entry#Page.[UI]"];
         let dir = tempfile::tempdir()?;
         let (mut core, mut store, mut labels, actor, mut request) =
-            prepared_view(dir.path(), &plan, lock.views.active["entry#Page.[UI]"]);
+            prepared_view(dir.path(), &plan, root);
         request.include_changes = true;
         let instance: [u8; 32] = request.instance.as_slice().try_into()?;
         let state = core.bindings.installations.get_mut(&instance).unwrap();
@@ -2948,13 +2966,19 @@ export const Page = pattern((s: PatternState<State>) => ({
             panic!("Missing page")
         };
         let peer = &core.bindings.peers[&actor.id];
-        assert_eq!(peer.recipient.confirmed_rows(1).count(), 0);
+        assert_eq!(peer.recipient.confirmed_rows(1).count(), 1);
+        let views = peer.recipient.views(1).unwrap();
+        let mut shown = views.iter().filter(|((id, _), _)| id.0 != root);
+        // The browser computes the list with the text fields. Nothing asks for
+        // the rows of the other one.
+        assert_eq!(shown.clone().count(), 1);
+        assert!(shown.all(|(_, view)| view.rows.len() == 1));
+        let refused = Stored::text(&"javascript:forbidden".into());
+        let fields = views.values().flat_map(|view| &view.rows);
         assert!(
-            peer.recipient
-                .views(1)
-                .unwrap()
-                .values()
-                .any(|v| !v.rows.is_empty())
+            fields
+                .flat_map(|row| row.fields.values())
+                .all(|field| field.value.as_ref() != Some(&refused))
         );
     }
     Ok(())

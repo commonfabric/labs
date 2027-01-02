@@ -42,6 +42,8 @@ pub(super) struct Demand {
     pub text_properties: BTreeMap<ViewId, BTreeMap<FieldId, SinkClass>>,
     pub projected_only: bool,
     pub holds: holds::Holds,
+    /// What the last projection looked up for the views that the page computes.
+    pub known: commonfabric_core_exec::client::lookups::Known,
     pub prediction: BTreeSet<RelationId>,
     // A slow writer can lose the removal while this projection is unavailable.
     pub withdrawn: Option<Box<FirstMessage>>,
@@ -59,6 +61,10 @@ pub(super) struct Demand {
     pub rights: Option<Box<Rights>>,
     /// Earliest expiry among the targets of the page and its tab.
     pub reference_expiry: ProviderExpiry,
+
+    /// The removed rows that the rows of `relations`, their support and the values
+    /// of the tab refer to. The lists in `holds` have their own.
+    pub missing: Vec<Id>,
     /// The batch of the image that `removed` last looked at.
     pub loaded: u64,
     pub waiting: crate::directory::application::Waiting,
@@ -140,15 +146,15 @@ pub(super) fn checked_destinations(plan: &ExecutablePlan) -> bool {
     plan.templates
         .values()
         .flat_map(|t| t.holes.values())
-        .any(|h| {
-            matches!(
-                h.sink,
-                SinkClass::InsideLink
-                    | SinkClass::OutsideLink
-                    | SinkClass::Title
-                    | SinkClass::BlobSource
-            )
-        })
+        .any(|h| checked_destination(&h.sink))
+}
+
+/// Whether the server decides where a value of this sink may lead.
+pub(super) fn checked_destination(sink: &SinkClass) -> bool {
+    matches!(
+        sink,
+        SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title | SinkClass::BlobSource
+    )
 }
 
 /// Returns whether `plan` shows an instance that a row of its own names. Such an
@@ -433,6 +439,25 @@ fn reads_captured_list(plan: &ExecutablePlan, routes: &PlanTable<SiteId, Handler
     })
 }
 
+/// What the browser of a session can do that decides which rows a page gets.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Abilities {
+    /// It opens the instances that a page shows by itself.
+    pub parts: bool,
+
+    /// It learns which views it computes.
+    pub computed_views: bool,
+
+    /// It decides where the links of these views lead.
+    pub computed_links: bool,
+
+    /// It computes views from values that the server looked up.
+    pub looked_up_values: bool,
+
+    /// It learns which rows that the page refers to are removed.
+    pub removed_rows: bool,
+}
+
 impl Demand {
     /// The relations of which the browser gets rows beside the finished views.
     pub fn released_relations(&self) -> impl Iterator<Item = RelationId> {
@@ -442,6 +467,13 @@ impl Demand {
             .copied()
             .chain(self.holds.relations())
             .chain(editors.map(|editor| editor.field.relation))
+    }
+
+    /// Whether the page edits a field of `relation` for this person, and gets
+    /// only that field of the row.
+    pub fn edits(&self, relation: RelationId) -> bool {
+        let mut editors = self.projected_editors.values();
+        editors.any(|editor| editor.field.relation == relation)
     }
 
     /// Hydrate response rows for the server-side join, keeping them out of
@@ -573,7 +605,7 @@ impl Demand {
         // Few pages have a row that a view shows in full, so this waits for one.
         let mut admission = None;
         let mut rows = BTreeMap::new();
-        for &relation in &self.prediction {
+        for &relation in self.prediction.difference(self.holds.complete()) {
             let Some(source) = root.relation(key(plan, relation)) else {
                 continue;
             };
@@ -624,8 +656,9 @@ impl Demand {
         subscription: BrowserSubscription,
         policy: &BrowserPolicy,
         directory: bool,
-        opens_parts: bool,
+        abilities: Abilities,
     ) -> HostResult<Self> {
+        let opens_parts = abilities.parts;
         let view = plan.views.get(&subscription.view).ok_or("Unknown view")?;
         // Every bound singleton is needed to resolve the browser's input table.
         let mut relations: BTreeSet<_> = policy.inputs.values().map(|f| f.relation).collect();
@@ -864,6 +897,11 @@ impl Demand {
             .collect();
         // Keep the checked text for a page that loses an input hold.
         remote.extend(text_properties.keys());
+        // A guest asks for a file by its place in a finished view.
+        let templates = plan.templates.values();
+        let files = templates.filter(|template| template.root.gives_files());
+        let files = files.map(|template| template.view);
+        remote.extend(files.filter(|view| mounted.contains(view)));
         let calls: BTreeMap<_, _> = (mounted.iter())
             .map(|&id| (id, calls::read_by(plan, id)))
             .filter(|(_, states)| !states.is_empty())
@@ -1038,6 +1076,7 @@ impl Demand {
             .collect();
         let mut demand = Self {
             holds: Default::default(),
+            known: Default::default(),
             join_responses,
             missing_requests: vec![],
             wishes,
@@ -1087,6 +1126,7 @@ impl Demand {
             carried: Default::default(),
             rights: None,
             reference_expiry: Default::default(),
+            missing: vec![],
             loaded: 0,
             waiting: Default::default(),
             position: policy.position,
@@ -1111,7 +1151,7 @@ impl Demand {
                 relations
             },
         };
-        demand.holds = holds::Holds::new(&verified, policy, &demand);
+        demand.holds = holds::Holds::new(&verified, policy, &demand, abilities);
         Ok(demand)
     }
 }
@@ -1319,6 +1359,7 @@ pub(super) const SUPPORT_LOOKUPS: usize = 1024;
 impl Demand {
     /// Follow only references reachable from the local handler image.
     /// Merely declaring a reference does not subscribe to every target.
+    /// The page has every row of a complete input already.
     pub fn support(
         &mut self,
         root: &image::Root,
@@ -1328,7 +1369,9 @@ impl Demand {
         rows: &[ConfirmedRow],
     ) -> HostResult<Vec<ConfirmedRow>> {
         self.reference_expiry = ProviderExpiry::default();
-        if self.targets.is_empty() {
+        let targets = self.targets.difference(self.holds.complete());
+        let targets: Vec<_> = targets.copied().collect();
+        if targets.is_empty() {
             return Ok(vec![]);
         }
         let mut pending = BTreeSet::new();
@@ -1344,7 +1387,7 @@ impl Demand {
             if !seen.insert(id) {
                 continue;
             }
-            for &relation in &self.targets {
+            for &relation in &targets {
                 remaining = remaining
                     .checked_sub(1)
                     .ok_or("Support lookup limit exceeded")?;
@@ -1365,6 +1408,14 @@ impl Demand {
             }
         }
         Ok(result)
+    }
+
+    /// Gives `policy` every removed row that a value of the page refers to.
+    pub fn add_removed(&self, policy: &mut BrowserPolicy) {
+        policy.removed.clone_from(&self.missing);
+        policy.removed.extend(self.holds.removed());
+        policy.removed.sort_unstable();
+        policy.removed.dedup();
     }
 
     /// The rows that optional references in the values of the tab name.
@@ -1410,7 +1461,7 @@ impl Demand {
         Ok(false)
     }
 
-    /// The rows that optional references in `rows` and in the values of the
+    /// Finds the rows that optional references in `rows` and in the values of the
     /// tab name and that this reader does not find. Only the browser evaluates
     /// some views, and it lacks a row for other reasons too.
     ///
@@ -1430,14 +1481,7 @@ impl Demand {
         }
         self.chosen = self.chosen(plan);
         let mut named = self.chosen.clone();
-        for row in rows {
-            for (&field, value) in &row.row.fields {
-                let (relation, field) = (row.relation, FieldId(field));
-                if can_be_absent(plan, &FieldUse { relation, field }) {
-                    collect(value, &mut named);
-                }
-            }
-        }
+        optional_references(plan, rows, &mut named);
         let mut removed = vec![];
         for id in named {
             if !self.finds(root, plan, reader, &knows, &id)? {
@@ -1445,6 +1489,22 @@ impl Demand {
             }
         }
         Ok(removed)
+    }
+}
+
+/// Adds the rows that optional references in `rows` name.
+pub(super) fn optional_references<'a>(
+    plan: &ExecutablePlan,
+    rows: impl IntoIterator<Item = &'a ConfirmedRow>,
+    named: &mut BTreeSet<[u8; 32]>,
+) {
+    for row in rows {
+        for (&field, value) in &row.row.fields {
+            let (relation, field) = (row.relation, FieldId(field));
+            if can_be_absent(plan, &FieldUse { relation, field }) {
+                collect(value, named);
+            }
+        }
     }
 }
 

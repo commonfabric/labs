@@ -52,6 +52,8 @@ mod board;
 mod bundle;
 #[path = "support/installed.rs"]
 mod installed;
+#[path = "support/received.rs"]
+mod received;
 use commonfabric_core_abi::space::arguments;
 use commonfabric_core_client::burst::Setter;
 use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash, VerbId, template_hash};
@@ -2022,21 +2024,9 @@ async fn configured_members_require_independent_local_authority_and_clearance() 
     let ServerMessage::First(first) = ServerMessage::decode(&reply).unwrap() else {
         panic!()
     };
-    let values =
-        commonfabric_core_protocol::payload::decode_projection(&first.rows, false).unwrap();
+    let values = received::Received::read(&first.rows, false).values();
     let secret = commonfabric_core_store::schema::Value::text(&"Secret note".into());
-    assert!(
-        values.values().flatten().any(|edit| {
-            let commonfabric_core_protocol::payload::Edit::Update { fields, .. } = edit else {
-                return false;
-            };
-            fields
-                .values()
-                .flatten()
-                .any(|field| field.value.as_ref() == Some(&secret))
-        }),
-        "{values:?}"
-    );
+    assert!(values.contains(&secret), "{values:?}");
     let grant = ReadDelegation::issue(
         &key(1),
         key(2).did().clone(),
@@ -2288,23 +2278,9 @@ async fn configured_members_follow_the_fork_and_its_private_edits() -> HostResul
             let ServerMessage::First(first) = ServerMessage::decode(&reply).unwrap() else {
                 panic!("{:?}", ServerMessage::decode(&reply))
             };
-            let values =
-                commonfabric_core_protocol::payload::decode_projection(&first.rows, false).unwrap();
+            let values = received::Received::read(&first.rows, false).values();
             let title = commonfabric_core_store::schema::Value::text(&expected.into());
-            assert!(
-                present
-                    == values.values().flatten().any(|edit| {
-                        let commonfabric_core_protocol::payload::Edit::Update { fields, .. } = edit
-                        else {
-                            return false;
-                        };
-                        fields
-                            .values()
-                            .flatten()
-                            .any(|f| f.value.as_ref() == Some(&title))
-                    }),
-                "missing {expected} in {values:?}"
-            );
+            assert_eq!(values.contains(&title), present, "{expected} in {values:?}");
         }
     };
     let rename = |n, name: &str, scope: Option<u64>| {
@@ -2394,6 +2370,11 @@ async fn sustained_reviewed_commits_keep_one_sync_per_wal() -> HostResult<()> {
         // The queue replenishes exhausted blocks. Cross two boundaries in 42 events.
         .set(16.try_into()?)
         .unwrap();
+    // Closing the files of idle spaces would add syncs to a slow run.
+    fs::write(
+        dir.join("spaces/parking.json"),
+        r#"{"idle_ms":3600000,"sweep_ms":60000}"#,
+    )?;
     let server = Server::start(dir, 99).await;
     let wal = journal.with_extension("entries-wal");
     let (browser, session) = signed_socket(&server).await;
@@ -3435,19 +3416,8 @@ async fn configured_text_and_public_siblings_survive_private_columns_on_both_ima
         let ServerMessage::First(first) = ServerMessage::decode(&reply)? else {
             panic!("scope {scope:?} {:?}", ServerMessage::decode(&reply))
         };
-        let values =
-            commonfabric_core_protocol::payload::decode_projection(&first.rows, false).unwrap();
-        let includes = |v: &str| {
-            values.values().flatten().any(|edit| {
-                let commonfabric_core_protocol::payload::Edit::Update { fields, .. } = edit else {
-                    return false;
-                };
-                fields
-                    .values()
-                    .flatten()
-                    .any(|f| f.value == Some(Value::text(&v.into())))
-            })
-        };
+        let values = received::Received::read(&first.rows, false).values();
+        let includes = |v: &str| values.contains(&Value::text(&v.into()));
         assert!(
             includes("public title") && includes("draft"),
             "{scope:?} {values:?}"
@@ -3469,8 +3439,8 @@ async fn configured_text_and_public_siblings_survive_private_columns_on_both_ima
             assert!(ended.is_empty(), "{ended:?}");
             assert_eq!(frame.deltas.len(), 1);
             assert_eq!(frame.deltas[0].sub_id, first.sub_id);
-            use commonfabric_core_protocol::payload::{Edit, decode_projection};
-            let edits = decode_projection(&frame.deltas[0].delta, true).unwrap();
+            use commonfabric_core_protocol::payload::Edit;
+            let edits = received::Received::read(&frame.deltas[0].delta, true).edits;
             assert!(
                 edits
                     .values()
@@ -3632,19 +3602,8 @@ async fn live_text_order_requires_access_on_main_and_branch() -> HostResult<()> 
             }
             match ServerMessage::decode(&reply)? {
                 ServerMessage::First(first) if !hidden => {
-                    use commonfabric_core_protocol::payload::{Edit, decode_projection};
-                    let values = decode_projection(&first.rows, false).unwrap();
-                    let includes = |v: &str| {
-                        values.values().flatten().any(|edit| {
-                            let Edit::Update { fields, .. } = edit else {
-                                return false;
-                            };
-                            fields
-                                .values()
-                                .flatten()
-                                .any(|f| f.value == Some(Value::text(&v.into())))
-                        })
-                    };
+                    let values = received::Received::read(&first.rows, false).values();
+                    let includes = |v: &str| values.contains(&Value::text(&v.into()));
                     assert!(
                         includes("first") && !includes("last"),
                         "{scope:?} {values:?}"

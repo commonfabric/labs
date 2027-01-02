@@ -177,7 +177,9 @@ that is kept, caught up, and evicted.
 
   A connected browser can use the same choice without a persistent replica.
   It evaluates a view when the server omits that window from the projection.
-  Once a window arrives, the server keeps sending it for that subscription.
+  Once a window arrives, the server keeps sending it until a frame names the
+  view among those that the page computes. Only a page that can drop a window
+  gets such a frame (CLIENT-49).
   A reconnect supplies positions alone, so the server sends a fresh baseline
   when those positions cannot identify which windows the browser holds.
 - **REPLICA-60.** A _looked-up value_ is the result of a lookup that the

@@ -1247,7 +1247,8 @@ impl Worlds {
             return Some(Collection::Complete(rows));
         }
         if entry.loaded.contains(&relation) {
-            return None;
+            let mut rows = entry.references.values().filter(|&&r| r == relation);
+            return rows.nth(limit).map(|_| Collection::TooLong);
         }
         let count = *entry.inspected.get(&relation)?;
         if count > limit {

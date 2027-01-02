@@ -457,10 +457,15 @@ impl PartialEq for Basis {
             policy_space,
             mounts: _,
             undrawn: _,
+            // A part comes finished, so its links have their addresses.
+            links: _,
+            // It has read its values where the server evaluated it.
+            looked_up: _,
             removed,
             instance,
             targets,
             inputs,
+            computed,
             children,
             members,
             position,
@@ -484,6 +489,7 @@ impl PartialEq for Basis {
             && *targets == new.targets
             && *removed == new.removed
             && *inputs == new.inputs
+            && *computed == new.computed
             && *children == new.children
             && *members == new.members
     }

@@ -5,7 +5,11 @@ use crate::exec_core::cursor::check_loads;
 use crate::{
     auth::did,
     directory::views::{Demand, InstancePlan},
-    exec_core::window::{Rendered, Window},
+    exec_core::{
+        demand::Abilities,
+        holds::Holds,
+        window::{Rendered, Window},
+    },
     plans::verified::PlanAsset,
     protocol::{Dictionaries, Positions, ReadOptions, SubscribeMessage, ViewWindow, call},
 };
@@ -61,6 +65,9 @@ pub(crate) struct Subscription {
     initial: Option<Box<InstancePlan>>,
     pub(super) browser: Option<super::bindings::Browser>,
     instance: [u8; 32],
+    /// The rows that go to the page beside its finished views, from the first
+    /// delivery on.
+    holds: Option<Holds>,
     pub(in crate::directory) hash: commonfabric_core_ir::plan::PlanHash,
     pub(in crate::directory) presence: Option<crate::presence::dispatch::Rooms>,
     pub positions: Positions,
@@ -151,15 +158,11 @@ impl Subscription {
         if self.instance != instance || self.hash != installed.hash {
             return None;
         }
-        let mut views = views::controllers(
-            &installed.plan,
-            self.window.slot,
-            self.window
-                .recipient
-                .views(sub)
-                .into_iter()
-                .flat_map(|image| image.keys().map(|key| key.0)),
-        );
+        let image = self.window.recipient.views(sub).into_iter();
+        let finished = image.flat_map(|image| image.keys().map(|key| key.0));
+        let computed = self.holds.iter().flat_map(Holds::views);
+        let mut views =
+            views::controllers(&installed.plan, self.window.slot, finished.chain(computed));
         views.insert(self.window.slot);
         Some(views)
     }
@@ -299,6 +302,7 @@ impl Subscription {
             overlay: None,
             missing_requests: vec![],
             instance,
+            holds: None,
             hash: plan.hash,
             destinations: Default::default(),
             presence: (browser.is_some()
@@ -319,6 +323,30 @@ impl Subscription {
             limit: None,
             unread: Default::default(),
         })
+    }
+
+    /// Chooses the views that the browser can compute. A page without them gets
+    /// every view finished.
+    fn choose_holds(
+        &self,
+        live: &Live,
+        peer: &Peer,
+        installed: &InstancePlan,
+        request: &client::BrowserSubscription,
+        policy: &client::BrowserPolicy,
+    ) -> Holds {
+        let assets = live.application.assets(live.core.store(), installed.hash);
+        let draws = super::bindings::is_directory(installed);
+        let holds =
+            assets.and_then(|a| Holds::of_directory(&a, request, policy, abilities(peer), draws));
+        holds
+            .inspect_err(|error| {
+                let what = "The views that the browser computes cannot be chosen";
+                let id = Id::from_bytes(self.instance);
+                live.application
+                    .report_once(id, installed.hash, what, error);
+            })
+            .unwrap_or_default()
     }
 
     pub(in crate::directory) fn is_browser(&self) -> bool {
@@ -545,6 +573,11 @@ impl Subscription {
             .iter()
             .flat_map(super::cursor::Named::window_relations)
             .collect();
+        let partial: BTreeSet<_> = names
+            .iter()
+            .flat_map(super::cursor::Named::partial_relations)
+            .collect();
+        let computes = self.browser.is_some() && installed.branch.is_none();
         // The policy under which the values of an event can go to the tab with
         // its outcome, before the rows. A new window waits for its rows.
         let results = fanout.is_some() && self.browser.as_ref().is_some_and(|b| b.has_results());
@@ -556,6 +589,23 @@ impl Subscription {
             let mut dependencies = BTreeSet::new();
             let failed = &live.notes.failed_reads;
             let outer = failed.replace(Some(BTreeSet::new()));
+            let holds = RefCell::new(self.holds.clone());
+            let wanted = |policy: &client::BrowserPolicy| {
+                let mut holds = holds.borrow_mut();
+                let choose = || self.choose_holds(live, peer, &installed, &request, policy);
+                let whole = holds.get_or_insert_with(choose).relations();
+                whole.filter(|id| !partial.contains(id)).collect()
+            };
+            // A lookup in a Home names the person, whose number is also that of the
+            // space. The root of the space answers it.
+            let answer = |dependencies: &mut BTreeSet<[u8; 32]>| {
+                if dependencies.contains(&live.core.space_id()) {
+                    match live.reader.borrow_mut().read(|s| s.root_instance()) {
+                        Ok(root) => dependencies.extend(root.map(|root| *root.id.as_bytes())),
+                        Err(error) => crate::auth::log_error("Cannot read a Home's root", error),
+                    }
+                }
+            };
             let mut scan = None;
             let mut evaluate = |named, scan: &mut Option<super::TextRead>| {
                 #[cfg(feature = "measure")]
@@ -571,6 +621,7 @@ impl Subscription {
                     skip,
                     named,
                     &windows,
+                    computes.then_some(&wanted),
                     Some(super::Capture::Window(publication.take())),
                     peer.limit(live).as_ref(),
                     true,
@@ -584,6 +635,7 @@ impl Subscription {
                     *current.borrow_mut() = Some(projection.policy.clone());
                 }
                 dependencies = std::mem::take(&mut projection.dependencies);
+                answer(&mut dependencies);
                 if delta && !dependencies.is_disjoint(&live.notes.busy_sources.borrow()) {
                     return None;
                 }
@@ -599,6 +651,7 @@ impl Subscription {
                     &mut failure,
                     scan,
                     delta,
+                    holds.borrow().clone(),
                 )
             };
             let mut rendered = evaluate(named, &mut scan);
@@ -608,14 +661,7 @@ impl Subscription {
                 rendered = evaluate(None, &mut scan);
             }
             dependencies.extend(failed.replace(outer).into_iter().flatten());
-            // A lookup in a Home names the person, whose number is also that of
-            // the space. The root of the space answers it.
-            if dependencies.contains(&live.core.space_id()) {
-                match live.reader.borrow_mut().read(|s| s.root_instance()) {
-                    Ok(root) => dependencies.extend(root.map(|root| *root.id.as_bytes())),
-                    Err(error) => crate::auth::log_error("Cannot read a Home's root", error),
-                }
-            }
+            answer(&mut dependencies);
             (rendered, failure, dependencies)
         };
         // All deltas at one publication observe expiry at the same instant.
@@ -657,6 +703,7 @@ impl Subscription {
                 &request,
                 self.browser.is_some(),
                 self.window.session_independent,
+                self.holds.as_ref(),
             ) {
             if let Some((image, deps)) = cache.images.get(&key) {
                 (Some(image.clone()), None, deps.clone())
@@ -706,6 +753,7 @@ impl Subscription {
             }
         });
         let mut rendered = rendered?;
+        self.holds = rendered.holds.take();
         if demand.branch.is_none() {
             crate::exec_core::window::retain_requests(
                 plan,
@@ -1047,7 +1095,6 @@ impl Preview {
                 needs_address = true;
                 None
             },
-            super::outside_url,
         );
         if needs_address || (!peer.verified.list_reason && views::has_reason(&image)) {
             return None;
@@ -1444,10 +1491,24 @@ struct Group {
     browser: bool,
     /// Whether the page can show the reason in the place of a list.
     list_reason: bool,
+    abilities: Abilities,
+    /// The views that the browser can compute, after the first delivery.
+    computed: Option<Vec<ViewId>>,
     view: ViewId,
     parameters: Vec<u8>,
     cursor: Vec<u8>,
     count: u32,
+}
+
+/// What the browser of a session can do.
+fn abilities(peer: &Peer) -> Abilities {
+    Abilities {
+        parts: peer.verified.parts,
+        computed_views: peer.verified.computed_views,
+        computed_links: peer.verified.computed_links,
+        looked_up_values: peer.verified.looked_up_values,
+        removed_rows: peer.verified.removed_rows,
+    }
 }
 
 impl Group {
@@ -1458,6 +1519,7 @@ impl Group {
         request: &client::BrowserSubscription,
         browser: bool,
         independent: bool,
+        holds: Option<&Holds>,
     ) -> Option<Self> {
         use commonfabric_core_kernel::{Atom, Label};
         if demand.branch.is_some()
@@ -1485,6 +1547,8 @@ impl Group {
             hash: installed.hash,
             browser,
             list_reason: peer.verified.list_reason,
+            abilities: abilities(peer),
+            computed: holds.map(|holds| holds.views().collect()),
             view: request.view,
             parameters: demand.parameters.clone(),
             cursor: demand.window.cursor.clone(),
