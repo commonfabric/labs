@@ -288,3 +288,18 @@ export const full = test("keeps the page small enough to open", (t) => {
     ada.sees(page.stored, (all) => all.length === 20),
   ];
 });
+
+export const strange = test("takes only whole months", (t) => {
+  const ada = t.owner("Ada");
+  const page = CarCare({});
+  return [
+    ada.sends(page.setMonths, ({ read }) => ({
+      service: read(page.stored)[0],
+      value: "1.5",
+    })).refused("handler"),
+    ada.sends(page.setMonths, ({ read }) => ({
+      service: read(page.stored)[0],
+      value: "-3",
+    })).refused("handler"),
+  ];
+});

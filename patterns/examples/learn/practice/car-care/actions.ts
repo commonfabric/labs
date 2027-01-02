@@ -64,6 +64,8 @@ export const read = handler<{ correct: boolean }, State>(
       km: typed.km,
       day: dateOf(utcDay).toString(),
     });
+    // Nobody types a second reading at once, so the field can wait for the
+    // server. `garden-year` empties its form in the browser.
     s.typed = "";
   },
 );
