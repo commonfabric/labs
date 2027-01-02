@@ -52,6 +52,9 @@ interface State {
   /** The group whose subscriptions this tab lists, or all of them. */
   shown?: PerSession<Group>;
 
+  /** Whether each row has a button that deletes it. */
+  deleting: PerSession<Default<boolean, false>>;
+
   adding: PerSession<Default<boolean, false>>;
   newName: PerSession<Default<string, "">>;
   newPrice: PerSession<Default<string, "">>;
@@ -85,8 +88,17 @@ const tryWithout = handler<{ row: Subscription; without: boolean }, State>(
   },
 );
 
+const startDeleting = handler<{ deleting: boolean }, State>((e, s) => {
+  s.deleting = e.deleting;
+});
+
+/**
+ * The next row moves up under the pointer. The buttons go away with the row, so
+ * the second press of a double click deletes nothing.
+ */
 const remove = handler<{ row: Subscription }, State>(({ row }, s) => {
   s.subscriptions.remove(row);
+  s.deleting = false;
 });
 
 const openForm = handler<{ open: boolean }, State>(({ open }, s) => {
@@ -163,6 +175,7 @@ export default pattern((s: PatternState<State>) => {
   const showGroup = show(s);
   const leaveOut = tryWithout(s);
   const removeRow = remove(s);
+  const setDeleting = startDeleting(s);
   const open = openForm(s);
   const pickEvery = chooseEvery(s);
   const pickGroup = chooseGroup(s);
@@ -179,7 +192,7 @@ export default pattern((s: PatternState<State>) => {
     [TITLE]: "What it costs",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#1d6b52", dark: "#83d6b5" } }}>
-        <main style="display:grid;gap:1.5rem;box-sizing:border-box;width:100%;max-width:60rem;margin:0 auto;padding:1.5rem 1rem">
+        <div style="display:grid;gap:1.5rem;box-sizing:border-box;width:100%;max-width:60rem;margin:0 auto;padding:1.5rem 1rem">
           <header>
             <h1 style="margin:0;font-size:1rem;font-weight:500">
               Your subscriptions cost
@@ -244,11 +257,23 @@ export default pattern((s: PatternState<State>) => {
                 )}
               </div>
 
-              <p style={`margin:0;${MUTED}`}>
-                {listed.length === 0
-                  ? "Nothing here yet."
-                  : "Press Without to see a year without it."}
-              </p>
+              <div style="display:flex;justify-content:space-between;align-items:center;min-height:2.25rem">
+                <p style={`margin:0;${MUTED}`}>
+                  {listed.length === 0
+                    ? "Nothing here yet."
+                    : "Press Without to see a year without it."}
+                </p>
+                {listed.length > 0 && (
+                  <cf-button
+                    variant="ghost"
+                    color="neutral"
+                    aria-label={s.deleting ? "Keep all" : "Delete one"}
+                    onClick={() => setDeleting({ deleting: !s.deleting })}
+                  >
+                    {s.deleting ? "Keep all" : "Delete one"}
+                  </cf-button>
+                )}
+              </div>
 
               {s.adding && (
                 <form
@@ -315,6 +340,16 @@ export default pattern((s: PatternState<State>) => {
 
               {listed.map((row) => (
                 <div style="display:flex;align-items:center;gap:0.75rem;padding:0.5rem 0;border-bottom:1px solid var(--cf-theme-color-border)">
+                  {s.deleting && (
+                    <cf-button
+                      variant="outline"
+                      color="neutral"
+                      aria-label={`Delete ${row.name}`}
+                      onClick={() => removeRow({ row })}
+                    >
+                      Delete
+                    </cf-button>
+                  )}
                   <div style="flex:1 1 auto;min-width:0;overflow-wrap:anywhere">
                     <div style="font-weight:600">{row.name}</div>
                     <div style={MUTED}>{money(row.cents)} a {row.every}</div>
@@ -333,19 +368,11 @@ export default pattern((s: PatternState<State>) => {
                   >
                     Without
                   </cf-button>
-                  <cf-button
-                    variant="ghost"
-                    color="neutral"
-                    aria-label={`Delete ${row.name}`}
-                    onClick={() => removeRow({ row })}
-                  >
-                    ×
-                  </cf-button>
                 </div>
               ))}
             </section>
           </div>
-        </main>
+        </div>
       </cf-theme>
     ),
   };

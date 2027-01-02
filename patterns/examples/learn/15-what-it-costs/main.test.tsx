@@ -32,7 +32,11 @@ export const without = test("shows a year without the gym", (t) => {
     ada.sees(costs.year, "€1,848.83"),
     ada.presses(button("Without Gym")),
     ada.sees(costs.year, "€2,262.83"),
+    ada.lacks(button("Delete Gym")),
+    ada.presses(button("Delete one")),
     ada.presses(button("Delete Gym")),
+    // The row that moves up has no such button.
+    ada.lacks(button("Delete Music")),
     ada.sees(costs.year, "€1,848.83"),
   ];
 });
