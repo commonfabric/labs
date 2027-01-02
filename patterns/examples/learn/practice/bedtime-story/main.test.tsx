@@ -213,3 +213,18 @@ export const manyPages = test("sends the last pages of a long book", (t) => {
     ),
   ];
 });
+
+export const strange = test("takes only the next evening or the last", (t) => {
+  const ada = t.owner("Ada");
+  const page = BedtimeStory({});
+  return [
+    ada.sends(page.setEvening, { evening: 1.5 }),
+    ada.sends(page.setEvening, { evening: 0 }),
+    ada.sends(page.setEvening, { evening: 1000 }),
+    ada.sees(page.evening, 1),
+    // Nobody has asked the model, so there is no answer to keep.
+    ada.sends(page.goOn, { attempt: -1 }),
+    ada.sends(page.keep, { text: "Mine", attempt: 0 }),
+    ada.sees(page.story, (pages) => pages.length === 2),
+  ];
+});
