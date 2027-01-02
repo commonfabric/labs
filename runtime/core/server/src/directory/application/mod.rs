@@ -51,7 +51,7 @@ use crate::{
     plans::verified::{PlanAsset, SpacePlans},
     protocol::Positions,
 };
-pub(crate) use bindings::{Controls, Waiting, checked_controls, resumed_controls};
+pub(crate) use bindings::{Controls, Waiting, checked_controls, portable, resumed_controls};
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     World,
@@ -1655,7 +1655,11 @@ impl Execution<'_> {
                 {
                     return Ok(Some((*labels, s.image_positions()?, None)));
                 }
-                Ok(subscription::PublicationRead::load(s, publication))
+                Ok(subscription::PublicationRead::load(
+                    s,
+                    self.store,
+                    publication,
+                ))
             })
             .ok()??;
         let mut rows = vec![];

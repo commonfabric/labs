@@ -2990,7 +2990,7 @@ export default pattern((s:PatternState<{{by:Default<number,1>}}>)=>{{
 /// The instance has neither a view nor a title. The part allows for that.
 #[test]
 fn a_part_takes_an_instance_that_only_gives_values() {
-    let (_, plan) = linked(&request(
+    let (app, plan) = linked(&request(
         r#"
 import {pattern,UI,type InstanceRef,type JSX,type PatternState} from '@commonfabric/pattern-language';
 const Scale=pattern((s:PatternState<{by:number}>)=>({result:s.by*2}));
@@ -3002,6 +3002,7 @@ export default pattern((s:PatternState<{}>)=>{
 "#,
     ));
     assert_eq!(plan.sub_plans.len(), 2);
+    assert!(!app.diagnostics.iter().any(|d| d.rule == "LANG-59"));
 }
 
 #[test]
