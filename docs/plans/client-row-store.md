@@ -367,17 +367,16 @@ grows with the rows: a press takes 0.35 ms with 50 and between 3.59 and 5.44 ms
 with 1,000. That is below the 16 ms of one frame of the screen.
 
 **R2.5.** A browser keeps the last pages that a person leaves, each for about
-ten minutes, and shows one again within a frame when they go back. The shell
-does not allow it today: its document is `no-store`, and it ends its session
-when the person leaves. After the change the page only closes its connections,
-and connects again when the person comes back
+ten minutes, and shows one again within a frame when they go back. The shell lets
+it do so: the page only closes its connections when the person leaves, and
+connects again when they come back
 ([CLIENT-146](../specs/compiled-row-runtime/09-client-and-rendering.md#the-browser-host)).
 The page keeps its rows, and its views continue from the positions they have, as
 after a lost connection. The server keeps nothing for such a page, so this needs
 no new message, no limit and no state there.
 
-A page that is no longer with the browser opens as today until R4 has its rows
-on disk.
+A page that the browser no longer has is loaded again. R4 makes that faster,
+because its rows are then on disk.
 
 ### R3. One store in memory
 
