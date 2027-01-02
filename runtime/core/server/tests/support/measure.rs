@@ -137,7 +137,7 @@ use std::ffi::{c_int, c_void};
 
 unsafe extern "C" fn trace(kind: u32, _: *mut c_void, stmt: *mut c_void, _: *mut c_void) -> c_int {
     if let Some(work) = WORK.lock().unwrap().as_mut() {
-        if kind == ffi::SQLITE_TRACE_PROFILE as u32 {
+        if kind == ffi::SQLITE_TRACE_PROFILE {
             // SQLite keeps the statement and SQL text alive through the profile callback.
             unsafe {
                 let sql = ffi::sqlite3_sql(stmt.cast());
@@ -184,7 +184,7 @@ unsafe extern "C" fn observe(
     unsafe {
         ffi::sqlite3_trace_v2(
             db,
-            (ffi::SQLITE_TRACE_ROW | ffi::SQLITE_TRACE_PROFILE) as u32,
+            ffi::SQLITE_TRACE_ROW | ffi::SQLITE_TRACE_PROFILE,
             Some(trace),
             std::ptr::null_mut(),
         )

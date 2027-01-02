@@ -156,7 +156,7 @@ unsafe extern "C" fn trace(kind: u32, _: *mut c_void, stmt: *mut c_void, _: *mut
     // metadata remains owned by SQLite throughout the callback.
     unsafe {
         let stmt = stmt.cast::<sqlite3_stmt>();
-        if kind == SQLITE_TRACE_ROW as u32 {
+        if kind == SQLITE_TRACE_ROW {
             let event = (0..sqlite3_column_count(stmt)).any(|index| {
                 let table = sqlite3_column_table_name(stmt, index);
                 !table.is_null() && CStr::from_ptr(table) == c"event"
@@ -185,7 +185,7 @@ unsafe extern "C" fn connect(
     unsafe {
         sqlite3_trace_v2(
             db,
-            (SQLITE_TRACE_ROW | SQLITE_TRACE_PROFILE) as u32,
+            SQLITE_TRACE_ROW | SQLITE_TRACE_PROFILE,
             Some(trace),
             ptr::null_mut(),
         )
