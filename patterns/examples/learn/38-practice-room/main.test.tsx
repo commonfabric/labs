@@ -105,7 +105,7 @@ export const newPiece = test("adds a piece at the present tempo", (t) => {
     ada.fills(field("Title"), "Clair de lune, Debussy"),
     ada.fills(field("Goal"), "60"),
     ada.sends(room.pickBeats, { value: "many" }),
-    ada.presses(button("Add")).refused("handler"),
+    ada.sends(room.addPiece, { start: 72 }).refused("handler"),
     ada.sends(room.pickBeats, { value: "3" }),
     // A start that the metronome cannot play
     ada.sends(room.addPiece, { start: -5 }),
