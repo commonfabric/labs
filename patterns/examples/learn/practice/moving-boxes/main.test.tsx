@@ -108,3 +108,14 @@ export const reads = test("a reader looks and changes nothing", (t) => {
     cleo.sends(move.addBox, { room: "Attic" }).refused("role"),
   ];
 });
+
+export const strange = test("puts nothing without a name into a box", (t) => {
+  const ada = t.owner("Ada");
+  const move = MovingBoxes({});
+  return [
+    ada.sends(move.put, ({ read }) => ({
+      box: read(move.boxes)[0],
+      name: "  ",
+    })).refused("handler"),
+  ];
+});
