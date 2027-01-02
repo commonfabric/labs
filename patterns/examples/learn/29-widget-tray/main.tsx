@@ -170,10 +170,12 @@ export default pattern((s: PatternState<State>) => {
         <div style="display:grid;gap:1.5rem;box-sizing:border-box;width:100%;max-width:60rem;margin:0 auto;padding:1.5rem 1rem 3rem">
           <div style="display:flex;align-items:center;justify-content:space-between">
             <h1 style="margin:0;font-size:1.5rem">Tray</h1>
+            {/* Without aria-label a screen reader keeps the first text. */}
             {!empty && (
               <cf-button
                 size="sm"
                 variant="ghost"
+                aria-label={s.arranging ? "Done" : "Arrange"}
                 aria-pressed={s.arranging}
                 onClick={arrange(s)}
               >
