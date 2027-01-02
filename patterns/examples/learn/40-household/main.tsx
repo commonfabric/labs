@@ -63,6 +63,7 @@ import { finish, jobOf, type State as JobState } from "./jobs.ts";
 import {
   cook,
   forget,
+  reasons,
   shopFor,
   type State as KitchenState,
   writeNeeds,
@@ -126,6 +127,10 @@ export default pattern((s: PatternState<State>, { viewer, time }) => {
   const entries = s.entries.filter((entry) => happensOn(entry, today)).toSorted(
     byTime,
   );
+  const why = new Map<string, string>();
+  for (const one of reasons(today, s.dinners, s.recipes, s.shopped)) {
+    why.set(one.name, one.text);
+  }
   const toBuy = s.items.filter((item) => !item.got).length;
 
   // Each part keeps the tint that it has in its own example.
@@ -153,6 +158,10 @@ export default pattern((s: PatternState<State>, { viewer, time }) => {
     dinner: dinner?.name ?? "",
     dinners: s.dinners,
     items: s.items,
+    groceries: s.items.map((item) => ({
+      name: item.name,
+      reason: why.get(item.name.toLowerCase()) ?? "",
+    })),
     entries: entries.map((e) => ({ title: e.title, time: e.time })),
     join: joinHere,
     finish: done,

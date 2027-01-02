@@ -170,11 +170,39 @@ export const changes = test("a changed recipe asks for the new things", (t) => {
   ];
 });
 
-export const many = test("sixty ingredients still fit one press", (t) => {
+export const reasons = test("says for which dinner a thing is", (t) => {
+  const ada = t.owner("Ada");
+  const home = Household({ items: [{ name: "coconut milk", got: false }] });
+  return [
+    ada.sees(home.groceries, [
+      { name: "coconut milk", reason: "for Lentil soup" },
+    ]),
+    ada.sends(
+      home.shopFor,
+      ({ read }) => ({ dinner: read(home.dinners)[0], day: 19675 }),
+    ),
+    // The soup gives way to the curry, which needs coconut milk too.
+    ada.sends(
+      home.plan,
+      ({ read }) => ({ dinner: read(home.dinners)[4], evening: "Monday" }),
+    ),
+    ada.sees(home.groceries, [
+      { name: "coconut milk", reason: "for Green curry" },
+      {
+        name: "Red lentils",
+        reason: "for Lentil soup, which is not planned now",
+      },
+      { name: "Carrots", reason: "for Lentil soup, which is not planned now" },
+    ]),
+  ];
+});
+
+export const many = test("a long list still opens", (t) => {
   const ada = t.owner("Ada");
   const home = Household({ items: [] });
   return [
-    // A test cannot compute a text, so this one is written out.
+    // The soup gets four recipes, one after the other, of sixty things each. A test
+    // cannot compute a text, so they are written out.
     ada.sends(
       home.writeNeeds,
       ({ read }) => ({
@@ -187,7 +215,48 @@ export const many = test("sixty ingredients still fit one press", (t) => {
       home.shopFor,
       ({ read }) => ({ dinner: read(home.dinners)[0], day: 19675 }),
     ),
-    ada.sees(home.items, (items) => items.length === 60),
+    ada.sends(
+      home.writeNeeds,
+      ({ read }) => ({
+        dinner: read(home.dinners)[0],
+        needs:
+          "j100,j101,j102,j103,j104,j105,j106,j107,j108,j109,j110,j111,j112,j113,j114,j115,j116,j117,j118,j119,j120,j121,j122,j123,j124,j125,j126,j127,j128,j129,j130,j131,j132,j133,j134,j135,j136,j137,j138,j139,j140,j141,j142,j143,j144,j145,j146,j147,j148,j149,j150,j151,j152,j153,j154,j155,j156,j157,j158,j159",
+      }),
+    ),
+    ada.sends(
+      home.shopFor,
+      ({ read }) => ({ dinner: read(home.dinners)[0], day: 19675 }),
+    ),
+    ada.sends(
+      home.writeNeeds,
+      ({ read }) => ({
+        dinner: read(home.dinners)[0],
+        needs:
+          "k100,k101,k102,k103,k104,k105,k106,k107,k108,k109,k110,k111,k112,k113,k114,k115,k116,k117,k118,k119,k120,k121,k122,k123,k124,k125,k126,k127,k128,k129,k130,k131,k132,k133,k134,k135,k136,k137,k138,k139,k140,k141,k142,k143,k144,k145,k146,k147,k148,k149,k150,k151,k152,k153,k154,k155,k156,k157,k158,k159",
+      }),
+    ),
+    ada.sends(
+      home.shopFor,
+      ({ read }) => ({ dinner: read(home.dinners)[0], day: 19675 }),
+    ),
+    ada.sends(
+      home.writeNeeds,
+      ({ read }) => ({
+        dinner: read(home.dinners)[0],
+        needs:
+          "l100,l101,l102,l103,l104,l105,l106,l107,l108,l109,l110,l111,l112,l113,l114,l115,l116,l117,l118,l119,l120,l121,l122,l123,l124,l125,l126,l127,l128,l129,l130,l131,l132,l133,l134,l135,l136,l137,l138,l139,l140,l141,l142,l143,l144,l145,l146,l147,l148,l149,l150,l151,l152,l153,l154,l155,l156,l157,l158,l159",
+      }),
+    ),
+    ada.sends(
+      home.shopFor,
+      ({ read }) => ({ dinner: read(home.dinners)[0], day: 19675 }),
+    ),
+    ada.sees(
+      home.groceries,
+      (items) =>
+        items.length === 240 && items[239].reason === "for Lentil soup",
+    ),
+    // A recipe that is too long could not go on the list in one press.
     ada.sends(
       home.writeNeeds,
       ({ read }) => ({

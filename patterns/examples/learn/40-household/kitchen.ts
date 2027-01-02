@@ -75,16 +75,6 @@ function ingredients(needs: string): string[] {
   return needs.split(",").map((one) => one.trim()).filter((one) => one !== "");
 }
 
-function isListed(name: string, items: Item[]): boolean {
-  return items.some((item) => item.name.toLowerCase() === name.toLowerCase());
-}
-
-function contains(needs: string, name: string): boolean {
-  return ingredients(needs).some((one) =>
-    one.toLowerCase() === name.toLowerCase()
-  );
-}
-
 /** What went on the list for this dinner in the week up to this day. */
 function shoppedFor(
   dinner: Dinner,
@@ -97,6 +87,9 @@ function shoppedFor(
 /**
  * The ingredients that somebody still has to put on the list. Those that went
  * there this week do not count, because they may be at home by now.
+ *
+ * The set is filled once. To search the whole list for each ingredient would be
+ * too much work for one press if both are long.
  */
 export function toList(
   dinner: Dinner,
@@ -106,16 +99,17 @@ export function toList(
   shopped: Shopped[],
 ): string[] {
   const before = shoppedFor(dinner, day, shopped)?.needs ?? "";
-  return ingredients(needsOf(dinner, recipes)).filter((name) =>
-    !contains(before, name) && !isListed(name, items)
-  );
+  const known = new Set(ingredients(before.toLowerCase()));
+  for (const item of items) known.add(item.name.toLowerCase());
+  return ingredients(needsOf(dinner, recipes))
+    .filter((name) => !known.has(name.toLowerCase()));
 }
 
 /** The ingredients that are on the list and not yet in the basket. */
 export function stillToGet(needs: string, items: Item[]): string[] {
-  return ingredients(needs).filter((name) =>
-    isListed(name, items.filter((item) => !item.got))
-  );
+  const open = new Set<string>();
+  for (const item of items) if (!item.got) open.add(item.name.toLowerCase());
+  return ingredients(needs).filter((name) => open.has(name.toLowerCase()));
 }
 
 /** The next day that has this evening, from today on. */
@@ -125,32 +119,59 @@ export function nextDay(evening: Evening, today: number): number {
   return day;
 }
 
+/** Why an ingredient is on the list. Its name is in small letters here. */
+export interface Reason {
+  name: string;
+
+  /** Such as "for Fish tacos and Green curry". */
+  text: string;
+}
+
+/** The reasons from some dinners, one for each ingredient. */
+function reasonsFrom(
+  dinners: Dinner[],
+  recipes: Recipe[],
+  ending: string,
+): Reason[] {
+  const names = new Map<string, string>();
+  for (const dinner of dinners) {
+    for (const name of ingredients(needsOf(dinner, recipes).toLowerCase())) {
+      const others = names.get(name);
+      names.set(
+        name,
+        others === undefined ? dinner.name : `${others} and ${dinner.name}`,
+      );
+    }
+  }
+  return [...names].map(([name, all]) => ({
+    name,
+    text: `for ${all}${ending}`,
+  }));
+}
+
 /**
- * Why something is on the list, such as "for Fish tacos". If the plan changes
- * after the shopping, this says that the ingredient is for no dinner now.
+ * Why things are on the list, for the dinners of this week. An ingredient of a
+ * dinner that left the plan after the shopping can have a second reason, for a
+ * dinner that is planned. That one comes later in the result.
+ *
+ * A page calls this once and puts the result into a `Map`. To go through all
+ * dinners again for each thing on the list would be too much work after a year,
+ * and the page would not open any more.
  */
-export function reasonFor(
-  name: string,
+export function reasons(
   today: number,
   dinners: Dinner[],
   recipes: Recipe[],
   shopped: Shopped[],
-): string {
-  const planned: string[] = [];
-  const dropped: string[] = [];
-  for (const dinner of dinners) {
-    const isPlanned = dinner.evening !== undefined;
-    if (!isPlanned && shoppedFor(dinner, today, shopped) === undefined) {
-      continue;
-    }
-    if (!contains(needsOf(dinner, recipes), name)) continue;
-    if (isPlanned) planned.push(dinner.name);
-    else dropped.push(dinner.name);
-  }
-  if (planned.length > 0) return `for ${planned.join(" and ")}`;
-  return dropped.length > 0
-    ? `for ${dropped.join(" and ")}, which is not planned now`
-    : "";
+): Reason[] {
+  const planned = dinners.filter((d) => d.evening !== undefined);
+  const dropped = dinners.filter((d) =>
+    d.evening === undefined && shoppedFor(d, today, shopped) !== undefined
+  );
+  return [
+    ...reasonsFrom(dropped, recipes, ", which is not planned now"),
+    ...reasonsFrom(planned, recipes, ""),
+  ];
 }
 
 /**
@@ -177,8 +198,7 @@ export const shopFor = handler<{ dinner: Dinner; day: number }, State>(
 
 export const writeNeeds = handler<{ dinner: Dinner; needs: string }, State>(
   ({ dinner, needs }, s) => {
-    // The page compares each ingredient with the whole list, and it can only do a
-    // limited amount of work.
+    // One press and one page can only do a limited amount of work.
     if (needs.length > 300) throw new Error("Write at most 300 letters.");
     const recipe = s.recipes.find((r) => r.dinner === dinner.name);
     if (recipe === undefined) {

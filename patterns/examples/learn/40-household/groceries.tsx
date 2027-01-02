@@ -18,7 +18,7 @@ import type { Dinner } from "../14-week-of-meals/dinners.ts";
 import { weekdayOf } from "./calendar.ts";
 import {
   nextDay,
-  reasonFor,
+  reasons,
   type Recipe,
   type Shopped,
   toList,
@@ -93,6 +93,10 @@ export const ToBuy = pattern((p: PatternState<ToBuyInput>) => {
 
 export const Groceries = pattern((p: PatternState<Input>) => {
   const inBasket = p.items.filter((item) => item.got).length;
+  const why = new Map<string, string>();
+  for (const one of reasons(p.today, p.dinners, p.recipes, p.shopped)) {
+    why.set(one.name, one.text);
+  }
   const waiting = p.dinners.filter((dinner) =>
     dinner.evening !== undefined &&
     toList(
@@ -136,13 +140,7 @@ export const Groceries = pattern((p: PatternState<Input>) => {
         {p.items.length === 0 && <p style={quiet}>There is nothing to get.</p>}
         <div>
           {p.items.map((item) => {
-            const reason = reasonFor(
-              item.name,
-              p.today,
-              p.dinners,
-              p.recipes,
-              p.shopped,
-            );
+            const reason = why.get(item.name.toLowerCase()) ?? "";
             return (
               <div
                 style={`${row};border-top:1px solid var(--cf-theme-color-border)`}
