@@ -91,10 +91,14 @@ function status(progress: Progress | undefined, now: number): string {
 export default pattern((s: PatternState<State>, { time }) => {
   const now = time({ minutes: 1 });
   // Somebody else can remove a card that this person has a review of.
-  const reviews = s.reviews.filter((one) => s.cards.includes(one.card));
-  const fresh = s.cards.filter((one) =>
-    !reviews.some((review) => review.card === one)
-  );
+  const cards = new Set(s.cards);
+  const reviews = s.reviews.filter((one) => cards.has(one.card));
+  // A `Map` finds the progress of a card at once. Looking through the reviews for
+  // each card with `find` would be so much work for 400 cards that the page could
+  // not be opened any more. The `Set` above is there for the same reason.
+  const progressOf = new Map<Card, Progress>();
+  for (const one of reviews) progressOf.set(one.card, one.progress);
+  const fresh = s.cards.filter((one) => !progressOf.has(one));
   const learning = reviews.filter((one) => one.progress.kind === "learning");
   const known = reviews.filter((one) => one.progress.kind === "known");
 
@@ -105,17 +109,14 @@ export default pattern((s: PatternState<State>, { time }) => {
   const due = next !== undefined && wait <= 0 ? next : undefined;
   // A turned card stays until it is answered, even when another one becomes due.
   const card = s.turned ?? due?.card ?? fresh.at(0);
-  const progress = reviews.find((one) => one.card === card)?.progress;
+  const progress = card === undefined ? undefined : progressOf.get(card);
   const turned = s.turned !== undefined;
   return {
     asks: card?.front,
     cards: s.cards.map((one) => ({
       front: one.front,
       back: one.back,
-      status: status(
-        reviews.find((review) => review.card === one)?.progress,
-        now,
-      ),
+      status: status(progressOf.get(one), now),
     })),
     addCard: addCard(s),
     [TITLE]: "Flash cards",
@@ -263,10 +264,7 @@ export default pattern((s: PatternState<State>, { time }) => {
                   <strong lang="it">{one.front}</strong> {one.back}
                 </span>
                 <span style="color:var(--cf-theme-color-text-muted)">
-                  {status(
-                    reviews.find((review) => review.card === one)?.progress,
-                    now,
-                  )}
+                  {status(progressOf.get(one), now)}
                 </span>
                 <cf-button
                   variant="ghost"
