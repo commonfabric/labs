@@ -840,7 +840,10 @@ export default pattern((s: PatternState<State>) => {
         )
         .replace("CHANGE", "item.count = s.items.length;");
     let (_, plan) = accepted(&request(&personal));
-    assert_eq!(predictions(&plan), [Prediction::ConfirmedOnly]);
+    assert!(matches!(
+        predictions(&plan)[..],
+        [Prediction::Predict { .. }]
+    ));
 }
 
 #[test]
