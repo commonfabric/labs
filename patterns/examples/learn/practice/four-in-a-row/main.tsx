@@ -334,7 +334,8 @@ export default pattern((s: PatternState<State>, { viewer, time }) => {
             )}
             <p style={quiet}>
               After three days without a move, others can free the seat of the
-              player whose turn it is. That player loses the game.
+              player whose turn it is. If both have made a move, that player
+              loses the game.
             </p>
             {seated && !s.asking && (
               <cf-button

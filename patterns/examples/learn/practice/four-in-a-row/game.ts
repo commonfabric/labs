@@ -122,10 +122,11 @@ export const sit = handler<{ side: Side }, State>(
     const rival = s.seats.at(0);
     s.seats.push({ side, by: issuer });
     s.since = time;
+    // Without this, somebody who leaves and comes back would still have left.
+    s.left = undefined;
     if (rival === undefined) return;
     s.moves = "";
     s.first = rival.side;
-    s.left = undefined;
     if (pairOf(s.pairs, rival.by, issuer) === undefined) {
       s.pairs.push({
         one: rival.by,

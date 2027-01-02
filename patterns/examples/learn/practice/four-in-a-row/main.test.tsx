@@ -37,6 +37,12 @@ export const plays = test("two people play until one has four", (t) => {
       { name: "Ben", games: 0 },
     ]),
     ben.lacks(button("Column 1")),
+    // Leaving after the game costs nothing.
+    ben.sends(game.standUp, undefined),
+    ada.sees(game.detail, "Ben has left the board."),
+    ada.sees(game.scores, [
+      { one: "Ada", oneWon: 1, two: "Ben", twoWon: 0, drawn: 0 },
+    ]),
   ];
 });
 
@@ -189,7 +195,13 @@ export const lines = test("four count in every direction", (t) => {
     pairs: [{ one: ada, two: ben, oneWon: 0, twoWon: 0, drawn: 0, at: 0 }],
     moves: "544225334234132",
   });
+  // Red has two at the right edge, and two at the left edge one line below.
+  const edges = FourInARow({
+    pairs: [{ one: ada, two: ben, oneWon: 0, twoWon: 0, drawn: 0, at: 0 }],
+    moves: "1627637",
+  });
   return [
+    ada.sees(edges.won, []),
     ada.sees(game.won, []),
     ada.sees(game.status, "Your turn"),
     ada.presses(button("Column 4", game)),
@@ -230,6 +242,16 @@ export const leaves = test("who leaves in the middle loses the game", (t) => {
       { name: "Ada", games: 1 },
       { name: "Ben", games: 0 },
     ]),
+    // Everybody leaves, and somebody who has left sits down again.
+    ben.sends(game.standUp, undefined),
+    ada.sends(game.standUp, undefined),
+    cleo.sees(game.detail, "Ada has left the board."),
+    ada.presses(button("Play yellow")),
+    cleo.sees(game.status, "Waiting for a second player"),
+    cleo.sees(game.detail, ""),
+    // Whoever has waited begins, with either color.
+    cleo.presses(button("Play red")),
+    cleo.sees(game.status, "Ada’s turn"),
     // The game with Cleo does not count, because nobody had made a move.
     ada.sees(game.scores, [{ one: "Ada", oneWon: 1, two: "Ben", twoWon: 0 }]),
   ];
@@ -249,6 +271,8 @@ export const waits = test("a seat is free again after three days", (t) => {
     ben.sends(game.sit, { side: "yellow" }),
     ada.presses(button("Column 4")),
     ben.presses(button("Column 4")),
+    // The three days begin with the last move.
+    wait({ hours: 48 }),
     ada.presses(button("Column 4")),
     wait({ hours: 71 }),
     cleo.lacks(button("Free the yellow seat")),
