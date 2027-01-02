@@ -9,18 +9,22 @@
  * letter and decides who may read it. This file holds the shore.
  *
  * What is protected: once the cork is in, the server sends the letter to the
- * person on the tag and to nobody else. Its writer, the other people on this page
- * and the owners are refused, here and with `cf read`. An owner who installs
- * another version of this pattern cannot open that letter either.
+ * person on the tag. The other people on this page and the owners are refused,
+ * here and with `cf read`. No later version of this pattern opens that letter for
+ * them.
  *
  * What is not protected:
- * - Everybody here sees who writes to whom, and how often. Who tries to read
- *   whether a cork is in can also tell from the refusal that it is.
+ * - Everybody here sees who writes to whom, and how often. With `cf read` they see
+ *   it while somebody is still writing. Who tries to read whether a cork is in can
+ *   also tell from the refusal that it is.
  * - The person on the tag could read the letter with a program as soon as the
  *   cork is in, before the bottle is thrown.
- * - An owner can install a version that sends the next letter somewhere else, or
- *   one that makes a letter unreadable for everybody. Whoever writes here has to
- *   trust the owners with what they type.
+ * - The writer can take a letter back. The page does not offer it after the throw,
+ *   but `cf undo` empties the bottle. With `cf bind` the writer can put their own
+ *   name on the tag and read the letter again.
+ * - An owner can make a letter unreadable for everybody in the same two ways.
+ * - An owner can install a version that sends the next letter somewhere else.
+ *   Whoever writes here has to trust the owners with what they type.
  * - People choose their own names, so somebody could call themselves Ben.
  * - Whoever runs the server can read what it stores.
  */
@@ -62,6 +66,9 @@ interface Find {
 
   /** False while its writer still has it in hand. */
   afloat: boolean;
+
+  /** Whether the person who looks at the page has opened it before. */
+  opened: PerUser<Default<boolean, false>>;
 }
 
 interface State extends People {
@@ -98,7 +105,10 @@ const throwIn = handler<{ find: Find }, State>(({ find }, s, { issuer }) => {
   s.draft = "";
 });
 
-/** Nobody can take a letter back once it floats. */
+/**
+ * For an empty bottle. The handler cannot check that it is empty: everybody can
+ * read the list, and only two people may know whether the cork is in.
+ */
 const putBack = handler<{ find: Find }, State>(({ find }, s, { issuer }) => {
   if (find.from.principal !== issuer) throw new Error("Not your bottle.");
   if (find.afloat) throw new Error("The sea has it already.");
@@ -108,6 +118,7 @@ const putBack = handler<{ find: Find }, State>(({ find }, s, { issuer }) => {
 /** Opens a bottle, or closes it if this tab has it open. */
 const look = handler<{ find: Find }, State>(({ find }, s) => {
   s.open = s.open === find ? undefined : find;
+  find.opened = true;
 });
 
 export default pattern((s: PatternState<State>, { viewer }) => {
@@ -131,7 +142,11 @@ export default pattern((s: PatternState<State>, { viewer }) => {
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#1c6478", dark: "#8ad0df" } }}>
         <div style={page}>
-          <Sea waiting={forMe.length} />
+          <Sea
+            waiting={forMe.filter((f) =>
+              !f.opened
+            ).length}
+          />
 
           {/* The beach has a tint of its own. */}
           <cf-theme
@@ -158,9 +173,8 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     ? (
                       <div style={stack}>
                         <p style={quiet}>
-                          The cork is in. When you throw the bottle, your own
-                          copy goes with it, and then not even you can read the
-                          letter again.
+                          The cork is in. Once you throw the bottle, you cannot
+                          read the letter here again.
                         </p>
                         <div style={row}>
                           <cf-button
@@ -174,7 +188,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                           <cf-button
                             variant="ghost"
                             onClick={() =>
-                              putBack(s)({ find: inHand })}
+                              inHand.bottle.uncork()}
                           >
                             Take the letter out again
                           </cf-button>
@@ -219,7 +233,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     <div style={stack}>
                       <div style={row}>
                         <span style="flex:1 1 10rem;min-width:0;overflow-wrap:anywhere">
-                          From {nameOf(find.from)}
+                          {find.opened ? "" : "New: "}From {nameOf(find.from)}
                         </span>
                         <cf-button
                           aria-label={`${
@@ -325,9 +339,9 @@ export default pattern((s: PatternState<State>, { viewer }) => {
               </section>
 
               <p style={quiet}>
-                Everybody here can see who writes to whom. Once the cork is in,
-                only the person on the tag can read the letter. The owners of
-                this page can change how it treats the next one.
+                Everybody here can see who writes to whom, but only the person
+                on the tag can read the letter. The owners of this page can
+                change that for the next letter.
               </p>
             </div>
           </cf-theme>

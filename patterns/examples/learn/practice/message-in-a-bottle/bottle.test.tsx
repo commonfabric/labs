@@ -61,5 +61,10 @@ export const once = test("a letter is written once, by its writer", (t) => {
     ada.sends(bottle.cork, { text: "First" }),
     ada.sends(bottle.cork, { text: "Second" }).refused("handler"),
     ben.sees(bottle.text, "First"),
+    ben.sends(bottle.uncork, undefined).refused("handler"),
+    ada.sends(bottle.uncork, undefined),
+    ben.sees(bottle.text, ""),
+    ada.sends(bottle.cork, { text: "Third" }),
+    ben.sees(bottle.text, "Third"),
   ];
 });

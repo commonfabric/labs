@@ -26,8 +26,12 @@ export const floats = test("a bottle goes from the hand to the sea", (t) => {
     cleo.lacks(button("Bottle for Ben from Ada")),
     ada.sends(shore.throwIn, ({ read }) => ({ find: read(shore.finds)[0] })),
     cleo.sees(button("Bottle for Ben from Ada").count, 1),
+    ben.sees(shore.finds, [{ opened: false }]),
     ben.presses(button("Open the letter from Ada")),
     ben.sees(button("Roll up the letter from Ada").count, 1),
+    // It is no longer new for Ben, and nothing changes for the others.
+    ben.sees(shore.finds, [{ opened: true }]),
+    cleo.sees(shore.finds, [{ opened: false }]),
     ben.presses(button("Roll up the letter from Ada")),
     ben.sees(button("Open the letter from Ada").count, 1),
     ada.sees(button("For Cleo").count, 1),

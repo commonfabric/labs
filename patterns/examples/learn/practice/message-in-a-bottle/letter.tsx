@@ -16,7 +16,12 @@ import { letter, quiet } from "./styles.ts";
 
 /** What the shore uses of a bottle. */
 export type BottleRef = InstanceRef<
-  { text: string; corked: boolean; cork: Verb<{ text: string }> }
+  {
+    text: string;
+    corked: boolean;
+    cork: Verb<{ text: string }>;
+    uncork: Verb<void>;
+  }
 >;
 
 const Letter = pattern((s: PatternState<{ bottle: BottleRef }>) => ({

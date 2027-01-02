@@ -2,8 +2,8 @@
  * One bottle with one letter. Each bottle is an instance of its own, because
  * `UserRole` names an input of an instance: here `to`, a single person.
  *
- * A letter is written once and never changed. Its writer cannot open the bottle
- * again either.
+ * Once the cork is in, the letter stays as it is. Its writer can only take it out
+ * and write again, and cannot read it here.
  */
 
 import {
@@ -58,12 +58,23 @@ const cork = handler<{ text: Confidential<string, Both> }, State>(
   },
 );
 
+/**
+ * Empties the bottle. Removing a bottle from a list is not enough: it would stay
+ * in the space, and the person on the tag could still read the letter.
+ */
+const uncork = handler<void, State>((_, s, { issuer }) => {
+  if (issuer !== s.from) throw new Error("This is not your bottle.");
+  s.text = "";
+  s.corked = false;
+});
+
 const Bottle = pattern((s: PatternState<State>) => ({
   from: s.from,
   to: s.to,
   text: s.text,
   corked: s.corked,
   cork: cork(s),
+  uncork: uncork(s),
 }));
 
 export default Bottle;

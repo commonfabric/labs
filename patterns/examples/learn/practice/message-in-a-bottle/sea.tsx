@@ -1,7 +1,7 @@
 /** @jsxImportSource @commonfabric/pattern-language */
 /** @jsxImportSourceTypes @commonfabric/pattern-language */
 
-/** The water at the top of the page, and how many bottles it has brought. */
+/** The water at the top of the page, and how many new bottles it has brought. */
 
 import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
 
@@ -58,10 +58,10 @@ const Sea = pattern((s: PatternState<{ waiting: number }>) => ({
         <h1 style="margin:0;font-size:1.75rem">Message in a bottle</h1>
         <p role="status" style="margin:0.25rem 0 0">
           {s.waiting === 0
-            ? "Nothing has washed up for you."
+            ? "Nothing new has washed up for you."
             : s.waiting === 1
-            ? "One bottle has your name on it."
-            : `${s.waiting} bottles have your name on them.`}
+            ? "A new bottle has your name on it."
+            : `${s.waiting} new bottles have your name on them.`}
         </p>
       </div>
     </header>
