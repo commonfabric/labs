@@ -2,6 +2,7 @@
 
 import {
   button,
+  control,
   field,
   including,
   test,
@@ -45,12 +46,12 @@ export const adds = test("reads a price with a comma and adds it", (t) => {
     ada.fills(field("Price in euros"), "€ 19,9"),
     ada.presses(button("a year")),
     ada.presses(button("Learning")),
-    ada.presses(button("Add to the list")),
+    ada.presses(control("form", "Add a subscription")),
     ada.sees(costs.subscriptions, [
       { name: "Comics", cents: 1990, every: "year", group: "Learning" },
     ]),
     ada.sees(costs.year, "€19.90"),
-    ada.lacks(button("Add to the list")),
+    ada.lacks(control("form", "Add a subscription")),
   ];
 });
 
@@ -61,10 +62,42 @@ export const refuses = test("refuses a price that is no amount", (t) => {
     ada.presses(button("Add one")),
     ada.fills(field("What you pay for"), "Comics"),
     ada.fills(field("Price in euros"), "12.999"),
-    ada.presses(button("Add to the list")).refused("handler"),
+    ada.presses(control("form", "Add a subscription")).refused("handler"),
     ada.fills(field("Price in euros"), "ten"),
-    ada.presses(button("Add to the list")).refused("handler"),
+    ada.presses(control("form", "Add a subscription")).refused("handler"),
+    ada.fills(field("Price in euros"), "10000"),
+    ada.presses(control("form", "Add a subscription")).refused("handler"),
     ada.sees(costs.subscriptions, []),
+  ];
+});
+
+export const large = test("writes a comma before every three digits", (t) => {
+  const ada = t.owner("Ada");
+  const costs = WhatItCosts({
+    subscriptions: [
+      { name: "Yacht", group: "Fun", cents: 999999, every: "week" },
+      { name: "Crew", group: "Fun", cents: 999999, every: "week" },
+      { name: "Flag", group: "Fun", cents: 5, every: "year" },
+    ],
+  });
+  return [ada.sees(costs.year, "€1,039,999.01")];
+});
+
+export const together = test("two people leave out the same row", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const costs = WhatItCosts({});
+  return [
+    // Both pages showed the row as kept, so both presses send the same value.
+    ada.sends(
+      costs.tryWithout,
+      ({ read }) => ({ row: read(costs.subscriptions)[5], without: true }),
+    ),
+    ben.sends(
+      costs.tryWithout,
+      ({ read }) => ({ row: read(costs.subscriptions)[5], without: true }),
+    ),
+    ada.sees(costs.year, "€1,848.83"),
   ];
 });
 
@@ -78,6 +111,15 @@ export const filters = test("lists one group", (t) => {
     ada.sees(
       costs.subscriptions,
       including([{ name: "Gym", without: true }]),
+    ),
+    // The form starts with the group that is listed.
+    ada.presses(button("Add one")),
+    ada.fills(field("What you pay for"), "Yoga"),
+    ada.fills(field("Price in euros"), "40"),
+    ada.presses(control("form", "Add a subscription")),
+    ada.sees(
+      costs.subscriptions,
+      including([{ name: "Yoga", group: "Health", cents: 4000 }]),
     ),
   ];
 });

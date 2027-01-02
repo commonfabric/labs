@@ -6,7 +6,8 @@
  * of them.
  *
  * New here: money as a whole number of cents, a tagged union for the result of
- * reading what a person typed, and a total for each group.
+ * reading what a person typed, and a total for each group. `money.ts` has the
+ * first two.
  */
 
 import {
@@ -18,8 +19,8 @@ import {
   TITLE,
   UI,
 } from "@commonfabric/pattern-language";
+import { type Every, explain, money, perYear, readPrice } from "./money.ts";
 
-type Every = "week" | "month" | "year";
 type Group = "Home" | "Fun" | "Health" | "Learning" | "Computer";
 
 interface Subscription {
@@ -30,7 +31,7 @@ interface Subscription {
   cents: number;
   every: Every;
 
-  /** Whether the person wants to see the year without it. */
+  /** Whether the sums leave it out, to see the year without it. */
   without?: boolean;
 }
 
@@ -58,55 +59,6 @@ interface State {
   newGroup: PerSession<Default<Group, "Fun">>;
 }
 
-/**
- * What a typed price means. This is a tagged union: `kind` says which of the
- * three it is, and only an amount has `cents`.
- */
-type Reading =
-  | { kind: "nothing" }
-  | { kind: "amount"; cents: number }
-  | { kind: "problem"; message: string };
-
-/**
- * Reads "12", "12.5" or "12,99". The two parts stay whole numbers, because
- * 19.99 * 100 is 1998.9999999999998.
- */
-function readPrice(text: string): Reading {
-  const typed = text.replace("€", "").trim();
-  if (typed === "") return { kind: "nothing" };
-  const parts = typed.match(/^(\d+)(?:[.,](\d\d?))?$/);
-  if (parts === null) {
-    return { kind: "problem", message: "Write an amount such as 12.99." };
-  }
-  const euros = Number(parts[1]);
-  if (euros > 9999) {
-    return { kind: "problem", message: "That is more than 9,999 euros." };
-  }
-  const cents = Number((parts[2] ?? "").padEnd(2, "0"));
-  return { kind: "amount", cents: euros * 100 + cents };
-}
-
-/** The cents become a text with a point only here, where they are shown. */
-function money(cents: number): string {
-  const euros = Math.floor(cents / 100);
-  const thousands = Math.floor(euros / 1000);
-  const whole = thousands === 0
-    ? `${euros}`
-    : `${thousands},${`${euros % 1000}`.padStart(3, "0")}`;
-  return `€${whole}.${`${cents % 100}`.padStart(2, "0")}`;
-}
-
-function perYear(cents: number, every: Every): number {
-  switch (every) {
-    case "week":
-      return cents * 52;
-    case "month":
-      return cents * 12;
-    case "year":
-      return cents;
-  }
-}
-
 /** The cost of a year, of one group or of all of them. */
 function total(subscriptions: Subscription[], group?: Group): number {
   let cents = 0;
@@ -123,26 +75,15 @@ function percent(part: number, whole: number): number {
   return whole === 0 ? 0 : Math.round(100 * part / whole);
 }
 
-/** What the form says below the price. */
-function explain(reading: Reading, every: Every): string {
-  switch (reading.kind) {
-    case "nothing":
-      return "The cost of a year appears here.";
-    case "amount":
-      // `cents` exists in this case only.
-      return `${money(perYear(reading.cents, every))} a year`;
-    case "problem":
-      return reading.message;
-  }
-}
-
 const show = handler<{ group?: Group }, State>(({ group }, s) => {
   s.shown = group;
 });
 
-const tryWithout = handler<{ row: Subscription }, State>(({ row }) => {
-  row.without = !row.without;
-});
+const tryWithout = handler<{ row: Subscription; without: boolean }, State>(
+  ({ row, without }) => {
+    row.without = without;
+  },
+);
 
 const remove = handler<{ row: Subscription }, State>(({ row }, s) => {
   s.subscriptions.remove(row);
@@ -150,6 +91,8 @@ const remove = handler<{ row: Subscription }, State>(({ row }, s) => {
 
 const openForm = handler<{ open: boolean }, State>(({ open }, s) => {
   s.adding = open;
+  // The group that the page lists is the likely one.
+  if (s.shown !== undefined) s.newGroup = s.shown;
 });
 
 const add = handler<void, State>((_, s) => {
@@ -190,6 +133,8 @@ const chooseGroup = handler<{ group: Group }, State>(({ group }, s) => {
 
 const FIELD =
   "box-sizing:border-box;width:100%;padding:0.625rem;border:1px solid var(--cf-theme-color-border);border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-background);color:inherit;font-size:1rem";
+const SUBMIT =
+  "padding:0 0.75rem;min-height:2.125rem;border:0;border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-primary);color:var(--cf-theme-color-primary-foreground);font-family:inherit;font-size:0.8125rem;cursor:pointer";
 const CHOICES = "display:flex;flex-wrap:wrap;gap:0.375rem";
 const MUTED = "color:var(--cf-theme-color-text-muted);font-size:0.875rem";
 
@@ -216,9 +161,9 @@ export default pattern((s: PatternState<State>) => {
     .filter((row) => s.shown === undefined || row.group === s.shown)
     .toSorted((a, b) => perYear(b.cents, b.every) - perYear(a.cents, a.every));
   const showGroup = show(s);
-  const toggle = tryWithout(s);
-  const cancel = remove(s);
-  const form = openForm(s);
+  const leaveOut = tryWithout(s);
+  const removeRow = remove(s);
+  const open = openForm(s);
   const pickEvery = chooseEvery(s);
   const pickGroup = chooseGroup(s);
   return {
@@ -229,8 +174,8 @@ export default pattern((s: PatternState<State>) => {
     })),
     subscriptions: s.subscriptions,
     show: showGroup,
-    tryWithout: toggle,
-    remove: cancel,
+    tryWithout: leaveOut,
+    remove: removeRow,
     [TITLE]: "What it costs",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#1d6b52", dark: "#83d6b5" } }}>
@@ -292,7 +237,7 @@ export default pattern((s: PatternState<State>) => {
                 {!s.adding && (
                   <cf-button
                     color="primary"
-                    onClick={() => form({ open: true })}
+                    onClick={() => open({ open: true })}
                   >
                     Add one
                   </cf-button>
@@ -306,7 +251,12 @@ export default pattern((s: PatternState<State>) => {
               </p>
 
               {s.adding && (
-                <div style="display:grid;gap:0.75rem;padding:1rem;border:1px solid var(--cf-theme-color-primary);border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-surface)">
+                <form
+                  role="form"
+                  aria-label="Add a subscription"
+                  onSubmit={add(s)}
+                  style="display:grid;gap:0.75rem;padding:1rem;border:1px solid var(--cf-theme-color-primary);border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-surface)"
+                >
                   <input
                     aria-label="What you pay for"
                     placeholder="What you pay for"
@@ -321,6 +271,7 @@ export default pattern((s: PatternState<State>) => {
                     onInput={typePrice(s)}
                     style={FIELD}
                   />
+                  {/* A cf-button that appears under a condition needs a label. */}
                   <div role="group" aria-label="How often" style={CHOICES}>
                     {rhythms.map((every) => (
                       <cf-button
@@ -349,22 +300,22 @@ export default pattern((s: PatternState<State>) => {
                     {explain(readPrice(s.newPrice), s.newEvery)}
                   </p>
                   <div style={CHOICES}>
-                    <cf-button color="primary" variant="solid" onClick={add(s)}>
+                    <button type="submit" style={SUBMIT}>
                       Add to the list
-                    </cf-button>
+                    </button>
                     <cf-button
                       variant="ghost"
-                      onClick={() => form({ open: false })}
+                      onClick={() => open({ open: false })}
                     >
                       Cancel
                     </cf-button>
                   </div>
-                </div>
+                </form>
               )}
 
               {listed.map((row) => (
                 <div style="display:flex;align-items:center;gap:0.75rem;padding:0.5rem 0;border-bottom:1px solid var(--cf-theme-color-border)">
-                  <div style="flex:1 1 auto;min-width:0">
+                  <div style="flex:1 1 auto;min-width:0;overflow-wrap:anywhere">
                     <div style="font-weight:600">{row.name}</div>
                     <div style={MUTED}>{money(row.cents)} a {row.every}</div>
                   </div>
@@ -378,7 +329,7 @@ export default pattern((s: PatternState<State>) => {
                     color={row.without ? "primary" : "neutral"}
                     aria-pressed={row.without === true}
                     aria-label={`Without ${row.name}`}
-                    onClick={() => toggle({ row })}
+                    onClick={() => leaveOut({ row, without: !row.without })}
                   >
                     Without
                   </cf-button>
@@ -386,7 +337,7 @@ export default pattern((s: PatternState<State>) => {
                     variant="ghost"
                     color="neutral"
                     aria-label={`Delete ${row.name}`}
-                    onClick={() => cancel({ row })}
+                    onClick={() => removeRow({ row })}
                   >
                     ×
                   </cf-button>
