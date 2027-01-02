@@ -538,6 +538,7 @@ fn checked_views(
                 SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title => !links,
                 sink => *sink == SinkClass::BlobSource && !files,
             })
+            || template.root.gives_files()
             // The server draws the parts of this page, or the browser opens
             // each of them by itself.
             || (demand.project_children || demand.opens_parts)

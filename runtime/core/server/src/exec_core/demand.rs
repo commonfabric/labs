@@ -859,6 +859,11 @@ impl Demand {
             .collect();
         // Keep the checked text for a page that loses an input hold.
         remote.extend(text_properties.keys());
+        // A guest asks for a file by its place in a finished view.
+        let templates = plan.templates.values();
+        let files = templates.filter(|template| template.root.gives_files());
+        let files = files.map(|template| template.view);
+        remote.extend(files.filter(|view| mounted.contains(view)));
         let calls: BTreeMap<_, _> = (mounted.iter())
             .map(|&id| (id, calls::read_by(plan, id)))
             .filter(|(_, states)| !states.is_empty())

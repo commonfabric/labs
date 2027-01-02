@@ -31,8 +31,8 @@ change of the [runtime layers plans](runtime-layers/README.md).
 
 A press waits for the server mostly because a view that it changes comes finished.
 146 entries of `patterns/` draw a page, and the pages have 1,051 controls. 1,000
-of the controls change something that a view of their page reads. For 280 of these
-the browser can compute every view that changes, and for 362 it can compute some.
+of the controls change something that a view of their page reads. For 321 of these
+the browser can compute every view that changes, and for 372 it can compute some.
 `server/examples/count_pages.rs` counts this.
 
 The table says for how many of the 1,000 controls the browser could show
@@ -44,31 +44,30 @@ because the page shows the author's text and not the result.
 
 | The browser can also compute | Controls, of 849 | With a preview, of 151 |
 | --- | ---: | ---: |
-| What it computes now | 237 | 43 |
-| Every view that needs only rows and looked-up values | 286 | 47 |
-| Views with files (R2.10) | 321 | 88 |
-| Views of lists that each person has (R2.13) | 504 | 94 |
-| Views with other instances (R5) | 686 | 137 |
+| What it computes now | 276 | 45 |
+| Every view that needs only rows and looked-up values | 337 | 49 |
+| Views with files (R2.10) | 510 | 94 |
+| Views with other instances (R5) | 692 | 137 |
 
 The [paired run](#the-paired-run) repeats the tests of the patterns in browser
 pages on a server. It reaches 932 presses:
 
 | What the page shows before the answer | Presses |
 | --- | ---: |
-| Everything that the answer changes | 485 |
-| A part of it | 60 |
-| Nothing | 319 |
-| The answer changes nothing on the page either | 68 |
+| Everything that the answer changes | 492 |
+| A part of it | 58 |
+| Nothing | 315 |
+| The answer changes nothing on the page either | 67 |
 | Something that the answer then changes | 0 |
 
-For the 379 presses with a missing part it names what the browser lacked:
+For the 373 presses with a missing part it names what the browser lacked:
 
 | Missing | Presses |
 | --- | ---: |
-| A view that comes finished | 170 |
+| A view that comes finished | 168 |
 | Inputs of the handler | 41 |
-| Work that only the server does | 132 |
-| Rows or labels | 36 |
+| Work that only the server does | 129 |
+| Rows or labels | 35 |
 
 36 of the 41 presses without an input of the handler come from tests that give the
 pattern a profile as an input. The server then keeps the state row of each person,
