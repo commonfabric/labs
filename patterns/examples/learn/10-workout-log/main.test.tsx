@@ -44,7 +44,14 @@ export const removes =
     return [
       ada.presses(button("More weight")),
       ada.presses(button("Log set")),
-      ada.presses(button("Remove")),
+      ada.presses(button("Less weight")),
+      ada.presses(button("Log set")),
+      ada.lacks(button("Remove 42.5 kg × 5")),
+      ada.presses(button("Remove something")),
+      ada.presses(button("Remove 42.5 kg × 5")),
+      // The buttons are gone, so a second quick press removes nothing.
+      ada.lacks(button("Remove 40 kg × 5")),
+      ada.sees(gym.sets, [{ kg: 40, reps: 5 }]),
       ada.sees(gym.best, 40),
       ada.sends(gym.add, { name: "" }).refused("handler"),
     ];
@@ -70,12 +77,16 @@ export const exercises = test("renames and removes an exercise", (t) => {
   const gym = WorkoutLog({});
   return [
     ada.presses(button("Log set")),
+    ada.presses(button("Remove something")),
     ada.presses(button("Remove this exercise")).refused("handler"),
     ada.fills(field("Name of this exercise"), "Front squat"),
     ada.presses(button("Show Front squat")),
     ada.sees(gym.sets, [{ kg: 40, reps: 5 }]),
-    ada.presses(button("Remove")),
+    ada.presses(button("Remove something")),
+    ada.presses(button("Remove 40 kg × 5")),
+    ada.presses(button("Remove something")),
     ada.presses(button("Remove this exercise")),
+    ada.lacks(button("Remove this exercise")),
     ada.lacks(button("Show Front squat")),
     ada.sees(gym.best, 30),
   ];

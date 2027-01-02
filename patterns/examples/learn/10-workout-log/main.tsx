@@ -57,13 +57,17 @@ interface State {
   /** What the person is about to log. Absent means the same as last time. */
   kg: PerSession<number | undefined>;
   reps: PerSession<number | undefined>;
+
+  /** Whether the page shows the buttons that remove something. */
+  removing: PerSession<Default<boolean, false>>;
 }
 
-/** Three handlers share this. It forgets the numbers meant for another exercise. */
+/** Three handlers share this. It forgets what was meant for another exercise. */
 function show(s: PatternState<State>, exercise: Exercise | undefined): void {
   s.selected = exercise;
   s.kg = undefined;
   s.reps = undefined;
+  s.removing = false;
 }
 
 const choose = handler<{ exercise: Exercise }, State>(({ exercise }, s) => {
@@ -82,6 +86,7 @@ const changeReps = handler<{ shown: number; by: number }, State>((e, s) => {
   s.reps = Math.max(1, (s.reps ?? e.shown) + e.by);
 });
 
+/** Each press counts, because somebody may log five equal sets in a row. */
 const log = handler<
   { exercise: Exercise; kg: number; reps: number },
   State
@@ -96,8 +101,14 @@ const log = handler<
   });
 });
 
+const startRemoving = handler<{ removing: boolean }, State>((e, s) => {
+  s.removing = e.removing;
+});
+
+/** The buttons go away after one press, as in 07. */
 const removeSet = handler<{ set: WorkoutSet }, State>(({ set }, s) => {
   s.sets.remove(set);
+  s.removing = false;
 });
 
 const add = handler<{ name: string }, State>(({ name }, s) => {
@@ -143,7 +154,7 @@ export default pattern((s: PatternState<State>) => {
     [TITLE]: "Workout log",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#c2410c", dark: "#fb923c" } }}>
-        <main style="display:grid;grid-template-columns:minmax(0, 1fr);gap:1.5rem;box-sizing:border-box;width:100%;max-width:44rem;margin:0 auto;padding:1.5rem 1rem">
+        <div style="display:grid;grid-template-columns:minmax(0, 1fr);gap:1.5rem;box-sizing:border-box;width:100%;max-width:44rem;margin:0 auto;padding:1.5rem 1rem">
           <header>
             <h1 style="margin:0 0 0.25rem;font-size:1.5rem">Workout log</h1>
             <p style={mutedStyle}>Your record in each exercise</p>
@@ -177,20 +188,12 @@ export default pattern((s: PatternState<State>) => {
               aria-label={exercise.name}
               style="display:grid;grid-template-columns:minmax(0, 1fr);gap:1.5rem"
             >
-              <div style="display:flex;align-items:center;gap:1rem">
-                <input
-                  aria-label="Name of this exercise"
-                  style={nameStyle}
-                  value={exercise.name}
-                  onChange={(e) => rename(s)({ exercise, name: e.value })}
-                />
-                <cf-button
-                  variant="ghost"
-                  onClick={() => removeExercise(s)({ exercise })}
-                >
-                  Remove this exercise
-                </cf-button>
-              </div>
+              <input
+                aria-label="Name of this exercise"
+                style={nameStyle}
+                value={exercise.name}
+                onChange={(e) => rename(s)({ exercise, name: e.value })}
+              />
               <div
                 role="group"
                 aria-label="Chart of the latest sets"
@@ -250,17 +253,40 @@ export default pattern((s: PatternState<State>) => {
               </div>
               <div>
                 {sets.toReversed().slice(0, 5).map((set) => (
-                  <div style="display:flex;align-items:center;gap:1rem">
+                  <div style="display:flex;align-items:center;gap:1rem;min-height:2.5rem">
                     <span style={mutedStyle}>{set.day.toString()}</span>
                     <span style="flex:1">{set.kg} kg × {set.reps}</span>
-                    <cf-button
-                      variant="ghost"
-                      onClick={() => removeSet(s)({ set })}
-                    >
-                      Remove
-                    </cf-button>
+                    {s.removing && (
+                      <cf-button
+                        variant="outline"
+                        color="neutral"
+                        aria-label={`Remove ${set.kg} kg × ${set.reps}`}
+                        onClick={() => removeSet(s)({ set })}
+                      >
+                        Remove
+                      </cf-button>
+                    )}
                   </div>
                 ))}
+                <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:0.5rem;margin-top:0.5rem">
+                  <cf-button
+                    variant="ghost"
+                    color="neutral"
+                    aria-label={s.removing ? "Keep all" : "Remove something"}
+                    onClick={() => startRemoving(s)({ removing: !s.removing })}
+                  >
+                    {s.removing ? "Keep all" : "Remove something"}
+                  </cf-button>
+                  {s.removing && (
+                    <cf-button
+                      variant="outline"
+                      color="neutral"
+                      onClick={() => removeExercise(s)({ exercise })}
+                    >
+                      Remove this exercise
+                    </cf-button>
+                  )}
+                </div>
               </div>
             </section>
           )}
@@ -270,7 +296,7 @@ export default pattern((s: PatternState<State>) => {
             buttonText="Add"
             oncf-send={(e) => add(s)({ name: e.message })}
           />
-        </main>
+        </div>
       </cf-theme>
     ),
   };
