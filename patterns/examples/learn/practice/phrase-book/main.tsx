@@ -170,11 +170,11 @@ const putBack = handler<void, State>((_, s) => {
 
 export default pattern((s: PatternState<State>) => {
   const languages: Language[] = ["Japanese", "Spanish"];
-  const situations = [
-    { name: "Hello" as Situation, sign: "👋" },
-    { name: "Eating" as Situation, sign: "🍜" },
-    { name: "Travel" as Situation, sign: "🚉" },
-    { name: "Help" as Situation, sign: "🛟" },
+  const situations: { name: Situation; sign: string }[] = [
+    { name: "Hello", sign: "👋" },
+    { name: "Eating", sign: "🍜" },
+    { name: "Travel", sign: "🚉" },
+    { name: "Help", sign: "🛟" },
   ];
   const ofLanguage = s.phrases.filter((one) => one.language === s.language);
   // A search goes through all situations. With `prefix`, "stat" finds "station".
