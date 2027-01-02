@@ -43,7 +43,14 @@ pub mod sequencer;
 pub mod signers;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod space;
-#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "tables", target_arch = "wasm32"))]
+mod sqlite_host;
+// Only the server uses some parts of it.
+#[cfg(feature = "tables")]
+#[cfg_attr(
+    not(all(feature = "server", not(target_arch = "wasm32"))),
+    allow(dead_code, unused_imports)
+)]
 pub mod tables;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod two_commit;

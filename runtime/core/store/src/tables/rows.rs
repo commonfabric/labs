@@ -30,7 +30,8 @@ const EXTERNAL_PREFIX_LEN: usize = 1 + BLOB_THRESHOLD + 1;
 const EXTERNAL_KEY_LEN: usize = EXTERNAL_PREFIX_LEN + 32;
 
 /// Labels that apply to a row as a whole.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RowLabels {
     pub declared: LabelClassId,
     pub derived: LabelClassId,
@@ -40,7 +41,8 @@ pub struct RowLabels {
 }
 
 /// Overrides for a reference's own label and integrity.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReferenceLabels {
     pub link: LabelClassId,
     pub supplier: LabelClassId,
@@ -49,7 +51,8 @@ pub struct ReferenceLabels {
 
 /// A materialized row keyed by permanent field IDs for the trusted executor.
 /// A nested field with its own identifier occupies a separate slot from its root.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Row {
     pub id: [u8; 32],
     pub partition: u32,

@@ -187,13 +187,8 @@ impl Catalog {
             let prior = self.schemas.get(&key);
             schema.generation = prior.map_or(0, |p| p.generation);
             let table = schema.table(key);
-            let packed = schema
-                .fields
-                .iter()
-                .filter_map(|(&field, def)| (!def.column).then_some((field, def.kind)))
-                .collect();
             if let Some(previous) = prior
-                && self.layout(&table, previous.layout)?.fields() == &packed
+                && self.layout(&table, previous.layout)?.fields() == schema.packed().fields()
             {
                 schema.layout = previous.layout;
             } else {
@@ -202,7 +197,7 @@ impl Catalog {
                     .last_key_value()
                     .map_or(Some(1), |(&id, _)| id.checked_add(1))
                     .ok_or(Error::Format("Packed layout ID exhausted"))?;
-                let layout = Layout::new(schema.layout, packed);
+                let layout = schema.packed();
                 db.execute(
                     "INSERT INTO layouts VALUES (?, ?, ?)",
                     params![schema.layout, table, to_bytes(&layout)?],
@@ -218,12 +213,7 @@ impl Catalog {
                 return Err(Error::Format("Aggregate source changes require a rebuild"));
             }
             match prior {
-                None => {
-                    db.batch(&schema.create_table(&table))?;
-                    for ddl in schema.create_indexes(&table) {
-                        db.batch(&ddl)?;
-                    }
-                }
+                None => db.create(&schema, &table)?,
                 Some(old) => {
                     crate::sequencer::forget_redefined_indexes(db, key, old, &schema)?;
                     migrate(db, self, key, plan, &schema, retirement, visibility)?;

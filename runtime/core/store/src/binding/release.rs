@@ -542,12 +542,7 @@ fn stage_table(
     schema: &Schema,
 ) -> Result<()> {
     let table = schema.table(dest);
-    let packed = schema
-        .fields
-        .iter()
-        .filter_map(|(&field, def)| (!def.column).then_some((field, def.kind)))
-        .collect();
-    let layout = Layout::new(schema.layout, packed);
+    let layout = schema.packed();
     db.execute(
         "INSERT INTO layouts VALUES (?,?,?)",
         params![schema.layout, table, to_bytes(&layout)?],
@@ -556,10 +551,7 @@ fn stage_table(
         .layouts
         .insert(schema.layout, (table.clone(), layout));
     spare(db, dest, schema)?;
-    db.batch(&schema.create_table(&table))?;
-    for ddl in schema.create_indexes(&table) {
-        db.batch(&ddl)?;
-    }
+    db.create(schema, &table)?;
     rows::cover_windows(db, candidate, dest, schema)?;
     db.batch(&format!(
         "CREATE TABLE {table}_dirty(id BLOB PRIMARY KEY) WITHOUT ROWID"

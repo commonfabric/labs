@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use commonfabric_core_ir::plan::{
     ExecutablePlan, FieldType, RefKind, TypeDef, TypeId, VectorSource,
 };
+#[cfg(feature = "server")]
 use serde::{Deserialize, Serialize};
 
 use super::{Value, key::Kind};
@@ -12,13 +13,15 @@ use super::{Value, key::Kind};
 const MAX_TYPE_DEPTH: usize = 64;
 const MAX_TYPE_NODES: usize = 65_536;
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 pub(super) struct FieldTypeShape {
     pub(super) ty: SemanticType,
     pub(super) optional: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 pub(super) enum SemanticType {
     Unit,
     Null,
@@ -51,14 +54,16 @@ pub(super) enum SemanticType {
     Recursive(usize),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 pub(super) enum VectorKind {
     Numbers,
     Effect(u32),
     Embedding(String),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 pub(super) enum ReferenceShape {
     Row(Box<SemanticType>),
     Field(Box<SemanticType>, u32),
@@ -75,8 +80,9 @@ pub(super) enum ReferenceShape {
 
 /// The number of the contract that a plan gives a reference. It does not count in
 /// a comparison, because only the reference itself is stored.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "server", serde(transparent))]
 pub(super) struct Contract(u32);
 
 impl PartialEq for Contract {

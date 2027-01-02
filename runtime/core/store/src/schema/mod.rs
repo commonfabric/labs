@@ -9,12 +9,24 @@ pub mod outcome;
 pub mod packed;
 pub mod projection;
 
-#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[cfg(feature = "tables")]
+#[cfg_attr(
+    not(all(feature = "server", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
 mod plan;
-#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[cfg(feature = "tables")]
+#[cfg_attr(
+    not(all(feature = "server", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
 mod semantic;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+mod space;
+#[cfg(feature = "tables")]
 pub(crate) use plan::*;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub(crate) use space::*;
 
 use std::collections::BTreeMap;
 

@@ -7,6 +7,7 @@ use std::cell::{Cell, RefCell};
 use rusqlite::{Params, Row, Statement, StatementStatus};
 
 use super::{Result, aggregate::Changes, unwanted};
+use crate::schema::Schema;
 
 /// Work independently observed on a connection since it was opened
 /// or its counters were taken.
@@ -169,6 +170,13 @@ impl Connection {
 
     pub(crate) fn batch(&self, sql: &str) -> Result<()> {
         self.run(|db| Ok(db.execute_batch(sql)?))
+    }
+
+    /// Creates an empty table with its indexes.
+    pub(crate) fn create(&self, schema: &Schema, table: &str) -> Result<()> {
+        self.batch(&schema.create_table(table))?;
+        let mut indexes = schema.create_indexes(table).into_iter();
+        indexes.try_for_each(|index| self.batch(&index))
     }
 
     pub(crate) fn query<T>(

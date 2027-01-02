@@ -1,2 +1,5 @@
+[env]
+AR_wasm32_unknown_unknown = { value = "wasm-ar.sh", relative = true }
+
 [target.wasm32-unknown-unknown]
 runner = "./run-wasm-tests.mjs"

@@ -16,11 +16,13 @@ use crate::schema::{Index, RelationKey, Schema, index_id, packed::Layout};
 pub mod aggregate;
 mod connection;
 pub mod groups;
+mod memory;
 pub(crate) mod rows;
 pub(crate) mod unwanted;
 
 pub use connection::Work;
 pub(crate) use connection::{Connection, Probe};
+pub use memory::Memory;
 pub(crate) use rows::*;
 pub use rows::{ReferenceLabels, Row, RowLabels, RowScope, ScanBatch, ScanHeader, Window};
 
