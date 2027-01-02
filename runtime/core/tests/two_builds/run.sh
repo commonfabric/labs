@@ -17,7 +17,7 @@ cargo build --locked --target-dir "$target" -p commonfabric-core-wasm \
 mutant=$(mktemp -d "${TMPDIR:-/tmp}/crr2-utf16.XXXXXXXX")
 trap 'rm -rf "$mutant"' EXIT
 mkdir -p "$mutant/runtime/core" "$mutant/base/pattern-language/src"
-cp Cargo.toml Cargo.lock rust-toolchain.toml "$mutant/runtime/core/"
+cp -R .cargo Cargo.toml Cargo.lock rust-toolchain.toml "$mutant/runtime/core/"
 cargo metadata --locked --no-deps --format-version 1 | python3 -c '
 import json
 from pathlib import Path

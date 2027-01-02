@@ -13,9 +13,8 @@ use rusqlite::{
 };
 
 use super::{
-    Database, Error, Reader, Result, Snapshot, Store, TextMerges, Work, next_unlogged,
+    Database, Error, Reader, Result, Snapshot, Store, TextMerges, Work, ended_reads, next_unlogged,
     read_gate::{Held, ReadGate},
-    unwanted,
 };
 use crate::image::Positions;
 
@@ -86,7 +85,7 @@ impl Copied {
     /// Runs `read`, and ends it with [`Error::ReadEnded`] when a commit needs the
     /// room in the log or the space closes.
     pub fn during<T>(&self, read: impl FnOnce() -> T) -> Result<T> {
-        unwanted::read_until(&self.0.held.ended, read)
+        ended_reads::read_until(&self.0.held.ended, read)
     }
 
     /// Makes the copy's reads end.
@@ -117,14 +116,9 @@ impl Copied {
         store: &Store,
         query: impl FnOnce(&Snapshot<'_>) -> Result<T>,
     ) -> Result<(T, Work)> {
-        store.db.request_work(|| {
-            query(&Snapshot {
-                combined: None,
-                observe: None,
-                db: &store.db,
-                catalog: &store.catalog,
-            })
-        })
+        store
+            .db
+            .request_work(|| query(&Snapshot::new(&store.db, &store.catalog)))
     }
 
     pub(super) fn refuse_write<T>(&self, what: &str) -> Result<T> {
@@ -175,25 +169,20 @@ impl Database {
     /// Opens a connection at the store's position now, which stays there. The
     /// caller holds the writer.
     fn pin(store: &Store, refusal: &Arc<Refusal>) -> Result<(Self, Positions)> {
-        let db = Self::open(&store.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        db.let_reads_end();
+        let mut db = Self::open(&store.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.let_reads_end()?;
         // The snapshot begins with the first statement that reads, not here.
         db.batch("BEGIN DEFERRED")?;
-        let positions = Snapshot {
-            combined: None,
-            observe: None,
-            db: &db,
-            catalog: &store.catalog,
-        }
-        .image_positions()?;
-        db.only_reads(refusal.clone());
+        let positions = Snapshot::new(&db, &store.catalog).image_positions()?;
+        db.only_reads(refusal.clone())?;
         Ok((db, positions))
     }
 
     /// Denies each statement that does more than read, and notes it.
-    fn only_reads(&self, refusal: Arc<Refusal>) {
+    fn only_reads(&mut self, refusal: Arc<Refusal>) -> Result<()> {
         let strict = self.authorizing_read();
-        self.db
+        Ok(self
+            .db
             .authorizer(Some(move |context: AuthContext<'_>| match context.action {
                 AuthAction::Read { .. } | AuthAction::Select | AuthAction::Recursive => {
                     Authorization::Allow
@@ -210,7 +199,7 @@ impl Database {
                     refusal.note(|| Refused::Write(format!("{action:?}")));
                     Authorization::Deny
                 }
-            }));
+            }))?)
     }
 }
 

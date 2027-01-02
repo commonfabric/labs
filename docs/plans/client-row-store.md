@@ -233,7 +233,7 @@ These do not depend on each other.
 | --- | --- | --- | --- |
 | R1.1 | The `SPEC-PENDING` marker in `holds.rs` goes, and the links to specs#143 become section numbers. Module 30 states the rulings already | `server/src/exec_core/holds.rs`, `docs/specs/compiled-row-runtime/{08,30}`, `tasks/spec-snapshot.json` | specs#143 is merged |
 | R1.2 | A lifetime in a label works | See below | A value with a lifetime of one minute is gone from the server's answers and from an open page after one minute |
-| R1.3 | `rusqlite` 0.44 on the server | `store/Cargo.toml`, `Cargo.lock` | The store tests pass, a store written by the earlier version opens, and the server benchmarks stay within 5% |
+| R1.3 | `rusqlite` 0.44 on the server. Built | `store/Cargo.toml`, `Cargo.lock` | The store tests pass, a store written by the earlier version opens, and the server benchmarks stay within 5% |
 | R1.4 | The count and the paired run | `server/examples/count_pages.rs`, `server/src/exec_core/facts.rs`, `workloads/src/pattern_test/` | Both run in CI and write their numbers |
 
 **R1.2.** An author can say that a value lives for a number of seconds. CFC
@@ -260,13 +260,13 @@ value with a lifetime cannot be read at all. The change:
 This is the means for "stricter data" of ruling 1, so it comes first.
 
 **R1.3.** `rusqlite` supports `wasm32-unknown-unknown` from 0.38 on, through
-`sqlite-wasm-rs`. It needs neither `wasm-bindgen` nor Emscripten. The server uses
-0.32.1 with SQLite 3.46.0. One version for both keeps one set of SQL. A pool of
-file handles in the browser needs SQLite 3.54 or later, because earlier ones have
-a locking error that can damage the file. On macOS and Linux,
-`store/src/binding/probe.c` stops the build at any version but 3.46.0, because it
-reads the start of an internal structure of SQLite. That structure has to be
-compared with the new version first. The browser does not use this file. Read
+`sqlite-wasm-rs`. It needs neither `wasm-bindgen` nor Emscripten. The server
+uses 0.44 with SQLite 3.55.0. One version for both keeps one set of SQL. A pool
+of file handles in the browser needs SQLite 3.54 or later, because earlier ones
+have a locking error that can damage the file. On macOS and Linux,
+`store/src/binding/probe.c` stops the build at any other version, because it
+reads the start of an internal structure of SQLite and depends on the order in
+which SQLite writes its log. The browser does not use this file. Read
 [Dependencies](../development/DEPENDENCIES.md) for the procedure.
 
 **R1.4.** The count gets the table under
@@ -382,23 +382,42 @@ pages end first, and such a page then opens as today.
 
 | Change | Content | Where | Done when |
 | --- | --- | --- | --- |
-| R3.1 | The store crate builds for the browser | `store/`, `wasm/`, `wasm-size-ceiling.txt` | A test in the module creates the tables of each pattern in `patterns/`, and the size and speed limits below hold |
+| R3.1 | The tables of the store build for the browser. Built | `store/src/tables/`, `exec/src/eval/indexed/`, `wasm/`, `.cargo/` | The tests of the tables pass in a browser module, and the times below leave room for the limits |
 | R3.2 | Send a row once for a session | `abi/src/browser/`, `server/src/exec_core/`, `server/src/directory/routing.rs` | A page with 20 cards that read one list gets the list once |
 | R3.3 | Fill the store from the server's messages | `exec/src/client/store.rs` (new), `client/mod.rs`, `client/image.rs` | In every test the store and the present maps have equal rows after each message |
 | R3.4 | Read from the store | `exec/src/eval/indexed.rs`, `client/{mod,image,views,projected,prediction}.rs`, and the parts of `server/src/exec_core/{world,projection}.rs` that load rows for the evaluator | `Snapshot.confirmed`, `decoded`, `support` and `held_lists` are gone |
 | R3.5 | Waiting presses in a savepoint | `client/prediction.rs`, `client/matching.rs`, `client/session.rs` | The overlay code for waiting presses is gone. The paired run has no new difference |
 
-**R3.1.** `store/src/binding` has about 17,000 lines, and all of it is built only
-for the server. The browser needs the part that reads and writes rows: `rows.rs`,
-`aggregate.rs`, `groups.rs`, and the creation of tables from `schema/plan.rs`,
-which `mod.rs` calls. This part moves to `store/src/tables/`, takes a connection,
-and has no file, log, lease or thread. The server's `Snapshot` and the browser's
-store both use it. The feature `client` turns it on for WebAssembly.
+**R3.1.** The browser needs the part of the store that reads and writes rows, and
+not the one for files. The first part is in `store/src/tables/`. It takes a
+connection, and has no log, lease or thread. The server's `Snapshot` and the
+tables of a page (`tables::Memory`) both use it. The feature `tables` turns it on
+for WebAssembly, and `eval/indexed/` and `Source::Sqlite` are built there too. A
+query inside a view that reads another instance through a mount still needs the
+server's `World`. It follows in R3.4. [Dependencies](../development/DEPENDENCIES.md)
+says how SQLite is built for the browser.
 
-`eval/indexed/{first,groups}.rs`, `Source::Sqlite`, `Mount` and `InstanceIndex`
-lose their exclusion from WebAssembly.
+A page makes only the indexes that order rows. The others serve label checks over
+large lists, and for the few rows of a page it is faster to read these than to make
+an index. SQLite reads the list of all its tables for each new one, so to make many
+takes more time than their number says. R3.3 therefore makes only the tables of
+lists that the page holds.
 
-Limits, measured in the real module in Chrome, Safari and Firefox:
+Nothing in a page uses the tables yet, so the linker leaves SQLite out of the
+published module. These are the times of a module of its own in V8, built for
+size like the published one, while other builds ran on the machine:
+
+| What | Time |
+| --- | --- |
+| Make the tables of a pattern: median of all in `patterns/`, Topics, FabriChat, Home | 0.2, 3, 5 and 10 ms |
+| Write a row | 0.02 ms |
+| Read a row by its identifier | 0.006 ms |
+| Write two rows, then read and decode 50, 200 and 1,000 rows | 0.17, 0.42 and 1.7 ms |
+
+SQLite and this code add about 275,000 bytes with gzip to a module that uses them.
+
+Limits for R3.3 and R3.4, measured in the real module in Chrome, Safari and
+Firefox:
 
 | What | Limit |
 | --- | --- |

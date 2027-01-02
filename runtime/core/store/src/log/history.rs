@@ -12,7 +12,7 @@ use crate::{
     },
     schema::{RelationKey, Value},
 };
-use rusqlite::{DatabaseName, params};
+use rusqlite::{MAIN_DB, params};
 
 use super::{
     BatchRecord, BlobKind, Header, PlaneRecord, PriorFieldValue, PriorRow, PriorRowChange,
@@ -335,13 +335,8 @@ pub(crate) fn read_batch_header(db: &Database, batch: u64) -> Result<Header> {
 /// Reads a batch header and the size of the whole record in bytes.
 pub(super) fn read_sized_header(db: &Database, batch: u64) -> Result<(Header, u64)> {
     let (header, size) = db.run(|connection| {
-        let mut record = connection.blob_open(
-            DatabaseName::Main,
-            "batch_log",
-            "record",
-            sql_position(batch)?,
-            true,
-        )?;
+        let mut record =
+            connection.blob_open(MAIN_DB, "batch_log", "record", sql_position(batch)?, true)?;
         // A header has an entry for every partition. Without the buffer, each
         // number of it would be a read of its own.
         let header = super::codec::decode_header(&mut BufReader::new(&mut record))?;

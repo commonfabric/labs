@@ -14,7 +14,7 @@ faults = []
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 getrandom = "0.4"
 harness-records = { path = "../records" }
-rusqlite = { version = "0.32.1", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }
 serde = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["sync"] }

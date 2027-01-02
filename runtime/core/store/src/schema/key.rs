@@ -74,7 +74,7 @@ pub(crate) fn append_ordered(key: &mut Vec<u8>, bytes: Option<&[u8]>, descending
 }
 
 /// Consumes one self-delimiting component and restores its ordered bytes.
-#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[cfg(feature = "tables")]
 pub(crate) fn take_ordered(
     key: &mut &[u8],
     descending: bool,
@@ -104,7 +104,7 @@ pub(crate) fn take_ordered(
 }
 
 impl Kind {
-    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    #[cfg(feature = "tables")]
     pub(crate) fn external_column(self) -> bool {
         matches!(self, Self::Text | Self::Bytes)
     }
@@ -130,7 +130,7 @@ impl Kind {
     }
 
     /// Returns the SQL expression that computes `order_bytes` for a column.
-    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    #[cfg(feature = "tables")]
     pub(crate) fn order_expression(self, column: &str) -> String {
         let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         match self {
@@ -221,7 +221,7 @@ impl Kind {
                 coefficient: load_signed(bytes)?,
                 scale,
             },
-            #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+            #[cfg(feature = "tables")]
             Self::Text if str::from_utf8(bytes).is_ok() => Value::Text(bytes.to_vec()),
             Self::Text => Value::text(&Text::from_index_key(bytes).map_err(|_| InvalidKey)?),
             Self::Bytes => Value::Bytes(bytes.to_vec()),

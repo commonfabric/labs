@@ -5,7 +5,7 @@ use rusqlite::{Transaction, TransactionBehavior};
 
 use super::{
     COMMIT_PAGES, Database, Error, FORMAT, METADATA, Result, Store, bounded_transaction,
-    rows::{release_references, remove_unheld},
+    rows::release_references, stored_rows::remove_unheld,
 };
 use crate::{log, sequencer};
 

@@ -8,8 +8,8 @@ use rusqlite::{Connection, ffi};
 
 use crate::park::fault;
 
-/// SQLite has written the header of a commit's last frame and not its page.
-pub(crate) const COMMIT_HEADER: &str = "after a commit's WAL header";
+/// SQLite has written the page of a commit's last frame and not its header.
+pub(crate) const COMMIT_HEADER: &str = "before a commit's WAL header";
 
 static WAL: OnceLock<Methods> = OnceLock::new();
 static DATABASE: OnceLock<Methods> = OnceLock::new();
@@ -124,9 +124,8 @@ unsafe extern "C" fn wal_write(
     len: i32,
     offset: i64,
 ) -> i32 {
-    // Forward the write to the original VFS with SQLite's arguments.
-    let rc = unsafe { (WAL.get().unwrap().original.xWrite.unwrap())(file, bytes, len, offset) };
-    if rc == ffi::SQLITE_OK && offset >= 32 && len == 24 {
+    if offset >= 32 && len == 24 {
+        // SQLite has written the page of this frame.
         fault::crash("during WAL write");
         // SQLite passes the 24 bytes of a frame header. The database size in
         // it is zero except in the last frame of a commit.
@@ -135,7 +134,8 @@ unsafe extern "C" fn wal_write(
             fault::crash(COMMIT_HEADER);
         }
     }
-    rc
+    // Forward the write to the original VFS with SQLite's arguments.
+    unsafe { (WAL.get().unwrap().original.xWrite.unwrap())(file, bytes, len, offset) }
 }
 
 unsafe extern "C" fn wal_sync(file: *mut ffi::sqlite3_file, flags: i32) -> i32 {

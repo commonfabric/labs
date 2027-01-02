@@ -4,6 +4,7 @@
 
 use std::{
     cell::Cell,
+    ops::{Deref, DerefMut},
     path::Path,
     sync::{
         Arc,
@@ -13,82 +14,26 @@ use std::{
 };
 
 use rusqlite::{
-    Connection, OpenFlags, Params, Row, Statement, StatementStatus,
+    OpenFlags, Params, Row,
     config::DbConfig,
     hooks::{AuthAction, AuthContext, Authorization},
     types::ValueRef,
 };
 
 use super::{Result, probe};
+use crate::tables::{Connection, Probe, Work, unwanted};
 
-impl super::Snapshot<'_> {
-    /// Identifies a file-backed reader and its SQLite data version within
-    /// one open store. Pair this with the stable epoch to detect both
-    /// external commits and local transactions across read marks.
-    pub fn reader_version(&self) -> Option<(u64, i64)> {
-        let (_, _, reader) = self.combined?;
-        let (data, _) = self.db.snapshot_version()?;
-        Some((reader, data))
-    }
-}
-
-/// Work independently observed on a binding connection since it was opened
-/// or its counters were taken.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Work {
-    /// SQLite result rows crossing the binding, including metadata and blobs.
-    pub rows_read: u64,
-    /// SQLite pager cache misses, including reads from the WAL.
-    pub pages_read: u64,
-    /// Successful bytes read through the VFS or by WAL validation.
-    pub bytes_read: u64,
-    /// The portion of `bytes_read` read by the open-time WAL validator.
-    pub wal_validation_bytes: u64,
-    /// Physical table changes reported by SQLite, including rolled back work.
-    pub rows_written: u64,
-    /// Successful bytes passed through the VFS's `xWrite`.
-    pub bytes_written: u64,
-    /// SQLite file sync requests observed by the binding.
-    pub syncs: u64,
-    /// Successful full syncs, using `F_FULLFSYNC` on macOS.
-    pub full_syncs: u64,
-    /// Relation rows entering the decoder.
-    pub rows_decoded: u64,
-    /// The subset decoded while loading a relation into the sequenced image.
-    pub hydration_rows: u64,
-    /// SQLite virtual machine instructions executed by read statements.
-    pub read_steps: u64,
-    /// Sort operations reported by SQLite for read statements.
-    pub read_sorts: u64,
-    /// Combined orders built after a class walk reached its budget.
-    pub combined_builds: u64,
-    /// SQLite transactions that committed on this connection.
-    pub transactions: u64,
-}
-
-impl std::ops::AddAssign for Work {
-    fn add_assign(&mut self, other: Self) {
-        self.rows_read += other.rows_read;
-        self.pages_read += other.pages_read;
-        self.bytes_read += other.bytes_read;
-        self.wal_validation_bytes += other.wal_validation_bytes;
-        self.combined_builds += other.combined_builds;
-        self.transactions += other.transactions;
-        self.rows_decoded += other.rows_decoded;
-        self.hydration_rows += other.hydration_rows;
-        self.rows_written += other.rows_written;
-        self.bytes_written += other.bytes_written;
-        self.syncs += other.syncs;
-        self.full_syncs += other.full_syncs;
-        self.read_steps += other.read_steps;
-        self.read_sorts += other.read_sorts;
-    }
-}
+/// How many steps of a statement's program run between two questions whether its
+/// read has to end. They take well under a millisecond, and the question costs
+/// far less than they do.
+const STEPS: std::ffi::c_int = 1_000;
 
 /// How long a statement waits for a lock of another connection.
 pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// A connection to the file of a space, with what the store remembers of it.
 pub(crate) struct Database {
+    tables: Connection,
     reader_version: Cell<Option<(i64, u64)>>,
     pub(super) writer_data: std::cell::RefCell<Option<Arc<i64>>>,
     pub(crate) positions: std::cell::RefCell<Option<crate::image::Positions>>,
@@ -97,16 +42,24 @@ pub(crate) struct Database {
     pub(super) saved_lock: std::cell::RefCell<Option<super::source::SavedLock>>,
     pub(super) declarations: std::cell::RefCell<Option<super::DeclarationCache>>,
     pub(crate) labels: std::cell::RefCell<crate::labels::LabelCache>,
-    pub(super) changed_groups: std::cell::RefCell<super::aggregate::Changes>,
-    pub(super) db: Connection,
     pub(super) memory: bool,
-    pub(super) partial_projections: bool,
-    work: Cell<Work>,
     // File-backed images can outlive the scan connection that installed them.
     pub(crate) blob_work: Arc<std::sync::Mutex<Work>>,
     authorizing_read: Arc<AtomicBool>,
-    /// Whether the statements belong to reads that can end early.
-    can_end: Cell<bool>,
+}
+
+impl Deref for Database {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.tables
+    }
+}
+
+impl DerefMut for Database {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.tables
+    }
 }
 
 /// Query access to the store connection, with writes denied by SQLite.
@@ -172,7 +125,7 @@ impl Database {
     pub(crate) fn connect(path: &Path, flags: OpenFlags) -> Result<Self> {
         probe::register()?;
         let before = probe::io_counts()[0];
-        let db = Connection::open_with_flags_and_vfs(path, flags, probe::VFS)?;
+        let mut db = rusqlite::Connection::open_with_flags_and_vfs(path, flags, probe::VFS)?;
         // A bulk transition alternates row, history, blob and FTS statements.
         // Keep their prepared forms together for the next row.
         db.set_prepared_statement_cache_capacity(64);
@@ -191,9 +144,18 @@ impl Database {
                 }
             }
             Authorization::Allow
-        }));
+        }))?;
+        let probe = Probe {
+            io: probe::io_counts,
+            pages: probe::take_page_reads,
+        };
+        let opening = Work {
+            pages_read,
+            bytes_read,
+            ..Work::default()
+        };
         Ok(Self {
-            changed_groups: Default::default(),
+            tables: Connection::new(db, Some(probe), opening),
             reader_version: Default::default(),
             writer_data: Default::default(),
             positions: Default::default(),
@@ -202,16 +164,8 @@ impl Database {
             saved_lock: Default::default(),
             declarations: Default::default(),
             labels: Default::default(),
-            db,
-            partial_projections: false,
             memory: flags.contains(OpenFlags::SQLITE_OPEN_MEMORY),
-            can_end: Cell::new(false),
             blob_work: Default::default(),
-            work: Cell::new(Work {
-                pages_read,
-                bytes_read,
-                ..Work::default()
-            }),
             authorizing_read,
         })
     }
@@ -279,9 +233,10 @@ impl Database {
 
     /// Makes the statements ask whether the read of their thread has to end,
     /// before they start and while they run.
-    pub(super) fn let_reads_end(&self) {
+    pub(super) fn let_reads_end(&mut self) -> Result<()> {
         self.can_end.set(true);
-        super::unwanted::watch(&self.db);
+        let ask = Some(unwanted::is_unwanted);
+        Ok(self.db.progress_handler(STEPS, ask)?)
     }
 
     pub(super) fn keep_wal_on_close(&self) -> Result<()> {
@@ -290,18 +245,10 @@ impl Database {
         Ok(())
     }
 
-    pub(crate) fn take_work(&self) -> Work {
-        self.work.take()
-    }
-
     pub(super) fn take_with_blobs(&self) -> Work {
         let mut work = self.take_work();
         work += std::mem::take(&mut *self.blob_work.lock().expect("Blob work"));
         work
-    }
-
-    pub(super) fn add_work(&self, other: Work) {
-        self.update(|work| *work += other);
     }
 
     pub(super) fn record_wal_validation(&self, bytes: u64) {
@@ -311,72 +258,12 @@ impl Database {
         });
     }
 
-    /// Keeps request counters separate from wake work, including on unwind.
-    pub(super) fn request_work<T>(&self, request: impl FnOnce() -> Result<T>) -> Result<(T, Work)> {
-        struct Restore<'a>(&'a Cell<Work>, Work);
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                self.0.set(self.1);
-            }
-        }
-        let _restore = Restore(&self.work, self.work.take());
-        Ok((request()?, self.take_work()))
-    }
-
-    pub(super) fn include_work(&self, other: Work) {
-        self.update(|work| *work += other);
-    }
-
     pub(crate) fn read_only(&self) -> ReadOnlyDb<'_> {
         ReadOnlyDb(self)
     }
 
-    pub(super) fn record_decode(&self) {
-        self.update(|work| work.rows_decoded += 1);
-    }
-
-    pub(super) fn record_build(&self) {
-        let mut work = self.work.get();
-        work.combined_builds += 1;
-        self.work.set(work);
-    }
-
     pub(super) fn record_commit(&self) {
         self.update(|work| work.transactions += 1);
-    }
-
-    pub(crate) fn run<'a, T>(&'a self, f: impl FnOnce(&'a Connection) -> Result<T>) -> Result<T> {
-        let before = probe::io_counts();
-        let changes = self.db.total_changes();
-        let result = f(&self.db);
-        let after = probe::io_counts();
-        let [read, written, syncs, full_syncs] =
-            std::array::from_fn(|i| after[i].wrapping_sub(before[i]));
-        let pages = probe::take_page_reads(&self.db);
-        self.update(|work| {
-            work.pages_read += pages.as_ref().copied().unwrap_or(0);
-            work.rows_written += self.db.total_changes() - changes;
-            work.bytes_read += read;
-            work.bytes_written += written;
-            work.syncs += syncs;
-            work.full_syncs += full_syncs;
-        });
-        let value = result?;
-        pages?;
-        Ok(value)
-    }
-
-    pub(crate) fn execute(&self, sql: &str, params: impl Params) -> Result<usize> {
-        self.run(|db| Ok(db.prepare_cached(sql)?.execute(params)?))
-    }
-
-    /// Runs a single-row insert and returns the row ID assigned by SQLite.
-    pub(crate) fn insert(&self, sql: &str, params: impl Params) -> Result<i64> {
-        self.run(|db| Ok(db.prepare_cached(sql)?.insert(params)?))
-    }
-
-    pub(crate) fn batch(&self, sql: &str) -> Result<()> {
-        self.run(|db| Ok(db.execute_batch(sql)?))
     }
 
     /// Returns the persisted database identity and its current restore generation.
@@ -398,67 +285,6 @@ impl Database {
                 },
             )?)
         })
-    }
-
-    pub(crate) fn query<T>(
-        &self,
-        sql: &str,
-        params: impl Params,
-        mut read: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
-    ) -> Result<Vec<T>> {
-        let mut values = Vec::new();
-        self.scan(sql, params, |row| {
-            values.push(read(row)?);
-            Ok(true)
-        })?;
-        Ok(values)
-    }
-
-    /// Visits a statement's rows until the visitor returns false.
-    pub(crate) fn scan(
-        &self,
-        sql: &str,
-        params: impl Params,
-        visit: impl FnMut(&Row<'_>) -> Result<bool>,
-    ) -> Result<()> {
-        self.run(|db| {
-            let mut statement = db.prepare_cached(sql)?;
-            self.visit_rows(&mut statement, params, visit)
-        })
-    }
-
-    pub(super) fn visit_rows(
-        &self,
-        statement: &mut Statement<'_>,
-        params: impl Params,
-        mut visit: impl FnMut(&Row<'_>) -> Result<bool>,
-    ) -> Result<()> {
-        if self.can_end.get() {
-            super::unwanted::check()?;
-        }
-        statement.reset_status(StatementStatus::VmStep);
-        statement.reset_status(StatementStatus::Sort);
-        let result = (|| {
-            let mut rows = statement.query(params)?;
-            while let Some(row) = rows.next()? {
-                self.update(|work| work.rows_read += 1);
-                if !visit(row)? {
-                    break;
-                }
-            }
-            Ok(())
-        })();
-        self.update(|work| {
-            work.read_steps += statement.get_status(StatementStatus::VmStep) as u32 as u64;
-            work.read_sorts += statement.get_status(StatementStatus::Sort) as u32 as u64;
-        });
-        result
-    }
-
-    fn update(&self, update: impl FnOnce(&mut Work)) {
-        let mut work = self.work.get();
-        update(&mut work);
-        self.work.set(work);
     }
 }
 

@@ -277,43 +277,13 @@ impl Snapshot<'_> {
         owner: &RowId,
         after: u64,
     ) -> Result<BTreeSet<RowId>> {
-        let floor = change_floor(self, 0)?;
-        if after < floor {
-            return Err(Error::BelowChangeFloor {
-                partition: 0,
-                floor,
-            });
-        }
-        let schema = self.change_schema(relation)?;
-        let access = schema
-            .indexes
-            .get(&index_name(Index::Owner))
-            .ok_or(Error::Format("Unknown change index"))?;
-        let key = Bound::new(relation, schema, access, &[Some(Value::Ref(*owner))])?.full;
-        let index = encode_index(Index::Owner) as i64;
-        let after = sql_position(after)?;
-        let mut changed = BTreeSet::new();
-        let mut last = -1i64;
-        while let Some(class) = self
-            .db()
-            .query(
-                "SELECT vis FROM change_index WHERE relation = ? AND idx = ? AND part = 0
-                 AND vis > ? ORDER BY vis LIMIT 1",
-                params![relation.relation.0, index, last],
-                |row| row.get::<_, i64>(0),
-            )?
-            .pop()
-        {
-            crate::binding::check_wanted()?;
-            changed.extend(self.db().query(
-                "SELECT id FROM change_index WHERE relation = ? AND idx = ? AND part = 0
-                 AND vis = ? AND key = ? AND position > ?",
-                params![relation.relation.0, index, class, key, after],
-                |row| row.get::<_, RowId>(0),
-            )?);
-            last = class;
-        }
-        Ok(changed)
+        changed_rows(
+            self.db(),
+            self.change_schema(relation)?,
+            relation,
+            owner,
+            after,
+        )
     }
 
     /// Apply the same key ordering to a current or transient row that a
@@ -655,17 +625,60 @@ pub(super) fn write(
     })
 }
 
-/// Returns the oldest cursor from which a partition can still catch up.
-pub fn change_floor(snapshot: &Snapshot<'_>, partition: u32) -> Result<u64> {
-    Ok(snapshot
-        .db()
+/// As [`Snapshot::changed_rows`], for a table with `schema`.
+pub(crate) fn changed_rows(
+    db: &Database,
+    schema: &Schema,
+    relation: RelationKey,
+    owner: &RowId,
+    after: u64,
+) -> Result<BTreeSet<RowId>> {
+    let floor = oldest(db, 0)?;
+    if after < floor {
+        return Err(Error::BelowChangeFloor {
+            partition: 0,
+            floor,
+        });
+    }
+    let access = schema
+        .indexes
+        .get(&index_name(Index::Owner))
+        .ok_or(Error::Format("Unknown change index"))?;
+    let key = Bound::new(relation, schema, access, &[Some(Value::Ref(*owner))])?.full;
+    let index = encode_index(Index::Owner) as i64;
+    let after = sql_position(after)?;
+    let mut changed = BTreeSet::new();
+    let mut last = -1i64;
+    while let Some(class) = db
         .query(
-            "SELECT position FROM change_floors WHERE part = ?",
-            [partition],
-            |row| row.get(0),
+            "SELECT vis FROM change_index WHERE relation = ? AND idx = ? AND part = 0
+             AND vis > ? ORDER BY vis LIMIT 1",
+            params![relation.relation.0, index, last],
+            |row| row.get::<_, i64>(0),
         )?
         .pop()
-        .unwrap_or(0))
+    {
+        crate::binding::check_wanted()?;
+        changed.extend(db.query(
+            "SELECT id FROM change_index WHERE relation = ? AND idx = ? AND part = 0
+             AND vis = ? AND key = ? AND position > ?",
+            params![relation.relation.0, index, class, key, after],
+            |row| row.get::<_, RowId>(0),
+        )?);
+        last = class;
+    }
+    Ok(changed)
+}
+
+/// Returns the oldest cursor from which a partition can still catch up.
+pub fn change_floor(snapshot: &Snapshot<'_>, partition: u32) -> Result<u64> {
+    oldest(snapshot.db(), partition)
+}
+
+fn oldest(db: &Database, partition: u32) -> Result<u64> {
+    let sql = "SELECT position FROM change_floors WHERE part = ?";
+    let found = db.query(sql, [partition], |row| row.get(0))?.pop();
+    Ok(found.unwrap_or(0))
 }
 
 /// Returns the oldest cursor from which a reader of this index can catch up.

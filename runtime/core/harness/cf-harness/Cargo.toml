@@ -61,7 +61,7 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["h
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 harness-kit = { path = "../kit" }
 # A test changes a store that no process holds (T-RUN-5).
-rusqlite = { version = "0.32.1", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }
 # A signed, scripted protocol peer controls completion and disconnection.
 commonfabric-core-address = { path = "../../address" }
 tungstenite = "0.29"

@@ -1,7 +1,7 @@
 //! Index-only projections for stable first-row windows. The grouping
 //! column stays in its stored representation, including external keys.
 
-use super::{Error, Result, RowScope, Snapshot, Window};
+use super::{Error, Result, RowScope, Tables, Window, unwanted};
 use crate::schema::{Column, Index, RelationKey, Value, index_id, index_name, physical_index};
 use rusqlite::{params_from_iter, types::Value as Sql};
 
@@ -16,7 +16,7 @@ pub struct Entry {
     pub position: Occurrence,
 }
 
-/// A pair of declared indexes at a single viewer's snapshot.
+/// A pair of declared indexes at a single viewer's tables.
 pub struct Groups {
     pub relation: RelationKey,
     pub grouped: Index,
@@ -35,12 +35,8 @@ pub enum Range<'a> {
 impl Groups {
     /// Checks the rank independently of the requested output order. A
     /// group-first index cannot seek a rank across all groups.
-    pub fn ordered_ranks(
-        &self,
-        snapshot: &Snapshot<'_>,
-        allows: impl Fn(u32) -> bool,
-    ) -> Result<bool> {
-        let schema = snapshot.catalog.schema(self.relation)?;
+    pub fn ordered_ranks(&self, tables: &Tables<'_>, allows: impl Fn(u32) -> bool) -> Result<bool> {
+        let schema = tables.catalog.schema(self.relation)?;
         let access = schema
             .indexes
             .get(&index_name(self.grouped))
@@ -59,12 +55,12 @@ impl Groups {
             return Ok(false);
         };
         let index = index_id(name);
-        let classes = snapshot.projection_classes(self.relation, index, self.time, self.scope)?;
+        let classes = tables.projection_classes(self.relation, index, self.time, self.scope)?;
         if classes.iter().any(|&class| !allows(class)) {
             return Ok(false);
         }
         for class in classes {
-            super::unwanted::check()?;
+            unwanted::check()?;
             let probe = Window {
                 index,
                 class,
@@ -72,7 +68,7 @@ impl Groups {
                 reverse: false,
                 limit: 1,
             };
-            if !snapshot
+            if !tables
                 .scoped_window(self.relation, probe, Some((self.scope, self.time)))?
                 .is_empty()
             {
@@ -86,13 +82,13 @@ impl Groups {
     /// SQLite cursor before the next entry, including on a spent walk budget.
     pub fn entries(
         &self,
-        snapshot: &Snapshot<'_>,
+        tables: &Tables<'_>,
         class: u32,
         range: Range<'_>,
         mut visit: impl FnMut(Entry) -> Result<bool>,
     ) -> Result<()> {
-        super::unwanted::check()?;
-        let schema = snapshot.catalog.schema(self.relation)?;
+        unwanted::check()?;
+        let schema = tables.catalog.schema(self.relation)?;
         let table = schema.table(self.relation);
         let grouped = &index_name(self.grouped);
         let access = schema
@@ -134,7 +130,7 @@ impl Groups {
         ];
         let mut filter =
             format!("v_{index}=? AND owner=? AND part=? AND (expiry IS NULL OR expiry>=?)");
-        let mut source = snapshot.db.projection_source(
+        let mut source = tables.db.projection_source(
             &table,
             format_args!("{}_scoped", physical_index(&table, &index, false)),
         );
@@ -169,7 +165,7 @@ impl Groups {
         let sql = format!(
             "SELECT {g},{r},occurrence,id,v_{grouped} FROM {source} WHERE {filter}{suffix}"
         );
-        snapshot.db.scan(&sql, params_from_iter(parameters), |row| {
+        tables.db.scan(&sql, params_from_iter(parameters), |row| {
             let mut rank: Vec<u8> = row.get(1)?;
             if descending {
                 for byte in &mut rank {

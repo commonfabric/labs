@@ -8,6 +8,7 @@ use std::{
     sync::{Arc, MutexGuard},
 };
 
+use commonfabric_core_ir::plan::PlanTable;
 use rusqlite::{Params, Row as SqlRow, params, params_from_iter, types::Value as Sql};
 use sha2::{Digest, Sha256};
 
@@ -20,7 +21,7 @@ use crate::{
     },
 };
 
-use super::{Catalog, Error, Result, Snapshot, Writer, connection::Database};
+use super::{Catalog, Connection, Error, Result, Tables, Work, unwanted};
 
 pub(crate) const BLOB_THRESHOLD: usize = 512;
 const RANGE: usize = 512;
@@ -30,7 +31,8 @@ const EXTERNAL_PREFIX_LEN: usize = 1 + BLOB_THRESHOLD + 1;
 const EXTERNAL_KEY_LEN: usize = EXTERNAL_PREFIX_LEN + 32;
 
 /// Labels that apply to a row as a whole.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RowLabels {
     pub declared: LabelClassId,
     pub derived: LabelClassId,
@@ -40,7 +42,8 @@ pub struct RowLabels {
 }
 
 /// Overrides for a reference's own label and integrity.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReferenceLabels {
     pub link: LabelClassId,
     pub supplier: LabelClassId,
@@ -49,7 +52,8 @@ pub struct ReferenceLabels {
 
 /// A materialized row keyed by permanent field IDs for the trusted executor.
 /// A nested field with its own identifier occupies a separate slot from its root.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Row {
     pub id: [u8; 32],
     pub partition: u32,
@@ -59,11 +63,11 @@ pub struct Row {
     pub expiry: Option<crate::TimestampSecs<i64>>,
     pub version: i64,
     pub occurrence: Option<Vec<u8>>,
-    pub fields: BTreeMap<u32, Value>,
-    pub field_labels: BTreeMap<u32, LabelClassId>,
-    pub reference_labels: BTreeMap<u32, ReferenceLabels>,
+    pub fields: PlanTable<u32, Value>,
+    pub field_labels: PlanTable<u32, LabelClassId>,
+    pub reference_labels: PlanTable<u32, ReferenceLabels>,
     /// Decisions supplied by the kernel-facing writer, one class per index.
-    pub visibility: BTreeMap<Index, LabelClassId>,
+    pub visibility: PlanTable<Index, LabelClassId>,
 }
 
 impl Row {
@@ -150,6 +154,44 @@ impl Row {
     }
 }
 
+impl From<Row> for crate::image::Row {
+    fn from(row: Row) -> Self {
+        Self {
+            id: row.id,
+            partition: row.partition,
+            owner: row.owner,
+            issuer: row.issuer,
+            labels: crate::image::RowLabels {
+                declared: row.labels.declared,
+                derived: row.labels.derived,
+                integrity: row.labels.integrity,
+                existence: row.labels.existence,
+                link: row.labels.link,
+            },
+            expiry: row.expiry.map(|t| t.0),
+            version: row.version,
+            occurrence: row.occurrence,
+            fields: row.fields,
+            field_labels: row.field_labels,
+            reference_labels: row
+                .reference_labels
+                .into_iter()
+                .map(|(id, labels)| {
+                    (
+                        id,
+                        crate::image::ReferenceLabels {
+                            link: labels.link,
+                            supplier: labels.supplier,
+                            requirement: labels.requirement,
+                        },
+                    )
+                })
+                .collect(),
+            visibility: row.visibility,
+        }
+    }
+}
+
 /// A bounded seek over a single visibility class approved by the kernel.
 pub struct Window<'a> {
     pub index: Index,
@@ -184,7 +226,7 @@ impl RowScope {
 /// Readers of one store can share physical results within a stable writer
 /// epoch. Keep one count, one short page and two single classes at most.
 #[derive(Default)]
-pub(super) struct CollectionReads {
+pub(crate) struct CollectionReads {
     epoch: u64,
     length: Option<(RelationKey, RowScope, usize)>,
     page: Option<CollectionPage>,
@@ -201,10 +243,10 @@ struct ClassSource {
     reader: (u64, i64),
 }
 
-impl Database {
+impl Connection {
     /// A parked snapshot may have only part-zero indexes or lack an index
     /// entirely. SQLite can choose a scan for the same predicates and order.
-    pub(super) fn projection_source(&self, table: &str, index: impl std::fmt::Display) -> String {
+    pub(crate) fn projection_source(&self, table: &str, index: impl std::fmt::Display) -> String {
         if self.partial_projections {
             table.to_owned()
         } else {
@@ -213,7 +255,7 @@ impl Database {
     }
 }
 
-impl Snapshot<'_> {
+impl Tables<'_> {
     fn class_source(&self, relation: RelationKey, owner: RowScope) -> Option<ClassSource> {
         Some(ClassSource {
             relation,
@@ -223,8 +265,12 @@ impl Snapshot<'_> {
     }
 
     fn collection_reads(&self) -> Option<MutexGuard<'_, CollectionReads>> {
-        let (shared, _, _) = self.combined?;
-        let mut reads = shared.collections.lock().expect("collection reads");
+        let mut reads = self
+            .shared?
+            .reads
+            .collections
+            .lock()
+            .expect("collection reads");
         // A pinned reader can outlive a commit. Check after taking the lock
         // so an old snapshot cannot replace a newer result.
         let epoch = self.stable_epoch()?;
@@ -265,57 +311,12 @@ pub enum ScanBatch<'a> {
 pub type ScanHeader = ([u8; 32], u32, [u8; 32]);
 
 #[derive(Clone, Copy)]
-pub(super) enum Observer<'a> {
+pub(crate) enum Observer<'a> {
     Inline(&'a dyn Fn(ScanBatch<'_>)),
     Parallel(&'a (dyn Fn(ScanBatch<'_>) + Sync)),
 }
 
-impl super::Reader {
-    /// Builds an image and exposes the scan to a concurrent consumer.
-    /// The cache can reuse decoded payloads for rows the caller will read again.
-    /// Observations are provisional until the load and installation succeed.
-    pub fn load_relation(
-        &mut self,
-        arena: &crate::image::MemoryAccounting,
-        relation: RelationKey,
-        columns: &crate::image::RelationColumnSpec,
-        cache_blobs: impl Fn(&crate::image::Row) -> bool,
-        observe: impl Fn(ScanBatch<'_>) + Sync,
-    ) -> Result<(
-        crate::image::Positions,
-        std::sync::Arc<crate::image::RelationImage>,
-    )> {
-        self.read(|s| {
-            let snapshot = Snapshot {
-                db: s.db,
-                catalog: s.catalog,
-                combined: s.combined,
-                observe: Some(Observer::Parallel(&observe)),
-            };
-            arena.load_relation_from_snapshot(&snapshot, relation, columns, &cache_blobs)
-        })
-    }
-}
-
-/// The entry numbers (SEARCH-46) of a relation's rows that a build has yet to
-/// read: those after `after`, up to `last`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TextNumbers {
-    pub after: i64,
-    pub last: i64,
-    /// Whether one batch can hold all numbers of the relation.
-    pub few: bool,
-}
-
-impl Snapshot<'_> {
-    /// The generation and the number of the last batch in the log.
-    pub fn log_head(&self) -> Result<(u64, u64)> {
-        Ok((
-            crate::log::meta(self.db, "generation")?,
-            crate::log::meta(self.db, "batch")?,
-        ))
-    }
-
+impl Tables<'_> {
     /// Stops after one decoder range when deciding whether to share a scan.
     pub fn multiple_ranges(&self, relation: RelationKey) -> Result<bool> {
         self.longer_than(relation, RANGE)
@@ -334,24 +335,6 @@ impl Snapshot<'_> {
             .is_empty())
     }
 
-    /// Hydrates on the caller's snapshot without parallel reader or decoder tasks.
-    /// The cache can reuse decoded payloads for rows the caller will read again.
-    pub fn load_inline(
-        &self,
-        arena: &crate::image::MemoryAccounting,
-        relation: RelationKey,
-        columns: &crate::image::RelationColumnSpec,
-        cache_blobs: impl Fn(&crate::image::Row) -> bool,
-        observe: impl FnMut(ScanBatch<'_>),
-    ) -> Result<(crate::image::Positions, Arc<crate::image::RelationImage>)> {
-        let observe = std::cell::RefCell::new(observe);
-        let snapshot = Snapshot {
-            observe: Some(Observer::Inline(&|batch| observe.borrow_mut()(batch))),
-            ..*self
-        };
-        arena.load_relation_from_snapshot(&snapshot, relation, columns, &cache_blobs)
-    }
-
     /// Returns one row by primary identifier if present.
     pub fn get(&self, relation: RelationKey, id: &[u8; 32]) -> Result<Option<Row>> {
         let schema = self.catalog.schema(relation)?;
@@ -361,15 +344,6 @@ impl Snapshot<'_> {
             .transpose()
     }
 
-    /// Whether a row from the history still has the form of its table. A table
-    /// can change the type of a field while it is empty.
-    pub(crate) fn accepts_row(&self, relation: RelationKey, row: &Row) -> Result<bool> {
-        let schema = self.catalog.schema(relation)?;
-        let mut fields = std::borrow::Cow::Borrowed(&row.fields);
-        let fits = schema.normalize_values(&mut fields, &row.field_labels);
-        Ok(fits.is_ok())
-    }
-
     /// Checks whether a new text site can start with no postings.
     pub fn relation_is_empty(&self, relation: RelationKey) -> Result<bool> {
         let table = self.catalog.schema(relation)?.table(relation);
@@ -377,86 +351,6 @@ impl Snapshot<'_> {
             .db
             .query(&format!("SELECT 1 FROM {table} LIMIT 1"), [], |_| Ok(()))?
             .is_empty())
-    }
-
-    /// The entry numbers (SEARCH-46) of a relation's rows.
-    pub fn text_numbering(&self, relation: RelationKey) -> Result<Option<TextNumbers>> {
-        let range = self.db.query(
-            "SELECT min(n), max(n), count(*) FROM search_rows WHERE relation = ?",
-            [relation.relation.0],
-            |raw| {
-                let range = raw.get::<_, Option<i64>>(0)?.zip(raw.get(1)?);
-                Ok((range, raw.get::<_, i64>(2)?))
-            },
-        )?;
-        let (range, count) = range.into_iter().next().unwrap_or_default();
-        Ok(range.map(|(first, last)| TextNumbers {
-            after: first - 1,
-            last,
-            few: count <= Self::NUMBERS,
-        }))
-    }
-
-    /// How many entry numbers a batch reads.
-    const NUMBERS: i64 = 1024;
-
-    /// Reads a bounded batch of the rows with these entry numbers, in the order of
-    /// the numbers, with the last number that it looked at. Returns `None` if no
-    /// number is left. An index appends entries in this order, which can
-    /// differ from identifier order.
-    pub fn text_backfill(
-        &self,
-        relation: RelationKey,
-        numbers: TextNumbers,
-    ) -> Result<Option<(i64, Vec<Row>)>> {
-        let schema = self.catalog.schema(relation)?;
-        let table = schema.table(relation);
-        // The numbers of all relations are one sequence. A long list reads those
-        // between its first and its last one and passes over the others. The few
-        // numbers of a short list can lie far apart, so it looks up its own.
-        // Vector indexes share this sequence and can use shorter keys. Count
-        // every number toward the bound, but only look up possible row IDs.
-        let sql = if numbers.few {
-            "SELECT n, CASE WHEN length(id) = 32 THEN id END FROM search_rows
-             WHERE relation = ?1 AND +n > ?2 AND +n <= ?3 ORDER BY +n LIMIT ?4"
-        } else {
-            "SELECT n, CASE WHEN relation = ?1 AND length(id) = 32 THEN id END
-             FROM search_rows WHERE n > ?2 AND n <= ?3 ORDER BY n LIMIT ?4"
-        };
-        let numbers = self.db.query(
-            sql,
-            params![
-                relation.relation.0,
-                numbers.after,
-                numbers.last,
-                Self::NUMBERS
-            ],
-            |raw| Ok((raw.get::<_, i64>(0)?, raw.get::<_, Option<[u8; 32]>>(1)?)),
-        )?;
-        let Some(&(mut through, ..)) = numbers.last() else {
-            return Ok(None);
-        };
-        let sql = format!(
-            "SELECT {} FROM {table} WHERE id = ?",
-            schema.value_columns().join(", ")
-        );
-        let mut rows = Vec::new();
-        let mut bytes = 0;
-        for (number, id) in numbers {
-            let Some(id) = id else { continue };
-            self.db.scan(&sql, [id], |raw| {
-                let row = read_row(raw, schema)?.decode(self.db, self.catalog, &table, schema)?;
-                bytes += row.fields.values().map(Value::decoded_bytes).sum::<usize>();
-                rows.push(row);
-                Ok(true)
-            })?;
-            // Finish the crossing row so even one oversized document advances the cursor.
-            if bytes >= 8 * 1024 * 1024 {
-                through = number;
-                break;
-            }
-        }
-        Ok(Some((through, rows)))
     }
 
     /// Seeks a live prefix of a fixed-width index without reading row payloads.
@@ -511,7 +405,7 @@ impl Snapshot<'_> {
                     && window.limit <= 64
                     && let Some(reads) = self.collection_reads()
                 {
-                    super::unwanted::check()?;
+                    unwanted::check()?;
                     let key = PageKey {
                         relation,
                         scope: owner,
@@ -680,7 +574,7 @@ impl Snapshot<'_> {
             && key == relation
             && instance == owner
         {
-            super::unwanted::check()?;
+            unwanted::check()?;
             return Ok(count);
         }
         let table = self.catalog.schema(relation)?.table(relation);
@@ -726,7 +620,7 @@ impl Snapshot<'_> {
         );
 
         let mut deliver = |rows| {
-            super::unwanted::check()?;
+            unwanted::check()?;
             consume(rows)
         };
         let mut ranges = Vec::<Vec<RawRow>>::new();
@@ -761,7 +655,7 @@ impl Snapshot<'_> {
         let mut last = HashMap::new();
         let mut addresses = Vec::with_capacity(ranges.len());
         for (i, part) in ranges.iter().enumerate() {
-            super::unwanted::check()?;
+            unwanted::check()?;
             let mut keys = Vec::new();
             for row in part {
                 row.visit_blobs(catalog, table, schema, |hash| keys.push(hash))?;
@@ -797,7 +691,7 @@ impl Snapshot<'_> {
                     )?;
                 }
                 // Rows without external values are decoded without a statement.
-                super::unwanted::check()?;
+                unwanted::check()?;
                 let values = BlobCache::fetch(self.db, keys, &mut fetched)?;
                 for (hash, _) in &values {
                     if last[hash] == i {
@@ -809,12 +703,12 @@ impl Snapshot<'_> {
                     let decoded = part
                         .into_iter()
                         .map(|row| {
-                            super::unwanted::check()?;
+                            unwanted::check()?;
                             *attempted += 1;
                             row.decode_with_blobs(None, catalog, table, schema, &mut blobs)
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    super::unwanted::check()?;
+                    unwanted::check()?;
                     if let Some(visit) = parallel {
                         visit(ScanBatch::Rows(&decoded));
                     }
@@ -839,7 +733,7 @@ impl Snapshot<'_> {
                     deliver(last?)?;
                     break;
                 }
-                let asked = super::unwanted::asked();
+                let asked = unwanted::asked();
                 tasks.push_back(
                     std::thread::Builder::new()
                         .spawn_scoped(scope, move || asked.during(decode))?,
@@ -848,7 +742,7 @@ impl Snapshot<'_> {
             Ok(())
         });
         let rows_decoded = attempts.into_iter().sum();
-        self.db.include_work(super::Work {
+        self.db.add_work(Work {
             rows_decoded,
             hydration_rows: if self.observe.is_some() {
                 rows_decoded
@@ -945,7 +839,7 @@ impl Seek {
 /// Directory reads fix the owner and partition. The reverse index also
 /// lets class discovery jump to the next class within this owner, even
 /// when the owner has no rows and siblings have many distinct classes.
-pub(super) fn projection_indexes(relation: RelationKey, schema: &Schema) -> Vec<String> {
+pub(crate) fn projection_indexes(relation: RelationKey, schema: &Schema) -> Vec<String> {
     projection_upgrade(relation, schema, &BTreeMap::new())
         .into_iter()
         .map(|(ddl, _)| ddl)
@@ -954,7 +848,7 @@ pub(super) fn projection_indexes(relation: RelationKey, schema: &Schema) -> Vec<
 
 // Old partial indexes share names with their replacements. Drop each one
 // in the transaction that rebuilds it, preserving any covering payload.
-pub(super) fn projection_upgrade(
+pub(crate) fn projection_upgrade(
     relation: RelationKey,
     schema: &Schema,
     old: &BTreeMap<String, bool>,
@@ -1022,8 +916,8 @@ fn window_payload(schema: &Schema, access: &Access, name: &str, scoped: bool) ->
 
 /// Global windows need key order across owners. Directory windows fix
 /// both the visibility class and owner before the first order component.
-pub(super) fn cover_windows(
-    db: &Database,
+pub(crate) fn cover_windows(
+    db: &Connection,
     plan: &commonfabric_core_ir::plan::ExecutablePlan,
     relation: RelationKey,
     schema: &Schema,
@@ -1039,8 +933,8 @@ pub(super) fn cover_windows(
 
 /// The names and definitions of the window indexes that `cover_windows`
 /// would build again.
-pub(super) fn uncovered_windows(
-    db: &Database,
+pub(crate) fn uncovered_windows(
+    db: &Connection,
     plan: &commonfabric_core_ir::plan::ExecutablePlan,
     relation: RelationKey,
     schema: &Schema,
@@ -1103,7 +997,7 @@ pub(super) fn uncovered_windows(
 }
 
 fn window_query<'a>(
-    db: &Database,
+    db: &Connection,
     relation: RelationKey,
     schema: &'a Schema,
     window: &Window<'_>,
@@ -1122,7 +1016,7 @@ fn window_query<'a>(
 }
 
 fn window_seek<'a>(
-    db: &Database,
+    db: &Connection,
     relation: RelationKey,
     schema: &'a Schema,
     window: &Window<'_>,
@@ -1179,7 +1073,7 @@ fn window_seek<'a>(
 }
 
 struct WindowRead<'a> {
-    db: &'a Database,
+    db: &'a Connection,
     schema: &'a Schema,
     access: &'a Access,
     reverse: bool,
@@ -1358,233 +1252,22 @@ impl WindowRead<'_> {
     }
 }
 
-enum Write<'a> {
+pub(crate) enum Write<'a> {
     Insert(&'a mut String),
     Upsert,
     Replace(&'a RawRow),
 }
 
-/// The stored representation of a row verified in this write transaction.
-pub(crate) struct CheckedRow<'w, 'db> {
-    writer: &'w Writer<'db>,
-    relation: RelationKey,
-    prior: RawRow,
-}
-
-impl CheckedRow<'_, '_> {
-    /// Applies the change after history has retained the prior values.
-    pub(crate) fn apply(self, after: Option<&Row>) -> Result<()> {
-        let id = self.prior.row.id;
-        match after {
-            Some(row) if row.id == id => {
-                self.writer
-                    .write_row(self.relation, row, Write::Replace(&self.prior))
-            }
-            Some(_) => Err(Error::Format("Mismatched replacement row")),
-            None => self
-                .writer
-                .delete_row(self.relation, &id, Some(self.prior))
-                .map(|_| ()),
-        }
-    }
-}
-
-impl<'db> Writer<'db> {
-    /// Checks the sequencer's prior value and retains its packed bytes and
-    /// column keys for blob accounting and index maintenance.
-    pub(crate) fn check_row(
-        &self,
-        relation: RelationKey,
-        id: &[u8; 32],
-        expected: &Row,
-    ) -> Result<CheckedRow<'_, 'db>> {
-        let schema = self.catalog.schema(relation)?;
-        let table = schema.table(relation);
-        let changed = || Error::Format("Durable row changed outside the sequencer");
-        let mut prior = previous_row(self.db, &table, id, schema)?.ok_or_else(changed)?;
-        prior.unpack(
-            Some(self.db),
-            self.catalog,
-            &table,
-            schema,
-            &mut BlobCache::default(),
-        )?;
-        if &prior.row != expected {
-            return Err(changed());
-        }
-        Ok(CheckedRow {
-            writer: self,
-            relation,
-            prior,
-        })
-    }
-
-    /// Returns one row by primary identifier inside the active write transaction.
-    pub fn get(&self, relation: RelationKey, id: &[u8; 32]) -> Result<Option<Row>> {
-        let schema = self.catalog.schema(relation)?;
-        let table = schema.table(relation);
-        previous_row(self.db, &table, id, schema)?
-            .map(|raw| raw.decode(self.db, self.catalog, &table, schema))
-            .transpose()
-    }
-
-    /// Inserts or replaces a row and clears its prior exact deadline bindings.
-    pub fn upsert(&self, relation: RelationKey, row: &Row) -> Result<()> {
-        self.record_space_change(|| {
-            crate::space::replay::Mutation::Row(
-                relation.lineage.0,
-                relation.relation.0,
-                Box::new(row.clone()),
-            )
-        });
-        self.write_row(relation, row, Write::Upsert)
-    }
-
-    /// Inserts a row absent in the sequencer snapshot. The primary key
-    /// checks absence again inside the writer transaction.
-    pub(crate) fn insert_new(
-        &self,
-        relation: RelationKey,
-        row: &Row,
-        sql: &mut String,
-    ) -> Result<()> {
-        self.write_row(relation, row, Write::Insert(sql))
-    }
-
-    fn write_row(&self, relation: RelationKey, row: &Row, write: Write<'_>) -> Result<()> {
-        self.row_operation(|| {
-            self.note_change(relation);
-            let schema = self.catalog.schema(relation)?;
-            let table = schema.table(relation);
-            let aggregates = self.catalog.aggregates.contains_key(&relation);
-            let files = schema.can_hold_files();
-            if aggregates || files {
-                let fetched;
-                let prior = match &write {
-                    Write::Insert(_) => None,
-                    Write::Replace(prior) => Some(&prior.row),
-                    Write::Upsert => {
-                        fetched = self.get(relation, &row.id)?;
-                        fetched.as_ref()
-                    }
-                };
-                if files {
-                    super::files::change(self.db, prior, Some(row))?;
-                }
-                if aggregates {
-                    self.update_aggregates(relation, prior, Some(row))?;
-                }
-            }
-            if !matches!(write, Write::Insert(_)) {
-                super::sender::refresh(self.db, relation, schema, row)?;
-            }
-            write_values(self.db, self.catalog, &table, &table, schema, row, write)?;
-            clear_row_deadlines(self.db, relation, &row.id)
-        })
-    }
-
-    fn note_change(&self, relation: RelationKey) {
-        if let Some(changed) = self.changed_relations.borrow_mut().as_mut() {
-            changed.insert(relation);
-        }
-        if self.committing_batch.get().is_none() {
-            self.unlogged.set(true);
-        }
-    }
-
-    /// Deletes a row and releases its large value references and deadline bindings.
-    pub fn delete(&self, relation: RelationKey, id: &[u8; 32]) -> Result<bool> {
-        self.delete_row(relation, id, None)
-    }
-
-    fn delete_row(
-        &self,
-        relation: RelationKey,
-        id: &[u8; 32],
-        checked: Option<RawRow>,
-    ) -> Result<bool> {
-        self.row_operation(|| {
-            let schema = self.catalog.schema(relation)?;
-            let table = schema.table(relation);
-            let decoded = checked.is_some();
-            let prior = match checked {
-                Some(prior) => prior,
-                None => {
-                    let Some(prior) = previous_row(self.db, &table, id, schema)? else {
-                        return Ok(false);
-                    };
-                    prior
-                }
-            };
-            self.note_change(relation);
-            let hashes = prior.blob_hashes(self.catalog, &table, schema)?;
-            let aggregates = self.catalog.aggregates.contains_key(&relation);
-            let files = schema.can_hold_files();
-            if aggregates || files {
-                let before = if decoded {
-                    prior.row
-                } else {
-                    prior.decode(self.db, self.catalog, &table, schema)?
-                };
-                if files {
-                    super::files::change(self.db, Some(&before), None)?;
-                }
-                if aggregates {
-                    self.update_aggregates(relation, Some(&before), None)?;
-                }
-            }
-            self.db
-                .execute(&format!("DELETE FROM {table} WHERE id = ?"), [id])?;
-            for hash in hashes {
-                release_blob(self.db, &hash)?;
-            }
-            super::sender::remove(self.db, (relation, *id))?;
-            clear_row_deadlines(self.db, relation, id)?;
-            if self.catalog.collaborative {
-                crate::sequencer::text::remove(self.db, relation, *id)?;
-            }
-            Ok(true)
-        })
-    }
-
-    /// Finds expiry candidates for the engine in expiry order.
-    pub fn expiring(
-        &self,
-        relation: RelationKey,
-        through: i64,
-        limit: u32,
-    ) -> Result<Vec<[u8; 32]>> {
-        let schema = self.catalog.schema(relation)?;
-        let table = schema.table(relation);
-        self.db.query(
-            &format!(
-                "SELECT id FROM {table} INDEXED BY {table}_exp
-                WHERE expiry IS NOT NULL AND expiry <= ? ORDER BY expiry, id LIMIT ?"
-            ),
-            params![through, limit],
-            |row| row.get(0),
-        )
-    }
-}
-
-fn clear_row_deadlines(db: &Database, relation: RelationKey, id: &[u8; 32]) -> Result<()> {
-    db.execute(
-        "DELETE FROM label_deadlines WHERE lineage = ? AND relation = ? AND row_id = ?",
-        params![relation.lineage.0, relation.relation.0, id],
-    )?;
-    Ok(())
-}
-
-pub(super) struct RawRow {
-    row: Row,
+pub(crate) struct RawRow {
+    pub(crate) row: Row,
     payload: Vec<u8>,
     columns: BTreeMap<u32, Vec<u8>>,
 }
 
 impl RawRow {
-    pub(super) fn decode(
+    pub(crate) fn decode(
         self,
-        db: &Database,
+        db: &Connection,
         catalog: &Catalog,
         table: &str,
         schema: &Schema,
@@ -1594,7 +1277,7 @@ impl RawRow {
 
     fn decode_with_blobs(
         mut self,
-        db: Option<&Database>,
+        db: Option<&Connection>,
         catalog: &Catalog,
         table: &str,
         schema: &Schema,
@@ -1604,9 +1287,9 @@ impl RawRow {
         Ok(self.row)
     }
 
-    fn unpack(
+    pub(crate) fn unpack(
         &mut self,
-        db: Option<&Database>,
+        db: Option<&Connection>,
         catalog: &Catalog,
         table: &str,
         schema: &Schema,
@@ -1641,7 +1324,7 @@ impl RawRow {
         Ok(())
     }
 
-    pub(super) fn blob_hashes(
+    pub(crate) fn blob_hashes(
         &self,
         catalog: &Catalog,
         table: &str,
@@ -1678,8 +1361,8 @@ impl RawRow {
     }
 }
 
-pub(super) fn select_rows(
-    db: &Database,
+pub(crate) fn select_rows(
+    db: &Connection,
     sql: &str,
     parameters: impl Params,
     schema: &Schema,
@@ -1687,7 +1370,7 @@ pub(super) fn select_rows(
     db.query(sql, parameters, |raw| read_row(raw, schema))
 }
 
-fn read_row(raw: &SqlRow<'_>, schema: &Schema) -> rusqlite::Result<RawRow> {
+pub(crate) fn read_row(raw: &SqlRow<'_>, schema: &Schema) -> rusqlite::Result<RawRow> {
     let mut row = Row {
         id: raw.get(0)?,
         partition: raw.get(1)?,
@@ -1703,10 +1386,10 @@ fn read_row(raw: &SqlRow<'_>, schema: &Schema) -> rusqlite::Result<RawRow> {
         expiry: raw.get::<_, Option<i64>>(9)?.map(crate::TimestampSecs),
         version: raw.get(10)?,
         occurrence: raw.get(11)?,
-        fields: BTreeMap::new(),
-        field_labels: BTreeMap::new(),
-        reference_labels: BTreeMap::new(),
-        visibility: BTreeMap::new(),
+        fields: PlanTable::new(),
+        field_labels: PlanTable::new(),
+        reference_labels: PlanTable::new(),
+        visibility: PlanTable::new(),
     };
     let mut columns = BTreeMap::new();
     let mut slot = crate::schema::HEADER.len();
@@ -1748,8 +1431,8 @@ fn read_row(raw: &SqlRow<'_>, schema: &Schema) -> rusqlite::Result<RawRow> {
     })
 }
 
-pub(super) fn upsert(
-    db: &Database,
+pub(crate) fn upsert(
+    db: &Connection,
     catalog: &Catalog,
     relation: &str,
     table: &str,
@@ -1759,8 +1442,8 @@ pub(super) fn upsert(
     write_values(db, catalog, relation, table, schema, row, Write::Upsert)
 }
 
-fn write_values(
-    db: &Database,
+pub(crate) fn write_values(
+    db: &Connection,
     catalog: &Catalog,
     relation: &str,
     table: &str,
@@ -2002,7 +1685,7 @@ impl BlobCache {
     /// Keep a single seek per address, even across decode ranges. The
     /// reader retains the bytes and each worker verifies its own input.
     fn fetch(
-        db: &Database,
+        db: &Connection,
         keys: Vec<[u8; 32]>,
         fetched: &mut HashMap<[u8; 32], BlobBytes>,
     ) -> Result<Vec<BlobEntry>> {
@@ -2041,7 +1724,7 @@ impl BlobCache {
         }
     }
 
-    fn get(&mut self, db: Option<&Database>, hash: &[u8; 32]) -> Result<Option<&[u8]>> {
+    fn get(&mut self, db: Option<&Connection>, hash: &[u8; 32]) -> Result<Option<&[u8]>> {
         let bytes = match self.bytes.entry(*hash) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -2058,7 +1741,7 @@ impl BlobCache {
 }
 
 pub(crate) fn load_column<'a>(
-    db: &Database,
+    db: &Connection,
     blobs: &'a mut BlobCache,
     value: &'a [u8],
 ) -> Result<&'a [u8]> {
@@ -2066,7 +1749,7 @@ pub(crate) fn load_column<'a>(
 }
 
 fn column_bytes<'a>(
-    db: Option<&Database>,
+    db: Option<&Connection>,
     blobs: &'a mut BlobCache,
     value: &'a [u8],
 ) -> Result<&'a [u8]> {
@@ -2086,7 +1769,7 @@ fn column_bytes<'a>(
 }
 
 /// Loads a blob whose bytes match its address.
-pub(crate) fn fetch_blob(db: &Database, hash: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+pub(crate) fn fetch_blob(db: &Connection, hash: &[u8; 32]) -> Result<Option<Vec<u8>>> {
     verified_blob(db, hash)
 }
 
@@ -2096,7 +1779,7 @@ fn blob_bytes<'a>(row: &'a SqlRow<'_>) -> Result<&'a [u8]> {
         .map_err(|_| Error::Format("Invalid blob bytes"))
 }
 
-fn verified_blob<T: for<'a> From<&'a [u8]>>(db: &Database, hash: &[u8; 32]) -> Result<Option<T>> {
+fn verified_blob<T: for<'a> From<&'a [u8]>>(db: &Connection, hash: &[u8; 32]) -> Result<Option<T>> {
     let mut value = None;
     db.scan(FETCH_BLOB, [hash], |row| {
         let bytes = blob_bytes(row)?;
@@ -2112,103 +1795,10 @@ fn verified_blob<T: for<'a> From<&'a [u8]>>(db: &Database, hash: &[u8; 32]) -> R
 /// whole value again if its count takes another number of bytes, as 1 and 2 do.
 /// From this number on a count keeps its width, so a change writes one page. An
 /// older server counts from zero, and keeps a value that it finds with this number.
-const UNHELD: i64 = 1 << 60;
-
-/// Establish the count format before a writer can interpret any count as
-/// biased. An older server can still add a plain count after this point.
-/// Even one byte per reference would exceed SQLite's database size at 2^60.
-pub(super) fn prepare_blob_counts(db: &Database) -> Result<()> {
-    let marker = db.query(
-        "SELECT v = X'01' FROM meta WHERE k='wide_blob_counts'",
-        [],
-        |row| row.get::<_, bool>(0),
-    )?;
-    match marker.as_slice() {
-        [true] => return Ok(()),
-        [] => (),
-        _ => return Err(Error::Format("Unknown blob count format")),
-    }
-    if !db
-        .query(
-            "SELECT 1 FROM blobs WHERE refs >= ? LIMIT 1",
-            [UNHELD],
-            |_| Ok(()),
-        )?
-        .is_empty()
-    {
-        return Err(Error::Format("Ambiguous blob reference count"));
-    }
-    db.execute(
-        "INSERT INTO meta (k, v) VALUES ('wide_blob_counts', X'01')",
-        [],
-    )?;
-    Ok(())
-}
-
-impl super::Store {
-    /// Widen old counts before a large copy. This changes no ownership, so
-    /// each group can commit independently even if the event later fails.
-    pub(crate) fn widen_counts<'a>(
-        &mut self,
-        fields: impl Iterator<Item = &'a Value>,
-        verify: impl Fn(&Database) -> Result<()>,
-    ) -> Result<()> {
-        let old = self.read(|snapshot| {
-            let mut old = BTreeMap::new();
-            for value in fields {
-                let compound;
-                let bytes = match value {
-                    Value::Bytes(bytes) | Value::Text(bytes) | Value::Opaque(bytes) => bytes,
-                    Value::Record(_)
-                    | Value::Array(_)
-                    | Value::Union(..)
-                    | Value::Vector(_)
-                    | Value::Blob(_) => {
-                        compound = key::Kind::Compound.store(value)?;
-                        &compound
-                    }
-                    _ => continue,
-                };
-                if let Some(hash) = external_hash(bytes)
-                    && !snapshot
-                        .db
-                        .query(
-                            "SELECT 1 FROM blobs WHERE hash=? AND refs < ?",
-                            params![hash, UNHELD],
-                            |_| Ok(()),
-                        )?
-                        .is_empty()
-                {
-                    old.insert(hash, bytes.len());
-                }
-            }
-            Ok(old)
-        })?;
-        let mut pending = old.into_iter().peekable();
-        while pending.peek().is_some() {
-            self.write_batch(|writer| {
-                verify(writer.db())?;
-                let mut total = 0;
-                while let Some(&(hash, size)) = pending.peek() {
-                    if total > 0 && total + size > 8 << 20 {
-                        break;
-                    }
-                    writer.db().execute(
-                        "UPDATE blobs SET refs = refs + ?2 WHERE hash = ?1 AND refs < ?2",
-                        params![hash, UNHELD],
-                    )?;
-                    total += size;
-                    pending.next();
-                }
-                Ok(())
-            })?;
-        }
-        Ok(())
-    }
-}
+pub(crate) const UNHELD: i64 = 1 << 60;
 
 /// Adds a durable reference to a blob, checking its identity and reference count.
-pub(crate) fn retain_blob(db: &Database, hash: &[u8; 32], bytes: &[u8]) -> Result<()> {
+pub(crate) fn retain_blob(db: &Connection, hash: &[u8; 32], bytes: &[u8]) -> Result<()> {
     if db.execute(
         "INSERT INTO blobs (hash, refs, bytes) VALUES (?1, ?3 + 1, ?2)
          ON CONFLICT(hash) DO UPDATE SET refs = refs + 1 + iif(refs < ?3, ?3, 0)
@@ -2224,7 +1814,7 @@ pub(crate) fn retain_blob(db: &Database, hash: &[u8; 32], bytes: &[u8]) -> Resul
 }
 
 /// Adds a durable reference to a blob that the store has.
-pub(crate) fn retain_existing(db: &Database, hash: &[u8; 32]) -> Result<()> {
+pub(crate) fn retain_existing(db: &Connection, hash: &[u8; 32]) -> Result<()> {
     if db.execute(
         "UPDATE blobs SET refs = refs + 1 + iif(refs < ?2, ?2, 0)
          WHERE hash = ?1 AND refs < 2 * ?2 - 1 AND refs != ?2 - 1",
@@ -2236,26 +1826,12 @@ pub(crate) fn retain_existing(db: &Database, hash: &[u8; 32]) -> Result<()> {
     Ok(())
 }
 
-/// Removes a value that an older server left without a reference. Returns
-/// whether there was one.
-pub(super) fn remove_unheld(db: &Database) -> Result<bool> {
-    // The index `blobs_unheld` has the same condition, with the number in it.
-    let removed = db.execute(
-        &format!(
-            "DELETE FROM blobs WHERE hash =
-             (SELECT hash FROM blobs WHERE refs = {UNHELD} LIMIT 1)"
-        ),
-        [],
-    )?;
-    Ok(removed != 0)
-}
-
 /// Releases one durable blob reference and removes the blob when it is unheld.
-pub(crate) fn release_blob(db: &Database, hash: &[u8; 32]) -> Result<()> {
+pub(crate) fn release_blob(db: &Connection, hash: &[u8; 32]) -> Result<()> {
     release_references(db, hash, 1)
 }
 
-pub(super) fn release_references(db: &Database, hash: &[u8; 32], refs: u64) -> Result<()> {
+pub(crate) fn release_references(db: &Connection, hash: &[u8; 32], refs: u64) -> Result<()> {
     if db.execute(
         "DELETE FROM blobs WHERE hash = ?1 AND ?2 < ?3 AND refs IN (?2, ?3 + ?2)",
         params![hash, refs, UNHELD],
@@ -2272,8 +1848,8 @@ pub(super) fn release_references(db: &Database, hash: &[u8; 32], refs: u64) -> R
     Ok(())
 }
 
-fn previous_row(
-    db: &Database,
+pub(crate) fn previous_row(
+    db: &Connection,
     table: &str,
     id: &[u8; 32],
     schema: &Schema,
@@ -2298,7 +1874,7 @@ fn blob(value: &[u8]) -> Sql {
     Sql::Blob(value.to_vec())
 }
 
-impl Snapshot<'_> {
+impl Tables<'_> {
     /// Jumps over each complete class using the leading index component.
     pub fn live_classes(&self, relation: RelationKey, index: Index, now: i64) -> Result<Vec<u32>> {
         self.index_classes(relation, index, now, None)
@@ -2321,7 +1897,7 @@ impl Snapshot<'_> {
             && let Some((at, class)) = self.collection_reads().and_then(|r| r.admission)
             && source == at
         {
-            super::unwanted::check()?;
+            unwanted::check()?;
             return Ok(admits(class));
         }
         let mut checked = BTreeSet::new();
@@ -2397,7 +1973,7 @@ impl Snapshot<'_> {
             && at == source
             && key == index
         {
-            super::unwanted::check()?;
+            unwanted::check()?;
             // Expiry is inclusive. No row may have crossed that boundary
             // between the two reads, even if the second viewer is earlier.
             let table = self.catalog.schema(relation)?.table(relation);
@@ -2766,89 +2342,9 @@ impl WindowRead<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use commonfabric_core_ir::plan::{LineageId, RelationId};
-    use rusqlite::OpenFlags;
 
     use super::*;
-
-    #[test]
-    fn text_backfill_stops_stepping_sqlite_at_the_decoded_byte_bound() -> Result<()> {
-        let relation = RelationKey {
-            lineage: LineageId([1; 32]),
-            relation: RelationId(1),
-        };
-        let schema = Schema {
-            layout: 1,
-            generation: 0,
-            fields: Default::default(),
-            indexes: Default::default(),
-        };
-        let table = schema.table(relation);
-        let layout = Layout::new(1, [(1, key::Kind::Bytes)].into());
-        let bytes = layout.encode(&[(1, Value::Bytes(vec![1; 1024 * 1024]))].into(), |_| None)?;
-        let db = Database::open(
-            Path::new(":memory:"),
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
-        )?;
-        db.batch(&schema.create_table(&table))?;
-        db.batch("CREATE TABLE search_rows (n INTEGER PRIMARY KEY, relation INTEGER, id BLOB)")?;
-        for id in 1..=12u8 {
-            // Another relation interleaves its numbers. Vector indexes
-            // contribute short keys under both relation numbers.
-            let number = 100 - 2 * i64::from(id);
-            let key = [id; 32];
-            let other = if id <= 5 { &key[..8] } else { &key[..] };
-            let relation = if id == 5 { 1 } else { 2 };
-            db.execute(
-                "INSERT INTO search_rows VALUES (?,1,?), (?,?,?)",
-                params![number, key, number + 1, relation, other],
-            )?;
-            db.execute(
-                &format!(
-                    "INSERT INTO {table} VALUES (?,0,zeroblob(32),NULL,0,0,0,0,0,NULL,0,NULL,?)"
-                ),
-                params![[id; 32], bytes],
-            )?;
-        }
-        let catalog = Catalog {
-            schemas: [(relation, schema)].into(),
-            layouts: [(1, (table, layout))].into(),
-            ..Default::default()
-        };
-        let snapshot = Snapshot {
-            db: &db,
-            catalog: &catalog,
-            observe: None,
-            combined: None,
-        };
-        db.take_work();
-        let range = snapshot.text_numbering(relation)?.expect("numbers");
-        assert_eq!((range.after, range.last, range.few), (75, 98, true));
-        // A long list looks at the numbers from 76 to 98, a short one at its own.
-        // Neither reads a row that follows the bound.
-        for (few, looked) in [(false, 23), (true, 13)] {
-            let batch = |after| {
-                let numbers = TextNumbers {
-                    after,
-                    few,
-                    ..range
-                };
-                snapshot.text_backfill(relation, numbers)
-            };
-            db.take_work();
-            let (through, page) = batch(range.after)?.expect("a batch");
-            assert_eq!((through, page.len()), (90, 8));
-            assert_eq!(page[0].id, [12; 32]);
-            assert_eq!(db.take_work().rows_read, looked + 8);
-            let (through, rest) = batch(through)?.expect("a batch");
-            assert_eq!((through, rest.len()), (98, 4));
-            assert_eq!(rest[0].id, [4; 32]);
-            assert!(batch(through)?.is_none());
-        }
-        Ok(())
-    }
 
     #[test]
     fn scoped_ids_filter_expired_rows_before_the_limit_and_keep_the_deadline_second() -> Result<()>
@@ -2861,7 +2357,7 @@ mod tests {
         let schema = Schema {
             layout: 0,
             generation: 0,
-            fields: BTreeMap::new(),
+            fields: PlanTable::new(),
             indexes: [(
                 index_name(index),
                 Access {
@@ -2870,10 +2366,7 @@ mod tests {
             )]
             .into(),
         };
-        let db = Database::open(
-            Path::new(":memory:"),
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
-        )?;
+        let db = Connection::in_memory()?;
         let table = schema.table(relation);
         db.batch(&schema.create_table(&table))?;
         for ddl in schema
@@ -2887,12 +2380,7 @@ mod tests {
             schemas: [(relation, schema)].into(),
             ..Default::default()
         };
-        let snapshot = Snapshot {
-            db: &db,
-            catalog: &catalog,
-            observe: None,
-            combined: None,
-        };
+        let tables = Tables::new(&db, &catalog);
         let owner = [7; 32];
         for (id, part, who, expiry) in [
             (1u8, 0, [5; 32], None),
@@ -2915,7 +2403,7 @@ mod tests {
                 limit: 1,
             };
             assert_eq!(
-                snapshot.scoped_window_ids(relation, window, now, Some(RowScope::space(owner)))?,
+                tables.scoped_window_ids(relation, window, now, Some(RowScope::space(owner)))?,
                 vec![([expected; 32], 0)]
             );
         }
@@ -2932,7 +2420,7 @@ mod tests {
         let schema = Schema {
             layout: 0,
             generation: 0,
-            fields: BTreeMap::new(),
+            fields: PlanTable::new(),
             indexes: BTreeMap::from([(
                 index_name(index),
                 Access {
@@ -2940,11 +2428,7 @@ mod tests {
                 },
             )]),
         };
-        let db = Database::open(
-            Path::new(":memory:"),
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
-        )
-        .unwrap();
+        let db = Connection::in_memory().unwrap();
         let collations = db
             .query("PRAGMA collation_list", [], |row| row.get::<_, String>(1))
             .unwrap();

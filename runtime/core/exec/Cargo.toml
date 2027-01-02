@@ -20,7 +20,7 @@ commonfabric-core-store = { path = "../store" }
 commonfabric-core-oplib = { path = "../oplib", default-features = false, features = ["text", "server"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-commonfabric-core-store = { path = "../store", default-features = false }
+commonfabric-core-store = { path = "../store", default-features = false, features = ["tables"] }
 commonfabric-core-oplib = { path = "../oplib", default-features = false, features = ["text", "browser"] }
 
 [dev-dependencies]
@@ -31,4 +31,4 @@ serde_json = "1"
 base64 = "0.22"
 commonfabric-core-compiler = { path = "../compiler" }
 commonfabric-core-testgen = { path = "../testgen" }
-rusqlite = { version = "0.32.1", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }

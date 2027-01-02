@@ -216,11 +216,13 @@ fn stale(root: &Path, assets: &Path) -> Result<bool> {
     }
     let core = root.join("runtime/core");
     for file in [
+        ".cargo",
         "Cargo.toml",
         "Cargo.lock",
         "rust-toolchain.toml",
         "wasm/build-browser.sh",
         "wasm/layout.py",
+        "wasm/link.sh",
         "wasm/panics.py",
         "abi/browser-codec.ts",
         "browser-support.json",
@@ -230,7 +232,8 @@ fn stale(root: &Path, assets: &Path) -> Result<bool> {
         }
     }
     for package in [
-        "abi", "exec", "ir", "kernel", "oplib", "store", "verify", "wasm",
+        "abi", "cose", "exec", "identity", "ir", "kernel", "oplib", "protocol", "store", "verify",
+        "wasm",
     ] {
         let dir = core.join(package);
         if newer(&dir.join("src"), stamp)? || newer(&dir.join("Cargo.toml"), stamp)? {

@@ -17,14 +17,11 @@ use commonfabric_core_kernel::{
 #[cfg(not(target_arch = "wasm32"))]
 pub mod composition;
 mod derivations;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod derived;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod member;
 pub use derivations::{DerivationCounters, ResultCounts};
-#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod indexed;
-#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod invalidation;
 pub(crate) mod library;
 pub(crate) mod order;
@@ -238,12 +235,10 @@ pub struct Evaluator<'a> {
     pub postings: Option<&'a postings::Postings<'a>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) slice_view: Option<QueryId>,
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) mounted: Option<indexed::Mount<'a>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) provider_indexes: Option<member::Lookup<'a>>,
     /// A scoped world excludes global reads even if no index qualifies.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) instance_scoped: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub prepared_search: Option<&'a postings::Prepared>,
@@ -341,11 +336,9 @@ impl<'a> Evaluator<'a> {
             postings: None,
             #[cfg(not(target_arch = "wasm32"))]
             slice_view: None,
-            #[cfg(not(target_arch = "wasm32"))]
             mounted: None,
             #[cfg(not(target_arch = "wasm32"))]
             provider_indexes: None,
-            #[cfg(not(target_arch = "wasm32"))]
             instance_scoped: false,
             #[cfg(not(target_arch = "wasm32"))]
             prepared_search: None,

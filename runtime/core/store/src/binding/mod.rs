@@ -1,12 +1,13 @@
 //! Opens a space, applies plan schemas atomically, and reads durable snapshots.
 
-pub mod aggregate;
+mod aggregates;
 mod backfill;
 mod checkpoint;
 mod columns;
 pub(crate) use columns::LaterColumns;
 mod connection;
 mod copied;
+mod ended_reads;
 pub use copied::{Copied, Refused};
 pub(crate) mod files;
 mod origins;
@@ -34,19 +35,15 @@ mod read_gate;
 mod release;
 pub(crate) use release::MigrationImage;
 pub use release::ReleaseMigration;
-pub mod groups;
 mod retention;
-mod rows;
 pub(crate) mod sender;
 pub use sender::{PERSONAL_BYTES, SenderLimits};
 mod source;
 mod source_event;
 mod source_stage;
 pub(crate) mod steps;
+mod stored_rows;
 mod text;
-mod unwanted;
-pub(crate) use unwanted::check as check_wanted;
-pub use unwanted::{asked, is_unwanted, read_unless, work_to_end};
 
 #[cfg(test)]
 mod event_crash_tests;
@@ -55,7 +52,7 @@ use std::{
     borrow::Cow,
     cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet},
-    fmt, io,
+    io,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -70,11 +67,13 @@ use commonfabric_core_ir::plan::{
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
+use crate::image::Positions;
 use crate::park::{lock, synced, wal};
 use crate::schema::{
     Index, LABEL_DEADLINES, METADATA, RelationKey, Schema, index_id, packed::Layout,
 };
 use crate::sequencer::SpacePositions;
+use crate::tables::{Catalog, Log, Observer, Shared, Tables, rows, unwanted};
 
 use self::{
     checkpoint::{BACKPRESSURE_PAGES, CHECKPOINT_PAGES, Checkpointer},
@@ -82,20 +81,22 @@ use self::{
     read_gate::ReadGate,
 };
 
+pub(crate) use crate::tables::{
+    BLOB_THRESHOLD, BlobCache, column_hash, column_key, external_hash, fetch_blob, load_column,
+    release_blob, retain_blob, retain_existing, unwanted::check as check_wanted,
+};
+pub use crate::tables::{
+    Error, ReferenceLabels, Result, Row, RowLabels, RowScope, ScanBatch, ScanHeader, Window, Work,
+    aggregate, creation_indexes, groups,
+    unwanted::{asked, is_unwanted, read_unless, work_to_end},
+};
 pub use backfill::Backfill;
-pub use connection::Work;
 pub(crate) use connection::{Database, DatabaseIdentity, ReadOnlyDb};
 pub(crate) use retention::retire_blob;
 pub use retention::{Retention, RetentionProgress};
-pub(crate) use rows::{
-    BLOB_THRESHOLD, BlobCache, column_hash, column_key, external_hash, fetch_blob, load_column,
-    release_blob, retain_blob, retain_existing,
-};
-pub use rows::{
-    ReferenceLabels, Row, RowLabels, RowScope, ScanBatch, ScanHeader, TextNumbers, Window,
-};
 pub use source::{SourceBundleRecord, SourceFiles, SourcePlan, StoredSourceBundle};
 pub use source_event::{CreatedUpgrade, SourceInstall};
+pub use stored_rows::TextNumbers;
 
 const WAL_HEADER: u64 = 32;
 const WAL_FRAME_HEADER: u64 = 24;
@@ -128,126 +129,10 @@ pub const WAL_PAGE_BOUND: u64 = HIGH_WATER_PAGES as u64 + COMMIT_PAGES as u64;
 /// frames. One event of an import can pass `CHECKPOINT_PAGES` many times.
 const BULK_CHECKPOINT_PAGES: u32 = COMMIT_PAGES as u32 * 2 / 3;
 
-/// Errors from the store's schema, codec, or SQLite binding.
-#[derive(Debug)]
-pub enum Error {
-    Sqlite(rusqlite::Error),
-    Io(io::Error),
-    Plan(commonfabric_core_ir::plan::CodecError),
-    Packed(crate::schema::packed::InvalidPacked),
-    Key(crate::schema::key::InvalidKey),
-    Format(&'static str),
-
-    /// A failed check and zero-based byte offset for a stored BLOB field.
-    BlobDecode {
-        offset: usize,
-        check: &'static str,
-    },
-
-    MissingContribution(RelationKey),
-    WritePoisoned,
-    WalBudgetExceeded,
-    TextIndexRetired,
-
-    /// A failed commit may be recovered because WAL cleanup was unconfirmed.
-    CommitOutcomeIndeterminate,
-
-    /// Another store holds the space writer lock.
-    SpaceLocked,
-
-    /// A complete WAL header or frame failed validation.
-    WalCorrupt {
-        offset: u64,
-    },
-
-    /// Catch-up requires a fresh snapshot of this partition.
-    BelowChangeFloor {
-        partition: u32,
-        floor: u64,
-    },
-
-    CheckpointBusy,
-    CheckpointClosed,
-
-    /// A commit needed the room in the log that this read kept from being
-    /// reused. The same read can start again.
-    ReadEnded,
-    ReadersOpen,
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Sqlite(error) => error.fmt(formatter),
-            Self::Io(error) => error.fmt(formatter),
-            Self::Plan(error) => error.fmt(formatter),
-            Self::Packed(error) => error.fmt(formatter),
-            Self::Key(error) => error.fmt(formatter),
-            Self::Format(message) => formatter.write_str(message),
-            Self::BlobDecode { offset, check } => write!(formatter, "{check} at byte {offset}"),
-            Self::MissingContribution(key) => write!(formatter, "Missing contribution in {key:?}"),
-            Self::WritePoisoned => {
-                formatter.write_str("A failed row operation aborted the write batch")
-            }
-            Self::WalBudgetExceeded => {
-                formatter.write_str("A write transaction exceeded its WAL frame budget")
-            }
-            Self::TextIndexRetired => {
-                formatter.write_str("Text search index retired during rebuild")
-            }
-            Self::CommitOutcomeIndeterminate => {
-                formatter.write_str("The commit outcome is indeterminate until the store reopens")
-            }
-            Self::SpaceLocked => formatter.write_str("The space is locked by another writer"),
-            Self::WalCorrupt { offset } => write!(formatter, "Corrupt SQLite WAL at byte {offset}"),
-            Self::BelowChangeFloor { partition, floor } => write!(
-                formatter,
-                "Partition {partition} requires a fresh snapshot below position {floor}"
-            ),
-            Self::CheckpointBusy => {
-                formatter.write_str("A read snapshot is holding back the WAL checkpoint")
-            }
-            Self::ReadEnded => formatter.write_str("The read ended to make room in the log"),
-            Self::CheckpointClosed => formatter.write_str("The checkpoint connection has closed"),
-            Self::ReadersOpen => formatter.write_str("Read connections are still open"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-macro_rules! conversions {
-    ($($variant:ident: $ty:ty),+ $(,)?) => {
-        $(impl From<$ty> for Error {
-            fn from(error: $ty) -> Self {
-                Self::$variant(error)
-            }
-        })+
-    };
-}
-
-conversions! {
-    Sqlite: rusqlite::Error,
-    Io: io::Error,
-    Plan: commonfabric_core_ir::plan::CodecError,
-    Packed: crate::schema::packed::InvalidPacked,
-    Key: crate::schema::key::InvalidKey,
-}
-
-pub type Result<T> = std::result::Result<T, Error>;
-
-#[derive(Clone, Default)]
-struct Catalog {
-    collaborative: bool,
-    aggregates: BTreeMap<RelationKey, Vec<aggregate::Definition>>,
-    schemas: BTreeMap<RelationKey, Schema>,
-    layouts: BTreeMap<u32, (String, Layout)>,
-}
-
 impl Catalog {
     fn load(db: &Database) -> Result<Self> {
         let mut catalog = Self::default();
-        aggregate::load(db, &mut catalog)?;
+        aggregates::load(db, &mut catalog)?;
         for (lineage, relation, schema) in db.query(
             "SELECT lineage, relation, schema FROM relation_schema",
             [],
@@ -303,13 +188,8 @@ impl Catalog {
             let prior = self.schemas.get(&key);
             schema.generation = prior.map_or(0, |p| p.generation);
             let table = schema.table(key);
-            let packed = schema
-                .fields
-                .iter()
-                .filter_map(|(&field, def)| (!def.column).then_some((field, def.kind)))
-                .collect();
             if let Some(previous) = prior
-                && self.layout(&table, previous.layout)?.fields() == &packed
+                && self.layout(&table, previous.layout)?.fields() == schema.packed().fields()
             {
                 schema.layout = previous.layout;
             } else {
@@ -318,7 +198,7 @@ impl Catalog {
                     .last_key_value()
                     .map_or(Some(1), |(&id, _)| id.checked_add(1))
                     .ok_or(Error::Format("Packed layout ID exhausted"))?;
-                let layout = Layout::new(schema.layout, packed);
+                let layout = schema.packed();
                 db.execute(
                     "INSERT INTO layouts VALUES (?, ?, ?)",
                     params![schema.layout, table, to_bytes(&layout)?],
@@ -334,12 +214,7 @@ impl Catalog {
                 return Err(Error::Format("Aggregate source changes require a rebuild"));
             }
             match prior {
-                None => {
-                    db.batch(&schema.create_table(&table))?;
-                    for ddl in schema.create_indexes(&table) {
-                        db.batch(&ddl)?;
-                    }
-                }
+                None => db.create(&schema, &table)?,
                 Some(old) => {
                     crate::sequencer::forget_redefined_indexes(db, key, old, &schema)?;
                     migrate(db, self, key, plan, &schema, retirement, visibility)?;
@@ -359,7 +234,7 @@ impl Catalog {
                     .get(&def.source)
                     .is_some_and(|defs| defs.contains(&def))
             {
-                def.install(db, self)?;
+                aggregates::install(def, db, self)?;
                 self.aggregates.entry(def.source).or_default().push(def);
             }
         }
@@ -371,20 +246,6 @@ impl Catalog {
         let hash = executable_hash(plan)?;
         retain_plan_frame(db, hash, &executable)?;
         Ok(hash)
-    }
-
-    fn schema(&self, key: RelationKey) -> Result<&Schema> {
-        self.schemas.get(&key).ok_or(Error::Format(
-            "Relation is absent from the installed catalog",
-        ))
-    }
-
-    fn layout(&self, relation: &str, id: u32) -> Result<&Layout> {
-        self.layouts
-            .get(&id)
-            .filter(|(owner, _)| owner == relation)
-            .map(|(_, layout)| layout)
-            .ok_or(Error::Format("Unknown layout for this relation"))
     }
 }
 
@@ -1008,7 +869,7 @@ impl Store {
     ) -> Result<SpacePositions> {
         transaction(db, page_size, |db| {
             db.batch(METADATA)?;
-            rows::prepare_blob_counts(db)?;
+            stored_rows::prepare_blob_counts(db)?;
             db.execute(
                 "INSERT OR IGNORE INTO meta (k, v)
                      VALUES ('store_instance_id', randomblob(32))",
@@ -1088,7 +949,7 @@ impl Store {
             )?);
             db.blob_work = self.db.blob_work.clone();
             db.keep_wal_on_close()?;
-            db.include_work(self.db.take_work());
+            db.add_work(self.db.take_work());
             self.db = db;
             // SQLite's data version belongs to one connection.
             self.unlogged = next_unlogged();
@@ -1838,7 +1699,7 @@ impl Store {
             self.readers.clone(),
             self.lock.is_none() && !self.projection,
         )?;
-        reader.db.let_reads_end();
+        reader.db.let_reads_end()?;
         reader.db.blob_work = self.db.blob_work.clone();
         Ok(reader)
     }
@@ -1964,7 +1825,7 @@ impl Store {
         query: impl FnOnce(&Snapshot<'_>) -> Result<T>,
     ) -> Result<(T, Work)> {
         if matches!(read, ReadConnection::Independent)
-            || !self.db.db.is_readonly(rusqlite::DatabaseName::Main)?
+            || !self.db.db.is_readonly(rusqlite::MAIN_DB)?
             || !self.db.db.is_autocommit()
         {
             let mut reader = self.reader()?;
@@ -1973,12 +1834,7 @@ impl Store {
         }
         self.db.request_work(|| {
             let tx = Transaction::new_unchecked(&self.db.db, TransactionBehavior::Deferred)?;
-            let result = query(&Snapshot {
-                combined: None,
-                observe: None,
-                db: &self.db,
-                catalog: &self.catalog,
-            });
+            let result = query(&Snapshot::new(&self.db, &self.catalog));
             tx.rollback()?;
             result
         })
@@ -1993,7 +1849,7 @@ impl Store {
     }
 
     pub(crate) fn finish_wake_accounting(&self) -> Result<()> {
-        self.db.include_work(self.take_checkpoint_work()?);
+        self.db.add_work(self.take_checkpoint_work()?);
         Ok(())
     }
 
@@ -2827,7 +2683,7 @@ impl Reader {
         }
         let _pin = Pin(reader);
         let result = match &request.ended {
-            Some(ended) => unwanted::read_until(ended, f)?,
+            Some(ended) => ended_reads::read_until(ended, f)?,
             None => f(),
         };
         reader.borrow().db.batch("ROLLBACK")?;
@@ -2894,7 +2750,7 @@ impl Reader {
         let gate = self.gate.clone();
         let request = gate.enter(self.commits_can_end)?;
         match &request.ended {
-            Some(ended) => unwanted::read_until(ended, || self.read_admitted(f))?,
+            Some(ended) => ended_reads::read_until(ended, || self.read_admitted(f))?,
             None => self.read_admitted(f),
         }
     }
@@ -2937,12 +2793,14 @@ impl Reader {
             }
         }
         let (_, catalog) = self.catalog.as_ref().expect("loaded snapshot catalog");
-        let result = f(&Snapshot {
-            combined: Some((&self.gate.combined, epoch, self.reader_id)),
-            observe: None,
-            db: &self.db,
-            catalog,
+        let mut snapshot = Snapshot::new(&self.db, catalog);
+        snapshot.tables.shared = Some(Shared {
+            reads: &self.gate.combined,
+            epoch,
+            reader: self.reader_id,
+            data: self.db.snapshot_version().map(|(data, _)| data),
         });
+        let result = f(&snapshot);
         if let Some(tx) = tx {
             tx.rollback()?;
         }
@@ -2969,19 +2827,69 @@ impl Reader {
     }
 }
 
+impl Log for Database {
+    fn positions(&self, tables: &Tables<'_>) -> Result<Positions> {
+        crate::image::positions(self, tables)
+    }
+
+    fn changed_since(
+        &self,
+        tables: &Tables<'_>,
+        relation: RelationKey,
+        owner: &[u8; 32],
+        position: u64,
+    ) -> Result<Option<BTreeSet<[u8; 32]>>> {
+        let schema = tables.catalog.schema(relation)?;
+        match crate::sequencer::changed_rows(self, schema, relation, owner, position) {
+            Ok(changed) => Ok(Some(changed)),
+            Err(Error::BelowChangeFloor { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 /// The catalog and rows visible inside one read transaction.
 pub struct Snapshot<'a> {
-    combined: Option<(&'a aggregate::Combined, u64, u64)>,
-    observe: Option<rows::Observer<'a>>,
+    tables: Tables<'a>,
     db: &'a Database,
-    catalog: &'a Catalog,
+}
+
+impl<'a> std::ops::Deref for Snapshot<'a> {
+    type Target = Tables<'a>;
+
+    fn deref(&self) -> &Tables<'a> {
+        &self.tables
+    }
+}
+
+impl<'a> Snapshot<'a> {
+    fn new(db: &'a Database, catalog: &'a Catalog) -> Self {
+        Self {
+            tables: Tables {
+                log: Some(db),
+                ..Tables::new(db, catalog)
+            },
+            db,
+        }
+    }
+
+    /// The same rows, decoded in front of `observe`.
+    fn observed(&self, observe: Observer<'a>) -> Self {
+        Self {
+            tables: Tables {
+                observe: Some(observe),
+                ..self.tables
+            },
+            db: self.db,
+        }
+    }
 }
 
 impl Snapshot<'_> {
     /// Confirms after pinning this snapshot that no other connection
     /// committed since the writer took the mark.
     pub(crate) fn writer_unchanged(&self, store: &Store, mark: &WriterMark) -> Result<bool> {
-        let Some((combined, _, _)) = self.combined else {
+        let Some(shared) = self.shared else {
             return Ok(false);
         };
         if !store
@@ -2990,7 +2898,7 @@ impl Snapshot<'_> {
             .borrow()
             .as_ref()
             .is_some_and(|data| Arc::ptr_eq(data, &mark.0))
-            || !std::ptr::eq(combined, &store.readers.combined)
+            || !std::ptr::eq(shared.reads, &store.readers.combined)
             || self.stable_epoch().is_none()
         {
             return Ok(false);
@@ -3046,108 +2954,13 @@ impl Snapshot<'_> {
         }))
     }
 
-    /// A local write without a sequencer entry can also invalidate a view.
-    /// Never reuse an order across a racing commit at the same log position.
-    pub fn stable_epoch(&self) -> Option<u64> {
-        let (cache, epoch, _) = self.combined?;
-        (epoch % 2 == 0 && cache.epoch() == epoch).then_some(epoch)
-    }
-
-    /// Accounts for one demand-built ordering, independently of decoded rows.
-    pub fn record_combined_build(&self) {
-        self.db.record_build();
-    }
-
-    /// The fields of the table, if they are not the ones that `def` declares.
-    /// A later plan of the lineage can have added or removed some.
-    pub fn other_fields(
-        &self,
-        key: RelationKey,
-        def: &commonfabric_core_ir::plan::RelationDef,
-    ) -> Option<BTreeSet<u32>> {
-        let fields = &self.catalog.schemas.get(&key)?.fields;
-        (!fields.keys().eq(def.fields.keys().map(|id| &id.0)))
-            .then(|| fields.keys().copied().collect())
-    }
-
-    /// Whether a reader can use the indexes that `def` declares. A table has
-    /// the indexes of the installed plan. An earlier plan can declare one that
-    /// the table no longer has, or whose number now stands for another key. A
-    /// relation without a table has no rows to find.
-    pub fn has_indexes(
-        &self,
-        key: RelationKey,
-        def: &commonfabric_core_ir::plan::RelationDef,
-    ) -> bool {
-        let Some(schema) = self.catalog.schemas.get(&key) else {
-            return true;
-        };
-        def.indexes.iter().all(|(id, index)| {
-            crate::schema::Access::declared(def, index).is_none_or(|access| {
-                let name = crate::schema::index_name(Index::Declared(id.0));
-                schema.indexes.get(&name) == Some(&access)
-            })
-        })
-    }
-
-    /// Whether the table has the fields and the indexes that `def` declares, and
-    /// no others. The writer of a row gives each index of the table a class.
-    pub fn follows(&self, key: RelationKey, def: &commonfabric_core_ir::plan::RelationDef) -> bool {
-        let Some(schema) = self.catalog.schemas.get(&key) else {
-            return true;
-        };
-        let stored = schema.indexes.keys();
-        let stored = stored.filter(|name| matches!(index_id(name), Index::Declared(_)));
-        let declared = def.indexes.values();
-        let declared = declared.filter(|i| crate::schema::Access::declared(def, i).is_some());
-        self.other_fields(key, def).is_none()
-            && stored.count() == declared.count()
-            && self.has_indexes(key, def)
-    }
-
-    /// Changes whenever a table or an index is added or removed. An index that
-    /// comes back lacks the changes from the time without it.
-    pub fn layout_version(&self) -> Result<u32> {
-        let sql = "SELECT schema_version FROM pragma_schema_version";
-        let version = self.db.query(sql, [], |row| row.get(0))?.pop();
-        version.ok_or(Error::Format("Missing schema version"))
-    }
-
     /// The executable of this lineage's latest committed installation.
     pub fn active_plan(&self, lineage: LineageId) -> Result<Option<PlanHash>> {
         active_plan(self.db, lineage)
     }
 
-    /// Returns the indexes of a table that a creation will install in this batch.
-    pub fn creation_indexes(
-        plan: &ExecutablePlan,
-        relation: commonfabric_core_ir::plan::RelationId,
-    ) -> Result<Vec<Index>> {
-        let schemas = Schema::derive(plan).map_err(Error::Format)?;
-        let schema = schemas
-            .get(&relation)
-            .ok_or(Error::Format("Missing creation table"))?;
-        Ok(schema.indexes.keys().map(|name| index_id(name)).collect())
-    }
-
-    /// The physical indexes whose classes an event must supply.
-    pub fn indexes(&self, key: RelationKey) -> Result<Vec<Index>> {
-        Ok(self
-            .catalog
-            .schema(key)?
-            .indexes
-            .keys()
-            .map(|name| index_id(name))
-            .collect())
-    }
-
     pub(crate) fn db(&self) -> &Database {
         self.db
-    }
-
-    /// Returns all relation keys currently installed in the catalog.
-    pub fn relations(&self) -> Vec<RelationKey> {
-        self.catalog.schemas.keys().copied().collect()
     }
 }
 
@@ -3885,7 +3698,7 @@ mod tests {
         };
         assert_eq!(
             explain("EXPLAIN QUERY PLAN", 3),
-            ["SCAN plans USING INDEX plans_header"]
+            ["SCAN plans USING COVERING INDEX plans_header"]
         );
         let computed = explain("EXPLAIN", 1)
             .into_iter()
@@ -4035,7 +3848,7 @@ mod tests {
         .unwrap_err();
         assert!(
             matches!(error, Error::Sqlite(rusqlite::Error::SqliteFailure(error, _))
-            if error.extended_code == rusqlite::ffi::SQLITE_IOERR_FSYNC)
+            if error.extended_code.get() == rusqlite::ffi::SQLITE_IOERR_FSYNC)
         );
         let work = store.take_work();
         assert_eq!(work.syncs, 1, "{work:?}");
@@ -4147,7 +3960,7 @@ mod tests {
                 probe::with_failed_fullfsync(probe::FullSyncFailure::Portion, write).unwrap_err();
             assert!(
                 matches!(&error, Error::Sqlite(rusqlite::Error::SqliteFailure(error, _))
-                if error.extended_code == rusqlite::ffi::SQLITE_IOERR_WRITE),
+                if error.extended_code.get() == rusqlite::ffi::SQLITE_IOERR_WRITE),
                 "{error:?}"
             );
         };
@@ -4227,7 +4040,6 @@ mod tests {
         for failure in failures {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("lost");
-            let other = scattered(&dir.path().join("other"));
             let mut store = scattered(&path);
             fill(&mut store, 1, 100, b'a').unwrap();
             let mut before = store.reader().unwrap();
@@ -4251,10 +4063,9 @@ mod tests {
             let copy = |store: &Store| store.checkpointer().unwrap().backfill();
             let refused = probe::with_failed_fullfsync(failure, || copy(&store));
             assert!(matches!(refused, Err(Error::Sqlite(_))), "{refused:?}");
-            // SQLite shares one page memory between the connections of a process,
-            // so another one can take the pages that this one has. It then reads
-            // the rows from the log.
-            other.db.batch("PRAGMA shrink_memory").unwrap();
+            // A connection can drop a page from its memory at any time. It then
+            // reads the rows from the log.
+            store.db.batch("PRAGMA shrink_memory").unwrap();
             assert_eq!(
                 b"abz".map(|byte| filled(&store.db, byte)),
                 [50, 50, 0],

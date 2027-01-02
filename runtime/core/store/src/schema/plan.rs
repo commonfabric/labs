@@ -5,100 +5,34 @@ use std::fmt::Write;
 
 use commonfabric_core_ir::plan::{
     Direction, ExecutablePlan, FieldId, FunctionId, IndexDef, NestedMember, Operator, OrderColumn,
-    OrderKey, RelationDef, RelationId, RelationSource, TypeId,
+    OrderKey, PlanTable, RelationDef, RelationId, RelationSource, TypeId,
 };
+#[cfg(feature = "server")]
 use serde::{Deserialize, Serialize};
 
 use super::{
     Index, RelationKey, Value,
     key::Kind,
+    packed::Layout,
     semantic::{FieldTypeShape, SemanticType},
 };
 
-pub(crate) const TEXT_TABLES: &str = r"
-CREATE TABLE IF NOT EXISTS text_heads (field BLOB PRIMARY KEY, source BLOB NOT NULL,
-    version INTEGER NOT NULL) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS text_source ON text_heads(source);
-CREATE TABLE IF NOT EXISTS text_ops (field BLOB NOT NULL, version INTEGER NOT NULL,
-    batch INTEGER NOT NULL, op BLOB NOT NULL, PRIMARY KEY(field,version)) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS text_retention ON text_ops(batch);
-CREATE TABLE IF NOT EXISTS text_anchors (holder BLOB PRIMARY KEY, owner BLOB NOT NULL,
-    target BLOB NOT NULL, source BLOB NOT NULL, offset INTEGER NOT NULL, anchor BLOB NOT NULL) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS text_positions ON text_anchors(target,offset);
-CREATE INDEX IF NOT EXISTS anchor_owner ON text_anchors(owner);
-CREATE INDEX IF NOT EXISTS anchor_source ON text_anchors(source);
-";
-
-pub(crate) const PLAN_HEADER_INDEX: &str =
-    "CREATE INDEX IF NOT EXISTS plans_header ON plans(substr(executable, 1, 79))";
-
-pub(crate) const METADATA: &str = r"
-CREATE TABLE IF NOT EXISTS file_refs (hash BLOB PRIMARY KEY, holds INTEGER NOT NULL CHECK(holds >= 0),
-    removed INTEGER) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS file_claims (id BLOB PRIMARY KEY, holds INTEGER NOT NULL CHECK(holds>=0)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS sender_rows (
-    lineage BLOB NOT NULL, relation INTEGER NOT NULL, row_id BLOB NOT NULL,
-    principal BLOB NOT NULL, bytes INTEGER NOT NULL CHECK(bytes >= 0),
-    PRIMARY KEY (lineage, relation, row_id)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS partitions (part INTEGER PRIMARY KEY, principal BLOB NOT NULL,
-    position INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS layouts (layout INTEGER PRIMARY KEY, relation TEXT NOT NULL,
-    fields BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS events (ingress INTEGER PRIMARY KEY, principal BLOB NOT NULL,
-    target BLOB NOT NULL, retry_key BLOB, batch INTEGER, outcome BLOB);
-CREATE UNIQUE INDEX IF NOT EXISTS events_retry ON events (principal, target, retry_key)
-    WHERE retry_key IS NOT NULL;
-CREATE INDEX IF NOT EXISTS events_dependency ON events (principal, retry_key) WHERE retry_key IS NOT NULL;
-CREATE INDEX IF NOT EXISTS completed_batch ON events (batch) WHERE outcome IS NOT NULL;
-CREATE INDEX IF NOT EXISTS waiting_batch ON events (batch) WHERE outcome IS NULL;
-CREATE TABLE IF NOT EXISTS retry_limits (batch INTEGER PRIMARY KEY, through_ms INTEGER,
-    retired_ms INTEGER);
-CREATE TABLE IF NOT EXISTS batch_log (batch INTEGER PRIMARY KEY, record BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS aggregate_defs (
-    lineage BLOB NOT NULL, target INTEGER NOT NULL, source INTEGER NOT NULL,
-    idx INTEGER NOT NULL, grouping INTEGER NOT NULL, summand INTEGER,
-    PRIMARY KEY (lineage,target)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS derived_backfill (
-    lineage BLOB NOT NULL, relation INTEGER NOT NULL, plan BLOB NOT NULL,
-    generation INTEGER NOT NULL, cursor BLOB NOT NULL,
-    PRIMARY KEY (lineage, relation, plan, generation)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS change_index (relation INTEGER NOT NULL, idx INTEGER NOT NULL,
-    part INTEGER NOT NULL, vis INTEGER NOT NULL, key BLOB NOT NULL, position INTEGER NOT NULL,
-    id BLOB NOT NULL, op INTEGER NOT NULL, hashes BLOB,
-    PRIMARY KEY (relation, idx, part, vis, key, position, id)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS change_floors (part INTEGER PRIMARY KEY, position INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS change_cursor (relation INTEGER, idx INTEGER, part INTEGER,
-    vis INTEGER, key BLOB, position INTEGER, id BLOB, floor INTEGER);
-CREATE TABLE IF NOT EXISTS change_index_blobs (hash BLOB PRIMARY KEY,
-    refs INTEGER NOT NULL CHECK(refs > 0)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS retiring_blobs (hash BLOB PRIMARY KEY,
-    refs INTEGER NOT NULL CHECK(refs > 0)) WITHOUT ROWID;
+/// The table of the large values, which the rows of all tables name by their hash.
+macro_rules! blobs {
+    () => {
+        r"
 -- A rowid leaf can hold nearly a full page of payload. Keep the hash
 -- index separate so medium values do not each need an overflow page.
 CREATE TABLE IF NOT EXISTS blobs (hash BLOB PRIMARY KEY NOT NULL, refs INTEGER NOT NULL CHECK(refs > 0),
     bytes BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS blobs_unheld ON blobs (hash) WHERE refs = 1152921504606846976;
-CREATE TABLE IF NOT EXISTS label_dict (id INTEGER PRIMARY KEY, class BLOB NOT NULL UNIQUE);
-CREATE TABLE IF NOT EXISTS label_atoms (id INTEGER PRIMARY KEY, atom BLOB NOT NULL UNIQUE);
-CREATE TABLE IF NOT EXISTS policies (id INTEGER PRIMARY KEY, policy BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS grants (id INTEGER PRIMARY KEY, record BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS member_changes (
-    position INTEGER PRIMARY KEY, subject BLOB NOT NULL, role INTEGER);
-CREATE TABLE IF NOT EXISTS plans (hash BLOB PRIMARY KEY, executable BLOB NOT NULL,
-    bundle_hash BLOB, entry_path TEXT, compiler_version TEXT, export_name TEXT,
-    debug_hash BLOB, has_files INTEGER) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS relation_schema (
-    lineage BLOB NOT NULL, relation INTEGER NOT NULL, schema BLOB NOT NULL,
-    PRIMARY KEY (lineage, relation)) WITHOUT ROWID;
-";
+"
+    };
+}
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub(super) use blobs;
 
-pub(crate) const LABEL_DEADLINES: &str = r"
-CREATE TABLE IF NOT EXISTS label_deadlines (
-    lineage BLOB NOT NULL, relation INTEGER NOT NULL, row_id BLOB NOT NULL,
-    class INTEGER NOT NULL, position INTEGER NOT NULL, binding BLOB NOT NULL,
-    PRIMARY KEY (lineage, relation, row_id, class, position)) WITHOUT ROWID;
-";
+pub(crate) const BLOBS: &str = blobs!();
 
 pub(crate) const HEADER: [&str; 13] = [
     "id",
@@ -116,40 +50,48 @@ pub(crate) const HEADER: [&str; 13] = [
     "rest",
 ];
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 pub(crate) struct Schema {
     pub(crate) layout: u32,
     pub(crate) fields: BTreeMap<u32, Field>,
     pub(crate) indexes: BTreeMap<String, Access>,
     // A background rewrite builds a new indexed table before the catalog
     // switches readers. Generation zero uses the base relation name.
-    #[serde(default)]
+    #[cfg_attr(feature = "server", serde(default))]
     pub(crate) generation: u32,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 pub(crate) struct Field {
     pub(crate) kind: Kind,
     pub(super) shape: FieldTypeShape,
     pub(crate) column: bool,
     pub(crate) reference: bool,
     pub(crate) path: Option<(u32, Vec<Member>)>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(
+        feature = "server",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
     pub(crate) collaborative: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 pub(crate) enum Member {
     Record(u32),
     Case(u32),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 pub(crate) struct Access {
     pub(crate) keys: Vec<(Column, bool)>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 pub(crate) enum Column {
     Field(u32),
     Owner,
@@ -247,6 +189,15 @@ impl Schema {
         self.fields
             .values()
             .any(|field| field.shape.ty.can_hold_files())
+    }
+
+    /// The layout of the values that have no column.
+    pub(crate) fn packed(&self) -> Layout {
+        let fields = self.fields.iter().filter(|(_, field)| !field.column);
+        Layout::new(
+            self.layout,
+            fields.map(|(&id, field)| (id, field.kind)).collect(),
+        )
     }
 
     pub(crate) fn table(&self, key: RelationKey) -> String {
@@ -455,7 +406,7 @@ impl Schema {
     }
 
     /// Whether the table can hold the row, apart from the values themselves.
-    pub(crate) fn accepts_columns(&self, row: &crate::binding::Row) -> Result<(), &'static str> {
+    pub(crate) fn accepts_columns(&self, row: &crate::tables::Row) -> Result<(), &'static str> {
         if self.foreign_field(row).is_some() {
             return Err("Row contains a value or label outside its relation schema");
         }
@@ -472,8 +423,8 @@ impl Schema {
     /// `labels` are the row's field labels.
     pub(crate) fn normalize_values(
         &self,
-        fields: &mut std::borrow::Cow<'_, BTreeMap<u32, Value>>,
-        labels: &BTreeMap<u32, u32>,
+        fields: &mut std::borrow::Cow<'_, PlanTable<u32, Value>>,
+        labels: &PlanTable<u32, u32>,
     ) -> Result<(), &'static str> {
         let mut paths = self
             .fields
@@ -512,8 +463,8 @@ impl Schema {
 
     fn validate_values(
         &self,
-        fields: &BTreeMap<u32, Value>,
-        labels: &BTreeMap<u32, u32>,
+        fields: &PlanTable<u32, Value>,
+        labels: &PlanTable<u32, u32>,
     ) -> Result<(), &'static str> {
         self.invalid_value(fields, labels)
             .map_or(Ok(()), |(_, reason)| Err(reason))
@@ -525,8 +476,8 @@ impl Schema {
     /// one person or session (DATA-23).
     fn invalid_value(
         &self,
-        fields: &BTreeMap<u32, Value>,
-        labels: &BTreeMap<u32, u32>,
+        fields: &PlanTable<u32, Value>,
+        labels: &PlanTable<u32, u32>,
     ) -> Option<(u32, &'static str)> {
         self.fields.iter().find_map(|(&id, field)| {
             let value = fields.get(&id).or_else(|| {
@@ -542,7 +493,7 @@ impl Schema {
     }
 
     /// The field that keeps the table from holding the row, for a log line.
-    pub(crate) fn unfit_field(&self, row: &crate::binding::Row) -> Option<u32> {
+    pub(crate) fn unfit_field(&self, row: &crate::tables::Row) -> Option<u32> {
         self.foreign_field(row).or_else(|| {
             let invalid = self.invalid_value(&row.fields, &row.field_labels);
             invalid.map(|(id, _)| id)
@@ -550,7 +501,7 @@ impl Schema {
     }
 
     /// A field of the row whose value or label the table has no place for.
-    fn foreign_field(&self, row: &crate::binding::Row) -> Option<u32> {
+    fn foreign_field(&self, row: &crate::tables::Row) -> Option<u32> {
         let mut ids = row.fields.keys().chain(row.field_labels.keys());
         let mut references = row.reference_labels.keys();
         ids.find(|&id| !self.fields.contains_key(id))
@@ -818,22 +769,4 @@ fn restore_nested(root: &mut Value, path: &[Member], value: Value) -> Result<(),
         _ => {}
     }
     Err("Nested field does not match its root value")
-}
-
-/// Upgrades the sequencer's base queue under the space writer lock.
-/// A row needs a checked binding before it becomes eligible for dispatch.
-pub(crate) fn install_outbox(db: &crate::binding::Database) -> crate::binding::Result<()> {
-    if db
-        .query(
-            "SELECT 1 FROM pragma_table_xinfo('outbox') WHERE name='request_id'",
-            [],
-            |_| Ok(()),
-        )?
-        .is_empty()
-    {
-        crate::outbox::ensure_queue(db)?;
-        db.batch(crate::outbox::SCHEMA)?;
-        db.batch(crate::outbox::EXTEND_QUEUE)?;
-    }
-    Ok(())
 }

@@ -4891,7 +4891,7 @@ impl Child {
             if seeds.is_empty() {
                 continue;
             }
-            let indexes = binding::Snapshot::creation_indexes(&self.plan, relation).ok()?;
+            let indexes = binding::creation_indexes(&self.plan, relation).ok()?;
             for (index, values) in seeds.iter().enumerate() {
                 let row = commonfabric_core_exec::space_instance::initial_occurrence(
                     &live.application.identity,
