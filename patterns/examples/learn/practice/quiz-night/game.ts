@@ -58,7 +58,9 @@ export interface State extends People {
   /** A player's own latest number, to show it while `answers` is closed. */
   mine: PerUser<Confidential<Default<number, 0>, OnlyMe>>;
 
+  /** What this tab has typed, and the question that it is for. */
   draft: PerSession<Default<string, "">>;
+  draftFor: PerSession<Question | undefined>;
   newQuestion: PerSession<Default<string, "">>;
   newNumber: PerSession<Default<string, "">>;
 }
@@ -69,6 +71,18 @@ export interface State extends People {
  * six players, this is more than a year of weekly evenings.
  */
 export const FULL = 3500;
+
+/**
+ * What a tab has typed for `question`. The others can go on while somebody is
+ * still typing, and then the number belongs to an older question.
+ */
+export function draftOf(
+  draft: string,
+  draftFor: Question | undefined,
+  question: Question | undefined,
+): string {
+  return draftFor === question ? draft : "";
+}
 
 /**
  * Stores an answer where nobody can read it yet. A player answers once, because
@@ -89,7 +103,7 @@ export const answer = handler<{ question: Question; text?: string }, State>(
     if (s.given.includes(issuer)) {
       throw new Error("You have answered this one.");
     }
-    const number = numberIn(text ?? s.draft);
+    const number = numberIn(text ?? draftOf(s.draft, s.draftFor, question));
     if (number === undefined) throw new Error("Answer with a number.");
     s.answers.push({ question, by: issuer, number });
     s.stored += 1;
@@ -174,6 +188,7 @@ type Typed = { detail: { value: string } };
 
 export const write = handler<Typed, State>((e, s) => {
   s.draft = e.detail.value;
+  s.draftFor = s.current ?? s.questions.at(0);
 });
 
 export const writeQuestion = handler<Typed, State>((e, s) => {
