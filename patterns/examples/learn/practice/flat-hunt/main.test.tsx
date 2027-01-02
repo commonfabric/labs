@@ -309,3 +309,32 @@ export const strangers =
       ada.sees(hunt.flats, []),
     ];
   });
+
+export const strange = test("takes only whole stars from 1 to 5", (t) => {
+  const ada = t.owner("Ada");
+  const hunt = FlatHunt({
+    flats: [{
+      address: "A 1",
+      rent: 5,
+      good: [],
+      bad: [],
+      advert: "",
+      gone: false,
+      rated: [],
+      votes: [],
+      before: [],
+      mine: 0,
+    }],
+  });
+  return [
+    ada.sends(hunt.join, { name: "Ada" }),
+    ada.sends(hunt.rate, ({ read }) => ({
+      flat: read(hunt.flats)[0],
+      stars: 2.5,
+    })).refused("handler"),
+    ada.sends(hunt.rate, ({ read }) => ({
+      flat: read(hunt.flats)[0],
+      stars: 0,
+    })).refused("handler"),
+  ];
+});
