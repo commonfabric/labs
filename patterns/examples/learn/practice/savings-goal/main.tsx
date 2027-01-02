@@ -34,7 +34,7 @@ import {
   sum,
   up,
 } from "./savings.ts";
-import { dateOf, dayNumber, longDate, shortDate } from "./dates.ts";
+import { dateOf, dayNumber, shortDate } from "./dates.ts";
 import { centsStyle, FIELD, LABEL, MUTED, PUT_IN, TAKE_OUT } from "./styles.ts";
 
 interface Payment {

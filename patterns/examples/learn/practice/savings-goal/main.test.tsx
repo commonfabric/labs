@@ -138,6 +138,7 @@ export const many = test("shows many payments in parts", (t) => {
     ],
   });
   return [
+    ada.sees(page.balance, "€13.91"),
     ada.sees(button("Remove €1.13 of Sep 13, 2023").count, 1),
     ada.sees(button("Remove €1.02 of Sep 2, 2023").count, 1),
     ada.lacks(button("Remove €1.01 of Sep 1, 2023")),
