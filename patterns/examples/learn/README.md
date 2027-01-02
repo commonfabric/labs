@@ -1,0 +1,87 @@
+# Learn the pattern language by example
+
+These patterns are small pieces of personal software, numbered in reading order.
+Each one introduces one to three ideas and otherwise uses only ideas from
+earlier numbers. The comment at the top of its `main.tsx` says what is new.
+
+Read from the start, and stop at the level that your own pattern needs. Most
+patterns for one person need levels 1 to 4. Level 5 is for pages that several
+people use.
+
+[Write a compiled pattern](../../../docs/common/patterns/compiled.md) has the
+rules behind the examples.
+
+## Run an example
+
+Run the tests of an example from the root of the repository:
+
+```sh
+bin/cf test patterns/examples/learn/06-grocery-list
+```
+
+To use it, start a local server with `bin/cf dev`. Then, in another terminal
+with `jq` installed, install the example and print its address:
+
+```sh
+export CF_SERVER=ws://127.0.0.1:8090 CF_KEY_FILE=$HOME/.cf/dev.key
+example=patterns/examples/learn/06-grocery-list
+space=$(bin/cf create | jq -er .address)
+lineage=$(bin/cf save "$space" $example/main.tsx --root patterns --first | jq -er .lineage)
+app=$(bin/cf instantiate "$space" "$lineage" | jq -er .instance)
+echo "http://127.0.0.1:8090/$(printf %s "$app" | jq -sRr @uri)"
+```
+
+Add `--bindings '{"children":[]}'` to `cf instantiate` for 36.
+
+After that, change something in `main.tsx` and see what happens, and then write
+a pattern of your own. `practice/` has more patterns to compare yours with.
+
+## The examples in order
+
+| Level                                       | Examples                                                                                                                                                                                                                              |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1: one value on one page                    | [01 water-glass](01-water-glass/main.tsx), [02 mood-today](02-mood-today/main.tsx), [03 tip-split](03-tip-split/main.tsx), [04 door-sign](04-door-sign/main.tsx), [05 dinner-dice](05-dinner-dice/main.tsx)                           |
+| 2: lists                                    | [06 grocery-list](06-grocery-list/main.tsx), [07 packing-list](07-packing-list/main.tsx), [08 book-shelf](08-book-shelf/main.tsx), [09 plant-care](09-plant-care/main.tsx), [10 workout-log](10-workout-log/main.tsx)                 |
+| 3: time, numbers and pictures               | [11 birthday-board](11-birthday-board/main.tsx), [12 sleep-diary](12-sleep-diary/main.tsx), [13 use-it-up](13-use-it-up/main.tsx), [14 week-of-meals](14-week-of-meals/main.tsx), [15 what-it-costs](15-what-it-costs/main.tsx)       |
+| 4: text and documents                       | [16 recipe-box](16-recipe-box/main.tsx), [17 pocket-journal](17-pocket-journal/main.tsx), [18 flash-cards](18-flash-cards/main.tsx), [19 bank-import](19-bank-import/main.tsx), [20 itinerary](20-itinerary/main.tsx)                 |
+| 5: several people                           | [21 family-chores](21-family-chores/main.tsx), [22 movie-night](22-movie-night/main.tsx), [23 trip-split](23-trip-split/main.tsx), [24 gift-exchange](24-gift-exchange/main.tsx), [25 cooking-together](25-cooking-together/main.tsx) |
+| 6: patterns made of patterns                | [26 habit-garden](26-habit-garden/main.tsx), [27 trip-binder](27-trip-binder/main.tsx), [28 family-wall](28-family-wall/main.tsx), [29 widget-tray](29-widget-tray/main.tsx), [30 reading-club](30-reading-club/main.tsx)             |
+| 7: services, models and agents              | [31 what-to-wear](31-what-to-wear/main.tsx), [32 kind-words](32-kind-words/main.tsx), [33 receipt-reader](33-receipt-reader/main.tsx), [34 cake-orders](34-cake-orders/main.tsx), [35 trip-scout](35-trip-scout/main.tsx)             |
+| 8: privacy, approval and whole applications | [36 care-notes](36-care-notes/main.tsx), [37 pocket-money](37-pocket-money/main.tsx), [38 practice-room](38-practice-room/main.tsx), [39 photo-memories](39-photo-memories/main.tsx), [40 household](40-household/main.tsx)           |
+
+## Find an example by what you need
+
+| To                                                   | See            |
+| ---------------------------------------------------- | -------------- |
+| Store a value and change it with a button            | 01, 02         |
+| Keep a value for one tab, or one for each person     | 03, 18         |
+| Read a number, a price or a date that somebody types | 03, 15, 20     |
+| Refuse an action and say why                         | 05, 15         |
+| Add, change, remove and group rows                   | 06, 07, 08     |
+| Link rows to each other                              | 10, 23         |
+| Filter, sort or search                               | 08, 17         |
+| Work with days and clocks                            | 09, 11, 13, 20 |
+| Draw a picture or a chart from data                  | 01, 10, 12, 20 |
+| Undo a removal                                       | 13             |
+| Drag and drop                                        | 14             |
+| Show Markdown, or edit one text together             | 16, 17         |
+| Import a file that another program wrote             | 19             |
+| Show people by their own names                       | 21             |
+| Give each person one vote                            | 22             |
+| Keep something from some of the people on a page     | 24, 36         |
+| See who is here now                                  | 25             |
+| Use a pattern inside another one                     | 26, 27, 29     |
+| Show instances of patterns that you do not know      | 28, 29         |
+| Read the data of another instance                    | 30             |
+| Ask a web service                                    | 31             |
+| Use a language model, and check its answer           | 32, 33         |
+| Do something once when a row meets a condition       | 34             |
+| Let an agent work on the page                        | 35             |
+| Ask an owner for approval                            | 37             |
+| Embed a web page of your own, or play sound          | 38             |
+| Store pictures and files                             | 39             |
+| Make one application out of several patterns         | 40             |
+
+`people.ts` holds what most examples from level 5 on share: joining a page, and
+showing a person's name and picture. `testing/profile.tsx` stands in for a
+person's profile in tests.

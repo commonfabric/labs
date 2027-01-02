@@ -183,7 +183,7 @@ read.
 | 11 to 13 | yes | |
 | 14 and 15 | yes | |
 | 16 to 18 | yes | yes |
-| 19 and 20 | yes | |
+| 19 and 20 | yes | yes |
 | 21 and 22 | yes | yes |
 | 23 to 25 | | |
 | 26 and 27 | yes | yes |
