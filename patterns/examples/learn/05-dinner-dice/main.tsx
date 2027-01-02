@@ -167,7 +167,7 @@ export default pattern((s: PatternState<State>) => {
             </cf-button>
           )}
           <ol style="margin:0;padding:0;width:100%;max-width:20rem;text-align:left">
-            {/* `map` shows the same element once for each number in the list. */}
+            {/* `map` shows one such element for each number in the list. */}
             {[1, 2, 3, 4, 5, 6].map((face) => (
               <li style={menuStyle(face === s.face)}>
                 <span style="min-width:0.75rem">{face}</span>
