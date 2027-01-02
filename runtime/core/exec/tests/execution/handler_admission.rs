@@ -25,6 +25,7 @@ enum Expected {
     ReturnAfterRead,
     WriteRefused,
     Throw,
+    Computation,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -186,6 +187,37 @@ const run = handler<void, State>((_, s) => { BODY });"#;
         let run = evaluator
             .trace_handler(handler, args.clone(), 1, &mut labels, 65_536)
             .unwrap();
+        use commonfabric_core_store::schema::outcome::{Disposition, ReasonClass};
+        let invoke = |name: &str, labels: &mut LabelDictionary| {
+            let display = session(labels, name, 0);
+            evaluator.invoke(
+                handler,
+                args.clone(),
+                1,
+                labels,
+                65_536,
+                display.clearance(),
+            )
+        };
+        match expected {
+            Throw | Computation => {
+                assert!(
+                    matches!(invoke("alice", &mut labels), Err(Disposition::Refused { reason })
+                    if reason.class() == ReasonClass::Handler)
+                );
+                if private {
+                    assert!(matches!(
+                        invoke("bob", &mut labels),
+                        Err(Disposition::Undisclosed)
+                    ));
+                }
+            }
+            WriteRefused => assert!(
+                matches!(invoke("alice", &mut labels), Err(Disposition::Refused { reason })
+                if reason.class() == ReasonClass::Label)
+            ),
+            _ => {}
+        }
         let admitted = evaluator.run_handler(handler, args, 1, &mut labels, 65_536);
         assert_eq!(
             run.branch_label,
@@ -202,8 +234,12 @@ const run = handler<void, State>((_, s) => { BODY });"#;
                 let count = if let PublicWrites(n) = expected { n } else { 0 };
                 assert_eq!(run.changes.len(), count, "{input:?}");
             }
+            Computation => {
+                assert_eq!(admitted, Err(Refusal::Handler));
+                assert!(run.changes.is_empty());
+            }
             Throw => {
-                assert_eq!(admitted, Err(Refusal::Refused), "{input:?}");
+                assert_eq!(admitted, Err(Refusal::Handler), "{input:?}");
                 assert_eq!(
                     run.result.unwrap_err().fault,
                     RunFault::FailedAssertion("stop".into())
@@ -211,7 +247,11 @@ const run = handler<void, State>((_, s) => { BODY });"#;
                 assert!(run.changes.is_empty());
             }
             WriteRefused => {
-                assert_eq!(admitted, Err(Refusal::Refused), "{input:?}");
+                assert!(
+                    matches!(admitted, Err(Refusal::Observed(reason))
+                    if reason.class() == ReasonClass::Label),
+                    "{input:?}"
+                );
                 let first = &self.flows[0];
                 let site = InstructionSite {
                     function: FunctionId(first.function),
@@ -323,6 +363,9 @@ fn creates(
     .unwrap();
     // An application through a pattern reference has a site of its own.
     let mut reference = oracle_world(&world);
+    let allocate = std::rc::Rc::new(|_, _| Some(Id::from_bytes([93; 32])));
+    world.new_space = Some(allocate.clone());
+    reference.new_space = Some(allocate);
     for &site in plan.sub_plans.keys() {
         let ceiling = labels.public();
         world.destinations.insert(
@@ -367,6 +410,41 @@ fn creates(
         .unwrap();
     assert_eq!(run.fuel_used, expected.fuel_used);
     (run, expected)
+}
+
+#[test]
+fn create_space_returns_the_host_address_in_both_interpreters() {
+    let source = r#"
+import { createSpace, type Default, handler, type InstanceRef, pattern, type PatternState }
+  from "@commonfabric/pattern-language";
+type State = { count: Default<number, 0> };
+export const Room = pattern((s: PatternState<State>) => ({ count: s.count }));
+const add = handler<{}, State>((_, _s) => {
+  const room: InstanceRef<{ count: number }> = createSpace(Room);
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let (run, expected) = creates(
+        source,
+        Value::Record(Default::default()),
+        &mut LabelDictionary::new(),
+    );
+    run.result.unwrap();
+    expected.result.unwrap();
+    let runtime::Change::CreateInstance { instance, .. } = &run.changes[0].change else {
+        panic!("Expected a space creation");
+    };
+    assert_eq!(instance.instance(), Some(Id::from_bytes([93; 32])));
+    let oracle::Change::CreateInstance {
+        instance: other, ..
+    } = &expected.changes[0].change
+    else {
+        panic!("Expected a space creation");
+    };
+    assert_eq!(
+        &*other.value,
+        &oracle::Value::Reference(oracle::Reference::Handle(Id::from_bytes([93; 32])))
+    );
+    assert_eq!(instance.label, other.label);
 }
 
 fn private_label(labels: &mut LabelDictionary) -> commonfabric_core_kernel::TimedLabel {
@@ -612,6 +690,13 @@ export const App = pattern((s: PatternState<State>) => ({
         installed,
     }
     .check_mixed(PublicWrites(1), WriteRefused, ReturnAfterRead);
+}
+
+#[test]
+fn a_computation_failure_belongs_to_the_handler_and_keeps_its_readers() {
+    let handler = Handler::guarded("if (s.secret > 0) { s.visible = Number(BigInt('12a')); }");
+    handler.check(OPEN_ONE, false, Computation);
+    handler.check(OPEN_ONE, true, Computation);
 }
 
 #[test]

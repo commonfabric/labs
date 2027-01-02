@@ -129,7 +129,7 @@ impl Selection {
         labels: &mut LabelDictionary,
     ) -> Result<Vec<RowKey>, Refusal> {
         if labels.can_access_id(viewer, &self.existence) != Ok(true) {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         Ok(self.rows)
     }

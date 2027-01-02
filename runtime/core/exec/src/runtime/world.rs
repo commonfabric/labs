@@ -558,9 +558,15 @@ pub enum ArraySource {
     Capture(Id, Datum),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type AllocateSpace = dyn Fn(SubPlanUseId, Id) -> Option<Id>;
+
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    /// Maps the event's allocation to a stable handle for a new space's root.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub new_space: Option<Rc<AllocateSpace>>,
     /// On a page, the stored lists delivered in full for handler predictions.
     /// The server reads its own snapshot.
     pub prediction_lists: Option<Rc<PlanKeys<RelationId>>>,
@@ -965,7 +971,7 @@ impl World {
             return Ok(None);
         };
         let label = labels.join_ids(&place, &value.label);
-        label.map(Some).map_err(|_| crate::Refusal::Refused)
+        label.map(Some).map_err(crate::Refusal::from)
     }
 
     /// The label of a field of a row, also where the field has no value. `None`
@@ -984,9 +990,7 @@ impl World {
         };
         let mut label = crate::cfc::row_membership(self, key, labels)?;
         for part in [&row.existence, declared] {
-            label = labels
-                .join_ids(&label, part)
-                .map_err(|_| crate::Refusal::Refused)?;
+            label = labels.join_ids(&label, part)?;
         }
         Ok(Some(label))
     }

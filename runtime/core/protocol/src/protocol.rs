@@ -15,7 +15,7 @@ use std::{collections::HashSet, error::Error, fmt, hash::Hash};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use crate::outcome::{
-    self as call, Disposition, Minted, Reason, ReasonClass, Shown, Unsupported,
+    self as call, Disposition, Minted, Reason, ReasonClass, ReceivedReason, Shown, Unsupported,
 };
 use crate::statement::{FIELD, Provenance};
 use wire::{Reader, Result, Writer};
@@ -489,13 +489,13 @@ pub struct EventOutcome {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Outcome {
     #[cfg(not(target_arch = "wasm32"))]
-    Receipt(Box<call::Outcome>),
+    Receipt(Box<call::ReceivedOutcome>),
     /// An ephemeral browser instruction. The durable result stays a reference.
     #[cfg(not(target_arch = "wasm32"))]
-    Opened(Box<call::Outcome>, String),
+    Opened(Box<call::ReceivedOutcome>, String),
     #[cfg(not(target_arch = "wasm32"))]
     Rejected {
-        reason: Reason,
+        reason: ReceivedReason,
     },
     #[cfg(target_arch = "wasm32")]
     Payload(Vec<u8>),
@@ -504,7 +504,7 @@ pub enum Outcome {
     },
     #[cfg(not(target_arch = "wasm32"))]
     Refused {
-        reason: Reason,
+        reason: ReceivedReason,
     },
     Fault,
     Busy {
@@ -1405,7 +1405,7 @@ impl EventOutcome {
         return self.clone();
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let denied = |reason: &Reason| Outcome::Refused {
+            let denied = |reason: &ReceivedReason| Outcome::Refused {
                 reason: reason.clone(),
             };
             let kind = match &self.kind {
@@ -1487,6 +1487,16 @@ fn write_outcome(w: &mut Writer, outcome: &EventOutcome) -> Result<()> {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Outcome {
+    pub fn receipt(receipt: call::Outcome) -> Self {
+        Self::Receipt(Box::new(receipt.into()))
+    }
+
+    pub fn rejected(reason: Reason) -> Self {
+        Self::Rejected {
+            reason: reason.into(),
+        }
+    }
+
     fn from_response(response: call::Response) -> Option<Self> {
         Some(match response {
             call::Response::Settled(receipt) => Self::Receipt(Box::new(receipt)),
@@ -1841,7 +1851,7 @@ mod tests {
         let reply = EventOutcome {
             client_event_id: vec![1],
             kind: Outcome::Rejected {
-                reason: Reason::new(ReasonClass::Policy),
+                reason: ReceivedReason::plain(ReasonClass::Label),
             },
         };
         let frame = FrameMessage {

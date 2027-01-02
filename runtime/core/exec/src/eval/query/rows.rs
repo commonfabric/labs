@@ -27,7 +27,7 @@ impl Common {
         let readers = labels.readers(shared.class_id());
         Ok(Self {
             shared: shared.clone(),
-            readers: readers.map_err(|_| Refusal::Refused)?,
+            readers: readers?,
             known: BTreeMap::new(),
         })
     }
@@ -42,7 +42,7 @@ impl Common {
         }
         let label = cfc::observe(labels, &self.shared, existence)?;
         let readers = labels.readers(label.class_id());
-        let common = readers.map_err(|_| Refusal::Refused)? == self.readers;
+        let common = readers? == self.readers;
         self.known.insert(existence.class_id(), common);
         Ok(common)
     }
@@ -218,7 +218,7 @@ impl<'a> Read<'a, '_> {
                     self.append_shared(&mut values, shared, &mut guarded, &mut inputs)?;
                 }
             }
-            Ok(Step {
+            Ok::<_, Refusal>(Step {
                 operator,
                 arguments: values,
                 guarded,

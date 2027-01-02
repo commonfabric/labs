@@ -496,6 +496,7 @@ pub(super) fn open<'a>(
     };
     let (store, effects) = effects::open(store, &instances, founder.session.principal)?;
     Ok(Runner {
+        handler_fault: None,
         space_id,
         effects,
         rules: Default::default(),

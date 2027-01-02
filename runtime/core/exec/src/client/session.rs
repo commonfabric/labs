@@ -1377,7 +1377,7 @@ impl SessionResult {
         let mut classes = PlanTable::new();
         for (relation, list) in self.changes.lists.iter().flatten() {
             let label = labels.intern(list.label.clone());
-            classes.insert(*relation, label.map_err(|_| Refusal::Refused)?);
+            classes.insert(*relation, label?);
         }
         let mut read = |relation: RelationId, field: FieldId, value: &views::Field| {
             let field = (session(&relation)?.fields.get(&field)).ok_or(Refusal::InvalidInput)?;

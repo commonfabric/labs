@@ -79,13 +79,16 @@ impl<'a> Export<'a> {
     /// Checks the lock against the verified layout. An unindexed binding fails
     /// here, before any read could fall back to a table scan.
     pub fn bind(self, reader: &Shape) -> Result<Binding<'a>, Refusal> {
-        let invalid = Refusal::InvalidInput;
         let plan = self.plan.executable();
-        let output = plan.interface.outputs.get(&self.view).ok_or(invalid)?;
+        let output = plan
+            .interface
+            .outputs
+            .get(&self.view)
+            .ok_or(Refusal::InvalidInput)?;
         let view = &plan.views[&self.view];
         let query = &plan.queries[&view.query];
         if !query.parameters.is_empty() || !query.guards.is_empty() {
-            return Err(invalid);
+            return Err(Refusal::InvalidInput);
         }
         // Only push a range into a materialized result or a verified direct
         // scan. A filter or projection can never be bypassed by naming its input.
@@ -98,29 +101,29 @@ impl<'a> Export<'a> {
                         ..
                     },
                 ] => *relation,
-                _ => return Err(invalid),
+                _ => return Err(Refusal::InvalidInput),
             },
-            _ => return Err(invalid),
+            _ => return Err(Refusal::InvalidInput),
         };
-        let def = plan.relations.get(&relation).ok_or(invalid)?;
+        let def = plan.relations.get(&relation).ok_or(Refusal::InvalidInput)?;
         let mut shape = Shape {
             allow_skip: query.row_set_mode == RowSetMode::Skip,
             ..Default::default()
         };
         let Some(IndexDef::Ordered { keys }) = def.indexes.get(&self.index) else {
-            return Err(invalid);
+            return Err(Refusal::InvalidInput);
         };
         let columns = client::storage_columns(plan, relation)?;
         let kind = |field: FieldId| match columns.fields.get(&field.0) {
             Some(FieldKind::Value(k)) => Ok(*k),
             Some(_) => Ok(Kind::Ref),
-            None => Err(invalid),
+            None => Err(Refusal::InvalidInput),
         };
         if def.scope != Scope::PerSpace
             || (shape.allow_skip && !def.allow_skip)
             || self.parameters.len() > keys.len()
         {
-            return Err(invalid);
+            return Err(Refusal::InvalidInput);
         }
         for f in output.fields.values() {
             let column = crate::instances::Field {
@@ -130,7 +133,7 @@ impl<'a> Export<'a> {
                 name: Some(f.name.clone()),
             };
             if shape.fields.insert(f.field, column).is_some() {
-                return Err(invalid);
+                return Err(Refusal::InvalidInput);
             }
         }
         let keys = self
@@ -139,12 +142,12 @@ impl<'a> Export<'a> {
             .zip(keys)
             .map(|(&arg, k)| {
                 let OrderColumn::Field { field } = k.column else {
-                    return Err(invalid);
+                    return Err(Refusal::InvalidInput);
                 };
                 if !shape.fields.contains_key(&field)
                     || shape.parameters.insert(arg, kind(field)?).is_some()
                 {
-                    return Err(invalid);
+                    return Err(Refusal::InvalidInput);
                 }
                 Ok((arg, def.fields[&field].ty.ty))
             })
@@ -338,17 +341,16 @@ impl Binding<'_> {
         target: Option<Id>,
         reader: &mut LabelDictionary,
     ) -> Result<(QueryOutput, BTreeMap<Id, Evidence>), Refusal> {
-        let denied = Refusal::Refused;
-        let mut labels = LabelStore::load(snapshot).map_err(|_| denied)?;
+        let mut labels = LabelStore::load(snapshot).map_err(|_| Refusal::Unavailable)?;
         let user = Atom::User(viewer.user.into());
-        let grant = labels.grant(&viewer.grant).ok_or(denied)?;
+        let grant = labels.grant(&viewer.grant).ok_or(Refusal::Unavailable)?;
         if grant.grantee != user
             || grant.kind != "read"
             || grant.resource != self.export.resource
             || grant.deadline.is_some_and(|t| viewer.now >= t.0)
             || args.len() != self.keys.len()
         {
-            return Err(denied);
+            return Err(Refusal::Unavailable);
         }
         let mut facts = viewer.facts.to_vec();
         facts.push(user);
@@ -361,10 +363,10 @@ impl Binding<'_> {
             relation: self.relation,
         };
         let index = Index::Declared(self.export.index.0);
-        let now = i64::try_from(viewer.now).map_err(|_| denied)?;
+        let now = i64::try_from(viewer.now).map_err(|_| Refusal::Unavailable)?;
         local
             .advance_positions(labels.position())
-            .map_err(|_| denied)?;
+            .map_err(|_| Refusal::Unavailable)?;
         let mut policy = client::BrowserPolicy {
             time: viewer.now,
             position: labels.position(),
@@ -396,69 +398,65 @@ impl Binding<'_> {
         let output = &plan.interface.outputs[&self.export.view];
         for expr in [&view.label, &output.label] {
             let label = evaluator.view_label(expr, view.query, &[], &mut local)?;
-            existence = local.join_ids(&existence, &label).map_err(|_| denied)?;
+            existence = local.join_ids(&existence, &label)?;
         }
         // Index membership and order are observable even if the reader
         // leaves the filter or sort key out of its projection.
         let IndexDef::Ordered { keys } =
             &plan.relations[&self.relation].indexes[&self.export.index]
         else {
-            return Err(denied);
+            return Err(Refusal::Unavailable);
         };
         for key in keys {
             if let OrderColumn::Field { field } = key.column {
                 let declared = world
                     .field_labels
                     .get(&(self.relation, field))
-                    .ok_or(denied)?;
-                existence = local.join_ids(&existence, declared).map_err(|_| denied)?;
+                    .ok_or(Refusal::Unavailable)?;
+                existence = local.join_ids(&existence, declared)?;
             }
         }
         let mut prefix = Vec::new();
         for &(id, ty) in &self.keys {
-            let value = transfer(args.get(&id).ok_or(denied)?, reader, &mut local)?;
+            let value = transfer(
+                args.get(&id).ok_or(Refusal::Unavailable)?,
+                reader,
+                &mut local,
+            )?;
             let mut parts = vec![&value];
             while let Some(part) = parts.pop() {
-                existence = local
-                    .join_ids(&existence, &part.label)
-                    .map_err(|_| denied)?;
+                existence = local.join_ids(&existence, &part.label)?;
                 parts.extend(part.children());
             }
             prefix.push(Some(client::encode_field(plan, ty, &value)?));
         }
-        if local.can_access_id(&clearance, &existence) != Ok(true) {
-            return Err(denied);
-        }
+        Refusal::checked(local.check_read(&clearance, &existence)?)?;
         // A reference observes one target. A strict export over a range
         // also observes the membership of every class in that range.
         let selected = if let Some(id) = target {
             let row = snapshot
                 .get(relation, id.as_bytes())
-                .map_err(|_| denied)?
-                .ok_or(denied)?;
-            let class = *row.visibility.get(&index).ok_or(denied)?;
+                .map_err(|_| Refusal::Unavailable)?
+                .ok_or(Refusal::Unavailable)?;
+            let class = *row.visibility.get(&index).ok_or(Refusal::Unavailable)?;
             let visibility = class_label(&labels, class, &mut local)?;
-            if local.can_access_id(&clearance, &visibility) != Ok(true) {
-                return Err(denied);
-            }
-            existence = local
-                .join_ids(&existence, &visibility)
-                .map_err(|_| denied)?;
+            Refusal::checked(local.check_read(&clearance, &visibility)?)?;
+            existence = local.join_ids(&existence, &visibility)?;
             vec![row]
         } else {
             let mut matches = Vec::new();
             for class in snapshot
                 .live_classes(relation, index, now)
-                .map_err(|_| denied)?
+                .map_err(|_| Refusal::Unavailable)?
             {
                 let label = class_label(&labels, class, &mut local)?;
-                if local.can_access_id(&clearance, &label) != Ok(true) {
+                if let Err(denied) = Refusal::checked(local.check_read(&clearance, &label)?) {
                     if self.shape.allow_skip {
                         continue;
                     }
                     return Err(denied);
                 }
-                existence = local.join_ids(&existence, &label).map_err(|_| denied)?;
+                existence = local.join_ids(&existence, &label)?;
                 let window = Window {
                     index,
                     class,
@@ -469,7 +467,7 @@ impl Binding<'_> {
                 matches.extend(
                     snapshot
                         .ordered_page(relation, window, None)
-                        .map_err(|_| denied)?,
+                        .map_err(|_| Refusal::Unavailable)?,
                 );
             }
             matches.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.id.cmp(&b.2.id)));
@@ -492,7 +490,7 @@ impl Binding<'_> {
                 policy: &world,
             };
             let (fields, mut meta) = match context.project(self, row, viewer, &facts) {
-                Err(Refusal::Refused) if self.shape.allow_skip => continue,
+                Err(Refusal::Denied(_)) if self.shape.allow_skip => continue,
                 other => other?,
             };
             for handle in meta
@@ -506,9 +504,7 @@ impl Binding<'_> {
                 .into_iter()
                 .map(|(id, value)| Ok((id, transfer(&value, &local, reader)?)))
                 .collect::<Result<_, Refusal>>()?;
-            let label = reader
-                .join_ids(&existence, &meta.header[3])
-                .map_err(|_| denied)?;
+            let label = reader.join_ids(&existence, &meta.header[3])?;
             evidence.insert(id, meta);
             rows.push(OutputRow {
                 id,
@@ -536,7 +532,7 @@ fn class_label(
         return Ok(local.public());
     }
     translate(
-        labels.label(class).ok_or(Refusal::Refused)?,
+        labels.label(class).ok_or(Refusal::Unavailable)?,
         labels.dictionary(),
         local,
     )
@@ -565,15 +561,10 @@ impl Projection<'_> {
         let label = self
             .labels
             .row_label(self.snapshot, self.relation, row, pos)
-            .map_err(|_| Refusal::Refused)?;
-        let source = self.labels.dictionary();
-        if !self
-            .clearance
-            .allows(source.resolve(&label).map_err(|_| Refusal::Refused)?)
-        {
-            return Err(Refusal::Refused);
-        }
-        translate(&label, source, self.reader)
+            .map_err(|_| Refusal::Unavailable)?;
+        let value = translate(&label, self.labels.dictionary(), self.reader)?;
+        Refusal::checked(self.reader.check_read(self.clearance, &value)?)?;
+        Ok(value)
     }
 
     fn project(
@@ -633,9 +624,7 @@ impl Projection<'_> {
                 self.labels.position(),
                 viewer.limit,
             );
-            if !clearance.allows(self.reader.resolve(&label).map_err(|_| Refusal::Refused)?) {
-                return Err(Refusal::Refused);
-            }
+            Refusal::checked(self.reader.check_read(&clearance, &label)?)?;
             // Each slot gets a separate handle even when two deadlines share a class.
             let slot = u32::try_from(classes.len() + 1).map_err(|_| Refusal::Limit)?;
             classes.insert(slot, label);
@@ -660,12 +649,12 @@ impl Projection<'_> {
             &self.reader.public(),
             &references,
         )?;
-        let mut decoded = world.rows.pop_first().ok_or(Refusal::Refused)?.1.fields;
+        let mut decoded = world.rows.pop_first().ok_or(Refusal::Unavailable)?.1.fields;
         let fields = binding
             .fields
             .iter()
             .map(|(&local, &remote)| {
-                let mut value = decoded.remove(&remote).ok_or(Refusal::Refused)?;
+                let mut value = decoded.remove(&remote).ok_or(Refusal::Unavailable)?;
                 let ty = &plan.relations[&relation].fields[&remote].ty;
                 let projected = cfc::project_field(
                     self.policy,
@@ -677,14 +666,8 @@ impl Projection<'_> {
                 // A policy floor constrains disclosure. The original field
                 // remains the sole source of authorship evidence.
                 if projected.label != value.label {
-                    let conf = self
-                        .reader
-                        .resolve(&projected.label)
-                        .map_err(|_| Refusal::Refused)?;
-                    let actual = self
-                        .reader
-                        .resolve(&value.label)
-                        .map_err(|_| Refusal::Refused)?;
+                    let conf = self.reader.resolve(&projected.label)?;
+                    let actual = self.reader.resolve(&value.label)?;
                     let label = commonfabric_core_kernel::FactoredLabel::new(
                         commonfabric_core_kernel::Label {
                             confidentiality: conf.confidentiality().to_vec(),
@@ -692,16 +675,15 @@ impl Projection<'_> {
                         },
                         conf.exchange_units().to_vec(),
                     )
-                    .map_err(|_| Refusal::Refused)?;
-                    value.label = self.reader.intern(label).map_err(|_| Refusal::Refused)?;
+                    .map_err(|_| Refusal::Unavailable)?;
+                    value.label = self.reader.intern(label)?;
                 }
-                if (!binding.shape.fields[&remote].optional
-                    && matches!(*value.value, Value::Undefined))
-                    || !cfc::readable(&value, self.clearance, self.reader)
-                        .map_err(|_| Refusal::Refused)?
+                if !binding.shape.fields[&remote].optional
+                    && matches!(*value.value, Value::Undefined)
                 {
-                    return Err(Refusal::Refused);
+                    return Err(Refusal::Unavailable);
                 }
+                cfc::require_read(&value, self.clearance, self.reader)?;
                 Ok((local.0, value))
             })
             .collect::<Result<_, _>>()?;

@@ -764,6 +764,14 @@ impl Machine<'_, '_, '_> {
                                 .requires
                                 .get(&interface)
                                 .ok_or_else(Failure::invalid_plan)?;
+                            let name = || {
+                                if kind == LibraryOpId::MEMBER_WINDOW {
+                                    contract.outputs.get(&field).map(|o| &o.name.current)
+                                } else {
+                                    let query = contract.queries.get(&ExportQueryId(field.0));
+                                    query.map(|q| &q.name.current)
+                                }
+                            };
                             let budget = self.fuel.remaining();
                             let mut remaining = budget;
                             let result = if let Some(Ok(source)) = source {
@@ -791,18 +799,11 @@ impl Machine<'_, '_, '_> {
                                     // An instance without values has no queries either.
                                     // Another one names each query that it lacks.
                                     let slot = (handle, interface, window.then_some(field));
-                                    let name = if window {
-                                        contract.outputs.get(&field).map(|o| &o.name)
-                                    } else {
-                                        let query = contract.queries.get(&ExportQueryId(field.0));
-                                        query.map(|q| &q.name)
-                                    };
                                     let status = match source {
                                         Some(Err(status)) => Some(status),
                                         _ => world.member_unavailable.get(&slot),
                                     };
-                                    return self
-                                        .missing_member(status, name.map(|name| &name.current));
+                                    return self.missing_member(status, name());
                                 };
                                 crate::eval::member::window(
                                     array,
@@ -816,16 +817,11 @@ impl Machine<'_, '_, '_> {
                                 Ok(answer) => answer,
                                 Err(failed) => {
                                     // A run cannot go on without a label.
-                                    let label = failed
-                                        .label
-                                        .map_err(|_| Failure(Box::new(FailureKind::Policy)))?;
+                                    let label = failed.label?;
                                     if let Some(label) = label {
                                         self.use_label(&label)?;
                                     }
-                                    return Err(match failed.refusal {
-                                        crate::Refusal::Limit => Failure::limit(),
-                                        _ => Failure::read_refused(),
-                                    });
+                                    return Err(failed.refusal.into());
                                 }
                             };
                             self.use_label(&value.label)?;
@@ -837,7 +833,7 @@ impl Machine<'_, '_, '_> {
                                 self.use_label(&label)?;
                                 return Err(error);
                             }
-                            self.whole(&value)?;
+                            self.whole(&value, name())?;
                             return self.select(&value);
                         }
                     }
@@ -877,24 +873,16 @@ impl Machine<'_, '_, '_> {
                     world.withheld.read_member(&slot);
                     let plain = world.plain_members.contains(&slot);
                     self.overlay.reads.read_member(handle, plain);
+                    let contract = self.plan.interface.requires.get(&interface);
+                    let output = contract.and_then(|c| c.outputs.get(&field));
+                    let name = output.map(|output| &output.name.current);
                     let Some(mut value) = world.member_values.get(&slot).cloned() else {
-                        let contract = self.plan.interface.requires.get(&interface);
-                        let output = contract.and_then(|c| c.outputs.get(&field));
-                        return self.missing_member(
-                            world.member_unavailable.get(&slot),
-                            output.map(|output| &output.name.current),
-                        );
+                        return self.missing_member(world.member_unavailable.get(&slot), name);
                     };
                     self.use_label(&value.label)?;
-                    self.whole(&value)?;
+                    self.whole(&value, name)?;
                     if kind != LibraryOpId::MEMBER_VIEW {
-                        let output = &self
-                            .plan
-                            .interface
-                            .requires
-                            .get(&interface)
-                            .ok_or_else(Failure::invalid_plan)?
-                            .outputs[&field];
+                        let output = output.ok_or_else(Failure::invalid_plan)?;
                         self.check_integrity(output.ty.requires_integrity, &value.label)?;
                     }
                     if kind == LibraryOpId::MEMBER_VALUE || kind == LibraryOpId::MEMBER_VIEW {
@@ -1375,7 +1363,7 @@ impl Machine<'_, '_, '_> {
             RequireIntegrity { value, meets } => {
                 let meets = self.branch_arg(frame, *meets)?;
                 if *meets.value != Value::Bool(true) {
-                    return Err(Failure::read_refused());
+                    return Err(Failure::evidence());
                 }
                 let value = self.arg(frame, *value)?;
                 return Ok(Some(Slot::immutable(self.with_branch(value)?)));
@@ -1402,7 +1390,13 @@ impl Machine<'_, '_, '_> {
                         .world
                         .context
                         .get(value)
-                        .ok_or_else(Failure::policy_unavailable)?
+                        .ok_or_else(|| {
+                            if *value == ContextValue::SessionKey {
+                                Failure::evidence()
+                            } else {
+                                Failure::policy_unavailable()
+                            }
+                        })?
                         .clone();
                     if *value == ContextValue::Owner {
                         self.use_read_label(&datum.label)?;
@@ -1893,11 +1887,11 @@ impl Machine<'_, '_, '_> {
                         self.operand(&field.label)?;
                     }
                     *label = self.operation_label()?;
-                    if !self
+                    if let Access::Refused(denied) = self
                         .labels
-                        .can_access_id(self.environment.session.clearance(), label)?
+                        .check_read(self.environment.session.clearance(), label)?
                     {
-                        return Err(Failure::read_refused());
+                        return Err(Failure::denied(RunFault::ReadRefused, denied));
                     }
                     let reply = request
                         .reply(row, label)
@@ -2004,7 +1998,21 @@ impl Machine<'_, '_, '_> {
         self.allocate_value(&target)?;
         let label = self.operation_label()?;
         let target = Datum::new(target, label);
-        let instance = Value::Reference(Reference::Handle(self.created_id(site)?));
+        let id = self.created_id(site)?;
+        let id = if self.plan.sub_plans[&use_id].mode == SubPlanMode::NewSpace {
+            #[cfg(target_arch = "wasm32")]
+            return Err(Failure::unavailable());
+            #[cfg(not(target_arch = "wasm32"))]
+            self.environment
+                .world
+                .new_space
+                .as_ref()
+                .and_then(|allocate| allocate(use_id, id))
+                .ok_or(Failure::unavailable())?
+        } else {
+            id
+        };
+        let instance = Value::Reference(Reference::Handle(id));
         let label = self.operation_label()?;
         let instance = Datum::new(instance, label.clone());
         self.stage(

@@ -1444,7 +1444,7 @@ impl Live {
         target: commonfabric_core_store::instances::ExternalInstance,
         labels: &mut LabelDictionary,
     ) -> Result<(), crate::protocol::ReasonClass> {
-        use crate::protocol::ReasonClass::{Policy, Unavailable};
+        use crate::protocol::ReasonClass::Unavailable;
         let Some(image) = self.argument_image(directory, peer, reader, interface, target)? else {
             return Ok(());
         };
@@ -1461,7 +1461,10 @@ impl Live {
                 },
             )
             .ok_or(Unavailable)?;
-        let audience = labels.intern(image.audience.clone()).map_err(|_| Policy)?;
+        let audience = labels.intern(image.audience.clone()).map_err(|error| {
+            eprintln!("Cannot load the readers of a remote argument: {error:?}");
+            Unavailable
+        })?;
         let viewer = did(&peer.session.principal.0);
         host.world.instance_roles.insert(
             handle,
@@ -4237,7 +4240,6 @@ pub(super) struct Effects {
         Option<commonfabric_core_store::schema::Value>,
         commonfabric_core_kernel::FactoredLabel,
     )>,
-    pub issue_failure: Option<commonfabric_core_store::schema::outcome::ReasonClass>,
     pub external: BTreeMap<Id, commonfabric_core_store::instances::ExternalInstance>,
     pub basis: Vec<commonfabric_core_store::log::RemoteBasisEntry>,
     pub removed_owners: Vec<Id>,
@@ -4900,11 +4902,7 @@ impl Child {
             &mut bindings,
             actor,
             classes,
-            |classes, label| {
-                classes
-                    .stage_class(label)
-                    .map_err(|_| crate::protocol::ReasonClass::Policy.into())
-            },
+            |classes, label| classes.stage_class(label).map_err(Into::into),
         )
         .ok()?;
         // DATA-32 admits first rows only in public lists with public fields.
@@ -4980,19 +4978,24 @@ pub(super) fn capture(
     origins: &pattern::Origins,
     labels: &mut LabelDictionary,
     class: impl Fn(&commonfabric_core_kernel::FactoredLabel) -> Option<u32>,
-) -> HostResult<Child> {
+) -> Result<Child, pattern::CaptureError> {
+    use pattern::CaptureError;
     let Change::CreateInstance { target, instance } = &entry.change else {
-        return Err("Missing application".into());
+        return Err(CaptureError::fault("Missing application"));
     };
     let Value::Reference(Reference::Pattern { use_id, bindings }) = &*target.value else {
-        return Err("Missing configuration".into());
+        return Err(CaptureError::fault("Missing configuration"));
     };
     let commonfabric_core_exec::runtime::Destination::Instance(site) = entry.destination else {
-        return Err("Missing creation site".into());
+        return Err(CaptureError::fault("Missing creation site"));
     };
-    let site = installed.plan.sub_plans.get(&site).ok_or("Missing site")?;
+    let site = installed
+        .plan
+        .sub_plans
+        .get(&site)
+        .ok_or_else(|| CaptureError::fault("Missing site"))?;
     let SubPlanTarget::Reference { interface } = site.target else {
-        return Err("Static target".into());
+        return Err(CaptureError::fault("Static target"));
     };
     // The creator supplies the inputs of its contract. The reference has the others.
     let supplied = &installed.plan.interface.requires[&interface].inputs;
@@ -5000,11 +5003,10 @@ pub(super) fn capture(
     let bound = bound.filter(|(input, _)| !supplied.contains_key(&ExportFieldId(input.0)));
     let own = (&**installed.plan, frame.instance);
     let origin = origins.find(*use_id, &bound.collect(), own);
-    let origin = origin.ok_or("Unknown configuration")?;
-    let host = Program::load(live, installed).ok_or("Missing host")?;
+    let origin = origin.ok_or(CaptureError::Invalid)?;
+    let host = Program::read(live, installed).map_err(CaptureError::fault)?;
     let mut patterns = pattern::Patterns::default();
-    let child = patterns.find(live, peer, &origin);
-    let child = child.ok_or("Unavailable configuration")?;
+    let child = patterns.resolve(live, peer, &origin)?;
     let child = child.declaration();
     let mut endpoints = BTreeMap::new();
     for (&input, v) in bindings {
@@ -5018,18 +5020,18 @@ pub(super) fn capture(
         if entry.bound_verbs.contains_key(&id) {
             continue;
         }
-        // `find` has checked the instances that the reference itself binds.
-        if !origin.bindings.contains_key(&input) && !patterns.fits(live, peer, &child, input, v) {
-            return Err("Unusable instance".into());
+        // `resolve` has checked the instances that the reference itself binds.
+        if !origin.bindings.contains_key(&input) {
+            patterns.fits(live, peer, &child, input, v)?;
         }
         let provider = live.instance_plan(peer, *id.as_bytes(), None);
-        endpoints.insert(id, provider.ok_or("Missing provider")?.hash);
+        endpoints.insert(id, provider.ok_or(CaptureError::Gone)?.hash);
     }
     let class = |shape: &_| -> HostResult<u32> {
         class(shape).ok_or_else(|| "Missing capture label".into())
     };
     if target.label != entry.label || instance.label != entry.label {
-        return Err("Inconsistent instance label".into());
+        return Err(CaptureError::fault("Inconsistent instance label"));
     }
     let captured = frame.capture(
         &host.declaration(),
@@ -5043,11 +5045,12 @@ pub(super) fn capture(
         label: class(
             labels
                 .resolve(&instance.label)
-                .map_err(|_| "Missing instance label")?,
-        )?,
+                .map_err(CaptureError::fault)?,
+        )
+        .map_err(CaptureError::fault)?,
         plan: child.plan.executable().clone(),
         instance: captured.instance,
-        places: places(&child, &captured.inputs)?,
+        places: places(&child, &captured.inputs).map_err(pattern::CaptureError::Fault)?,
         bindings: captured.inputs,
         rows: Default::default(),
         paths: paths(&child),

@@ -103,7 +103,7 @@ impl Recipient {
         for (id, label) in labels {
             if *id == 0 || !seen.insert(*id) || self.labels.get(id).is_some_and(|old| old != label)
             {
-                return Err(Refusal::Refused);
+                return Err(Refusal::InvalidInput);
             }
             self.labels.insert(*id, label.clone());
         }
@@ -114,7 +114,7 @@ impl Recipient {
     pub fn admit(&mut self, first: &CheckedFirst) -> Result<(), Refusal> {
         let (message, support, labels, _) = first.parts();
         if message.session != self.session {
-            return Err(Refusal::Refused);
+            return Err(Refusal::InvalidInput);
         }
         let mut next = self.clone();
         next.extend_labels(labels)?;
@@ -202,7 +202,7 @@ impl Recipient {
         if !self.subscriptions.contains_key(&subscription)
             || self.events.get(&id).is_some_and(|old| *old != subscription)
         {
-            return Err(Refusal::Refused);
+            return Err(Refusal::InvalidInput);
         }
         self.events.insert(id, subscription);
         Ok(())
@@ -212,7 +212,7 @@ impl Recipient {
     /// sequencer may retire it in the same batch or retain it server-side.
     pub fn retired(&mut self, event: &[u8], row: [u8; 32]) -> Result<(), Refusal> {
         if !self.events.contains_key(event) {
-            return Err(Refusal::Refused);
+            return Err(Refusal::InvalidInput);
         }
         self.retired.entry(event.to_vec()).or_default().insert(row);
         Ok(())
@@ -269,10 +269,13 @@ impl<'a> CheckedFrame<'a> {
         let mut touched = BTreeSet::new();
         for delta in &message.deltas {
             let sub = delta.subscription;
-            let state = next.subscriptions.get_mut(&sub).ok_or(Refusal::Refused)?;
-            let release = releases.get(&sub).ok_or(Refusal::Refused)?;
+            let state = next
+                .subscriptions
+                .get_mut(&sub)
+                .ok_or(Refusal::InvalidInput)?;
+            let release = releases.get(&sub).ok_or(Refusal::InvalidInput)?;
             if !named.insert(sub) {
-                return Err(Refusal::Refused);
+                return Err(Refusal::InvalidInput);
             }
             let Some(policy) = &delta.policy else {
                 // The recipient keeps its rows, and the policy that they were
@@ -283,30 +286,26 @@ impl<'a> CheckedFrame<'a> {
                     || release.session != &next.session
                     || release.policy != &state.policy
                 {
-                    return Err(Refusal::Refused);
+                    return Err(Refusal::InvalidInput);
                 }
                 for result in &delta.session {
-                    if !release.may_hold(result)? {
-                        return Err(cfc::Cause::Clearance.refused());
-                    }
+                    release.may_hold(result)?;
                 }
                 continue;
             };
             touched.insert(sub);
             let state = Arc::make_mut(state);
             if policy != release.policy {
-                return Err(Refusal::Refused);
+                return Err(Refusal::InvalidInput);
             }
             if let Some(window) = &delta.window {
                 if delta.request_id.is_none() {
-                    return Err(Refusal::Refused);
+                    return Err(Refusal::InvalidInput);
                 }
                 state.request.window = window.clone();
             }
             for result in &delta.session {
-                if !release.may_hold(result)? {
-                    return Err(cfc::Cause::Clearance.refused());
-                }
+                release.may_hold(result)?;
             }
             if let Some(edits) = views.get(&sub) {
                 views::apply(Arc::make_mut(&mut state.views), edits)?;
@@ -321,7 +320,7 @@ impl<'a> CheckedFrame<'a> {
                             .get(&id)
                             .is_some_and(|old| old.relation != row.relation)
                         {
-                            return Err(Refusal::Refused);
+                            return Err(Refusal::InvalidInput);
                         }
                         if matches!(edit, RowEdit::PutSupport(_)) {
                             state.support.insert(id);
@@ -337,14 +336,14 @@ impl<'a> CheckedFrame<'a> {
                             .remove(id)
                             .is_none_or(|old| old.relation != *relation)
                         {
-                            return Err(Refusal::Refused);
+                            return Err(Refusal::InvalidInput);
                         }
                         state.support.remove(id);
                         *id
                     }
                 };
                 if !edited.insert(id) {
-                    return Err(Refusal::Refused);
+                    return Err(Refusal::InvalidInput);
                 }
             }
         }
@@ -353,9 +352,12 @@ impl<'a> CheckedFrame<'a> {
         }
         let mut settled = BTreeSet::new();
         for settlement in &message.settlements {
-            let sub = *next.events.get(&settlement.id).ok_or(Refusal::Refused)?;
+            let sub = *next
+                .events
+                .get(&settlement.id)
+                .ok_or(Refusal::InvalidInput)?;
             if !settled.insert(&settlement.id) {
-                return Err(Refusal::Refused);
+                return Err(Refusal::InvalidInput);
             }
             if settlement.outcome != Outcome::Busy {
                 next.events.remove(&settlement.id);
@@ -368,14 +370,14 @@ impl<'a> CheckedFrame<'a> {
                     || !ids.insert(allocation.confirmed)
                     || !sites.insert((allocation.site, allocation.ordinal))
                 {
-                    return Err(Refusal::Refused);
+                    return Err(Refusal::InvalidInput);
                 }
                 if !retired.remove(&allocation.confirmed) {
                     if !next.subscriptions[&sub]
                         .rows
                         .contains_key(&allocation.confirmed)
                     {
-                        return Err(Refusal::Refused);
+                        return Err(Refusal::InvalidInput);
                     }
                     touched.insert(sub);
                 }
@@ -388,13 +390,17 @@ impl<'a> CheckedFrame<'a> {
             .map(|(id, l)| (*id, l.clone()))
             .collect::<Vec<_>>();
         for sub in touched {
-            let state = Arc::make_mut(next.subscriptions.get_mut(&sub).ok_or(Refusal::Refused)?);
-            let release = releases.get(&sub).ok_or(Refusal::Refused)?;
+            let state = Arc::make_mut(
+                next.subscriptions
+                    .get_mut(&sub)
+                    .ok_or(Refusal::InvalidInput)?,
+            );
+            let release = releases.get(&sub).ok_or(Refusal::InvalidInput)?;
             if release.session != &next.session
                 || state.request.plan != release.plan.hash()
                 || !release.policy.succeeds(&state.policy)
             {
-                return Err(Refusal::Refused);
+                return Err(Refusal::InvalidInput);
             }
             release.rows(
                 &state.request,
@@ -418,7 +424,7 @@ impl<'a> CheckedFrame<'a> {
 
 fn check_table(labels: &[(u32, Label)], used: &BTreeSet<u32>) -> Result<(), Refusal> {
     if labels.iter().any(|(id, _)| !used.contains(id)) {
-        return Err(Refusal::Refused);
+        return Err(Refusal::InvalidInput);
     }
     Ok(())
 }
@@ -441,16 +447,9 @@ fn check_existence(
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
     let base = cfc::row_membership(world, key, labels)?;
-    let existence = labels
-        .join_ids(&base, stored)
-        .map_err(|_| Refusal::Refused)?;
+    let existence = labels.join_ids(&base, stored)?;
     for clearance in clearances {
-        if !labels
-            .can_access_id(clearance, &existence)
-            .map_err(|_| Refusal::Refused)?
-        {
-            return Err(cfc::Cause::Clearance.refused());
-        }
+        Refusal::checked(labels.check_read(clearance, &existence)?)?;
     }
     Ok(())
 }
@@ -472,13 +471,14 @@ fn check_field(
         let ty = &plan.relations[&relation].fields[&field].ty;
         cfc::project_field(world, column, ty, stored, labels)?
     } else {
-        let declared = world.field_labels.get(&column).ok_or(Refusal::Refused)?;
+        let declared = world
+            .field_labels
+            .get(&column)
+            .ok_or(Refusal::InvalidInput)?;
         Datum::new(Value::Undefined, declared.clone())
     };
     for clearance in clearances {
-        if !cfc::readable(&value, clearance, labels).map_err(|_| Refusal::Refused)? {
-            return Err(cfc::Cause::Clearance.refused());
-        }
+        cfc::require_read(&value, clearance, labels)?;
     }
     Ok(())
 }
@@ -525,13 +525,13 @@ impl Admission<'_> {
             None => None,
             Some(0) => Some(self.labels.public()),
             Some(id) => {
-                let label = (self.class)(id).ok_or(Refusal::Refused)?;
-                Some(self.labels.intern(label).map_err(|_| Refusal::Refused)?)
+                let label = (self.class)(id).ok_or(Refusal::InvalidInput)?;
+                Some(self.labels.intern(label)?)
             }
         };
         let clearances = [&self.clearances[0], &self.clearances[1]];
         let Some(field) = field else {
-            let stored = label.ok_or(Refusal::Refused)?;
+            let stored = label.ok_or(Refusal::InvalidInput)?;
             let id = Id::from_bytes([0; 32]);
             let key = RowKey { relation, id };
             return check_existence(&self.declared, &key, &stored, clearances, &mut self.labels);
@@ -562,13 +562,11 @@ impl Release<'_> {
     ) -> Result<Admission<'a>, Refusal> {
         let plan = self.plan.executable();
         let mut labels = LabelDictionary::new();
-        labels
-            .advance_positions(self.policy.position)
-            .map_err(|_| Refusal::Refused)?;
+        labels.advance_positions(self.policy.position)?;
         let mut classes = PlanTable::new();
         for &id in self.policy.bindings.values().filter(|&&id| id != 0) {
-            let label = class(id).ok_or(Refusal::Refused)?;
-            let label = labels.intern(label).map_err(|_| Refusal::Refused)?;
+            let label = class(id).ok_or(Refusal::Unavailable)?;
+            let label = labels.intern(label)?;
             classes.insert(id, label);
         }
         let mut declared = World::default();
@@ -586,26 +584,17 @@ impl Release<'_> {
 
     /// Whether the session may read each value that its event left in its tab,
     /// and show it.
-    pub fn may_hold(&self, result: &SessionResult) -> Result<bool, Refusal> {
+    pub fn may_hold(&self, result: &SessionResult) -> Result<(), Refusal> {
         let mut dictionary = LabelDictionary::new();
-        dictionary
-            .advance_positions(self.policy.position)
-            .map_err(|_| Refusal::Refused)?;
+        dictionary.advance_positions(self.policy.position)?;
         let (viewer, display) = self.policy.session(self.session, 0, &dictionary)?;
         for label in result.changes.labels() {
-            let label = dictionary
-                .intern(label.clone())
-                .map_err(|_| Refusal::Refused)?;
+            let label = dictionary.intern(label.clone())?;
             for clearance in [viewer.clearance(), &display] {
-                if !dictionary
-                    .can_access_id(clearance, &label)
-                    .map_err(|_| Refusal::Refused)?
-                {
-                    return Ok(false);
-                }
+                Refusal::checked(dictionary.check_read(clearance, &label)?)?;
             }
         }
-        Ok(true)
+        Ok(())
     }
 
     pub fn first<'a>(
@@ -639,7 +628,7 @@ impl Release<'_> {
             || &message.policy != self.policy
             || &message.session != self.session
         {
-            return Err(Refusal::Refused);
+            return Err(Refusal::InvalidInput);
         }
         let mut used = BTreeSet::new();
         let ids = support.iter().map(|r| r.row.id).collect();
@@ -678,17 +667,13 @@ impl Release<'_> {
     ) -> Result<(), Refusal> {
         let policy = self.policy;
         let mut dictionary = LabelDictionary::new();
-        dictionary
-            .advance_positions(policy.position)
-            .map_err(|_| Refusal::Refused)?;
+        dictionary.advance_positions(policy.position)?;
         let (viewer, display) = policy.session(self.session, 0, &dictionary)?;
         let mut classes = PlanTable::new();
         for (id, label) in labels {
-            let resolved = dictionary
-                .intern(label.clone())
-                .map_err(|_| Refusal::Refused)?;
+            let resolved = dictionary.intern(label.clone())?;
             if *id == 0 || classes.insert(*id, resolved).is_some() {
-                return Err(Refusal::Refused);
+                return Err(Refusal::InvalidInput);
             }
         }
         let plan = self.plan.executable();
@@ -699,21 +684,21 @@ impl Release<'_> {
             let relation = plan
                 .relations
                 .get(&entry.relation)
-                .ok_or(Refusal::Refused)?;
+                .ok_or(Refusal::InvalidInput)?;
             let partition = match relation.scope {
                 Scope::PerSpace => 0,
                 Scope::PerUser => policy.partition,
-                Scope::PerSession => return Err(Refusal::Refused),
+                Scope::PerSession => return Err(Refusal::InvalidInput),
             };
             if row.partition != partition || entry.expired(policy.time) {
-                return Err(Refusal::Refused);
+                return Err(Refusal::InvalidInput);
             }
             used.insert(row.labels.existence);
             for id in row.fields.keys().chain(row.field_labels.keys()) {
                 used.insert(*row.field_labels.get(id).unwrap_or(&row.labels.derived));
             }
             if !portable_header(row) {
-                return Err(Refusal::Refused);
+                return Err(Refusal::InvalidInput);
             }
         }
         let mut world = materialize_with(
@@ -792,18 +777,9 @@ impl Release<'_> {
         for output in delivered.values() {
             for clearance in [sub.session.clearance(), &sub.display] {
                 let existence = output.as_ref().map_or_else(|f| &f.label, |o| &o.existence);
-                if !dictionary
-                    .can_access_id(clearance, existence)
-                    .map_err(|_| Refusal::Refused)?
-                {
-                    return Err(cfc::Cause::Clearance.refused());
-                }
+                Refusal::checked(dictionary.check_read(clearance, existence)?)?;
                 for row in output.iter().flat_map(|o| &o.rows) {
-                    if !cfc::readable(&row.record, clearance, &mut dictionary)
-                        .map_err(|_| Refusal::Refused)?
-                    {
-                        return Err(cfc::Cause::Clearance.refused());
-                    }
+                    cfc::require_read(&row.record, clearance, &mut dictionary)?;
                 }
             }
         }
@@ -900,7 +876,7 @@ fn presence_requirements(
     def: &FieldDef,
 ) -> Result<Vec<commonfabric_core_kernel::IntegrityPattern>, Refusal> {
     if relation.authorized_writers.is_some() {
-        return Err(Refusal::Refused);
+        return Err(Refusal::InvalidInput);
     }
     let mut required = Vec::new();
     for id in [
@@ -913,14 +889,14 @@ fn presence_requirements(
     .into_iter()
     .flatten()
     {
-        let declaration = policies.get(&id).ok_or(Refusal::Refused)?;
+        let declaration = policies.get(&id).ok_or(Refusal::InvalidInput)?;
         if declaration.authorized_writers.is_some() {
-            return Err(Refusal::Refused);
+            return Err(Refusal::InvalidInput);
         }
         if let Some(patterns) = policy.floors.get(&id).filter(|p| !p.is_empty()) {
             required.extend_from_slice(patterns);
         } else if declaration.integrity != IntegrityExpr::None {
-            return Err(Refusal::Refused);
+            return Err(Refusal::InvalidInput);
         }
     }
     Ok(required)
@@ -938,13 +914,15 @@ impl Release<'_> {
         labels: &mut LabelDictionary,
     ) -> Result<presence::Grant, Refusal> {
         let plan = self.plan;
-        let role = self.policy.viewer_role.ok_or(Refusal::Refused)?.min(cap);
+        let role = self
+            .policy
+            .viewer_role
+            .ok_or(Refusal::InvalidInput)?
+            .min(cap);
         let def = &plan.relations[&field.relation].fields[&field.field];
         let label = presence::declared(world, field)?;
         let declared = views::portable(labels, label)?;
-        let mut readable = labels
-            .can_access_id(display, label)
-            .map_err(|_| Refusal::Refused)?;
+        let mut readable = labels.can_access_id(display, label)?;
         if def.storage == StorageClass::CollaborativeText {
             readable &= self.policy.inputs.iter().any(|(input, binding)| {
                 binding == field && world.may_receive_presence(labels, display, *input)
@@ -958,7 +936,7 @@ impl Release<'_> {
             .into_iter()
             .flatten()
         {
-            let ceiling = world.policies.get(&id).ok_or(Refusal::Refused)?;
+            let ceiling = world.policies.get(&id).ok_or(Refusal::InvalidInput)?;
             grant.ceilings.push(views::portable(labels, ceiling)?);
         }
         Ok(grant)
@@ -977,7 +955,7 @@ impl Recipient {
     ) -> Result<Vec<(FieldUse, presence::Grant)>, Refusal> {
         let sub = self.subscriptions.get(&id).ok_or(Refusal::Missing)?;
         if plan.hash() != sub.request.plan {
-            return Err(Refusal::Refused);
+            return Err(Refusal::InvalidInput);
         }
         let fields = presence::fields(plan, &sub.policy, sub.request.view);
         if fields.is_empty() {
@@ -986,10 +964,7 @@ impl Recipient {
         let mut labels = LabelDictionary::default();
         let mut classes = PlanTable::new();
         for (&key, label) in &self.labels {
-            classes.insert(
-                key,
-                labels.intern(label.clone()).map_err(|_| Refusal::Refused)?,
-            );
+            classes.insert(key, labels.intern(label.clone())?);
         }
         let world = materialize_with(
             &sub.policy,
@@ -1060,9 +1035,9 @@ mod presence_tests {
             let mut policy = BrowserPolicy::default();
             let check =
                 |policy: &BrowserPolicy| presence_requirements(&policies, policy, &relation, &def);
-            assert_eq!(check(&policy), Err(Refusal::Refused));
+            assert_eq!(check(&policy), Err(Refusal::InvalidInput));
             policy.floors.insert(id, vec![]);
-            assert_eq!(check(&policy), Err(Refusal::Refused));
+            assert_eq!(check(&policy), Err(Refusal::InvalidInput));
             policy.floors.insert(id, vec![by.clone()]);
             assert_eq!(check(&policy), Ok(vec![by.clone()]));
         }
@@ -1074,13 +1049,13 @@ mod presence_tests {
         });
         assert_eq!(
             presence_requirements(&policies, &policy, &relation, &def),
-            Err(Refusal::Refused)
+            Err(Refusal::InvalidInput)
         );
         relation.declared_floor = None;
         relation.authorized_writers = Some(id);
         assert_eq!(
             presence_requirements(&policies, &policy, &relation, &def),
-            Err(Refusal::Refused)
+            Err(Refusal::InvalidInput)
         );
     }
 }

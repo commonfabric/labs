@@ -335,7 +335,7 @@ fn c1_interactions() {
 #[test]
 fn call_18_restore_evidence_and_settled_stale_render() {
     use commonfabric_core_protocol::{
-        outcome::{Disposition, Outcome, Reason, ReasonClass},
+        outcome::{Disposition, Outcome, ReasonClass, ReceivedReason},
         outcome_query::{RestoreGeneration, Settled, SettledState},
     };
     let reply = |state| Settled {
@@ -355,7 +355,7 @@ fn call_18_restore_evidence_and_settled_stale_render() {
         request: None,
         generation: 5,
         disposition: Disposition::Refused {
-            reason: Reason::new(ReasonClass::StaleRender),
+            reason: ReceivedReason::plain(ReasonClass::StaleRender),
         },
         not_kept: vec![],
         observation: None,

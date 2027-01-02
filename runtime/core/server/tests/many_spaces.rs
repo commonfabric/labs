@@ -272,7 +272,7 @@ impl Core for Fixture {
                     matches!(observation.result,Err(f) if matches!(f.value,RunFault::FuelExhausted))
                 );
                 overlay.commit_decision =
-                    EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
+                    EventOutcome::Refused(RefusalReason::from(ReasonClass::Budget));
             }
             SEED => overlay.upserts.push((SUMMARY, summary(space))),
             PANIC => panic!("injected handler failure"),
@@ -802,7 +802,7 @@ fn noisy_rounds(runtime: &SpaceRuntime<Fixture>, samples: &mut [Vec<Duration>], 
                 let receipt = receive(reply);
                 assert_eq!(
                     receipt.outcome,
-                    EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget))
+                    EventOutcome::Refused(RefusalReason::from(ReasonClass::Budget))
                 );
                 if matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                     flood.push_back(submit());

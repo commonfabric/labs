@@ -613,7 +613,7 @@ impl Stage {
             if self.has_stored(&control, Duration::from_secs(1)).await {
                 return Ok(match self.rule_error(output).await.as_deref() {
                     None => Shown(Json::Null),
-                    Some("policy") => Refused(ReasonClass::Policy),
+                    Some("label") => Refused(ReasonClass::Label),
                     Some(other) => return Err(format!("the rule failed with {other}")),
                 });
             }
@@ -745,7 +745,7 @@ impl Stage {
                 let mut message = session.next().await;
                 if let ServerMessage::Refusal(refusal) = &message {
                     let refused = Refused(match refusal.reason {
-                        Refusal::Refused => ReasonClass::Policy,
+                        Refusal::Refused => ReasonClass::Label,
                         Refusal::NotFound | Refusal::NoView => ReasonClass::NotFound,
                         Refusal::Busy { .. } | Refusal::NotSupported | Refusal::Unavailable => {
                             ReasonClass::Unavailable

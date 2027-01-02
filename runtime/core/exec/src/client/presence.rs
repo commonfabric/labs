@@ -74,7 +74,7 @@ pub(super) fn declared<'a>(world: &'a World, field: &FieldUse) -> Result<&'a Tim
     world
         .field_labels
         .get(&(field.relation, field.field))
-        .ok_or(Refusal::Refused)
+        .ok_or(Refusal::Unavailable)
 }
 
 /// Field reads in the mounted template tree, including nested lists.
@@ -281,7 +281,7 @@ mod tests {
         };
         assert!(matches!(
             declared(&World::default(), &field),
-            Err(Refusal::Refused)
+            Err(Refusal::Unavailable)
         ));
     }
 

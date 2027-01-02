@@ -5,22 +5,37 @@ use crate::{Refusal, cfc, client, eval::Evaluator};
 use commonfabric_core_ir::plan::{HandlerId, Scope};
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
 use commonfabric_core_store::schema::outcome::{
-    Detail, Disposition, Minted, Positions, Reason, ReasonClass, Shown,
+    Disposition, Minted, Positions, Reason, ReasonClass, Shown,
 };
 
 fn refuse(class: ReasonClass) -> Disposition {
-    Disposition::Refused {
-        reason: Reason::new(class),
+    match Reason::from_class(class) {
+        Some(reason) => Disposition::Refused { reason },
+        None => Disposition::Fault,
     }
 }
 
-impl From<Refusal> for ReasonClass {
-    fn from(error: Refusal) -> Self {
-        match error {
-            Refusal::Missing => ReasonClass::NotFound,
-            Refusal::InvalidInput => ReasonClass::Invalid,
-            Refusal::Limit => ReasonClass::Budget,
-            Refusal::Refused => ReasonClass::Policy,
+impl Refusal {
+    /// Only an invocation exposes the reason to the person who ran it.
+    pub fn disposition(self) -> Disposition {
+        match self {
+            Self::Missing => refuse(ReasonClass::NotFound),
+            Self::InvalidInput => refuse(ReasonClass::Invalid),
+            Self::Limit => refuse(ReasonClass::Budget),
+            Self::Observed(reason) => Disposition::Refused { reason: *reason },
+            Self::Denied(denied) => Disposition::Refused {
+                reason: Reason::label(denied, None),
+            },
+            Self::Fault(cause) => {
+                eprintln!("Cannot execute the handler: {cause:?}");
+                Disposition::Fault
+            }
+            Self::Unsupported => refuse(ReasonClass::Unsupported(
+                commonfabric_core_store::schema::outcome::Unsupported::Call,
+            )),
+            Self::Evidence => refuse(ReasonClass::Evidence),
+            Self::Handler => refuse(ReasonClass::Handler),
+            Self::Unavailable => refuse(ReasonClass::Unavailable),
         }
     }
 }
@@ -77,55 +92,70 @@ impl Evaluator<'_> {
         }
         // State arguments are supplied by the installation. A caller cannot
         // invoke a library with another principal's private binding.
-        if args
-            .iter()
-            .skip(1)
-            .any(|input| cfc::readable(input, self.session.clearance(), labels) != Ok(true))
-        {
-            return Err(refuse(ReasonClass::NotFound));
+        for input in args.iter().skip(1) {
+            if let Err(refusal) = cfc::require_read(input, self.session.clearance(), labels) {
+                if let Refusal::Denied(denied) = &refusal
+                    && !labels
+                        .can_access_id(viewer, denied.value())
+                        .map_err(|fault| Refusal::from(fault).disposition())?
+                {
+                    return Err(Disposition::Undisclosed);
+                }
+                return Err(refusal.disposition());
+            }
         }
         let run = self
             .trace_handler(handler, args, ingress, labels, budget)
-            .map_err(|error| refuse(error.into()))?;
+            .map_err(Refusal::disposition)?;
         observe(&run, labels);
-        let disclosed = labels.can_access_id(viewer, &run.branch_label) == Ok(true);
+        let disclosed = labels
+            .can_access_id(viewer, &run.branch_label)
+            .map_err(|fault| Refusal::from(fault).disposition())?;
         let result = match &run.result {
             Ok(value) => value,
             Err(error) => {
                 if !disclosed {
                     return Err(Disposition::Undisclosed);
                 }
-                if labels.can_access_id(viewer, &error.label) != Ok(true) {
-                    if matches!(error.fault, RunFault::FailedAssertion(_)) {
-                        return Err(refuse(ReasonClass::Handler));
-                    }
+                if !labels
+                    .can_access_id(viewer, &error.label)
+                    .map_err(|fault| Refusal::from(fault).disposition())?
+                {
                     return Err(Disposition::Undisclosed);
+                }
+                if let Some(reason) = &error.reason {
+                    return Err(Disposition::Refused {
+                        reason: reason.clone(),
+                    });
                 }
                 return Err(match &error.fault {
                     RunFault::FailedAssertion(message) => Disposition::Refused {
-                        reason: Reason::detailed(Detail::Handler(message.to_utf16())),
+                        reason: Reason::message(message.to_utf16()),
                     },
-                    RunFault::MissingRow | RunFault::ReadRefused => refuse(ReasonClass::NotFound),
+                    RunFault::MissingRow => refuse(ReasonClass::NotFound),
+                    RunFault::ReadRefused => Refusal::Unavailable.disposition(),
+                    fault if fault.is_computation() => refuse(ReasonClass::Handler),
                     RunFault::FuelExhausted | RunFault::CallDepth | RunFault::ResourceLimit => {
                         match run.bound {
                             Some((limit, value)) => Disposition::Refused {
-                                reason: Reason::detailed(Detail::Limit { limit, value }),
+                                reason: Reason::limited(limit, value),
                             },
                             None => refuse(ReasonClass::Budget),
                         }
                     }
-                    RunFault::PolicyUnavailable | RunFault::WriteRefused(_) => {
-                        refuse(ReasonClass::Policy)
+                    RunFault::WriteRefused(_) => refuse(ReasonClass::Evidence),
+                    fault => {
+                        eprintln!("Handler execution failed: {fault:?}");
+                        Disposition::Fault
                     }
-                    _ => Disposition::Fault,
                 });
             }
         };
         // Admission uses the authenticated execution clearance. The caller's
         // display clearance is a separate check on each part of the receipt.
-        if cfc::event_admitted(&run, self.session.clearance(), labels).is_err() {
+        if let Err(error) = cfc::event_admitted(&run, self.session.clearance(), labels) {
             return Err(if disclosed {
-                refuse(ReasonClass::Policy)
+                error.disposition()
             } else {
                 Disposition::Undisclosed
             });
@@ -143,9 +173,9 @@ impl Evaluator<'_> {
                     self.session.clearance(),
                     labels,
                 )
-                .map_err(|_| {
+                .map_err(|error| {
                     if disclosed {
-                        refuse(ReasonClass::Policy)
+                        error.disposition()
                     } else {
                         Disposition::Undisclosed
                     }

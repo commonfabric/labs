@@ -26,6 +26,21 @@ pub(super) struct Failure {
 }
 
 impl Failure {
+    fn name(&self) -> &'static str {
+        match self.variant {
+            Refusal::Denied(_) => "Denied",
+            Refusal::Observed(_) => "Observed",
+            Refusal::Fault(_) => "Fault",
+            Refusal::InvalidInput => "InvalidInput",
+            Refusal::Limit => "Limit",
+            Refusal::Missing => "Missing",
+            Refusal::Evidence => "Evidence",
+            Refusal::Unsupported => "Unsupported",
+            Refusal::Unavailable => "Unavailable",
+            Refusal::Handler => "Handler",
+        }
+    }
+
     pub fn new(step: &'static str, variant: Refusal) -> Self {
         Self {
             phase: None,
@@ -67,7 +82,7 @@ pub(super) fn names_limit(error: &(dyn Error + 'static)) -> bool {
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} refused ({:?})", self.step, self.variant)
+        write!(f, "{} refused ({})", self.step, self.name())
     }
 }
 
@@ -83,7 +98,7 @@ fn diagnostic(
     let failure = error.downcast_ref::<Failure>();
     let phase = failure.and_then(|f| f.phase).unwrap_or(phase);
     let step = failure.map_or(step, |f| f.step);
-    let variant = failure.map_or_else(|| "HostError".into(), |f| format!("{:?}", f.variant));
+    let variant = failure.map_or("HostError", Failure::name);
     let view = failure
         .and_then(|f| f.view)
         .or(view)
@@ -263,10 +278,10 @@ mod tests {
                 error,
             )
         };
-        let failure = Failure::new("pack", Refusal::Refused).at("projection", ViewId(1));
+        let failure = Failure::new("pack", Refusal::Unavailable).at("projection", ViewId(1));
         assert_eq!(
             describe(&failure),
-            "Execution refused phase=projection step=pack plan=abababababab view=1 error=Refused"
+            "Execution refused phase=projection step=pack plan=abababababab view=1 error=Unavailable"
         );
         let limited = |visible| {
             Failure::new("read_view", Refusal::Limit)

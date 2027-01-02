@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use commonfabric_core_exec::{
     Value,
-    cfc::Access,
+    cfc::Stored,
     client::BrowserCore,
     render::{Change, InstanceRef},
     streams::*,
@@ -54,7 +54,7 @@ fn target(subscription: u32) -> StreamTarget {
 
 fn clearance(position: MemoPosition) -> (Clearance, Clearance) {
     let facts = secret().confidentiality.remove(0);
-    Access {
+    Stored {
         display: facts.clone(),
         facts,
         ..Default::default()
@@ -73,7 +73,7 @@ struct Sessions {
 impl Sessions {
     fn new() -> Self {
         let (viewer, display) = clearance(MemoPosition::default());
-        let (denied, screen) = Access::default().clearances(0, MemoPosition::default());
+        let (denied, screen) = Stored::default().clearances(0, MemoPosition::default());
         Self {
             access: [
                 (1, (viewer.clone(), display.clone())),
@@ -326,7 +326,7 @@ fn a_grant_change_fences_stale_clearances_and_resets_only_cleared_mounts() {
     sessions.turn(|d| assert_eq!(streams.chunk(ID, b"b", &secret(), d), None));
     sessions
         .access
-        .insert(1, Access::default().clearances(0, next));
+        .insert(1, Stored::default().clearances(0, next));
     sessions.turn(|d| {
         streams.mount(ID, target(1), d).unwrap();
         assert_eq!(streams.chunk(ID, b"c", &secret(), d), None);

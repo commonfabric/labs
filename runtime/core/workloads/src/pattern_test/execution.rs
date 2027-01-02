@@ -37,6 +37,13 @@ use commonfabric_core_store::{
 /// Starts the failure of a view with a declaration that no style can hold.
 pub(super) const REFUSED_STYLE: &str = "a style holds a refused declaration:";
 
+fn refusal_message(what: &str, error: Refusal) -> String {
+    match error.disposition() {
+        Disposition::Refused { reason } => format!("{what} refused: {}", reason.class().name()),
+        _ => format!("{what} failed"),
+    }
+}
+
 /// Returns a refused declaration that a computed style on the page of `view`
 /// holds. A style in a branch that is not shown does not count.
 fn refused_style(
@@ -245,7 +252,7 @@ impl RowProjection<'_> {
             self.labels,
             &selected,
         )
-        .map_err(debug)?;
+        .map_err(|error| refusal_message("field", error))?;
         let mut values = PlanTable::new();
         for (&id, field) in &row.fields {
             let ty = &relation.fields[&FieldId(id)].ty;
@@ -1022,6 +1029,15 @@ impl Runner<'_> {
                     }
                 }
             } else {
+                if matches!(output, Err(Refusal::Unavailable))
+                    && let Some(failure) = counters.take_failure()
+                    && self
+                        .labels
+                        .can_access_id(snap.session.clearance(), &failure.label)?
+                    && self.labels.can_access_id(&snap.display, &failure.label)?
+                {
+                    return Err(Refusal::Handler);
+                }
                 output?
             };
             for row in &mut output.rows {
@@ -1047,7 +1063,7 @@ impl Runner<'_> {
                 window: Default::default(),
             };
             // The renderer selects the active arms and list windows at this snapshot.
-            views::walk(&plan, &request, read).map_err(|e| format!("projection refused: {e:?}"))?;
+            views::walk(&plan, &request, read).map_err(|e| refusal_message("projection", e))?;
             let mut evaluator = snapshot();
             evaluator.query_bindings = Some(&inputs);
             if let Err(error) = views::check(
@@ -1060,13 +1076,13 @@ impl Runner<'_> {
                 let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
                 return Err(match refused_style(&plan, &delivered, view) {
                     Some(declaration) => format!("{REFUSED_STYLE} `{declaration}`"),
-                    None => format!("display refused: {error:?}"),
+                    None => refusal_message("display", error),
                 });
             }
         } else {
             read(view, None)
                 .map(drop)
-                .map_err(|e| format!("query refused: {e:?}"))?;
+                .map_err(|error| refusal_message("query", error))?;
         }
         views::restore(&plan, &image, &mut self.labels).map_err(debug)
     }
@@ -1860,7 +1876,8 @@ impl Runner<'_> {
                 (run.changes, d)
             }
             Err(d) => {
-                if d == Disposition::Fault
+                if (d == Disposition::Fault
+                    || matches!(&d, Disposition::Refused { reason } if reason.class() == ReasonClass::Handler && reason.detail().is_none()))
                     && let Ok(run) =
                         eval.trace_handler(handler, args, ingress, &mut self.labels, fuel)
                     && let Err(error) = run.result
@@ -1901,9 +1918,10 @@ impl Runner<'_> {
                 changes.clear();
                 disposition = refused(ReasonClass::Unsupported(Unsupported::Instance));
                 None
-            } else if let Ok((mut pending, state)) =
-                instance.stage_child(staged, &snap.world, &self.labels, &mut self.store)
-            {
+            } else {
+                let (mut pending, state) = instance
+                    .stage_child(staged, &snap.world, &self.labels, &mut self.store)
+                    .inspect_err(|_| self.store.0.admission_mut().release(&admission))?;
                 let prepared = pending
                     .prepare(&mut self.store, principal)
                     .map_err(debug)
@@ -1925,10 +1943,6 @@ impl Runner<'_> {
                         None
                     }
                 }
-            } else {
-                changes.clear();
-                disposition = refused(ReasonClass::Policy);
-                None
             }
         } else {
             None
@@ -2001,13 +2015,13 @@ impl Runner<'_> {
                         *id,
                         payload,
                         &snap.world,
-                        &self.labels,
+                        &mut self.labels,
                         self.space_id,
                     ) {
                         Ok(request) => request,
                         Err(reason) => {
                             self.store.0.admission_mut().release(&admission);
-                            return Ok(refused(reason));
+                            return Ok(reason.disposition());
                         }
                     };
                     let label = self.labels.join_ids(&label, &staged.label).map_err(debug)?;
@@ -2274,7 +2288,11 @@ impl Runner<'_> {
                     let name = rules::call(&plan, firing.rule);
                     self.rules.note(format!("the event of {name} was refused"));
                     let label = refusal.as_ref().ok_or("missing refusal label")?;
-                    Outcome::Failed(ReasonClass::Policy, class(label)?)
+                    let class_of_failure = match &disposition {
+                        Disposition::Refused { reason } => reason.class(),
+                        _ => ReasonClass::Unavailable,
+                    };
+                    Outcome::Failed(class_of_failure, class(label)?)
                 }
                 None => Outcome::Pending,
             };
@@ -2335,13 +2353,10 @@ impl Runner<'_> {
                 })
                 .map_err(debug)?
         {
-            use commonfabric_core_store::schema::outcome::{Detail, Limit};
+            use commonfabric_core_store::schema::outcome::Limit;
             self.rules.storage_full = true;
             return Ok(Disposition::Refused {
-                reason: Reason::detailed(Detail::Limit {
-                    limit: Limit::ValueBytes,
-                    value: binding::PERSONAL_BYTES,
-                }),
+                reason: Reason::limited(Limit::ValueBytes, binding::PERSONAL_BYTES),
             });
         }
         let mut sequencer = Sequencer::open(&mut self.store, Default::default()).map_err(debug)?;
@@ -2523,7 +2538,10 @@ impl Runner<'_> {
             }
         }
         if let Some(cause) = cause {
-            return Err(format!("fault: {cause}"));
+            if disposition == Disposition::Fault {
+                return Err(format!("fault: {cause}"));
+            }
+            self.handler_fault = Some(cause);
         }
         match &report.outcomes[0].1 {
             EventOutcome::Invocation { receipt, .. } => Ok(receipt.disposition.clone()),
@@ -2533,8 +2551,9 @@ impl Runner<'_> {
     }
 }
 pub(super) fn refused(class: ReasonClass) -> Disposition {
-    Disposition::Refused {
-        reason: Reason::new(class),
+    match Reason::from_class(class) {
+        Some(reason) => Disposition::Refused { reason },
+        None => Disposition::Fault,
     }
 }
 
@@ -2991,7 +3010,7 @@ export const check = test("guard a projection", t => {
     runner.step(&test.steps[0].action).unwrap();
     assert_eq!(
         runner.step(&test.steps[1].action).unwrap_err(),
-        "query refused: Refused"
+        "query refused: handler"
     );
 }
 
@@ -3042,7 +3061,7 @@ export const check = test("read a code", t => {
     // A viewer who may not read the code is told the same in both cases
     // (VIEW-83).
     let refused = [3, 4].map(|step| runner.step(&test.steps[step].action).unwrap_err());
-    assert_eq!(refused, ["query refused: Refused"; 2]);
+    assert_eq!(refused, ["query refused: label"; 2]);
     for step in [5, 6] {
         runner.step(&test.steps[step].action).unwrap();
     }
@@ -3168,7 +3187,7 @@ export const check = test("guard a page", t => {
     runner.step(&test.steps[0].action).unwrap();
     assert_eq!(
         runner.step(&test.steps[1].action).unwrap_err(),
-        "query refused: Refused"
+        "query refused: handler"
     );
 }
 
@@ -3653,7 +3672,7 @@ export const add = test("append", t => {
         runner.step(&step.action).unwrap();
     }
     let refusal = runner.step(&denied.action).unwrap_err();
-    assert_eq!(refusal, "query refused: Refused");
+    assert_eq!(refusal, "query refused: label");
     let snap = runner.snapshot(0, 0).unwrap();
     let source = runner.instances[0].source;
     let rows: Vec<_> = snap
@@ -3926,7 +3945,7 @@ export const notes = test("personal notes", t => {
                 field: FieldId(ids[name]),
             };
             assert!(snap.world.scoped_fields.remove(&address));
-            assert_eq!(project(&snap).unwrap_err(), "Refused");
+            assert_eq!(project(&snap).unwrap_err(), "field refused: unavailable");
             snap.world.scoped_fields.insert(address);
         }
     }
@@ -3986,7 +4005,10 @@ export const check = test("read stored check-ins", t => {
     for step in allowed {
         runner.step(&step.action).unwrap();
     }
-    assert_eq!(runner.step(&private_read.action).unwrap_err(), "Refused");
+    assert_eq!(
+        runner.step(&private_read.action).unwrap_err(),
+        "field refused: label"
+    );
 }
 
 #[cfg(test)]

@@ -341,7 +341,7 @@ fn t_label_33_a_home_cannot_speak_for_a_different_principal() {
             );
             assert_eq!(
                 evaluator.input(ID, &mut labels).unwrap_err(),
-                Refusal::Refused
+                Refusal::Evidence
             );
         }
     }
@@ -1212,7 +1212,7 @@ export const Page = pattern((s: PatternState<State>) => ({ loud: LOUD }));
         for _ in 0..3 {
             let (read, trace) = labels
                 .traced(|labels| eval.query(query, &[], labels, 65_536, &mut Default::default()));
-            assert!(matches!(read, Err(Refusal::Refused)), "{loud}");
+            assert!(matches!(read, Err(Refusal::Denied(_))), "{loud}");
             assert_eq!(
                 labels.met(&trace, viewer.clearance()).unwrap(),
                 both,

@@ -336,6 +336,8 @@ pub(super) struct Patterns {
     on_branch: BTreeMap<Id, Option<InstancePlan>>,
 }
 
+pub(super) use crate::exec_core::composition::CaptureError;
+
 impl Patterns {
     /// The patterns as `branch` has them, or as the space has them.
     pub(super) fn on(branch: Option<u64>) -> Self {
@@ -345,39 +347,65 @@ impl Patterns {
         }
     }
 
-    /// Finds none if the reference cannot be used now: the source no longer has the
-    /// pattern, or a bound instance does not give what it needs. Both can have
-    /// changed since the reference was made (DATA-78, XSPACE-37).
+    /// A view needs only the presence of the configured pattern (DATA-78).
     pub(super) fn find(
         &mut self,
         live: &Live,
         peer: &Peer,
         origin: &Origin,
     ) -> Option<Arc<Program>> {
-        let branch = self.branch;
+        self.resolve(live, peer, origin).ok()
+    }
+
+    /// An event also needs to know why a reference cannot be used.
+    pub(super) fn resolve(
+        &mut self,
+        live: &Live,
+        peer: &Peer,
+        origin: &Origin,
+    ) -> Result<Arc<Program>, CaptureError> {
+        let program = self.pattern(live, peer, origin)?;
+        for (&input, value) in &origin.bindings {
+            self.fits(live, peer, &program.declaration(), input, value)?;
+        }
+        Ok(program)
+    }
+
+    fn pattern(
+        &mut self,
+        live: &Live,
+        peer: &Peer,
+        origin: &Origin,
+    ) -> Result<Arc<Program>, CaptureError> {
         let program = match self.patterns.entry((origin.lineage, origin.hash)) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(entry) => {
-                let source = self.sources.entry(origin.lineage);
-                let source = source.or_insert_with(|| running(live, peer, branch, origin.lineage));
-                let found = source.as_ref().and_then(|source| {
-                    source.with(origin.hash).or_else(|| {
-                        let assets = &live.application;
-                        let earlier = assets.assets(live.core.store(), origin.hash).ok()?;
-                        source.successor(&earlier.entries.get(&origin.hash)?.installed.verified())
-                    })
-                });
+                let source = match self.sources.entry(origin.lineage) {
+                    Entry::Occupied(known) => known.into_mut(),
+                    Entry::Vacant(source) => {
+                        source.insert(running(live, peer, self.branch, origin.lineage)?)
+                    }
+                };
+                let source = source.as_ref().ok_or(CaptureError::Gone)?;
+                let found = if let Some(program) = source.with(origin.hash) {
+                    Some(program)
+                } else {
+                    let earlier = live
+                        .application
+                        .assets(live.core.store(), origin.hash)
+                        .map_err(CaptureError::fault)?;
+                    let earlier = earlier
+                        .entries
+                        .get(&origin.hash)
+                        .ok_or(CaptureError::Gone)?;
+                    source.successor(&earlier.installed.verified())
+                };
                 entry.insert(found.map(Arc::new))
             }
         };
-        let program = program.clone()?;
-        let mut bound = origin.bindings.iter();
-        bound
-            .all(|(&input, value)| self.fits(live, peer, &program.declaration(), input, value))
-            .then_some(program)
+        program.clone().ok_or(CaptureError::Gone)
     }
 
-    /// Whether a bound instance is there and gives what the pattern needs.
     pub(super) fn fits(
         &mut self,
         live: &Live,
@@ -385,64 +413,104 @@ impl Patterns {
         pattern: &Declaration,
         input: InputId,
         value: &Datum,
-    ) -> bool {
+    ) -> Result<(), CaptureError> {
         let Value::Reference(Reference::Handle(id)) = *value.value else {
-            return false;
+            return Err(CaptureError::Invalid);
         };
-        let Ok(input) = pattern.contract_input(ExportFieldId(input.0)) else {
-            return false;
-        };
+        let input = pattern
+            .contract_input(ExportFieldId(input.0))
+            .map_err(|_| CaptureError::Invalid)?;
         let Some(interface) = commonfabric_core_exec::space_instance::instance_interface(
             &pattern.plan,
             &pattern.plan.inputs[&input],
         ) else {
-            return false;
+            return Err(CaptureError::Invalid);
         };
         if self.branch.is_some() {
             let provider = self.on_branch.entry(id);
             let provider =
                 provider.or_insert_with(|| live.instance_plan(peer, *id.as_bytes(), self.branch));
-            return provider.as_ref().is_some_and(|provider| {
-                pattern
-                    .plan
-                    .accepts_mount(interface, &provider.plan.verified())
-            });
+            let provider = provider.as_ref().ok_or(CaptureError::Gone)?;
+            return pattern
+                .plan
+                .accepts_mount(interface, &provider.plan.verified())
+                .then_some(())
+                .ok_or(CaptureError::Invalid);
         }
         let store = live.core.store();
-        let Ok(Some(instance)) = store.read(|s| s.instance(id)) else {
-            return false;
+        let instance = store
+            .read(|s| s.instance(id))
+            .map_err(CaptureError::fault)?
+            .ok_or(CaptureError::Gone)?;
+        if !live.core.live_instance(id) {
+            return Err(CaptureError::Gone);
+        }
+        let assets = match self.providers.entry(instance.plan) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(entry) => entry.insert(Some(
+                live.application
+                    .assets(store, instance.plan)
+                    .map_err(CaptureError::fault)?,
+            )),
         };
-        let assets = self.providers.entry(instance.plan);
-        let assets = assets.or_insert_with(|| live.application.assets(store, instance.plan).ok());
-        let provider = assets.as_ref().and_then(|a| a.entries.get(&instance.plan));
-        live.core.live_instance(id)
-            && provider.is_some_and(|provider| {
-                let provider = provider.installed.verified();
-                pattern.plan.accepts_mount(interface, &provider)
-            })
+        let provider = assets
+            .as_ref()
+            .and_then(|a| a.entries.get(&instance.plan))
+            .ok_or(CaptureError::Gone)?;
+        pattern
+            .plan
+            .accepts_mount(interface, &provider.installed.verified())
+            .then_some(())
+            .ok_or(CaptureError::Invalid)
     }
 }
 
 /// The source of a lineage in the version that the space or the branch runs.
-fn running(live: &Live, peer: &Peer, branch: Option<u64>, lineage: LineageId) -> Option<Program> {
+fn running(
+    live: &Live,
+    peer: &Peer,
+    branch: Option<u64>,
+    lineage: LineageId,
+) -> Result<Option<Program>, CaptureError> {
     let _held;
     let (hash, lock) = if let Some(branch) = branch {
-        let view = live.private_branch(peer, branch)?;
-        let image = crate::directory::branch::Image::load(live, view).ok()?;
-        let version = image.version(lineage)?;
+        let view = live
+            .private_branch(peer, branch)
+            .ok_or(CaptureError::Gone)?;
+        let image = crate::directory::branch::Image::load(live, view)
+            .map_err(|error| CaptureError::fault(error.to_string()))?;
+        let version = image.version(lineage).ok_or(CaptureError::Gone)?;
         let (hash, private) = version.binding_plan();
         if let Some(private) = private {
             // Lets `assets` find a plan that was saved on the branch only.
             let plans = &live.application.plans;
-            _held = plans.private(live.core.store(), hash, private).ok()??;
+            _held = plans
+                .private(live.core.store(), hash, private)
+                .map_err(CaptureError::fault)?
+                .ok_or(CaptureError::Unavailable)?;
         }
-        (hash, version.lock.clone()?)
+        (hash, version.lock.clone().ok_or(CaptureError::Unavailable)?)
     } else {
-        let hash = live.core.running(lineage)?.plan_hash;
-        (hash, live.core.lineage_lock(lineage).ok()??)
+        let Some(active) = live.core.running(lineage) else {
+            return Ok(None);
+        };
+        let hash = active.plan_hash;
+        let Some(lock) = live
+            .core
+            .lineage_lock(lineage)
+            .map_err(CaptureError::fault)?
+        else {
+            return Err(CaptureError::Unavailable);
+        };
+        (hash, lock)
     };
-    let assets = live.application.assets(live.core.store(), hash).ok()?;
+    let assets = live
+        .application
+        .assets(live.core.store(), hash)
+        .map_err(CaptureError::fault)?;
     Program::installed(assets, hash, &lock)
+        .map(Some)
+        .ok_or(CaptureError::Unavailable)
 }
 
 impl Loaded {

@@ -135,16 +135,21 @@ impl Core {
                     })
                 })
                 .or_else(|error| match error {
-                    Refusal::Refused | Refusal::Missing => {
+                    Refusal::Unavailable
+                    | Refusal::Missing
+                    | Refusal::Denied(_)
+                    | Refusal::Evidence => {
                         let mut output = Writer::success();
                         let mut batch = commonfabric_core_exec::render::RenderBatch::default();
                         batch.changes.push(Change::Refused {
                             event: None,
-                            reason: outcome::Reason::new(if error == Refusal::Missing {
-                                outcome::ReasonClass::NotFound
-                            } else {
-                                outcome::ReasonClass::Policy
-                            }),
+                            reason: match error {
+                                Refusal::Denied(denied) => outcome::Reason::label(denied, None),
+                                Refusal::Missing => outcome::Reason::not_found(),
+                                Refusal::Evidence => outcome::Reason::evidence(),
+                                _ => outcome::Reason::unavailable(),
+                            }
+                            .into(),
                         });
                         render::plain(&mut output, &batch)?;
                         output.byte(0)?;
@@ -174,7 +179,7 @@ impl Core {
             differs = render::batch(&mut rendered, &batch).is_err() || rendered.finish() != drawn;
             // A refused publication leaves the render for the next frame.
             if differs {
-                Err(Refusal::Refused)
+                Err(Refusal::Unavailable)
             } else {
                 Ok(())
             }
@@ -611,7 +616,16 @@ fn encode_reply(write: impl FnOnce() -> Result<Writer>) -> std::result::Result<W
 
 fn refusal(refusal: Refusal) -> Error {
     match refusal {
-        Refusal::Refused => Error::Label,
+        Refusal::Denied(_) | Refusal::Evidence => Error::Label,
+        #[cfg(not(target_arch = "wasm32"))]
+        Refusal::Observed(reason) => match reason.class() {
+            commonfabric_core_store::schema::outcome::ReasonClass::Label => Error::Label,
+            _ => Error::Unsupported,
+        },
+        Refusal::Unavailable => Error::Unavailable,
+        Refusal::Fault(_) => Error::Runtime,
+        Refusal::Handler => Error::Handler,
+        Refusal::Unsupported => Error::Unsupported,
         Refusal::Limit => Error::Limit,
         Refusal::InvalidInput => Error::Arguments,
         Refusal::Missing => Error::Handle,

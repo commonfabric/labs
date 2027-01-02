@@ -165,6 +165,7 @@ export function readAiUsage(rows: readonly string[][]): AiUsage {
       const ends = message === REACHED
         ? (Math.floor(written / DAY_MS) + 1) * DAY_MS
         : numberIn(line, "period_ends") * 1000;
+      if (ends > written + 2 * DAY_MS) throw new Error("a day to come");
       const dropped = message === WHOLE_TOTAL
         ? numberIn(line, "dropped_lines")
         : 0;
@@ -224,6 +225,12 @@ export interface AiDay {
   ends: number;
   runs: AiRunDay[];
 
+  /**
+   * Whether the day may lack its beginning. The first day read has no line that
+   * says when its counter started, if that was before the lines were kept.
+   */
+  unsure: boolean;
+
   /** The tokens of each service in all runs together. */
   tokens: Map<string, number>;
 }
@@ -233,8 +240,9 @@ export function aiDays(usage: AiUsage): AiDay[] {
   const days = new Map<number, AiDay>();
   for (const run of usage.days) {
     const day: AiDay = days.get(run.ends) ??
-      { ends: run.ends, runs: [], tokens: new Map() };
+      { ends: run.ends, runs: [], unsure: false, tokens: new Map() };
     day.runs.push(run);
+    day.unsure ||= run.run === 0 && run.ends === usage.days[0].ends;
     for (const { service, tokens } of run.totals.values()) {
       day.tokens.set(service, (day.tokens.get(service) ?? 0) + tokens);
     }
