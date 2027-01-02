@@ -283,13 +283,9 @@ export function mountJoinPage(client: InvitationClient, initialUrl?: string) {
     join,
     cancel,
   );
-  globalThis.addEventListener("pagehide", () => {
-    link.release();
-    // A page that the browser brings back has no secret, but the tab has a copy.
-    globalThis.addEventListener("pageshow", () => {
-      if (join.isConnected) location.reload();
-    }, { once: true });
-  }, { once: true });
+  // The tab's copy of the secret opens the page again if the browser brings it
+  // back.
+  globalThis.addEventListener("pagehide", () => link.release(), { once: true });
   function finish(status: string) {
     link!.cancel();
     details.textContent = status;

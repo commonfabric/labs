@@ -128,6 +128,19 @@ export interface Runtime {
 
   /** The number of subscriptions the page releases when the tab closes. */
   subscriptions?(): number;
+
+  /**
+   * Hides the page and closes its connections while the browser keeps it for a
+   * person who has left it. Returns false when something would be lost if the
+   * person did not come back. Such a page closes.
+   */
+  rest?(): boolean;
+
+  /**
+   * Shows the page that the browser brings back, and connects it again. Returns
+   * false when the page does not rest.
+   */
+  comeBack?(): boolean;
 }
 
 /** Scrubs invitations before constructing a runtime or opening a connection. */
@@ -136,8 +149,14 @@ export async function bootRowShell(
   start: () => Promise<Runtime>,
   initialUrl?: string,
 ) {
+  // A page that did not rest has ended, so the person gets a new one.
+  let comeBack = () => false;
+  globalThis.addEventListener("pageshow", ({ persisted }) => {
+    if (persisted && !comeBack()) location.reload();
+  });
   if (mountJoinPage(invitations, initialUrl)) return;
   const runtime = await start();
+  comeBack = () => runtime.comeBack?.() ?? false;
   const current = runtime.location ?? readLocation(new URL(location.href));
   const session = await startSession(runtime, current);
   runtime.display(current);
@@ -203,13 +222,17 @@ export async function startSession(runtime: Runtime, current?: RowLocation) {
   function close() {
     if (closed) return;
     closed = true;
-    globalThis.removeEventListener("pagehide", close);
+    globalThis.removeEventListener("pagehide", leave);
     // A page can be reloaded before the write at the end of the start.
     writeLocation();
     session.close(runtime.subscriptions?.());
     stop();
   }
-  globalThis.addEventListener("pagehide", close);
+  function leave({ persisted }: PageTransitionEvent) {
+    if (persisted && runtime.rest?.()) writeLocation();
+    else close();
+  }
+  globalThis.addEventListener("pagehide", leave);
   try {
     await session.boot();
   } catch (error) {

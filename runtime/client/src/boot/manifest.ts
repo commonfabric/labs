@@ -162,7 +162,11 @@ export async function loadBuild(
       const resource = resources.get(target);
       if (!resource) return new Response(null, { status: 404 });
       const response = resource();
-      if (pathname !== target) {
+      if (pathname === "/") {
+        // As the server sends a page (CLIENT-146).
+        response.headers.set("cache-control", "no-cache");
+        response.headers.set("vary", "*");
+      } else if (pathname !== target) {
         response.headers.set("cache-control", "no-store");
       }
       return response;

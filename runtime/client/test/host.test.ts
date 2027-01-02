@@ -1801,6 +1801,34 @@ describe("host", () => {
       await f.host.close();
     });
 
+    it("draws what has expired while the timers of the page stood still", async () => {
+      const f = fixture();
+      f.expire(f.scheduler.now() + 50);
+      f.show();
+      expect(f.text()).toBe("confirmed");
+      f.scheduler.time += 60;
+      f.stage([setHole(1, 0, "expired")]);
+      const drawn = f.host.catchUp();
+      expect(f.text()).toBe("expired");
+      expect(await drawn).toBe(true);
+      expect(f.times.at(-1)).toEqual({ entry: "tick", now: f.scheduler.now() });
+      await f.host.close();
+      expect(await f.host.catchUp()).toBe(false);
+    });
+
+    it("ends the wait for the time's changes when the session closes", async () => {
+      const f = fixture();
+      f.show();
+      const reply = Promise.withResolvers<void>();
+      f.onTick(() => reply.promise);
+      const first = f.host.catchUp();
+      const queued = f.host.catchUp();
+      const closed = f.host.close();
+      expect(await Promise.all([first, queued])).toEqual([false, false]);
+      reply.resolve();
+      await closed;
+    });
+
     it("keeps the text that the server did not keep", () => {
       const f = answers();
       const field = f.root.elements("cf-input")[0]!;

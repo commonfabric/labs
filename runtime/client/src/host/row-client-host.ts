@@ -712,6 +712,7 @@ export class RowClientHost {
   #drawing?: ServerDrawing;
   #editorPaints = 0;
   #textSaved?: PromiseWithResolvers<void>;
+  #caughtUp?: PromiseWithResolvers<boolean>;
 
   /** Whether the page goes now and the next one sends the typed text. */
   #handsOver = false;
@@ -846,6 +847,28 @@ export class RowClientHost {
     const wait = this.#settlement ??= Promise.withResolvers<void>();
     this.#checkSettlement();
     return wait.promise;
+  }
+
+  /**
+   * Draws what only the time has changed, such as a value that has expired. The
+   * timers of a page stand still while the browser keeps it for a person who
+   * has left it. Returns false when the page cannot draw yet.
+   */
+  catchUp(): Promise<boolean> {
+    if (this.#closing) return Promise.resolve(false);
+    const drawn = this.#caughtUp ??= Promise.withResolvers<boolean>();
+    this.#enqueue(async () => {
+      let current = false;
+      try {
+        this.#dirty = true;
+        await this.#tick();
+        current = !this.#recoveringSubs.size;
+      } finally {
+        this.#caughtUp = undefined;
+        drawn.resolve(current);
+      }
+    });
+    return drawn.promise;
   }
 
   /** Opens a subscription. A subscription number identifies one view lifetime. */
@@ -1951,6 +1974,8 @@ export class RowClientHost {
     }
     this.#textSaved?.resolve();
     this.#textSaved = undefined;
+    this.#caughtUp?.resolve(false);
+    this.#caughtUp = undefined;
     this.#entered?.resolve();
     this.journalUnsent();
     // Cleanup can dispose the renderer once a synchronous callback returns.

@@ -446,6 +446,7 @@ function personalSpace(
             });
           },
           refresh: () => Promise.resolve(),
+          disconnect: () => {},
           close: () => {},
         },
       }, person),

@@ -1114,12 +1114,21 @@ async fn build_asset(State(state): State<Arc<HttpState>>, request: Request) -> R
     }
     let builds = state.inventory().await;
     let path = request.uri().path();
-    let (key, cache) = match builds.roots.get(path) {
-        Some(key) => (key.as_str(), "no-store"),
-        None if path.starts_with("/assets/") => (path, "public, max-age=31536000, immutable"),
-        None if navigation(path, request.headers()) => (
-            builds.roots.get("/index.html").map_or("", String::as_str),
-            "no-store",
+    let root = builds.roots.get(path).or_else(|| {
+        (!path.starts_with("/assets/") && navigation(path, request.headers()))
+            .then(|| builds.roots.get("/index.html"))
+            .flatten()
+    });
+    let (key, cache, vary) = match root {
+        // A browser keeps a page that the person leaves, and shows it when they
+        // go back, unless its document is `no-store`. Which build a root names
+        // can change at any time. `*` therefore stops the browser from opening
+        // a page from a stored copy, also when it goes back (CLIENT-146).
+        Some(key) => (key.as_str(), "no-cache", "*"),
+        None if path.starts_with("/assets/") => (
+            path,
+            "public, max-age=31536000, immutable",
+            "Accept-Encoding",
         ),
         None => return StatusCode::NOT_FOUND.into_response(),
     };
@@ -1131,7 +1140,7 @@ async fn build_asset(State(state): State<Arc<HttpState>>, request: Request) -> R
         [
             (header::CONTENT_TYPE, asset.media),
             (header::CACHE_CONTROL, cache),
-            (header::VARY, "Accept-Encoding"),
+            (header::VARY, vary),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         if gzip {

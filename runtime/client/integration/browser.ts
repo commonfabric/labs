@@ -30,6 +30,7 @@ export async function chrome(
     channel: "chrome",
     headless,
     args: ["--use-mock-keychain", "--password-store=basic", ...args],
+    ignoreDefaultArgs: ["--disable-back-forward-cache"],
   });
   try {
     const context = await browser.newContext();

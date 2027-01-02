@@ -299,7 +299,7 @@ These changes work on the present code, need no SQLite, and stay in use after R3
 | R2.2 | Links, titles and images in the browser | `holds.rs`, `links.rs`, `projection.rs`, `exec/src/client/{views,projected}.rs`, `abi/src/browser/` | A press on a page with links shows its result at once |
 | R2.3 | Looked-up values as inputs | `holds.rs` (`inputs`), `demand.rs`, `exec/src/client/views.rs`, `abi/src/browser/` | A list that mixes own rows with names from Home shows a press at once |
 | R2.4 | Relative places, then longer lists | `holds.rs`, `exec_core.rs`, `abi/src/browser/`, `exec/src/client/` | Removing one row sends one row. 1,000 rows and 512 KiB for a page. The first message stays below that of the finished page, or the list is not held |
-| R2.5 | Keep the last pages open | `shell/src/row/{navigation,pattern-history,entry}.ts`, `client/src/host/row-client-host.ts` | Going back shows the page within one frame of the screen, with its scroll position |
+| R2.5 | Let the browser keep the last pages. Built | `shell/src/row/{entry,update-controller}.ts`, `client/src/host/row-client-host.ts`, `server/src/http.rs` | Going back shows the page within one frame of the screen, with its scroll position |
 
 **R2.1.** Two places decide for the whole page. `finished` in `demand.rs` says that
 a page starts from finished views, and `Holds::new` replaces some of these views
@@ -366,17 +366,17 @@ Today a page gets at most 50 rows and 512 KiB. The time in the core
 grows with the rows: a press takes 0.35 ms with 50 and between 3.59 and 5.44 ms
 with 1,000. That is below the 16 ms of one frame of the screen.
 
-**R2.5.** The shell ends the subscriptions of a page when the person leaves it.
-After the change it hides the page's elements, keeps up to five pages and ten
-minutes, and keeps their subscriptions open. The elements stay in the document,
-because an iframe loses its state when it is taken out. The server must not count
-such a page as present. The message for this is the flag `held` of REPLICA-24. That
-rule sets the flag only when a subscription starts, and only for one that the
-client draws nothing for. This change lets a subscription get and lose the flag
-later, and lets the client keep the drawing. The server stops sending presence,
-streams and provisional output to it. A session can have 256 subscriptions. When a
-new page needs more, or the server is short of memory, the subscriptions of hidden
-pages end first, and such a page then opens as today.
+**R2.5.** A browser can keep the last pages that a person leaves and show one
+again within a frame when they go back. It decides itself how many it keeps and
+for how long. The shell lets it do so: the page only closes its connections when
+the person leaves, and connects again when they come back
+([CLIENT-146](../specs/compiled-row-runtime/09-client-and-rendering.md#the-browser-host)).
+The page keeps its rows, and its views continue from the positions they have, as
+after a lost connection. The server keeps nothing for such a page, so this needs
+no new message, no limit and no state there.
+
+A page that the browser no longer has is loaded again. R4 makes that faster,
+because its rows are then on disk.
 
 ### R3. One store in memory
 
@@ -734,7 +734,7 @@ lands second takes the merge.
 | A saved row outlives the person's access | It goes with the next connection, with its expiry or with the delegation. The owner accepted the time in between |
 | Two tabs with different builds use one file | The file states its format. A build that does not know it uses memory only, and leaves the file alone until the older tab is closed |
 | The first page gets slower because more is sent | The server compares sizes (R2.4 and R3.2) and sends plans for later presses after the first message |
-| The server holds more for tabs and pages in the background | Limits in R2.5 and R7.2, and these go first when memory is short |
+| The server holds more for tabs | The limits of R7.2, and the rows of tabs go first when memory is short |
 
 ## What this adds
 
@@ -746,15 +746,15 @@ needs another one names it in its pull request.
 | Wait | An event is sent after it is saved on disk (REPLICA-33). The result is on the page before that | R4.6 |
 | Wait | A view waits if a press changed the input of a lookup. Today such a view always waits | R2.3 |
 | Wait | An event waits for one round trip if the server dropped its copy of the tab's rows | R7.2 |
+| Wait | A page that the person goes back to says after one second that it has no connection | R2.5 |
 | Limit | 1,000 rows and 512 KiB of rows for a page beside its windows. Above it, views come finished | R2.4 |
-| Limit | Five pages and ten minutes in the background | R2.5 |
 | Limit | 200 MB on disk for a person and a deployment. Above it, the pages that were used last the longest time ago go | R4.7 |
 | Limit | 1 MiB of rows of a tab on the server, 256 MiB in all | R7.2 |
 | Limit | 1,000 queued events, 10 MB and 30 days. At the limit a press that would send an event is refused with the reason. A change of the tab alone still works | R9.3 |
 | Refusal | None beside the last line. A file that cannot be used turns saving off and refuses nothing | R4, R9 |
 | Label | None. `Expires` is set where an author wrote a lifetime | R1.2 |
 | State | A view is `stored` or `current` (REPLICA-14). The shell reads it, a pattern cannot | R4.3 |
-| State | A subscription is `held` (REPLICA-24) | R2.5 |
+| State | A subscription is `held` (REPLICA-24) | R9.4 |
 
 ## Open decisions
 

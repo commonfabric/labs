@@ -585,6 +585,8 @@ export async function mountPattern(
       branch: sub.branch,
       setTheme,
       whenSettled: () => left ? Promise.resolve() : drawing.whenSettled(),
+      /** Draws what only the time has changed, and returns whether it could. */
+      catchUp: () => drawing.catchUp(),
       gesturesEntered: () => drawing.gesturesEntered(),
       /** The actions that are lost if the view closes now. */
       get unentered(): LostAction[] {
