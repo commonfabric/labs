@@ -71,16 +71,23 @@ export const droops = test("a plant is thirsty after three dry days", (t) => {
 
 export const sowsAndDigsUp = test("sows a habit and digs it up", (t) => {
   const ada = t.owner("Ada");
-  const garden = HabitGarden({ habits: [] });
+  const garden = HabitGarden({
+    habits: [{ name: "Read", kind: "cosmos", earlier: 9 }],
+  });
   return [
     ada.sends(garden.sow, { name: "  ", kind: "tulip" }).refused("handler"),
     ada.sends(garden.sow, { name: " Floss ", kind: "tulip" }),
-    ada.sees(garden.habits, [{ name: "Floss", kind: "tulip" }]),
-    ada.sends(garden.water, ({ read }) => ({ habit: read(garden.habits)[0] })),
+    ada.sees(garden.habits, [
+      { name: "Read", kind: "cosmos" },
+      { name: "Floss", kind: "tulip" },
+    ]),
+    ada.sends(garden.water, ({ read }) => ({ habit: read(garden.habits)[1] })),
     ada.lacks(button("Dig up Floss")),
     ada.presses(button("Tidy the bed")),
     ada.presses(button("Dig up Floss")),
-    ada.sees(garden.habits, []),
+    ada.sees(garden.habits, [{ name: "Read" }]),
+    // A second quick press must not reach another plant.
+    ada.lacks(button("Dig up Read")),
   ];
 });
 

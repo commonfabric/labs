@@ -72,11 +72,16 @@ const sow = handler<{ name: string; kind: Kind }, State>(
   },
 );
 
+/**
+ * Digs up one plant and ends the tidying. The next plant moves into the gap, and
+ * the second press of a double click would otherwise dig that one up too.
+ */
 const digUp = handler<{ habit: Habit }, State>(({ habit }, s) => {
   for (const one of s.waterings.filter((one) => one.habit === habit)) {
     s.waterings.remove(one);
   }
   s.habits.remove(habit);
+  s.tidying = false;
 });
 
 const takeSeeds = handler<{ kind: Kind }, State>(({ kind }, s) => {
@@ -166,7 +171,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
     [TITLE]: "Habit garden",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#3b7434", dark: "#9ad18b" } }}>
-        <main style="box-sizing:border-box;width:100%;max-width:56rem;margin:0 auto;padding:2rem 1rem;display:grid;gap:2rem">
+        <div style="box-sizing:border-box;width:100%;max-width:56rem;margin:0 auto;padding:2rem 1rem;display:grid;gap:2rem">
           <header>
             <h1 style="margin:0;font-size:1.75rem">Habit garden</h1>
             <p
@@ -259,7 +264,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
               </cf-button>
             </div>
           )}
-        </main>
+        </div>
       </cf-theme>
     ),
   };
