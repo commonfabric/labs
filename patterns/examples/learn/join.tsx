@@ -82,14 +82,19 @@ export const Join = pattern((s: PatternState<JoinInput>, { viewer }) => {
           >
             <p style="margin:0">{s.why}</p>
             {ownName !== "" && (
-              <cf-button
-                color="primary"
-                variant="solid"
-                size="lg"
-                onClick={() => s.join({})}
-              >
-                Join as {ownName}
-              </cf-button>
+              <div style="display:grid;gap:0.25rem">
+                <cf-button
+                  color="primary"
+                  variant="solid"
+                  size="lg"
+                  onClick={() => s.join({})}
+                >
+                  Join as {ownName}
+                </cf-button>
+                <small style="color:var(--cf-theme-color-text-muted)">
+                  If your profile is private, type a name below instead.
+                </small>
+              </div>
             )}
             <cf-message-input
               aria-label="Your name"
@@ -100,13 +105,6 @@ export const Join = pattern((s: PatternState<JoinInput>, { viewer }) => {
               oncf-send={(e) => s.join({ name: e.message })}
             />
           </section>
-        )}
-        {me !== undefined && me.profile === undefined && ownName !== "" && (
-          <div>
-            <cf-button variant="ghost" size="sm" onClick={() => s.join({})}>
-              Use the name in my profile, {ownName}
-            </cf-button>
-          </div>
         )}
       </div>
     ),
