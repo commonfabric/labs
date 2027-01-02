@@ -55,11 +55,10 @@ function receiptFor(
   tipPercent: number,
   people: number,
 ): Receipt | undefined {
-  // `Number` makes 0 of an empty text and `NaN` of "ten". Neither is above 0.
-  const amount = Number(bill);
-  if (!(amount > 0 && amount < 1000000)) return undefined;
   // Whole cents, because fractions of a dollar do not add up exactly.
-  const cents = Math.round(amount * 100);
+  const cents = Math.round(Number(bill) * 100);
+  // `Number` makes 0 of an empty text and `NaN` of "ten". Neither is above 0.
+  if (!(cents > 0 && cents < 100000000)) return undefined;
   const tip = Math.round(cents * tipPercent / 100);
   const total = cents + tip;
   return {

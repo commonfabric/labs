@@ -33,10 +33,29 @@ export const needsAmount = test("prints nothing for other text", (t) => {
     ada.sees(table.share, undefined),
     ada.fills(field("Bill in dollars"), ""),
     ada.sees(table.share, undefined),
+    ada.fills(field("Bill in dollars"), "-20"),
+    ada.sees(table.share, undefined),
+    ada.fills(field("Bill in dollars"), "0.001"),
+    ada.sees(table.share, undefined),
     ada.fills(field("Bill in dollars"), "30"),
     ada.sees(table.share, "$11.80"),
   ];
 });
+
+export const ownNumbers =
+  test("keeps the numbers of each person apart", (t) => {
+    const ada = t.owner("Ada");
+    const ben = t.reader("Ben");
+    const table = TipSplit({});
+    return [
+      ada.fills(field("Bill in dollars"), "30"),
+      ada.sees(table.share, "$11.80"),
+      ben.sees(table.share, "$33.24"),
+      ben.presses(button("One person less")),
+      ben.sees(table.share, "$49.86"),
+      ada.sees(table.share, "$11.80"),
+    ];
+  });
 
 export const needsSomebody = test("keeps one person at the table", (t) => {
   const ada = t.owner("Ada");
