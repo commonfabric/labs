@@ -59,15 +59,19 @@ const typeBy = handler<{ value: string }, State>((e, s) => {
   s.by = e.value;
 });
 
-const add = handler<{ text: string; by: string }, State>((e, s) => {
-  const text = e.text.trim();
+/**
+ * The button sends no values. What the page shows can lack the last letter if
+ * somebody presses right after typing it, and the fields in `s` have it.
+ */
+const add = handler<void, State>((_, s) => {
+  const text = s.text.trim();
   // The second of two quick presses finds both fields empty.
-  if (text === "" && e.by === "") return;
+  if (text === "" && s.by === "") return;
   if (text === "") throw new Error("Write the sentence first.");
   if (text.length > 300) {
     throw new Error("A slip has room for 300 characters.");
   }
-  s.quotes.push({ text, by: e.by.trim(), out: false });
+  s.quotes.push({ text, by: s.by.trim(), out: false });
   s.drawn = s.quotes.at(-1);
 });
 
@@ -201,7 +205,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
             <button
               type="submit"
               style={submitStyle}
-              onClick={() => add(s)({ text: s.text, by: s.by })}
+              onClick={add(s)}
             >
               Put it in the jar
             </button>
