@@ -9,6 +9,7 @@ import {
   type Cheese,
   even,
   type Shape,
+  shapeOf,
   type StartingCheeses,
   type Taste,
   withLevel,
@@ -79,10 +80,9 @@ export const startNew = handler<void, State>((_, s) => {
 
 export const startChange = handler<{ cheese: Cheese }, State>(
   ({ cheese }, s) => {
-    const { salty, creamy, sharp, nutty, funky } = cheese;
     s.form = "change";
     s.selected = cheese;
-    s.shape = { salty, creamy, sharp, nutty, funky };
+    s.shape = shapeOf(cheese);
     s.name = cheese.name;
     s.words = cheese.words;
     s.shop = cheese.shop;
@@ -117,15 +117,11 @@ export const setAgain = handler<{ again: boolean }, State>(({ again }, s) => {
   s.again = again;
 });
 
-/** Whether `save` takes these texts. */
-function fits(name: string, words: string, shop: string): boolean {
-  return name.trim() !== "" && name.trim().length <= 60 &&
-    words.trim().length <= 120 && shop.trim().length <= 60;
-}
-
 /**
- * Stores what the form holds. The press brings no values with it, because what
- * the page shows can lack the last key if somebody presses right after typing.
+ * Stores what the form holds, and closes it. If this is refused, the form stays
+ * open with all that somebody typed. The press brings no values with it, because
+ * what the page shows can lack the last key if somebody presses right after
+ * typing.
  */
 export const save = handler<void, State>((_, s) => {
   // The second of two quick presses finds the form closed.
@@ -134,7 +130,9 @@ export const save = handler<void, State>((_, s) => {
   const words = s.words.trim();
   const shop = s.shop.trim();
   if (name === "") throw new Error("Write the name of the cheese.");
-  if (!fits(name, words, shop)) throw new Error("Use fewer words.");
+  if (name.length > 60 || words.length > 120 || shop.length > 60) {
+    throw new Error("Use fewer words.");
+  }
   const { salty, creamy, sharp, nutty, funky } = s.shape ?? even(2);
   if (s.form === "new") {
     s.cheeses.push({
@@ -149,6 +147,7 @@ export const save = handler<void, State>((_, s) => {
       again: s.again,
     });
     s.selected = s.cheeses.at(-1);
+    s.form = "closed";
     return;
   }
   const cheese = s.selected;
@@ -164,14 +163,7 @@ export const save = handler<void, State>((_, s) => {
   cheese.again = s.again;
   // Now it is a cheese of this person.
   cheese.example = undefined;
-});
-
-/**
- * Closes the form after `save`. This changes only the tab, so the browser does
- * it at once. The form stays open if `save` refuses what it holds.
- */
-export const closeSaved = handler<void, State>((_, s) => {
-  if (fits(s.name, s.words, s.shop)) s.form = "closed";
+  s.form = "closed";
 });
 
 export const cancel = handler<void, State>((_, s) => {

@@ -24,7 +24,6 @@ import {
 import {
   cancel,
   choose,
-  closeSaved,
   layOver,
   look,
   remove,
@@ -51,6 +50,7 @@ import {
   levelOf,
   matches,
   nearness,
+  shapeOf,
   type Taste,
 } from "./cheese.ts";
 import {
@@ -85,13 +85,11 @@ export default pattern((s: PatternState<State>) => {
   // The cheese on the slate. While the form is open, the slate shows what the
   // sliders say.
   const cheese = s.selected ?? s.cheeses.at(-1);
-  const shape = editing ? s.shape ?? even(2) : {
-    salty: cheese?.salty ?? 0,
-    creamy: cheese?.creamy ?? 0,
-    sharp: cheese?.sharp ?? 0,
-    nutty: cheese?.nutty ?? 0,
-    funky: cheese?.funky ?? 0,
-  };
+  const shape = editing
+    ? s.shape ?? even(2)
+    : cheese === undefined
+    ? even(0)
+    : shapeOf(cheese);
   const typed = s.name.trim();
   const title = editing
     ? (typed === "" ? "A new cheese" : typed)
@@ -224,7 +222,7 @@ export default pattern((s: PatternState<State>) => {
               <form
                 role="form"
                 aria-label="Cheese"
-                onSubmit={closeSaved(s)}
+                onSubmit={save(s)}
                 style={`${columnStyle};${formStyle}`}
               >
                 <div role="group" aria-label="Tastes">
@@ -283,7 +281,7 @@ export default pattern((s: PatternState<State>) => {
                   </div>
                 </div>
                 <div style={barStyle}>
-                  <button type="submit" onClick={save(s)} style={submitStyle}>
+                  <button type="submit" style={submitStyle}>
                     Save
                   </button>
                   <div style="display:flex;gap:0.5rem">
@@ -375,7 +373,11 @@ export default pattern((s: PatternState<State>) => {
           {!editing && (
             <section aria-label="All cheeses" style={columnStyle}>
               <div style={barStyle}>
-                <h2 style={headStyle}>All {s.cheeses.length} cheeses</h2>
+                <h2 style={headStyle}>
+                  {s.cheeses.length === 1
+                    ? "One cheese"
+                    : `${s.cheeses.length} cheeses`}
+                </h2>
                 <input
                   aria-label="Find a cheese"
                   placeholder="Find by name, word or shop"
@@ -387,8 +389,7 @@ export default pattern((s: PatternState<State>) => {
               {examples > 0 && (
                 <div style={barStyle}>
                   <p style={mutedStyle}>
-                    Some of them are examples, so that there is something to
-                    compare.
+                    The examples are here so that there is something to compare.
                   </p>
                   <cf-button
                     size="sm"
@@ -426,6 +427,8 @@ export default pattern((s: PatternState<State>) => {
                         {row.again ? "Buy again" : "Not again"}
                         {row.example === true && " · Example"}
                       </span>
+                      {/* On a phone the slate is out of sight here. */}
+                      {row === cheese && <span>On the slate above</span>}
                     </span>
                   </button>
                 ))}

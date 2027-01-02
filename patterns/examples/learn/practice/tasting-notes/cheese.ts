@@ -127,6 +127,12 @@ export type StartingCheeses = [
   },
 ];
 
+/** The tastes of a cheese, without its name and the rest. */
+export function shapeOf(cheese: Cheese): Shape {
+  const { salty, creamy, sharp, nutty, funky } = cheese;
+  return { salty, creamy, sharp, nutty, funky };
+}
+
 /** The level of one taste. */
 export function levelOf(shape: Shape, taste: Taste): number {
   switch (taste) {

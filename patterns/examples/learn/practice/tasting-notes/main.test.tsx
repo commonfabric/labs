@@ -1,8 +1,7 @@
 /**
  * Tastes cheeses, looks for near ones, changes them and removes them.
  *
- * In a browser, a press on "Save" is a click and also submits the form. A test
- * does the two one after the other.
+ * "Save" submits the form, so a test presses the form and not the button.
  */
 
 import {
@@ -95,7 +94,6 @@ export const tastes = test("finds near cheeses while the sliders move", (t) => {
     ada.fills(field("A word or two"), "squeaks"),
     ada.fills(field("Where you bought it"), "Corner store"),
     ada.presses(button("No")),
-    ada.presses(button("Save")),
     ada.presses(control("form", "Cheese")),
     ada.lacks(field("Name")),
     ada.sees(page.title, "Halloumi"),
@@ -172,7 +170,6 @@ export const changes = test("changes a cheese, and then it is yours", (t) => {
     ada.fills(field("Nutty"), "1"),
     ada.fills(field("Name"), "Young Manchego"),
     ada.presses(button("Yes")),
-    ada.presses(button("Save")),
     ada.presses(control("form", "Cheese")),
     ada.sees(page.title, "Young Manchego"),
     ada.sees(
@@ -206,7 +203,12 @@ export const removes = test("removes a cheese and takes it back", (t) => {
     ada.sees(page.shape, { salty: 5, creamy: 2, sharp: 3, nutty: 0, funky: 1 }),
     // Nothing is removed while the form is closed.
     ada.sends(page.remove, undefined),
-    ada.sees(page.cheeses, (rows) => rows.length === 8),
+    ada.sees(
+      page.cheeses,
+      (rows) =>
+        rows.length === 8 && rows[7].words === "lemon, good with melon" &&
+        rows[7].shop === "Supermarket" && rows[7].again,
+    ),
   ];
 });
 
@@ -218,7 +220,6 @@ export const empty = test("works without any cheese", (t) => {
     ada.sees(page.near, []),
     ada.presses(button("Taste a new one")),
     ada.fills(field("Name"), "Ricotta"),
-    ada.presses(button("Save")),
     ada.presses(control("form", "Cheese")),
     ada.sees(page.title, "Ricotta"),
     ada.sees(page.near, []),
@@ -248,15 +249,12 @@ export const refuses = test("refuses what cannot be right", (t) => {
   return [
     ada.presses(button("Taste a new one")),
     ada.fills(field("Name"), "   "),
-    ada.presses(button("Save")).refused("handler"),
-    // The same press submits the form. It stays open.
-    ada.presses(control("form", "Cheese")),
+    ada.presses(control("form", "Cheese")).refused("handler"),
     ada.fills(
       field("Name"),
       "A cheese with a name that is so long that no list has enough room for it",
     ),
-    ada.presses(button("Save")).refused("handler"),
-    ada.presses(control("form", "Cheese")),
+    ada.presses(control("form", "Cheese")).refused("handler"),
     ada.sends(page.setTaste, { taste: "Salty", value: "6" }).refused("handler"),
     ada.sends(page.setTaste, { taste: "Salty", value: "-1" })
       .refused("handler"),
@@ -266,7 +264,13 @@ export const refuses = test("refuses what cannot be right", (t) => {
       .refused("handler"),
     ada.sees(page.shape, { salty: 2, creamy: 2, sharp: 2, nutty: 2, funky: 2 }),
     ada.fills(field("Name"), "Edam"),
-    ada.presses(button("Save")),
+    ada.fills(
+      field("A word or two"),
+      "This is a whole story about a cheese, a market, a rainy morning and a dog, and it goes on for longer than a card in the list can show",
+    ),
+    ada.presses(control("form", "Cheese")).refused("handler"),
+    ada.fills(field("A word or two"), "mild"),
+    ada.presses(control("form", "Cheese")),
     ada.sees(page.cheeses, (rows) => rows.length === 9),
   ];
 });
@@ -282,7 +286,6 @@ export const two =
       ben.sees(page.title, "Comté"),
       ben.presses(button("Taste a new one")),
       ben.fills(field("Name"), "Gruyère"),
-      ben.presses(button("Save")),
       ben.presses(control("form", "Cheese")),
       ada.sees(page.title, "Edam"),
       ada.sees(page.found, (names) => names[0] === "Gruyère"),
@@ -293,7 +296,10 @@ export const two =
       ben.presses(button("Show Feta")),
       ben.presses(button("Change Feta")),
       ben.presses(button("Remove")),
-      ada.presses(button("Save")).refused("handler"),
+      ada.fills(field("A word or two"), "salty"),
+      ada.presses(control("form", "Cheese")).refused("handler"),
+      // What Ada typed is still there.
+      ada.sees(field("A word or two").count, 1),
       ada.sees(page.cheeses, (rows) => rows.length === 8),
     ];
   });
@@ -309,7 +315,8 @@ export const reads = test("a reader compares, and changes nothing", (t) => {
     kim.presses(button("Remove the examples")).refused("role"),
     kim.presses(button("Taste a new one")),
     kim.fills(field("Name"), "Edam"),
-    kim.presses(button("Save")).refused("role"),
+    kim.presses(control("form", "Cheese")).refused("role"),
+    kim.sees(field("Name").count, 1),
     ada.sees(page.cheeses, (rows) => rows.length === 8),
     ada.sees(page.title, "Comté"),
   ];
