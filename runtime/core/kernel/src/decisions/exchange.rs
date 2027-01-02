@@ -1,6 +1,6 @@
 //! Clause-local rewrites for the module template grammar in §4.3.6.
 
-use super::{Atom, IntegrityAtom, Label};
+use super::{Atom, Confidentiality, IntegrityAtom, Label};
 
 /// The complete matched claim is the key for an unscoped transformation.
 /// @spec 08-10-validation-at-boundaries.md §8.10.3 witnessKeyForRequiredMatch sha256:339a1284f4cf6f4cd7a77b98fc30d93cf4291a7b9daecadf762ec17f7a512465
@@ -11,53 +11,79 @@ pub fn witness_key_for_required_match<'a>(
     let IntegrityAtom::TransformedBy(witness) = atom else {
         return None;
     };
-    (!required.is_empty()
-        && witness.chain.len() <= super::super::INPUT_WITNESS_MAX_DEPTH + 1
-        && witness.chain.starts_with(required))
-    .then_some(witness)
+    if required.is_empty() || witness.chain.len() > super::super::INPUT_WITNESS_MAX_DEPTH + 1 {
+        return None;
+    }
+    if witness.chain.starts_with(required) {
+        Some(witness)
+    } else {
+        None
+    }
 }
 
 /// Retains each transformation common to every confidential input, one claim per chain.
 /// @spec 08-09-runtime-label-propagation.md §8.9.3 deriveTransformedLabel sha256:da3a425e6bdf2177c224fe5ebfe2c8827e891f96d1bd9b9e4b7baecbdcb10edb
 pub fn derive_transformed_label(inputs: &[Label], identity: &super::super::Operation) -> Label {
-    let mut result = Label::default();
-    if let Some((first, rest)) = inputs.split_first() {
-        result.integrity = super::join_integrity(&first.integrity, &first.integrity);
-        for input in rest {
-            result.integrity = super::join_integrity(&result.integrity, &input.integrity);
-        }
-    }
-    result.confidentiality = inputs
-        .iter()
-        .flat_map(|input| input.confidentiality.iter().cloned())
-        .collect();
-    super::super::sort_unique(&mut result.confidentiality);
-    let mut confidential = inputs.iter().filter(|l| !l.confidentiality.is_empty());
-    let mut mint = |tail: &[super::super::Operation]| {
-        let mut chain = vec![identity.clone()];
-        chain.extend_from_slice(tail);
-        result
-            .integrity
-            .push(IntegrityAtom::TransformedBy(super::super::TransformedBy {
-                chain,
-            }));
-    };
-    mint(&[]);
-    if let Some(first) = confidential.next() {
-        for atom in &first.integrity {
+    let mut integrity = common_integrity(inputs);
+    let confidentiality = input_confidentiality(inputs);
+    integrity.push(transformation(identity, &[]));
+    if let Some(i) = first_confidential(inputs) {
+        let rest = &inputs[i + 1..];
+        for atom in &inputs[i].integrity {
             if let IntegrityAtom::TransformedBy(w) = atom
                 && !w.chain.is_empty()
                 && w.chain.len() <= super::super::INPUT_WITNESS_MAX_DEPTH
-                && confidential
-                    .clone()
-                    .all(|other| other.integrity.contains(atom))
+                && rest
+                    .iter()
+                    .all(|other| other.confidentiality.is_empty() || other.integrity.contains(atom))
             {
-                mint(&w.chain);
+                integrity.push(transformation(identity, &w.chain));
             }
         }
     }
-    super::super::sort_unique(&mut result.integrity);
-    result
+    super::super::sort_unique(&mut integrity);
+    Label {
+        confidentiality,
+        integrity,
+    }
+}
+
+fn common_integrity(inputs: &[Label]) -> Vec<IntegrityAtom> {
+    let mut common = Vec::new();
+    if let Some((first, rest)) = inputs.split_first() {
+        common = super::join_integrity(&first.integrity, &first.integrity);
+        for input in rest {
+            common = super::join_integrity(&common, &input.integrity);
+        }
+    }
+    common
+}
+
+fn input_confidentiality(inputs: &[Label]) -> Confidentiality {
+    let mut clauses = Vec::new();
+    for input in inputs {
+        clauses.extend_from_slice(&input.confidentiality);
+    }
+    super::super::sort_unique(&mut clauses);
+    clauses
+}
+
+fn first_confidential(inputs: &[Label]) -> Option<usize> {
+    for (i, input) in inputs.iter().enumerate() {
+        if !input.confidentiality.is_empty() {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn transformation(
+    identity: &super::super::Operation,
+    tail: &[super::super::Operation],
+) -> IntegrityAtom {
+    let mut chain = vec![identity.clone()];
+    chain.extend_from_slice(tail);
+    IntegrityAtom::TransformedBy(super::super::TransformedBy { chain })
 }
 
 /// Each binding is one postcondition for the exact policy alternative being examined.
@@ -68,60 +94,72 @@ fn match_rule_with_bindings(
     integrity: &[IntegrityAtom],
     facts: &[Atom],
 ) -> Vec<Option<Atom>> {
+    let mut matches = Vec::new();
     match rule {
-        super::super::ExchangeRule::Reader => facts
-            .iter()
-            .filter_map(|fact| match fact {
-                Atom::SpaceReader { space, principal }
-                    if *space == reference.space && !principal.is_empty() =>
+        super::super::ExchangeRule::Reader => {
+            for fact in facts {
+                if let Atom::SpaceReader { space, principal } = fact
+                    && *space == reference.space
+                    && !principal.is_empty()
                 {
-                    Some(Some(Atom::User(principal.clone())))
+                    matches.push(Some(Atom::User(principal.clone())));
                 }
-                _ => None,
-            })
-            .collect(),
+            }
+        }
         super::super::ExchangeRule::Transform { required, to_seal } => {
-            let local = required.iter().enumerate().all(|(i, op)| match op {
-                super::super::Operation::Verified {
-                    code_hash,
-                    operation,
-                } => code_hash == &reference.module && !operation.is_empty(),
-                super::super::Operation::CustodySeal => i > 0 && i + 1 == required.len(),
-            });
-            if local
-                && integrity
-                    .iter()
-                    .any(|a| witness_key_for_required_match(required, a).is_some())
+            for (i, op) in required.iter().enumerate() {
+                let local = match op {
+                    super::super::Operation::Verified {
+                        code_hash,
+                        operation,
+                    } => code_hash == &reference.module && !operation.is_empty(),
+                    super::super::Operation::CustodySeal => i > 0 && i + 1 == required.len(),
+                };
+                if !local {
+                    return matches;
+                }
+            }
+            if integrity
+                .iter()
+                .any(|claim| witness_key_for_required_match(required, claim).is_some())
             {
-                vec![to_seal.then_some(Atom::CustodySeal)]
-            } else {
-                vec![]
+                matches.push(if *to_seal {
+                    Some(Atom::CustodySeal)
+                } else {
+                    None
+                });
             }
         }
     }
+    matches
 }
 
-fn resolve<'a>(
-    policies: &'a [super::super::ModulePolicy],
-    reference: &super::super::PolicyRef,
-) -> Result<&'a super::super::ModulePolicy, super::super::ExchangeFailure> {
-    let mut records = policies.iter().filter(|p| &p.reference == reference);
-    records
-        .next()
-        .filter(|p| !p.rules.is_empty() && records.next().is_none())
-        .ok_or(super::super::ExchangeFailure::Unresolved)
+/// Removes each clause whose every alternative is released, and leaves the
+/// others as they are, so that a release never takes away a reader (§4.4.5).
+/// Each removed clause consumes one unit.
+/// @spec 04-label-representation.md §4.4.5 releaseClauses sha256:e6fc3edc7d85138ec2f9629fdfb556f612b91b8eb45c969c10ff0d1a2171b516
+fn release_clauses(
+    label: &mut Label,
+    integrity: &[IntegrityAtom],
+    facts: &[Atom],
+    policies: &[super::super::ModulePolicy],
+    mut remaining: usize,
+) -> Result<usize, super::super::ExchangeFailure> {
+    // Visit clauses in reverse so a removal cannot shift an unvisited position.
+    let mut i = label.confidentiality.len();
+    while i > 0 {
+        i -= 1;
+        if clause_released(&label.confidentiality[i], integrity, facts, policies)? {
+            label.confidentiality.remove(i);
+            remaining = remaining
+                .checked_sub(1)
+                .ok_or(super::super::ExchangeFailure::Exhausted)?;
+        }
+    }
+    Ok(remaining)
 }
 
-/// Only a transformation without a seal has an empty confidentiality postcondition.
-fn is_release(rule: &super::super::ExchangeRule) -> bool {
-    matches!(
-        rule,
-        super::super::ExchangeRule::Transform { to_seal: false, .. }
-    )
-}
-
-/// Whether every alternative of the clause is released: a rule of its policy
-/// matches and has an empty postcondition. An empty clause has nothing to release.
+/// An empty clause has nothing to release.
 fn clause_released(
     clause: &[Atom],
     integrity: &[IntegrityAtom],
@@ -132,45 +170,38 @@ fn clause_released(
         let Atom::ModulePolicy(reference) = atom else {
             return Ok(false);
         };
-        let record = resolve(policies, reference)?;
-        let released = record
-            .rules
-            .iter()
-            .filter(|rule| is_release(rule))
-            .any(|rule| {
-                match_rule_with_bindings(rule, reference, integrity, facts).contains(&None)
-            });
-        if !released {
+        let record =
+            resolve(policies, reference).ok_or(super::super::ExchangeFailure::Unresolved)?;
+        if !record_releases(record, integrity, facts) {
             return Ok(false);
         }
     }
     Ok(!clause.is_empty())
 }
 
-/// Removes each clause whose every alternative is released, and leaves the
-/// others as they are, so that a release never takes away a reader (§4.4.5).
-/// Each removed clause consumes one unit.
-/// @spec 04-label-representation.md §4.4.5 releaseClauses sha256:e6fc3edc7d85138ec2f9629fdfb556f612b91b8eb45c969c10ff0d1a2171b516
-fn release_clauses(
-    label: &mut Label,
-    facts: &[Atom],
-    policies: &[super::super::ModulePolicy],
-    remaining: &mut usize,
-) -> Result<(), super::super::ExchangeFailure> {
-    for i in (0..label.confidentiality.len()).rev() {
-        if clause_released(&label.confidentiality[i], &label.integrity, facts, policies)? {
-            label.confidentiality.remove(i);
-            spend(remaining)?;
-        }
+/// Only a transformation without a seal has an empty confidentiality postcondition.
+fn is_release(rule: &super::super::ExchangeRule) -> bool {
+    match rule {
+        super::super::ExchangeRule::Transform { to_seal, .. } => !*to_seal,
+        super::super::ExchangeRule::Reader => false,
     }
-    Ok(())
 }
 
-fn spend(remaining: &mut usize) -> Result<(), super::super::ExchangeFailure> {
-    *remaining = remaining
-        .checked_sub(1)
-        .ok_or(super::super::ExchangeFailure::Exhausted)?;
-    Ok(())
+/// An empty postcondition releases the alternative that its rule matched.
+fn record_releases(
+    record: &super::super::ModulePolicy,
+    integrity: &[IntegrityAtom],
+    facts: &[Atom],
+) -> bool {
+    for rule in &record.rules {
+        if is_release(rule) {
+            let posts = match_rule_with_bindings(rule, &record.reference, integrity, facts);
+            if posts.iter().any(|post| post.is_none()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Adds one alternative to the clause. Returns whether the clause changed.
@@ -193,39 +224,125 @@ pub fn evaluate_exchange_rules(
     policies: &[super::super::ModulePolicy],
     fuel: usize,
 ) -> Result<Label, super::super::ExchangeFailure> {
-    for atom in label.confidentiality.iter().flatten() {
-        if let Atom::ModulePolicy(reference) = atom {
-            resolve(policies, reference)?;
-        }
+    if !label.confidentiality.iter().all(|clause| {
+        clause.iter().all(|atom| match atom {
+            Atom::ModulePolicy(reference) => resolve(policies, reference).is_some(),
+            _ => true,
+        })
+    }) {
+        return Err(super::super::ExchangeFailure::Unresolved);
     }
-    let mut result = label.clone();
-    let mut remaining = fuel.min(super::super::DEFAULT_EXCHANGE_FUEL);
+    let remaining = fuel.min(super::super::DEFAULT_EXCHANGE_FUEL);
+    apply_passes(label.clone(), &label.integrity, facts, policies, remaining)
+}
+
+fn apply_passes(
+    mut result: Label,
+    integrity: &[IntegrityAtom],
+    facts: &[Atom],
+    policies: &[super::super::ModulePolicy],
+    mut remaining: usize,
+) -> Result<Label, super::super::ExchangeFailure> {
     loop {
-        release_clauses(&mut result, facts, policies, &mut remaining)?;
-        let mut changed = false;
-        for i in 0..result.confidentiality.len() {
-            for j in (0..result.confidentiality[i].len()).rev() {
-                let Atom::ModulePolicy(reference) = &result.confidentiality[i][j] else {
-                    continue;
-                };
-                let record = resolve(policies, reference)?;
-                for rule in record.rules.iter().filter(|rule| !is_release(rule)) {
-                    let posts =
-                        match_rule_with_bindings(rule, &record.reference, &label.integrity, facts);
-                    for atom in posts.into_iter().flatten() {
-                        if apply_exchange_rule(&mut result, i, atom) {
-                            spend(&mut remaining)?;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            super::super::sort_unique(&mut result.confidentiality[i]);
-        }
-        if !changed {
+        // Each change consumes exactly one unit, including the last available unit.
+        let before = remaining;
+        remaining = apply_pass(&mut result, integrity, facts, policies, remaining)?;
+        if remaining == before {
             return Ok(result);
         }
     }
+}
+
+fn resolve<'a>(
+    policies: &'a [super::super::ModulePolicy],
+    reference: &super::super::PolicyRef,
+) -> Option<&'a super::super::ModulePolicy> {
+    let mut found = None;
+    for (i, policy) in policies.iter().enumerate() {
+        if &policy.reference == reference {
+            if policy.rules.is_empty() || found.is_some() {
+                return None;
+            }
+            found = Some(i);
+        }
+    }
+    match found {
+        Some(i) => Some(&policies[i]),
+        None => None,
+    }
+}
+
+fn apply_pass(
+    result: &mut Label,
+    integrity: &[IntegrityAtom],
+    facts: &[Atom],
+    policies: &[super::super::ModulePolicy],
+    mut remaining: usize,
+) -> Result<usize, super::super::ExchangeFailure> {
+    remaining = release_clauses(result, integrity, facts, policies, remaining)?;
+    let mut i = result.confidentiality.len();
+    while i > 0 {
+        i -= 1;
+        remaining = apply_clause(result, i, integrity, facts, policies, remaining)?;
+    }
+    Ok(remaining)
+}
+
+fn apply_clause(
+    result: &mut Label,
+    i: usize,
+    integrity: &[IntegrityAtom],
+    facts: &[Atom],
+    policies: &[super::super::ModulePolicy],
+    mut remaining: usize,
+) -> Result<usize, super::super::ExchangeFailure> {
+    let mut j = result.confidentiality[i].len();
+    while j > 0 {
+        j -= 1;
+        if let Atom::ModulePolicy(reference) = &result.confidentiality[i][j] {
+            let record =
+                resolve(policies, reference).ok_or(super::super::ExchangeFailure::Unresolved)?;
+            remaining = apply_record(result, i, record, integrity, facts, remaining)?;
+        }
+    }
+    super::super::sort_unique(&mut result.confidentiality[i]);
+    Ok(remaining)
+}
+
+fn apply_record(
+    result: &mut Label,
+    i: usize,
+    record: &super::super::ModulePolicy,
+    integrity: &[IntegrityAtom],
+    facts: &[Atom],
+    mut remaining: usize,
+) -> Result<usize, super::super::ExchangeFailure> {
+    for rule in &record.rules {
+        if !is_release(rule) {
+            let posts = match_rule_with_bindings(rule, &record.reference, integrity, facts);
+            remaining = apply_posts(result, i, posts, remaining)?;
+        }
+    }
+    Ok(remaining)
+}
+
+fn apply_posts(
+    result: &mut Label,
+    i: usize,
+    posts: Vec<Option<Atom>>,
+    mut remaining: usize,
+) -> Result<usize, super::super::ExchangeFailure> {
+    for post in posts {
+        // A release here belongs to a clause that keeps another alternative.
+        if let Some(atom) = post
+            && apply_exchange_rule(result, i, atom)
+        {
+            remaining = remaining
+                .checked_sub(1)
+                .ok_or(super::super::ExchangeFailure::Exhausted)?;
+        }
+    }
+    Ok(remaining)
 }
 
 /// The closed operation grammar permits no extra integrity preservation.

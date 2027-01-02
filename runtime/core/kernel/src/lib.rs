@@ -30,6 +30,8 @@ mod provenance;
 pub use provenance::Stated;
 pub mod ref_writes;
 use ref_writes::Writer;
+mod run;
+pub use run::RunLabels;
 pub mod text;
 pub mod trusted;
 
@@ -45,7 +47,7 @@ pub use dictionary::{
     PrincipalClaim, TimedLabel, Trace,
 };
 pub use factored::{ExchangeUnit, FactoredLabel, validate_clauses};
-pub use flows::{DeclaredPolicy, FlowVerdict, LabelExpr, UnknownPolicy, check_flows};
+pub use flows::{DeclaredPolicy, FlowVerdict, LabelTerm, UnknownPolicy, check_flow};
 // RULING-PENDING(LABEL-102)
 #[cfg(not(target_arch = "wasm32"))]
 pub use ingest::{IngestOrigin, IngestStamp, external_ingest_label, valid_fetch_url};

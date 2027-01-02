@@ -61,16 +61,6 @@ impl Reader {
         }
         Self { facts, limit }
     }
-
-    /// Whether the person may read the label, and one person whom the limit names
-    /// may read it too. A limit that names nobody admits public data.
-    fn may_read(&self, may_read: &impl Fn(&[Atom]) -> bool, public: bool) -> bool {
-        may_read(&self.facts)
-            && self
-                .limit
-                .as_ref()
-                .is_none_or(|limit| public || limit.iter().any(|facts| may_read(facts)))
-    }
 }
 
 impl AccessRequirements {
@@ -101,7 +91,7 @@ impl AccessRequirements {
 #[cfg(not(target_arch = "wasm32"))]
 impl std::hash::Hash for AccessRequirements {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_u64(self.hash);
+        std::hash::Hash::hash(&self.hash, state);
     }
 }
 
@@ -235,13 +225,7 @@ impl Clearance {
         label: &FactoredLabel,
         value_digest: Option<&str>,
     ) -> bool {
-        self.may_read(label, |label, facts| {
-            // RULING-PENDING(LABEL-92)
-            label.allows(
-                &make_principal(self.now, facts),
-                self.requirements.labeled_delivery,
-            )
-        }) && self.satisfies_integrity(label, value_digest)
+        self.may_read(label, None) && self.satisfies_integrity(label, value_digest)
     }
 
     /// The same for a label that names policies of `records`. Each person's own
@@ -252,36 +236,63 @@ impl Clearance {
         records: &[crate::ModulePolicy],
         value_digest: Option<&str>,
     ) -> bool {
-        self.may_read(label, |label, facts| {
-            label.exchange(records, facts).is_ok_and(|label| {
-                label.allows(
-                    &make_principal(self.now, facts),
-                    self.requirements.labeled_delivery,
-                )
-            })
-        }) && self.satisfies_integrity(label, value_digest)
+        self.may_read(label, Some(records)) && self.satisfies_integrity(label, value_digest)
     }
 
-    /// Whether the session may read each part of the label as one of its readers,
-    /// where `allows` says what a person with the given facts may read.
-    fn may_read(
-        &self,
-        label: &FactoredLabel,
-        allows: impl Fn(&FactoredLabel, &[Atom]) -> bool,
-    ) -> bool {
-        let readers = &self.requirements.readers;
-        let one = |label: &FactoredLabel| {
-            let public = label.is_public();
-            readers
-                .iter()
-                .any(|reader| reader.may_read(&|facts| allows(label, facts), public))
-        };
+    /// Whether the session may read each part of the label as one of its readers.
+    fn may_read(&self, label: &FactoredLabel, records: Option<&[crate::ModulePolicy]>) -> bool {
         // Different persons can meet different parts of a label.
-        let several = readers.len() > 1
-            || readers
-                .iter()
-                .any(|reader| reader.limit.as_ref().is_some_and(|limit| limit.len() > 1));
-        one(label) || several && label.parts().all(|part| one(&part))
+        self.one_may_read(label, records)
+            || self.names_several() && label.each_part(move |part| self.one_may_read(part, records))
+    }
+
+    /// Whether one reader may read the whole label, and one person whom that
+    /// reader's limit names may read it too. A limit that names nobody admits
+    /// public data.
+    fn one_may_read(&self, label: &FactoredLabel, records: Option<&[crate::ModulePolicy]>) -> bool {
+        let public = label.is_public();
+        self.requirements.readers.iter().any(move |reader| {
+            self.person_may_read(&reader.facts, label, records)
+                && match &reader.limit {
+                    None => true,
+                    Some(limit) => {
+                        public
+                            || limit
+                                .iter()
+                                .any(move |facts| self.person_may_read(facts, label, records))
+                    }
+                }
+        })
+    }
+
+    /// Whether a person with these facts may read the label, after the policies in
+    /// `records` have released to that person what they release.
+    fn person_may_read(
+        &self,
+        facts: &[Atom],
+        label: &FactoredLabel,
+        records: Option<&[crate::ModulePolicy]>,
+    ) -> bool {
+        // RULING-PENDING(LABEL-92)
+        let principal = make_principal(self.now, facts);
+        let labeled = self.requirements.labeled_delivery;
+        match records {
+            None => label.allows(&principal, labeled),
+            Some(records) => match label.exchange(records, facts) {
+                Ok(label) => label.allows(&principal, labeled),
+                Err(_) => false,
+            },
+        }
+    }
+
+    /// Whether more than one person can meet a label for this session.
+    fn names_several(&self) -> bool {
+        let readers = &self.requirements.readers;
+        readers.len() > 1
+            || readers.iter().any(|reader| match &reader.limit {
+                Some(limit) => limit.len() > 1,
+                None => false,
+            })
     }
 
     /// Matches the label's integrity against the floor and its trust closure.

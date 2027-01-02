@@ -2,7 +2,7 @@
 
 use commonfabric_core_ir::plan::{self as ir, PlanMap, PolicyId};
 use commonfabric_core_kernel::{
-    Atom, DeclaredPolicy, FactoredLabel, FlowVerdict, Label, LabelExpr, check_flows as decide,
+    Atom, DeclaredPolicy, FactoredLabel, FlowVerdict, Label, LabelTerm, check_flow,
 };
 
 use super::{
@@ -63,17 +63,10 @@ fn check(bytes: &[u8]) -> Result<Writer> {
             Ok(terms)
         })
         .collect::<Result<Vec<_>>>()?;
-    let joined: Vec<_> = terms.iter().map(|terms| LabelExpr::Join(terms)).collect();
-    let pairs: Vec<_> = joined
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|[a, b]| (a, b))
-        .collect();
-    let verdicts = decide(&declared, &pairs).map_err(|_| Error::Encoding)?;
     let mut output = Writer::success();
-    output.len(verdicts.len())?;
-    for verdict in verdicts {
+    output.len(pairs.len())?;
+    for [source, destination] in terms.as_chunks::<2>().0 {
+        let verdict = check_flow(&declared, source, destination).map_err(|_| Error::Encoding)?;
         output.byte(match verdict {
             FlowVerdict::Allowed => 0,
             FlowVerdict::Refused => 1,
@@ -134,12 +127,8 @@ struct Expressions<'a> {
 }
 
 impl Expressions<'_> {
-    /// Flattens joins in encounter order, as the kernel does when resolving leaves.
-    fn expression(
-        &mut self,
-        expression: &ir::LabelExpr,
-        terms: &mut Vec<LabelExpr<'static>>,
-    ) -> Result<()> {
+    /// Lists the terms of nested joins in encounter order.
+    fn expression(&mut self, expression: &ir::LabelExpr, terms: &mut Vec<LabelTerm>) -> Result<()> {
         match expression {
             ir::LabelExpr::Join { terms: nested } => {
                 for term in nested {
@@ -152,13 +141,13 @@ impl Expressions<'_> {
                     .get(policy)
                     .ok_or(Error::UnknownPolicy(policy.0))?;
                 self.policy_budget = self.policy_budget.checked_sub(cost).ok_or(Error::Limit)?;
-                terms.push(LabelExpr::Declared(index));
+                terms.push(LabelTerm::Declared(index));
             }
             ir::LabelExpr::Param { .. }
             | ir::LabelExpr::Field { .. }
             | ir::LabelExpr::Existence { .. }
             | ir::LabelExpr::Context { .. }
-            | ir::LabelExpr::Dynamic => terms.push(LabelExpr::Dynamic),
+            | ir::LabelExpr::Dynamic => terms.push(LabelTerm::Dynamic),
         }
         Ok(())
     }

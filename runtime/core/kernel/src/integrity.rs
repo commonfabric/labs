@@ -129,15 +129,13 @@ impl IntegrityMatchEnv<'_> {
 
 /// Tests one label against the declared floor in §8.12.4.1.
 pub fn integrity_satisfies_floor(
-    integrity: &[IntegrityAtom],
+    claims: &[IntegrityAtom],
     required: &[IntegrityPattern],
     env: &IntegrityMatchEnv<'_>,
 ) -> bool {
-    required.iter().all(|pattern| {
-        integrity
-            .iter()
-            .any(|witness| env.matches(pattern, witness))
-    })
+    required
+        .iter()
+        .all(|pattern| claims.iter().any(|witness| env.matches(pattern, witness)))
 }
 
 impl IntegrityPattern {

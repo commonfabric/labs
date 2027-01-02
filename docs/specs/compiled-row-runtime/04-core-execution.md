@@ -242,12 +242,13 @@ that `abi` defines.
   `submit`, `deliver`, and `park` for one space are called by that space's
   sequencer only. [Server host](11-server-host.md) assigns the threads.
 - **CORE-99.** The kernel's flow decision over declared labels is callable
-  with no space and no store: `check_flows` takes a policies section and a
-  list of pairs of label expressions, and answers each pair as allowed,
-  refused, or not static. The verifier's check of a static derivation
-  (CORE-47) and the compiler's static flow check
+  with no space and no store: `check_flow` takes a policies section and the
+  terms of two labels, joins the terms of each, and answers allowed, refused,
+  or not static. The verifier's check of a static derivation (CORE-47) and the
+  compiler's static flow check
   ([PLAN-79](03-compiler-and-plan.md#static-flow-checking)) call this one
-  function, in the build each of them runs in.
+  function, in the build each of them runs in. The entry point `check_flows`
+  takes a list of pairs of label expressions and answers each pair with it.
 - **CORE-107.** The core stores a bundle, a source record, and a debug
   section as bytes. It computes each module's hash and the bundle's
   identity from the bytes it is given, and refuses a bundle whose stated

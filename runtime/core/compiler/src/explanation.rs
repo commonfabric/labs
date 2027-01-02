@@ -15,7 +15,7 @@ use values::Value;
 type Reads = Set<usize>;
 type Paths = Vec<Path>;
 
-use commonfabric_core_kernel::{self as kernel, FlowVerdict, LabelExpr};
+use commonfabric_core_kernel::{self as kernel, FlowVerdict, LabelTerm};
 use serde::Serialize;
 
 pub use crate::checked::{Call, Exit, Input, Origin, Read, Residual, SourceRange};
@@ -550,22 +550,21 @@ impl Walk<'_> {
             let label = &self.labels[i];
             live |= label.runtime;
             if let Some(fixed) = &label.fixed {
-                terms.push(LabelExpr::Declared(policies.len() as u32));
+                terms.push(LabelTerm::Declared(policies.len() as u32));
                 policies.push(kernel::DeclaredPolicy::ConfidentialityOnly(fixed));
             }
         }
-        let target = LabelExpr::Declared(policies.len() as u32);
+        let target = LabelTerm::Declared(policies.len() as u32);
         policies.push(kernel::DeclaredPolicy::ConfidentialityOnly(destination));
-        let pair = (LabelExpr::Join(&terms), target);
-        let result = kernel::check_flows(&policies, &[(&pair.0, &pair.1)]).map_err(|_| {
+        let verdict = kernel::check_flow(&policies, &terms, &[target]).map_err(|_| {
             Failure::Residual(Residual {
                 at: self.report.writes[site].at.clone(),
                 reason: "unresolved label",
             })
         })?;
-        Ok(match result.as_slice() {
-            [FlowVerdict::Allowed] if !live => Decision::Allowed,
-            [FlowVerdict::Refused] => Decision::Refused,
+        Ok(match verdict {
+            FlowVerdict::Allowed if !live => Decision::Allowed,
+            FlowVerdict::Refused => Decision::Refused,
             _ => Decision::DecidedAtRunTime,
         })
     }

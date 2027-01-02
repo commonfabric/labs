@@ -19,7 +19,7 @@ pub fn direct_event(sender: String) -> IntegrityAtom {
 pub fn is_direct_event(atom: &IntegrityAtom) -> bool {
     matches!(atom, IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
         channel, audience, received_at, value_digest,
-    }) if channel == DIRECT_EVENT && audience.starts_with("did:")
+    }) if channel == DIRECT_EVENT && audience.as_bytes().starts_with(b"did:")
         && received_at.is_empty() && value_digest.is_empty())
 }
 

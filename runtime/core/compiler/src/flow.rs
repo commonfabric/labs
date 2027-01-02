@@ -522,20 +522,19 @@ fn verdict(
         })
         .collect::<Vec<_>>();
     let terms = (0..labels.len())
-        .map(|i| kernel::LabelExpr::Declared(i as u32))
+        .map(|i| kernel::LabelTerm::Declared(i as u32))
         .collect::<Vec<_>>();
     let (src, dst) = terms.split_at(terms.len() - sink.ceiling.len());
     let source = if dynamic {
-        kernel::LabelExpr::Dynamic
+        &[kernel::LabelTerm::Dynamic]
     } else {
-        kernel::LabelExpr::Join(src)
+        src
     };
-    let answer = kernel::check_flows(&policies, &[(&source, &kernel::LabelExpr::Join(dst))])
-        .map_err(|_| at.clone())?;
+    let answer = kernel::check_flow(&policies, source, dst).map_err(|_| at.clone())?;
     // Integrity and runtime-dependent inputs cannot relax a known lower
     // bound on confidentiality. Only a fully known ceiling decides this.
     let known_refusal = sink.write
-        && answer[0] == kernel::FlowVerdict::NotStatic
+        && answer == kernel::FlowVerdict::NotStatic
         && labels[src.len()..].iter().all(Option::is_some)
         && inputs
             .clone()
@@ -557,7 +556,7 @@ fn verdict(
                     .fold(kernel::Label::default(), |a, b| kernel::join_labels(&a, b));
                 !kernel::can_write(&lower, &ceiling)
             });
-    let mut decision = match answer[0] {
+    let mut decision = match answer {
         _ if known_refusal => Decision::Refused,
         kernel::FlowVerdict::Allowed => Decision::Allowed,
         kernel::FlowVerdict::NotStatic => Decision::DecidedAtRunTime,
@@ -613,21 +612,11 @@ fn verdict(
                 .filter_map(|(index, id)| {
                     retained
                         .contains(id)
-                        .then_some(kernel::LabelExpr::Declared(index as u32))
+                        .then_some(kernel::LabelTerm::Declared(index as u32))
                 })
                 .collect::<Vec<_>>();
-            if matches!(
-                kernel::check_flows(
-                    &policies,
-                    &[(
-                        &kernel::LabelExpr::Join(&terms),
-                        &kernel::LabelExpr::Join(dst)
-                    )]
-                )
-                .map_err(|_| at.clone())?
-                .as_slice(),
-                [kernel::FlowVerdict::Allowed]
-            ) {
+            let answer = kernel::check_flow(&policies, &terms, dst).map_err(|_| at.clone())?;
+            if answer == kernel::FlowVerdict::Allowed {
                 decision = Decision::DecidedAtRunTime;
             }
         }

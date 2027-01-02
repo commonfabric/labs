@@ -17,29 +17,30 @@ pub fn join_confidentiality(a: &[Clause], b: &[Clause]) -> Confidentiality {
 /// Retains hereditary integrity witnesses present in both operands.
 /// @spec 03-core-concepts.md §3.1.6.2 joinIntegrity sha256:2f94b090c52c363040faf44fdb43aba29cc1e8ec2d97b7abdd97e4c1bdfde4bc
 pub fn join_integrity(a: &[IntegrityAtom], b: &[IntegrityAtom]) -> Vec<IntegrityAtom> {
-    a.iter()
-        .filter(|atom| {
-            let hereditary = match atom {
-                IntegrityAtom::PolicyCertified { .. } => true,
-                // Value-bound claims under §15.
-                IntegrityAtom::RepresentsPrincipal { .. }
-                | IntegrityAtom::AuthoredBy { .. }
-                | IntegrityAtom::ExternalIngest(_)
-                | IntegrityAtom::TransformedBy(_) => false,
-                // Bound to one value under §4.9.6, as authorship is.
-                IntegrityAtom::AuthoredFor { .. } => false,
-                // Environment provenance under §15.
-                IntegrityAtom::RuntimeImage { .. } => false,
-                // RULING-PENDING(LABEL-101) One invocation only.
-                #[cfg(not(target_arch = "wasm32"))]
-                IntegrityAtom::PromptSlotInfluence(_) => false,
-                // Bound to one value under §18.3.1.
-                IntegrityAtom::PromptSlotBound(_) => false,
-            };
-            hereditary && b.contains(atom)
-        })
-        .cloned()
-        .collect()
+    let mut result = Vec::new();
+    for atom in a {
+        let hereditary = match atom {
+            IntegrityAtom::PolicyCertified { .. } => true,
+            // Value-bound claims under §15.
+            IntegrityAtom::RepresentsPrincipal { .. }
+            | IntegrityAtom::AuthoredBy { .. }
+            | IntegrityAtom::ExternalIngest(_)
+            | IntegrityAtom::TransformedBy(_) => false,
+            // Bound to one value under §4.9.6, as authorship is.
+            IntegrityAtom::AuthoredFor { .. } => false,
+            // Environment provenance under §15.
+            IntegrityAtom::RuntimeImage { .. } => false,
+            // RULING-PENDING(LABEL-101) One invocation only.
+            #[cfg(not(target_arch = "wasm32"))]
+            IntegrityAtom::PromptSlotInfluence(_) => false,
+            // Bound to one value under §18.3.1.
+            IntegrityAtom::PromptSlotBound(_) => false,
+        };
+        if hereditary && b.contains(atom) {
+            result.push(atom.clone());
+        }
+    }
+    result
 }
 
 /// Computes both components of a joined label.
@@ -122,25 +123,38 @@ pub fn verify_required_integrity_coherent(
     consumed: &[&[IntegrityAtom]],
     check: &IntegrityCheck<'_, impl Eq>,
 ) -> bool {
-    let bindings = check.bindings;
-    if !bindings.iter().enumerate().all(|(index, (name, value))| {
-        bindings[..index]
-            .iter()
-            .all(|(prior_name, prior_value)| name != prior_name || value == prior_value)
-    }) {
+    if !bindings_agree(check.bindings) {
         return false;
     }
     let Some((first, rest)) = consumed.split_first() else {
         return required.is_empty();
     };
+    let witnesses = Witnesses { first, rest, check };
+    required.iter().all(|pattern| witnesses.share(pattern))
+}
 
-    // Supported atoms have no projection scope, so equality with a matching
-    // atom checks both its witness key and its match in every label.
-    required.iter().all(|pattern| {
-        first.iter().any(|witness| {
-            check.env.matches(pattern, witness) && rest.iter().all(|label| label.contains(witness))
-        })
+fn bindings_agree<K: Eq, T: Eq>(bindings: &[(K, T)]) -> bool {
+    bindings.iter().enumerate().all(|(i, (name, value))| {
+        bindings[..i]
+            .iter()
+            .all(|(prior_name, prior_value)| name != prior_name || value == prior_value)
     })
+}
+
+// Unscoped witnesses use the complete atom as the key in every label.
+struct Witnesses<'a, T> {
+    first: &'a [IntegrityAtom],
+    rest: &'a [&'a [IntegrityAtom]],
+    check: &'a IntegrityCheck<'a, T>,
+}
+
+impl<T> Witnesses<'_, T> {
+    fn share(&self, pattern: &IntegrityPattern) -> bool {
+        self.first.iter().any(|witness| {
+            self.check.env.matches(pattern, witness)
+                && self.rest.iter().all(|label| label.contains(witness))
+        })
+    }
 }
 
 /// Requires the exact implementation identity in the field's writer set.

@@ -14,14 +14,12 @@ pub enum DeclaredPolicy<'a> {
     FactoredConfidentialityOnly(&'a FactoredLabel),
 }
 
-/// A validated plan's label expressions. IDs are local to its policies section.
-pub enum LabelExpr<'a> {
+/// One part of a joined label.
+#[derive(Clone, Copy)]
+pub enum LabelTerm {
+    /// The declared policy at this place in the policies section.
     Declared(u32),
-    Param(u32),
-    Field(u32, u32),
-    Existence(u32),
-    Context(u32),
-    Join(&'a [LabelExpr<'a>]),
+    /// A part that only a run knows, such as a parameter or a stored field.
     Dynamic,
 }
 
@@ -35,76 +33,64 @@ pub enum FlowVerdict {
 #[derive(Debug, Eq, PartialEq)]
 pub struct UnknownPolicy(pub u32);
 
-/// Answers each CORE-99 pair without space, store, clock, or principal input.
-/// A static answer is a diagnostic and leaves commit-time authorization intact.
-pub fn check_flows(
+/// Judges one write without space, store, clock, or principal input (CORE-99).
+/// Each side is the join of its terms. A static answer is a diagnostic and
+/// leaves commit-time authorization intact.
+pub fn check_flow(
     policies: &[DeclaredPolicy<'_>],
-    pairs: &[(&LabelExpr<'_>, &LabelExpr<'_>)],
-) -> Result<Vec<FlowVerdict>, UnknownPolicy> {
-    pairs
-        .iter()
-        .map(|(source, destination)| {
-            let source = resolve(policies, source)?;
-            let destination = resolve(policies, destination)?;
-            Ok(match (source, destination) {
-                (Some(source), Some(destination)) => {
-                    if can_write(&source, &destination) {
-                        FlowVerdict::Allowed
-                    } else {
-                        FlowVerdict::Refused
-                    }
-                }
-                _ => FlowVerdict::NotStatic,
-            })
-        })
-        .collect()
+    source: &[LabelTerm],
+    destination: &[LabelTerm],
+) -> Result<FlowVerdict, UnknownPolicy> {
+    let source = resolve(policies, source)?;
+    let destination = resolve(policies, destination)?;
+    Ok(match (source, destination) {
+        (Some(source), Some(destination)) => {
+            if can_write(&source, &destination) {
+                FlowVerdict::Allowed
+            } else {
+                FlowVerdict::Refused
+            }
+        }
+        _ => FlowVerdict::NotStatic,
+    })
 }
 
+/// Joins the labels of `terms`, or gives `None` if one of them has no static
+/// label.
 fn resolve(
     policies: &[DeclaredPolicy<'_>],
-    expression: &LabelExpr<'_>,
+    terms: &[LabelTerm],
 ) -> Result<Option<Label>, UnknownPolicy> {
-    let mut pending = vec![expression];
-    let mut labels = Vec::new();
-    let mut dynamic = false;
-    while let Some(expr) = pending.pop() {
-        match expr {
-            LabelExpr::Declared(id) => {
-                let policy = policies.get(*id as usize).ok_or(UnknownPolicy(*id))?;
-                let declared = match policy {
-                    DeclaredPolicy::ConfidentialityOnly(label) => {
-                        (!needs_time(&label.confidentiality)).then_some(*label)
-                    }
-                    DeclaredPolicy::FactoredConfidentialityOnly(label) => label.static_label(),
-                    DeclaredPolicy::Runtime => None,
-                }
-                .filter(|label| label.integrity.is_empty());
-                match declared {
-                    Some(label) if !dynamic => labels.push(label),
-                    None => dynamic = true,
-                    Some(_) => {}
-                }
-            }
-            LabelExpr::Join(terms) => pending.extend(terms.iter().rev()),
-            LabelExpr::Field(..)
-            | LabelExpr::Param(_)
-            | LabelExpr::Existence(_)
-            | LabelExpr::Context(_)
-            | LabelExpr::Dynamic => dynamic = true,
-        }
+    if terms.len() < 2 {
+        return match terms.first() {
+            None => Ok(Some(Label::default())),
+            Some(LabelTerm::Dynamic) => Ok(None),
+            Some(LabelTerm::Declared(id)) => match policies.get(*id as usize) {
+                Some(policy) => Ok(declared(*policy).cloned()),
+                None => Err(UnknownPolicy(*id)),
+            },
+        };
     }
-    Ok((!dynamic).then(|| join(&labels)))
+    let (left, right) = terms.split_at(terms.len() / 2);
+    let left = resolve(policies, left)?;
+    let right = resolve(policies, right)?;
+    Ok(match (left, right) {
+        (Some(left), Some(right)) => Some(join_labels(&left, &right)),
+        _ => None,
+    })
 }
 
-fn join(labels: &[&Label]) -> Label {
-    match labels {
-        [] => Label::default(),
-        [label] => (*label).clone(),
-        many => {
-            let (left, right) = many.split_at(many.len() / 2);
-            join_labels(&join(left), &join(right))
+/// The label that a policy states on its own. Time, evidence and context
+/// leave the decision to commit.
+fn declared<'a>(policy: DeclaredPolicy<'a>) -> Option<&'a Label> {
+    let label = match policy {
+        DeclaredPolicy::ConfidentialityOnly(label) => {
+            (!needs_time(&label.confidentiality)).then_some(label)
         }
-    }
+        DeclaredPolicy::FactoredConfidentialityOnly(label) => label.static_label(),
+        DeclaredPolicy::Runtime => None,
+    };
+    label.filter(|label| label.integrity.is_empty())
 }
 
 #[cfg(test)]
@@ -129,35 +115,20 @@ mod tests {
             DeclaredPolicy::ConfidentialityOnly(&expires),
             DeclaredPolicy::Runtime,
         ];
-        let site = LabelExpr::Join(&[LabelExpr::Declared(0), LabelExpr::Declared(1)]);
-        let input = LabelExpr::Join(&[LabelExpr::Declared(0), LabelExpr::Existence(7)]);
-        assert_eq!(
-            check_flows(
-                &policies,
-                &[
-                    (&site, &LabelExpr::Declared(0)),
-                    (&site, &LabelExpr::Declared(1)),
-                    (&input, &LabelExpr::Declared(1)),
-                    (&site, &LabelExpr::Declared(2)),
-                    (&site, &LabelExpr::Declared(3)),
-                    (&LabelExpr::Declared(3), &site),
-                    (&LabelExpr::Param(0), &site),
-                    (&LabelExpr::Context(0), &site),
-                    (&LabelExpr::Field(1, 0), &site),
-                ]
-            ),
-            Ok(vec![
-                FlowVerdict::Refused,
-                FlowVerdict::Allowed,
-                FlowVerdict::NotStatic,
-                FlowVerdict::NotStatic,
-                FlowVerdict::NotStatic,
-                FlowVerdict::NotStatic,
-                FlowVerdict::NotStatic,
-                FlowVerdict::NotStatic,
-                FlowVerdict::NotStatic,
-            ])
-        );
+        let [known, secret, timed, runtime] = [0, 1, 2, 3].map(LabelTerm::Declared);
+        let site = [known, secret];
+        let input = [known, LabelTerm::Dynamic];
+        for (source, destination, expected) in [
+            (&site[..], &[known][..], FlowVerdict::Refused),
+            (&site, &[secret], FlowVerdict::Allowed),
+            (&input, &[secret], FlowVerdict::NotStatic),
+            (&site, &[timed], FlowVerdict::NotStatic),
+            (&site, &[runtime], FlowVerdict::NotStatic),
+            (&[runtime], &site, FlowVerdict::NotStatic),
+            (&[LabelTerm::Dynamic], &site, FlowVerdict::NotStatic),
+        ] {
+            assert_eq!(check_flow(&policies, source, destination), Ok(expected));
+        }
     }
 
     #[test]
@@ -176,25 +147,18 @@ mod tests {
             DeclaredPolicy::ConfidentialityOnly(&certified),
             DeclaredPolicy::FactoredConfidentialityOnly(&factored),
         ];
-        let public = LabelExpr::Declared(0);
-        for id in [1, 2] {
-            let certified = LabelExpr::Declared(id);
-            let joined = LabelExpr::Join(&[LabelExpr::Declared(0), LabelExpr::Declared(id)]);
-            assert_eq!(
-                check_flows(
-                    &policies,
-                    &[
-                        (&certified, &public),
-                        (&public, &certified),
-                        (&joined, &public)
-                    ]
-                ),
-                Ok(vec![
-                    FlowVerdict::NotStatic,
-                    FlowVerdict::NotStatic,
-                    FlowVerdict::NotStatic,
-                ])
-            );
+        let public = LabelTerm::Declared(0);
+        for certified in [1, 2].map(LabelTerm::Declared) {
+            for (source, destination) in [
+                (&[certified][..], &[public]),
+                (&[public], &[certified]),
+                (&[public, certified], &[public]),
+            ] {
+                assert_eq!(
+                    check_flow(&policies, source, destination),
+                    Ok(FlowVerdict::NotStatic)
+                );
+            }
         }
     }
 
@@ -210,24 +174,18 @@ mod tests {
             DeclaredPolicy::ConfidentialityOnly(&private),
         ];
         let second = [first[1], first[0]];
-        let a = LabelExpr::Declared(0);
-        let b = LabelExpr::Declared(1);
-        assert_eq!(
-            check_flows(&first, &[(&a, &b), (&b, &a)]),
-            check_flows(&second, &[(&b, &a), (&a, &b)]),
-        );
+        let (a, b) = (&[LabelTerm::Declared(0)], &[LabelTerm::Declared(1)]);
+        assert_eq!(check_flow(&first, a, b), Ok(FlowVerdict::Allowed));
+        assert_eq!(check_flow(&second, b, a), Ok(FlowVerdict::Allowed));
+        assert_eq!(check_flow(&first, b, a), Ok(FlowVerdict::Refused));
+        assert_eq!(check_flow(&second, a, b), Ok(FlowVerdict::Refused));
     }
 
     #[test]
     fn invalid_policy_reference_faults_even_when_another_term_is_dynamic() {
+        let terms = [LabelTerm::Dynamic, LabelTerm::Declared(9)];
         assert_eq!(
-            check_flows(
-                &[],
-                &[(
-                    &LabelExpr::Join(&[LabelExpr::Dynamic, LabelExpr::Declared(9)]),
-                    &LabelExpr::Dynamic
-                )]
-            ),
+            check_flow(&[], &terms, &[LabelTerm::Dynamic]),
             Err(UnknownPolicy(9))
         );
     }

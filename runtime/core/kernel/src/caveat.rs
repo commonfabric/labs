@@ -9,40 +9,54 @@ pub const PROMPT_RISK: &str =
 /// A source that could have influenced the result even after screening.
 pub const PROMPT_INFLUENCE: &str = "https://commonfabric.org/cfc/concepts/prompt-influence";
 
-const PROMPT_KINDS: &[&str] = &[
-    PROMPT_RISK,
-    PROMPT_INFLUENCE,
-    "https://commonfabric.org/cfc/concepts/prompt-injection-risk",
-    "https://commonfabric.org/cfc/concepts/prompt-injection-risk-ingress-screened",
-    "https://commonfabric.org/cfc/concepts/prompt-injection-risk-value-screened",
-];
+const CONCEPTS: &str = "https://commonfabric.org/cfc/concepts/";
+const INJECTION_RISK: &str = "https://commonfabric.org/cfc/concepts/prompt-injection-risk";
+const INGRESS_SCREENED: &str =
+    "https://commonfabric.org/cfc/concepts/prompt-injection-risk-ingress-screened";
+const VALUE_SCREENED: &str =
+    "https://commonfabric.org/cfc/concepts/prompt-injection-risk-value-screened";
 
+/// Whether `kind` is an absolute URI: a scheme, a colon and a name, without spaces.
 pub(crate) fn canonical(kind: &str) -> bool {
-    kind.split_once(':').is_some_and(|(scheme, name)| {
-        !name.is_empty()
-            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-            && scheme
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"+-.".contains(&c))
-    }) && !kind.contains(|c: char| c.is_control() || c.is_whitespace())
+    has_scheme(kind.as_bytes()) && !has_spaces(kind)
+}
+
+/// Whether the first byte that no scheme has is a colon with something behind it.
+fn has_scheme(kind: &[u8]) -> bool {
+    if !kind.first().is_some_and(|byte| byte.is_ascii_alphabetic()) {
+        return false;
+    }
+    match kind.iter().position(|&byte| !in_scheme(byte)) {
+        Some(end) => kind[end] == b':' && end + 1 < kind.len(),
+        None => false,
+    }
+}
+
+fn in_scheme(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
+}
+
+fn has_spaces(text: &str) -> bool {
+    text.contains(|c: char| c.is_control() || c.is_whitespace())
 }
 
 impl Atom {
     /// Resolves the short names of the standard prompt concepts at authoring time.
     pub fn caveat(kind: &str, source: [u8; 32]) -> Option<Self> {
-        let kind = PROMPT_KINDS
-            .iter()
-            .copied()
-            .find(|uri| uri.rsplit('/').next() == Some(kind))
-            .unwrap_or(kind);
-        canonical(kind).then(|| Self::Caveat {
-            kind: kind.into(),
-            source,
-        })
+        let concept = [CONCEPTS, kind].concat();
+        let kind = if prompt_kind(&concept) {
+            concept
+        } else {
+            kind.into()
+        };
+        canonical(&kind).then_some(Self::Caveat { kind, source })
     }
 
     fn prompt_caveat(&self) -> bool {
-        matches!(self, Self::Caveat { kind, .. } if PROMPT_KINDS.contains(&kind.as_str()))
+        match self {
+            Self::Caveat { kind, .. } => prompt_kind(kind),
+            _ => false,
+        }
     }
 }
 
@@ -51,8 +65,7 @@ impl Label {
     pub fn has_caveat(&self) -> bool {
         self.confidentiality
             .iter()
-            .flatten()
-            .any(|a| matches!(a, Atom::Caveat { .. }))
+            .any(|clause| clause.iter().any(|a| matches!(a, Atom::Caveat { .. })))
     }
 
     /// Whether a sink carrying only a reader bound can preserve every
@@ -100,15 +113,36 @@ impl Label {
             return can_access(principal, self);
         }
         let mut facts = principal.facts.to_vec();
-        facts.extend(
-            self.confidentiality
-                .iter()
-                .flatten()
-                .filter(|a| a.prompt_caveat())
-                .cloned(),
-        );
+        self.accept_prompt_caveats(&mut facts);
         can_access(&make_principal(principal.now, &facts), self)
     }
+
+    fn accept_prompt_caveats(&self, facts: &mut Vec<Atom>) {
+        for clause in &self.confidentiality {
+            for atom in clause {
+                if atom.prompt_caveat() {
+                    facts.push(atom.clone());
+                }
+            }
+        }
+    }
+
+    /// Whether the principal may read the value, or may receive it in a
+    /// delivery that carries this label along.
+    pub(crate) fn admits(&self, principal: &Principal<'_>, labeled_delivery: bool) -> bool {
+        if labeled_delivery {
+            self.allows_delivery(principal)
+        } else {
+            can_access(principal, self)
+        }
+    }
+}
+
+fn prompt_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        PROMPT_RISK | PROMPT_INFLUENCE | INJECTION_RISK | INGRESS_SCREENED | VALUE_SCREENED
+    )
 }
 
 #[cfg(test)]
@@ -126,6 +160,48 @@ mod tests {
                 vec![Atom::caveat("prompt-injection-risk-unscreened", [7; 32]).unwrap()],
             ],
             integrity: vec![],
+        }
+    }
+
+    #[test]
+    fn a_caveat_kind_is_a_uri_or_the_short_name_of_a_prompt_concept() {
+        for kind in ["a:b", "urn:example:review", "a+1-.x:/:", "a:h\u{e9}"] {
+            let Some(Atom::Caveat { kind: stored, .. }) = Atom::caveat(kind, [1; 32]) else {
+                panic!("{kind:?}");
+            };
+            assert_eq!(stored, kind);
+        }
+        for kind in [
+            "",
+            ":",
+            "a",
+            "a:",
+            ":b",
+            "1a:b",
+            "+:b",
+            "a b:c",
+            "a/b:c",
+            "a:b c",
+            "a:\u{85}",
+            "a:\u{a0}",
+            "a:\u{2003}x",
+            "a:\u{3000}",
+            "a:\u{7f}",
+            "h\u{e9}:x",
+            "review",
+        ] {
+            assert_eq!(Atom::caveat(kind, [1; 32]), None, "{kind:?}");
+        }
+        for (name, uri) in [
+            ("prompt-influence", PROMPT_INFLUENCE),
+            ("prompt-injection-risk", INJECTION_RISK),
+            ("prompt-injection-risk-unscreened", PROMPT_RISK),
+            ("prompt-injection-risk-ingress-screened", INGRESS_SCREENED),
+            ("prompt-injection-risk-value-screened", VALUE_SCREENED),
+        ] {
+            let named = Atom::caveat(name, [1; 32]).unwrap();
+            assert!(named.prompt_caveat());
+            assert_eq!(Some(named), Atom::caveat(uri, [1; 32]));
         }
     }
 

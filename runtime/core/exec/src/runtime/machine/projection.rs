@@ -75,14 +75,15 @@ impl Projection {
         let entries = self.0.borrow();
         // A new control label or a short fuel budget must execute normally
         // so even the first fault has exactly the observations it would have had.
-        let saved = entries.iter().find(|saved| vm.branch == saved.entry);
+        let saved = entries
+            .iter()
+            .find(|saved| *vm.seen.branch() == saved.entry);
         let Some(saved) = saved.filter(|saved| vm.fuel.remaining() >= saved.spent) else {
             return Ok(());
         };
         vm.charge(saved.spent)?;
         vm.allocated = saved.allocated;
-        vm.branch.clone_from(&saved.branch);
-        vm.fuel_label.clone_from(&saved.observed);
+        vm.seen.resume(&saved.branch, &saved.observed);
         let mut local = LocalCollection::new(Datum::new(
             Value::Array(saved.items.clone()),
             saved.label.clone(),
@@ -132,8 +133,8 @@ impl Projection {
         // the array would change copy-on-write fuel on a later push.
         entries.push(Filter {
             entry,
-            branch: vm.branch.clone(),
-            observed: vm.fuel_label.clone(),
+            branch: vm.seen.branch().clone(),
+            observed: vm.seen.work().clone(),
             spent: fuel - vm.fuel.remaining(),
             allocated: vm.allocated,
             slots: [

@@ -1,4 +1,6 @@
 //! Shares one in-place heapsort across label component types in WebAssembly.
+//! The functions are generic, so that the proofs can translate them, and `sort`
+//! uses only the instance for `dyn Entries`.
 
 trait Entries {
     fn less(&self, i: usize, j: usize) -> bool;
@@ -17,11 +19,11 @@ impl<T: Ord> Entries for &mut [T] {
 
 /// Orders the components before deduplication without allocating scratch space.
 pub(super) fn sort<T: Ord>(mut values: &mut [T]) {
-    heapsort(values.len(), &mut values);
+    heapsort::<dyn Entries>(values.len(), &mut values);
 }
 
 #[inline(never)]
-fn heapsort(len: usize, entries: &mut dyn Entries) {
+fn heapsort<E: Entries + ?Sized>(len: usize, entries: &mut E) {
     for root in (0..len / 2).rev() {
         sift(entries, root, len);
     }
@@ -32,7 +34,7 @@ fn heapsort(len: usize, entries: &mut dyn Entries) {
 }
 
 /// Restores the max heap below a root whose children are already heaps.
-fn sift(entries: &mut dyn Entries, mut root: usize, end: usize) {
+fn sift<E: Entries + ?Sized>(entries: &mut E, mut root: usize, end: usize) {
     while root < end / 2 {
         let left = 2 * root + 1;
         let child = left + usize::from(left + 1 < end && entries.less(left, left + 1));
