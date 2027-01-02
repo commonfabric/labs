@@ -146,6 +146,27 @@ const price = { cents: s.count };
 <p>{double(price)}</p>
 ```
 
+A `map` in a constant needs the result type on its callback, if the function
+takes an `interface`.
+
+```text
+// Refused
+interface Point { x: number; y: number }
+function width(points: readonly Point[]): number {
+  return points.reduce((most, point) => Math.max(most, point.x), 0);
+}
+const points = s.donuts.map((donut) => ({ x: donut.cents, y: 1 }));
+<p>{width(points)}</p>
+
+// Works
+interface Point { x: number; y: number }
+function width(points: readonly Point[]): number {
+  return points.reduce((most, point) => Math.max(most, point.x), 0);
+}
+const points = s.donuts.map((donut): Point => ({ x: donut.cents, y: 1 }));
+<p>{width(points)}</p>
+```
+
 A function that reads stored rows takes the interface of that list, or a `type`
 with the fields that it needs. A second interface with the same fields is
 refused.
@@ -1402,6 +1423,23 @@ explain:
 | `<button type="submit">` | `ada.presses(control("form", "NAME"))`. A press on the button gives `no activation binding`.                                                        |
 | a control in a part      | send the event to the handler that the page exports. `cf test` does not draw parts.                                                                 |
 
+### `expected a control and an unambiguous instance`
+
+The test has two instances. Name the one that you mean, last in `button`,
+`field` or `control`.
+
+```text
+// Refused
+const shop = Shop({});
+const other = Shop({});
+return [ada.presses(button("Buy"))];
+
+// Works
+const shop = Shop({});
+const other = Shop({});
+return [ada.presses(button("Buy", shop))];
+```
+
 ### `invalid test step or outcome`
 
 `fills` has no `.refused("handler")`. Export the handler from the pattern, and
@@ -1533,16 +1571,151 @@ These are refusals of the server, which `cf test` repeats.
 
 - `refused policy` for an event: the handler stores something that depends on a
   private value in a field with more readers, such as a public flag beside a
-  private text. Or it writes a `TrustedActionWrite` field without a press.
+  private text. Write the two fields in two events, as below. Or it writes a
+  `TrustedActionWrite` field without a press.
 - `projection refused: Refused` for a page: the view shows a field or a list
   that this person may not read. For a list, put a condition around it, as in
   `{s.team.includes(viewer) && …}`. For a single value a condition is not
   enough, which only a server shows. See the next section.
 
+The next three messages name no place. Their sources share these types:
+
+```text
+type Me = readonly [{
+  type: "https://commonfabric.org/cfc/atom/User";
+  subject: CurrentPrincipal;
+}];
+interface Donut { name: string; cents: number }
+interface Note { name: string; text: string }
+interface State {
+  donuts: Default<Donut[], [{ name: "Plain"; cents: 150 }]>;
+  count: Default<number, 0>;
+  open: Default<boolean, false>;
+  draft: PerUser<Confidential<Default<string, "">, Me>>;
+  notes: PerUser<Confidential<Default<Note[], []>, Me>>;
+}
+```
+
+### `display refused: Refused`
+
+A row or a view reads a private value, and a `cf-` component in it has a
+computed property, such as `aria-label`. What is computed beside a private value
+counts as private too. Show the private value in a part of its own. Example 21.
+
+```text
+// Refused
+{s.donuts.map((donut) => (
+  <div>
+    <p>{s.notes.find((note) => note.name === donut.name)?.text ?? ""}</p>
+    <cf-button aria-label={`Buy ${donut.name}`} onClick={buy(s)}>Buy</cf-button>
+  </div>
+))}
+
+// Works
+interface NoteInput { donut: Donut; notes: Note[] }
+const MyNote = pattern((p: PatternState<NoteInput>) => ({
+  [UI]: (
+    <p>{p.notes.find((note) => note.name === p.donut.name)?.text ?? ""}</p>
+  ),
+}));
+{s.donuts.map((donut) => (
+  <div>
+    <MyNote donut={donut} notes={s.notes} />
+    <cf-button aria-label={`Buy ${donut.name}`} onClick={buy(s)}>Buy</cf-button>
+  </div>
+))}
+```
+
+### `refused policy` for one press that reads a private value
+
+The handler reads a note and also stores the public field `open`. One press can
+send two events: `onClick` of the submit button, and `onSubmit` of its form.
+
+```text
+// Refused
+const edit = handler<{ donut: Donut }, State>(({ donut }, s) => {
+  s.draft = s.notes.find((note) => note.name === donut.name)?.text ?? "";
+  s.open = true;
+});
+
+// Works
+const load = handler<{ donut: Donut }, State>(({ donut }, s) => {
+  s.draft = s.notes.find((note) => note.name === donut.name)?.text ?? "";
+});
+const show = handler<void, State>((_, s) => {
+  s.open = true;
+});
+{s.donuts.map((donut) => (
+  <form role="form" aria-label={donut.name} onSubmit={show(s)}>
+    <button type="submit" onClick={() => load(s)({ donut })}>Edit</button>
+  </form>
+))}
+```
+
+### `refused invalid`
+
+The event leaves out an optional field that is `Confidential`. Make the field
+required, and send `""`.
+
+```text
+// Refused
+const save = handler<{ name: string; text?: Confidential<string, Me> }, State>(
+  ({ name, text }, s) => {
+    s.notes.push({ name, text: text ?? "" });
+  },
+);
+
+// Works
+const save = handler<{ name: string; text: Confidential<string, Me> }, State>(
+  ({ name, text }, s) => {
+    s.notes.push({ name, text });
+  },
+);
+```
+
+### No message: somebody removes the entry of another person
+
+Anybody who may write can send an event with any rows in it, and not only what
+your buttons send. A handler that takes several optional rows and checks the
+writer of the first one removes the second one without a check. Write one
+handler for each kind of entry. `myRole()` is refused in a handler, so owners
+get a handler of their own. Example 36.
+
+```text
+// Wrong
+const remove = handler<{ meal?: Meal; visit?: Visit }, State>(
+  ({ meal, visit }, s, { issuer }) => {
+    const by = meal?.by ?? visit?.by;
+    if (by !== issuer) throw new Error("Somebody else wrote this.");
+    if (meal !== undefined) s.meals.remove(meal);
+    if (visit !== undefined) s.visits.remove(visit);
+  },
+);
+
+// Works, and the same two for a visit
+const removeMeal = handler<{ meal: Meal }, State>(({ meal }, s, { issuer }) => {
+  if (meal.by !== issuer) throw new Error("Somebody else wrote this.");
+  s.meals.remove(meal);
+});
+const removeAnyMeal = handler<RequiresOwner<{ meal: Meal }>, State>(
+  ({ meal }, s) => {
+    s.meals.remove(meal);
+  },
+);
+```
+
+Test it with the event that no button sends. `read` gives the rows:
+
+```text
+ben.sends(page.removeMeal, ({ read }) => ({ meal: read(page.meals)[0] }))
+  .refused("handler"),
+```
+
 ## Other messages
 
 | Message                                                 | What to write                                                                                                                        |
 | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `` outside bundle `../NAME` ``                          | A file outside the directory of the pattern. Copy it beside the pattern, or name a directory around both with `--root DIR`.          |
 | `use named fields`                                      | `push` takes no spread. Write out the fields: `s.donuts.push({ name: old.name, cents: 0 })`.                                         |
 | `use a record literal for the event`                    | Write the fields in the call, `save(s)({ text: "Plain" })`, and not a constant that holds them.                                      |
 | `A function outside a handler cannot add a row`         | Declare the function inside the handler, as an arrow function in a `const`.                                                          |
@@ -1558,8 +1731,9 @@ These are refusals of the server, which `cf test` repeats.
 ## Accepted by the compiler, and wrong in the browser
 
 `cf test` passes for these, except where the table says that it can show the
-fault. The last column names the file in `docs/history/plans/learning-examples/notes/`
-that describes the case. Each of them was seen in a second run.
+fault. The last column names the file in
+`docs/history/plans/learning-examples/notes/` that describes the case. Each of
+them was seen in a second run.
 
 | What you see                                                                                             | Cause, and what to write                                                                                                                                                                                                                                                                                                                                                                                                                                          | Notes                                 |
 | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
@@ -1609,6 +1783,15 @@ small page held in `cf test`.
 - **Show a long list in parts, and cut it before you compute or sort.** With
   `s.rows.slice(-50).map(…)` the page opened with 10,000 rows, the most that was
   tried. See 12 and 33.
+- **A `filter` after the `slice` still costs work for each row that is left.**
+  One page with three lists was over the limit with
+  `s.weights.slice(-60).filter((w) => w.at >= start)`. It opened with the last
+  26 rows, and also with all 60 and a loop that skips the old ones:
+  `if (w.at < start) continue;`.
 - **Take a short part of a long text before you search it**, as in
   `text.slice(0, 200).match(…)`. A search costs as much as the whole text is
   long. See 16.
+
+To find the expensive list, work in the copy: fill one list at a time, and then
+take out one computed part after another until the page opens. Press a few
+buttons after the last row, since a page can also reach the limit later.

@@ -41,6 +41,11 @@ Add `--bindings '{"children":[]}'` to `cf instantiate` for 36, and
 After that, change something in `main.tsx` and see what happens, and then write
 a pattern of your own.
 
+Your pattern can use `people.ts`, `join.tsx` and `testing/profile.tsx`, which
+the examples for several people share. In a directory under `patterns/`, import
+them from here, and give `--root patterns` to `cf save`. Anywhere else, copy
+them beside your pattern. Otherwise the message is `outside bundle`.
+
 A list of rows inside another list cannot use the row around it. Most first
 patterns meet this. For a few fixed groups, such as the days of a week, do as
 `day-plan` in `practice/` does: store the groups as starting rows, and choose
@@ -114,7 +119,9 @@ A name without a number is a practice pattern.
 | Filter, sort or search                               | 08, 17                                                   |
 | Work with days and clocks                            | 09, 11, 13, 20                                           |
 | Use the day where the person lives, not the UTC day  | `medicines`, 40                                          |
+| Show an example until the first real entry           | 12, 13                                                   |
 | Draw a picture or a chart from data                  | 01, 10, 12, 20                                           |
+| Let its writer or an owner remove an entry           | 36                                                       |
 | Undo a removal                                       | 11, 13                                                   |
 | Drag and drop                                        | 14                                                       |
 | Show Markdown, or edit one text together             | 16, 17                                                   |
