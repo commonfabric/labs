@@ -19,10 +19,7 @@ use crate::{
 };
 use commonfabric_core_exec::roles::SpaceRoles;
 use commonfabric_core_exec::space_instance::{PrincipalId, Role, SpaceInstance, Subject};
-use commonfabric_core_ir::plan::{
-    EventTarget, ExecutablePlan, HandlerDef, HandlerId, PlanHash, RefKind, RulePrincipal, TypeDef,
-    UnavailableReason, VerbId,
-};
+use commonfabric_core_ir::plan::{ExecutablePlan, HandlerId, PlanHash, UnavailableReason, VerbId};
 use commonfabric_core_kernel::Label;
 use commonfabric_core_store::{
     binding::Store,
@@ -1293,16 +1290,14 @@ pub(super) fn applied_control(
         .then_some(control)
 }
 
-/// Selects the authenticated engine writer for reviewed actions, row verbs
-/// and calls into another space. A mounted browser uses its handler namespace
-/// for ordinary input.
+/// Says whether an event names a handler of a page or an exported verb. A
+/// mounted page uses the handler numbers of its plan for input.
 pub(super) fn invocation(
     live: &Live,
     peer: &Peer,
     event: &crate::protocol::EventMessage,
-    policy: &CreationPolicy,
     sender: bool,
-) -> (Option<Invocation>, Option<InstancePlan>) {
+) -> (Invocation, Option<InstancePlan>) {
     let export = Invocation::Export(VerbId(event.handler));
     if sender
         || !peer.engine
@@ -1310,46 +1305,42 @@ pub(super) fn invocation(
         || !peer.verified.unrestricted()
         || peer.verified.calls_export(event)
     {
-        return (Some(export), None);
+        return (export, None);
     }
     let Ok(instance) = event.instance.as_slice().try_into() else {
-        return (Some(export), None);
+        return (export, None);
     };
     let Some(installed) = live.instance_plan(peer, instance, None) else {
-        return (Some(export), None);
+        return (export, None);
     };
-    let route = classify_invocation(live, peer, event, policy, instance, &installed);
-    (route, Some(installed))
+    let target = classify_invocation(live, peer, event, instance, &installed);
+    (target, Some(installed))
 }
 
 fn classify_invocation(
     live: &Live,
     peer: &Peer,
     event: &crate::protocol::EventMessage,
-    policy: &CreationPolicy,
     instance: SpaceId,
     installed: &InstancePlan,
-) -> Option<Invocation> {
+) -> Invocation {
     let export = Invocation::Export(VerbId(event.handler));
     // Only system verbs bind the worker or delegate to its signing key.
     // A browser must pass the same checks as a directory client.
     if live.application.supplied.contains(installed.hash) {
-        return Some(export);
+        return export;
+    }
+    if crate::exec_core::is_refresh(event)
+        || event.handler == commonfabric_core_abi::collaborative::EDIT
+        || event.plan != Some(installed.hash.0) && applied_control(event).is_some()
+    {
+        return Invocation::Action;
     }
     // Directory subscriptions retain their checked controls for both
     // the root and the member instances they actually delivered.
     let directory_mounted = live
         .application
         .directory_mount(peer, instance, installed.hash);
-    if crate::exec_core::is_refresh(event) {
-        return directory_mounted.then_some(Invocation::Action);
-    }
-    if event.handler == commonfabric_core_abi::collaborative::EDIT {
-        return directory_mounted.then_some(Invocation::Action);
-    }
-    if event.plan != Some(installed.hash.0) && applied_control(event).is_some() {
-        return Some(Invocation::Action);
-    }
     let classify = |plan: &ExecutablePlan| {
         !plan.interface.verbs.contains_key(&VerbId(event.handler))
             || plan.handlers.contains_key(&HandlerId(event.handler))
@@ -1386,51 +1377,7 @@ fn classify_invocation(
     } else {
         classify(&installed.plan)
     };
-    if !browser {
-        return Some(export);
-    }
-    let handler = HandlerId(event.handler);
-    // The queue writes rows. The directory writer also creates instances,
-    // stages requests, calls the instances that stored references name, writes to the
-    // lists that other instances own and evaluates `once` and `agent` calls.
-    let directory_only = installed.plan.handlers.get(&handler).is_some_and(|h| {
-        h.bound
-            && (!h.effects.creates_instances.is_empty()
-                || !h.effects.effects.is_empty()
-                || h.effects
-                    .sends
-                    .iter()
-                    .any(|target| matches!(target, EventTarget::Space { .. }))
-                || calls_references(&installed.plan, h)
-                || installed
-                    .plan
-                    .rules
-                    .values()
-                    .any(|r| matches!(r.principal, RulePrincipal::Writer { .. })))
-    });
-    // The queue settles every event it runs. The directory writer can leave
-    // one unsettled while it lacks an instance on another server.
-    let references = !installed.plan.interface.requires.is_empty()
-        && live
-            .application
-            .directory
-            .upgrade()
-            .is_some_and(|directory| directory.remote.connected())
-        && live.has_presentation(peer, 0, instance, installed);
-    // The queue commits only the events of writers.
-    let admits_reader = peer.access(live).is_some_and(|role| role < Role::Writer);
-    (directory_only
-        || admits_reader
-        || directory_mounted
-        || live.embedding_keys_enabled(&installed.plan)
-        || references
-        || event.evidence.is_some()
-        || peer.verified.paired_bytes(event).is_some()
-        || policy.requires_review(installed.hash, &installed.plan, handler)
-        || installed.plan.interface.opened_handlers.contains(&handler)
-        || live.calls_elsewhere(peer, event, instance, installed)
-        || live.writes_elsewhere(peer, event, instance, installed))
-    .then_some(Invocation::Action)
+    if browser { Invocation::Action } else { export }
 }
 
 /// Notes the session rows of the members that a frame changed for `session`.
@@ -1451,24 +1398,6 @@ fn note_members(
     }
 }
 
-/// Whether a handler calls an instance through an interface that none of the
-/// plan's `Members` inputs lists. The queue finds a called instance only in the
-/// collection of such an input.
-fn calls_references(plan: &ExecutablePlan, handler: &HandlerDef) -> bool {
-    handler.effects.sends.iter().any(|target| {
-        let EventTarget::Member { interface, .. } = *target else {
-            return false;
-        };
-        let members = TypeDef::Reference {
-            kind: RefKind::Members { interface },
-        };
-        !plan
-            .inputs
-            .values()
-            .any(|input| plan.types[input.ty.0 as usize] == members)
-    })
-}
-
 /// CALL-8. Returns the installed plan where a browser event formed under an
 /// earlier plan may run in it. The handler the event names is its retry target
 /// (STORE-15), so the event runs that handler or none: both plans must export
@@ -1481,7 +1410,6 @@ pub(super) fn upgraded_plan(
     event: &crate::protocol::EventMessage,
     policy: &CreationPolicy,
     current: &InstancePlan,
-    action: bool,
 ) -> HostResult<Option<(PlanHash, Vec<u8>)>> {
     let handler = HandlerId(event.handler);
     if !crate::exec_core::is_refresh(event)
@@ -1489,10 +1417,9 @@ pub(super) fn upgraded_plan(
         && current.hash.0 != previous
         && applied_control(event).is_none()
         // Evidence and a paired edit describe the view of the earlier plan.
-        && !(action
-            && (event.evidence.is_some()
-                || peer.verified.paired_bytes(event).is_some()
-                || current.plan.interface.reviewed_writers.contains(&handler)))
+        && event.evidence.is_none()
+        && peer.verified.paired_bytes(event).is_none()
+        && !current.plan.interface.reviewed_writers.contains(&handler)
         && let Some(bytes) = live.core.executable_bytes(PlanHash(previous))?
         && let Some(old) =
             live.application
@@ -2484,10 +2411,6 @@ impl Engine {
         } else {
             ExecSpaceCore::new(assets, principals, seed)
         };
-        #[cfg(test)]
-        {
-            core.before_invoke = policy.before_invoke.clone();
-        }
         // Recovery also opens a new engine to replay admitted events.
         core.bind_effects(directory.effects.clone());
         core.bind_columns(directory.columns.clone());
@@ -2595,6 +2518,13 @@ impl Engine {
                 run()?
             };
             self.paused().replace_labels(labels);
+            // An editor moves the positions that it shows with each edit that
+            // arrives. A view that came first would have them moved twice.
+            let mut running = self.paused.take().unwrap().resume(store);
+            running.directory_wrote(self.core.get_mut(), worlds);
+            self.editors_behind = false;
+            let (store, paused) = running.pause();
+            self.paused = Some(Box::new(paused));
             let mut frames = BTreeMap::new();
             for (&peer, client) in &self.clients {
                 let id = client.session.acting.id;
@@ -2611,12 +2541,16 @@ impl Engine {
                     .collect::<Vec<_>>();
                 let frame = delivery.frames.remove(&id);
                 // CLIENT-16 joins checked browser deltas with the same
-                // recipient's directory projections and any receipt.
+                // recipient's directory projections and any receipt. Changes that
+                // are too large for that go through the session, which replaces
+                // the views one by one if they do not fit into one frame.
                 if combine.contains(&peer)
                     && ended.is_empty()
-                    && let Some(frame) = frame
+                    && frame
+                        .as_ref()
+                        .is_some_and(|frame| client.session.joins(frame.size()))
                 {
-                    frames.insert(peer, frame);
+                    frames.extend(frame.map(|frame| (peer, frame)));
                 } else if frame.is_some() || !ended.is_empty() {
                     let frame = frame.unwrap_or_default();
                     client.session.enqueue_with_origin(
@@ -2650,7 +2584,6 @@ impl Engine {
                     }
                 }
             }
-            self.editors_behind = true;
             let store = self.drain(
                 store,
                 worlds,
@@ -3930,7 +3863,7 @@ mod recovery {
             matches!(tries[..], [a, b, c] if a == b && b != c),
             "{tries:?}"
         );
-        assert!(shared.interrupted_answers.lock().unwrap().is_empty());
+        assert!(shared.interrupted.lock().unwrap().is_empty());
         Ok(())
     }
 
@@ -4598,6 +4531,19 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         Ok((store, dispatcher, previous))
     }
 
+    /// Makes an event that stores the file `picture` depend on a row version that
+    /// does not exist.
+    fn refuse_picture(overlay: &mut commonfabric_core_store::sequencer::EventOverlay) {
+        use commonfabric_core_store::schema::Value;
+        let picture = commonfabric_core_ir::bundle::content_hash(b"picture");
+        if let Some((key, row)) = overlay.upserts.first()
+            && (row.fields.values())
+                .any(|value| matches!(value, Value::Blob(file) if file.hash == picture))
+        {
+            overlay.version_guards.push((*key, row.id, Some(1)));
+        }
+    }
+
     fn exercise(case: Case) -> HostResult<()> {
         let batch = matches!(case, Case::Batch | Case::Edits | Case::Columns);
         let dir = tempfile::tempdir()?;
@@ -4639,13 +4585,11 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         let lineage = plan.header.lineage;
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let trace = attempts.clone();
-        let hook: crate::exec_core::BeforeInvoke = Arc::new(move |size, event| {
-            let ordinal = event.message.client_event_id[0];
-            trace.lock().unwrap().push((size, ordinal));
-            if ordinal == 2 {
-                panic!("injected handler panic");
-            }
-        });
+        let hook = move |event: &crate::protocol::EventMessage| {
+            let ordinal = event.client_event_id[0];
+            trace.lock().unwrap().push(ordinal);
+            assert_ne!(ordinal, 2, "injected handler panic");
+        };
         let directory = super::super::Directory::open(
             dir.path(),
             CreationPolicy {
@@ -4653,8 +4597,9 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                 max_file_bytes: 1024,
                 max_pending_file_bytes: 1024,
                 upload_lifetime_ms: 60_000,
-                before_invoke: (batch || matches!(case, Case::Uploads | Case::RefusedUpload))
-                    .then_some(hook),
+                before_event: (batch || matches!(case, Case::Uploads | Case::RefusedUpload))
+                    .then_some(Arc::new(hook)),
+                guard_event: matches!(case, Case::RefusedUpload).then_some(refuse_picture),
                 ..Default::default()
             },
         )?;
@@ -5101,16 +5046,8 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
             );
             if matches!(case, Case::RefusedUpload) {
                 let before = {
-                    let mut turn = shared.blocking_turn(id);
-                    let live = turn.slot.live.as_mut().unwrap();
-                    live.engine.as_mut().unwrap().writer().guard_for_test = Some(|overlay| {
-                        let (key, row) = &overlay.upserts[0];
-                        if row.fields.values().any(|v| matches!(v,
-                            commonfabric_core_store::schema::Value::Blob(b) if b.hash == commonfabric_core_ir::bundle::content_hash(b"picture")
-                        )) {
-                            overlay.version_guards.push((*key, row.id, Some(1)));
-                        }
-                    });
+                    let turn = shared.blocking_turn(id);
+                    let live = turn.slot.live.as_ref().unwrap();
                     commonfabric_core_store::labels::LabelStore::open(live.core.store())?
                         .next_class(0)?
                 };
@@ -5129,20 +5066,12 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                 assert!(!store.file_claimed(&commonfabric_core_ir::bundle::content_hash(&code))?);
                 drop(turn);
 
-                // The next accepted upload in a mixed batch must be able to
-                // use the class ID vacated by the refused predecessor.
+                // The next accepted upload must be able to use the class ID that
+                // the refused one left.
                 let (other, receipt) = upload(b"other")?;
-                {
-                    let turn = shared.blocking_turn(id);
-                    let engine = turn.slot.live.as_ref().unwrap().engine.as_ref().unwrap();
-                    let session = &engine.clients[&writer.id].session;
-                    session.expect_reply();
-                    engine
-                        .queue
-                        .request(session.clone(), message(5, &file, code), 1)?;
-                }
+                dispatch(&writer, message(5, &file, code))?;
                 dispatch(&writer, message(6, &other, receipt.clone()))?;
-                assert_eq!(*attempts.lock().unwrap(), [(1, 4), (2, 5), (2, 6)]);
+                assert_eq!(*attempts.lock().unwrap(), [3, 4, 5, 6]);
                 let turn = shared.blocking_turn(id);
                 let store = turn.slot.live.as_ref().unwrap().core.store();
                 assert!(store.file_claimed(&commonfabric_core_ir::bundle::content_hash(&receipt))?);
@@ -5157,7 +5086,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                 panic!()
             };
             assert_eq!(frame.deltas.len(), 1);
-            assert_eq!(*attempts.lock().unwrap(), [(1, 4)]);
+            assert_eq!(*attempts.lock().unwrap(), [3, 4]);
             let turn = shared.blocking_turn(id);
             let live = turn.slot.live.as_ref().unwrap();
             assert!(live.subscribers.is_empty());
@@ -5517,7 +5446,6 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                 next > response,
                 "engine {next} must follow outbox {response}"
             );
-            assert!(next > bound);
             assert!(batch.events[0].outcome.applied());
             let ServerMessage::Frame(frame) = ServerMessage::decode(&second.try_recv()?.0)? else {
                 panic!("missing reader update")
@@ -5541,22 +5469,46 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         let mut turn = shared.available(id).unwrap();
         let live = turn.slot.live.as_mut().unwrap();
         let prior = live.reader.borrow_mut().read(|s| s.image_positions())?;
-        let engine = live.engine.as_mut().unwrap();
-        if batch {
-            let session = &engine.clients[&writer.id].session;
-            for n in [1, 2] {
-                session.expect_reply();
-                engine.queue.request(session.clone(), event(n), 1)?;
-            }
-        } else {
-            engine
+        if !batch {
+            live.engine
+                .as_mut()
+                .unwrap()
                 .core
                 .get_mut()
                 .observe_commits(|_, _| panic!("injected publication panic"));
         }
         drop(turn);
-        let error = dispatch(&writer, event(3)).unwrap_err();
-        assert!(error.is::<EnginePanic>(), "{error}");
+        // The test reopens the space itself.
+        shared
+            .hold_fences
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let panics = |n: u8| {
+            let run = std::panic::AssertUnwindSafe(|| dispatch(&writer, event(n)));
+            assert!(std::panic::catch_unwind(run).is_err());
+            let turn = shared.blocking_turn(id);
+            assert!(turn.slot.fenced());
+            shared.reopen_fenced(turn);
+            assert!(!shared.fenced(id));
+        };
+        if batch {
+            dispatch(&writer, event(1))?;
+            panics(2);
+            panics(2);
+            // An edit names an editor that its session shows, so the page opens again.
+            let (_lease, other, _output) = connect();
+            let writer = if matches!(case, Case::Edits) {
+                dispatch(&other, subscribe())?;
+                &other
+            } else {
+                &writer
+            };
+            // After two panics the handler does not run again.
+            for n in [2, 3] {
+                dispatch(writer, event(n))?;
+            }
+        } else {
+            panics(3);
+        }
         assert!(space_reader.closed.is_cancelled());
         assert!(reader.closed.is_cancelled());
         assert!(writer.closed.is_cancelled());
@@ -5566,10 +5518,8 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         let mut db = live.reader.borrow_mut();
         let head = db.read(|s| s.image_positions())?;
         if batch {
-            assert_eq!(
-                *attempts.lock().unwrap(),
-                [(3, 1), (3, 2), (1, 1), (1, 2), (1, 3)]
-            );
+            assert_eq!(*attempts.lock().unwrap(), [1, 2, 2, 3]);
+            assert!(shared.interrupted.lock().unwrap().is_empty());
             assert_eq!(head.batch, prior.batch + 3);
             for n in 1..=3 {
                 let record = db

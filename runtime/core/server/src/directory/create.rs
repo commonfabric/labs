@@ -61,18 +61,21 @@ fn ignore_invitation_by_secret<'de, D: serde::Deserializer<'de>>(
     Ok(true)
 }
 
+#[cfg(test)]
+type EventHook = Arc<dyn Fn(&crate::protocol::EventMessage) + Send + Sync>;
+
 /// Per-creator limits keyed by canonical principal DID. A named limit takes precedence over the default.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreationPolicy {
-    /// In a comparison of event writers, send queue events to the directory
-    /// and count the diversions. A test can check that it exercised both.
-    #[cfg(feature = "measure")]
-    #[serde(skip)]
-    pub force_directory: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// Runs before each try to evaluate an event of a session.
     #[cfg(test)]
     #[serde(skip)]
-    pub(crate) before_invoke: Option<crate::exec_core::BeforeInvoke>,
+    pub(crate) before_event: Option<EventHook>,
+    /// Changes what an event would write, before it commits.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) guard_event: Option<fn(&mut commonfabric_core_store::sequencer::EventOverlay)>,
     /// Runs before each try to take in an answer.
     #[cfg(test)]
     #[serde(skip)]
@@ -631,12 +634,23 @@ pub(crate) struct Turn {
     pub(super) slot: OwnedMutexGuard<SpaceSlot>,
     lease: Lease,
     sweeping: bool,
+    /// Whether the turn runs an event. A panic then closes the space (CORE-76),
+    /// wherever it happens. A read leaves the space open.
+    pub(super) event: bool,
     /// The gate's admission of what this turn writes, or `None` in a
     /// directory that answers to no gate.
     pub(super) permit: Option<WritePermit>,
 }
 
 impl Turn {
+    /// Closes the space if a panic has left it open.
+    pub(super) fn close_after_panic(&mut self) {
+        if self.slot.live.is_some() {
+            let error = "The server panicked during an event";
+            self.slot.fence(&*Box::<dyn std::error::Error>::from(error));
+        }
+    }
+
     /// Finalizes this turn's gate permit, if one is still held.
     pub(super) fn finish_permit(&mut self) -> Result<(), GateRefusal> {
         match self.permit.take() {
@@ -667,6 +681,9 @@ impl std::error::Error for Unavailable {}
 
 impl Drop for Turn {
     fn drop(&mut self) {
+        if self.event && std::thread::panicking() {
+            self.close_after_panic();
+        }
         if self.slot.fenced() {
             // A panic can unwind a change without returning its error.
             if self.slot.faults.reopen_at.is_none() && self.slot.faults.damaged_at.is_none() {
@@ -759,6 +776,7 @@ impl Lease {
             slot,
             lease: self,
             sweeping: false,
+            event: false,
             permit: None,
         }
     }
@@ -1149,9 +1167,11 @@ pub(crate) struct Shared {
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
     /// How many deliveries of a space have failed one after the other.
     pub(super) failed_deliveries: Mutex<BTreeMap<SpaceId, u32>>,
-    /// How often the server panicked while it took in the answer to a request.
-    /// A restart of the server forgets it.
-    pub(super) interrupted_answers: Mutex<BTreeMap<[u8; 32], u32>>,
+    /// How often the server panicked during an event or while it took in the
+    /// answer to a request. An entry goes when the outcome of its event is
+    /// stored. If the server could only send a refusal, the entry stays, so a repeat of
+    /// the event does not run either. A restart of the server forgets them all.
+    pub(super) interrupted: Mutex<BTreeMap<[u8; 32], u32>>,
     /// The deliveries of calls between spaces that have not finished.
     pub(super) calling: Mutex<BTreeMap<super::calls::Route, super::calls::Progress>>,
     pub(super) view_timers: Mutex<super::clock::Timers>,
@@ -1401,7 +1421,7 @@ impl Directory {
             openers: tokio::sync::Semaphore::new(workers),
             worker_timers: Default::default(),
             failed_deliveries: Default::default(),
-            interrupted_answers: Default::default(),
+            interrupted: Default::default(),
             calling: Default::default(),
             view_timers: Default::default(),
             view_refreshes: Arc::new(tokio::sync::Semaphore::new(workers.div_ceil(2))),

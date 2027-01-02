@@ -801,6 +801,13 @@ impl Peer {
         repeats.insert(space, repeat);
     }
 
+    /// Asks for an event at place `order` again, because the server panicked while
+    /// it ran (CORE-76). The later events of this session in `space` wait for it.
+    fn interrupted(&self, space: SpaceId, event: &[u8], order: u64) {
+        self.await_repeat_at(space, event, order);
+        self.defer_event(event, self.limits.retry_after_ms);
+    }
+
     /// Whether `event` at place `order` has to wait for an earlier event of
     /// this session.
     fn awaits_repeat(&self, space: SpaceId, event: &[u8], order: u64) -> bool {
@@ -838,6 +845,30 @@ impl Peer {
         self.defer_for(request, self.limits.retry_after_ms);
     }
 
+    /// Refuses an event without storing an outcome.
+    fn refuse_event(&self, event: &[u8], class: ReasonClass) {
+        let mut f = frame();
+        f.outcomes.push(EventOutcome {
+            client_event_id: event.to_vec(),
+            kind: crate::queue::rejected(class),
+        });
+        let refusal = ServerMessage::Frame(f).encode();
+        self.send(refusal.expect("bounded refusal"));
+    }
+
+    fn defer_event(&self, event: &[u8], retry_after_ms: u32) {
+        let mut f = frame();
+        f.outcomes.push(EventOutcome {
+            client_event_id: event.to_vec(),
+            kind: crate::protocol::Outcome::Busy { retry_after_ms },
+        });
+        self.send(
+            ServerMessage::Frame(f)
+                .encode()
+                .expect("bounded busy outcome"),
+        );
+    }
+
     /// Answers a request that ran nothing because its space is unavailable,
     /// and says when to repeat it.
     fn defer_for(&self, request: &Request, retry_after_ms: u32) {
@@ -862,18 +893,7 @@ impl Peer {
                     client_event_id, ..
                 },
                 _,
-            ) => {
-                let mut f = frame();
-                f.outcomes.push(EventOutcome {
-                    client_event_id: client_event_id.clone(),
-                    kind: crate::protocol::Outcome::Busy { retry_after_ms },
-                });
-                self.send(
-                    ServerMessage::Frame(f)
-                        .encode()
-                        .expect("bounded busy outcome"),
-                );
-            }
+            ) => self.defer_event(client_event_id, retry_after_ms),
             Request::Create(m) => self.send(
                 Created {
                     seq: 1,
@@ -2006,6 +2026,16 @@ impl Pending {
         held
     }
 
+    /// Settles the accounts of the events that ran, and puts the `rest` of those
+    /// that the turn took back in front.
+    fn ran(&mut self, batch: &[Waiting], rest: Vec<Waiting>) {
+        self.in_flight = 0;
+        self.bytes -= batch.iter().map(|w| w.bytes).sum::<usize>();
+        for item in rest.into_iter().rev() {
+            self.queue.push_front(item);
+        }
+    }
+
     fn idle(&self) -> bool {
         !self.running && self.aside.is_empty()
     }
@@ -2038,6 +2068,12 @@ impl Waiting {
     /// Asks the sender to repeat the event.
     fn defer(self) {
         self.peer.defer(&self.request);
+        let _ = self.done.send(Ok(()));
+    }
+
+    fn interrupted(self, space: SpaceId) {
+        let event = &self.event().client_event_id;
+        self.peer.interrupted(space, event, self.order);
         let _ = self.done.send(Ok(()));
     }
 
@@ -2592,14 +2628,25 @@ impl Shared {
             let start = std::time::Instant::now();
             let mut batch_permits: Vec<Option<WritePermit>> = Vec::with_capacity(call_count);
             batch_permits.push(turn.permit.take());
+            let panics = batch[..call_count]
+                .iter()
+                .map(|w| self.panics_of(&w.peer, w.event()))
+                .collect::<Vec<_>>();
             for item in &mut batch[1..call_count] {
                 batch_permits.push(item.permit.take());
             }
-            let result = {
+            let run = || {
                 let calls = batch[..call_count]
                     .iter()
                     .map(|w| (&*w.peer, w.event()))
                     .collect::<Vec<_>>();
+                // The group leaves the events of a page to `dispatch`.
+                let staged = match turn.slot.live.as_ref() {
+                    Some(live) if !batch[0].peer.engine => self
+                        .stage_engine_rules(live.core.store(), id, &batch[0].peer)?
+                        .is_some(),
+                    _ => false,
+                };
                 turn.slot.update(|live| {
                     if recorded.is_some() {
                         super::work::begin(&live);
@@ -2646,7 +2693,31 @@ impl Shared {
                         super::work::record(kind, start.elapsed(), &live);
                     }
                     Ok(live)
-                })
+                })?;
+                match staged {
+                    true => self.published_rules(&mut turn.slot),
+                    false => Ok(()),
+                }
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+            if !matches!(result, Ok(Ok(()))) {
+                // Only the events of the group ran. The others keep their places.
+                let rest = batch.split_off(call_count);
+                self.pending
+                    .lock()
+                    .unwrap()
+                    .get_mut(&id)
+                    .unwrap()
+                    .ran(&batch, rest);
+            }
+            let Ok(result) = result else {
+                turn.close_after_panic();
+                drop(turn);
+                for (item, panics) in batch.into_iter().zip(panics) {
+                    self.count_panic(&item.peer, item.event(), panics);
+                    item.interrupted(id);
+                }
+                return None;
             };
             // Return unused permits to their owners when the group fell back
             // or committed fewer items than were offered.
@@ -2665,15 +2736,12 @@ impl Shared {
             }
         }
         let rest = batch.split_off(committed.max(1));
-        {
-            let mut pending = self.pending.lock().unwrap();
-            let lane = pending.get_mut(&id).unwrap();
-            lane.in_flight = 0;
-            lane.bytes -= batch.iter().map(|w| w.bytes).sum::<usize>();
-            for item in rest.into_iter().rev() {
-                lane.queue.push_front(item);
-            }
-        }
+        self.pending
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .ran(&batch, rest);
         if committed == 0 {
             let Waiting {
                 mut admission,
@@ -2690,7 +2758,20 @@ impl Shared {
             } = batch.pop().unwrap();
             let aside = Arc::new(Mutex::new(None));
             admission.aside = Some(aside.clone());
-            let result = if peer.authenticated() {
+            let Request::View(ClientMessage::Event(event), _) = &request else {
+                unreachable!()
+            };
+            let event = event.clone();
+            let panics = self.panics_of(&peer, &event);
+            turn.event = true;
+            let run = || {
+                if !peer.authenticated() {
+                    return Err(SessionEnded.into());
+                }
+                if super::application::gives_up(panics) {
+                    peer.refuse_event(&event.client_event_id, ReasonClass::Handler);
+                    return Ok(());
+                }
                 self.dispatch(
                     Some(turn),
                     admission,
@@ -2699,9 +2780,14 @@ impl Shared {
                     extensions,
                     Default::default(),
                 )
-            } else {
-                Err(SessionEnded.into())
             };
+            // The panic has closed the space. The session sends the event again.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+            let result = result.unwrap_or_else(|_| {
+                self.count_panic(&peer, &event, panics);
+                peer.interrupted(id, &event.client_event_id, order);
+                Ok(())
+            });
             let held = aside.lock().unwrap().take();
             match held {
                 Some(SetAside {
@@ -3314,8 +3400,8 @@ impl Shared {
                 && !live.settled_event(peer, m, extensions.branch)?
                 && live.inspect_plan(peer, instance, |_, plan| {
                     let sender = peer.access(live) == Some(Role::Sender);
-                    let (run, _) = super::engine::invocation(live, peer, m, &self.policy, sender);
-                    let verb = matches!(run, Some(super::engine::Invocation::Export(_)));
+                    let (run, _) = super::engine::invocation(live, peer, m, sender);
+                    let verb = matches!(run, super::engine::Invocation::Export(_));
                     super::application::event_reads_home(plan, m.handler, verb)
                 }) == Some(true)
             {
@@ -3343,6 +3429,14 @@ impl Shared {
         if write && let Some(live) = slot.live.as_mut() {
             live.application.writer = Arc::downgrade(peer);
         }
+        // A server that stops between the commit and its publication finds here
+        // which rules of other spaces still have to run.
+        let staged = match (&request, slot.live.as_ref()) {
+            (Request::View(ClientMessage::Event(_), _), Some(live)) => self
+                .stage_engine_rules(live.core.store(), id, peer)?
+                .is_some(),
+            _ => false,
+        };
         let result = self.serve_with_permit(
             slot,
             &mut turn.permit,
@@ -3373,19 +3467,33 @@ impl Shared {
         {
             peer.ids.lock().unwrap().end(id, sub);
         }
-        if let Some(live) = slot.live.as_mut() {
-            self.finish_sources(live)?;
+        let mut publish = || -> HostResult<()> {
+            if let Some(live) = slot.live.as_mut() {
+                self.finish_sources(live)?;
+            }
+            if let Some(kind) = recorded
+                && let Some(live) = slot.live.as_ref()
+            {
+                super::work::record(kind, entered.elapsed(), live);
+            }
+            if home && write {
+                self.publish_home(id, slot)?;
+            }
+            if write && (result.is_ok() || slot.live.is_some()) {
+                self.invalidate_from(id, Some(RuleCause::session(peer)))?;
+            }
+            Ok(())
+        };
+        let published = publish();
+        // What was staged names the writer of this event. The space closes, so
+        // that it starts these rules when it reopens, before it takes another
+        // event.
+        if staged && let Err(error) = &published {
+            slot.fence(&**error);
         }
-        if let Some(kind) = recorded
-            && let Some(live) = slot.live.as_ref()
-        {
-            super::work::record(kind, entered.elapsed(), live);
-        }
-        if home && write {
-            self.publish_home(id, slot)?;
-        }
-        if write && (result.is_ok() || slot.live.is_some()) {
-            self.invalidate_from(id, Some(RuleCause::session(peer)))?;
+        published?;
+        if staged {
+            self.published_rules(slot)?;
         }
         slot.last_activity = std::time::Instant::now();
         if let Some(live) = slot.live.as_ref() {
@@ -3400,6 +3508,34 @@ impl Shared {
             }
         }
         result
+    }
+
+    /// How often an event made the server panic.
+    fn panics_of(&self, peer: &Peer, event: &EventMessage) -> u32 {
+        let key = super::application::attempt_key(peer.session.principal, event);
+        let interrupted = self.interrupted.lock().unwrap();
+        key.and_then(|key| interrupted.get(&key).copied())
+            .unwrap_or(0)
+    }
+
+    /// Counts a panic during an event that had `before`, unless the attempt to run
+    /// the event has counted it. The work around an attempt can panic too.
+    fn count_panic(&self, peer: &Peer, event: &EventMessage, before: u32) {
+        if self.panics_of(peer, event) == before
+            && let Some(key) = super::application::attempt_key(peer.session.principal, event)
+        {
+            *self.interrupted.lock().unwrap().entry(key).or_default() += 1;
+        }
+    }
+
+    /// Forgets which rules of other spaces wait for an event of this one. Opening
+    /// a space that failed meanwhile finds and starts them.
+    fn published_rules(&self, slot: &mut SpaceSlot) -> HostResult<()> {
+        let Some(live) = slot.live.as_ref() else {
+            return Ok(());
+        };
+        let cleared = super::restore::clear_engine_intent(live.core.store());
+        slot.fence_failed(cleared)
     }
 
     /// Shows other spaces what a write left in the Home space `id`.
@@ -3690,8 +3826,7 @@ impl Shared {
         Ok(targets)
     }
 
-    /// The engine queue accepts no reviewed event. A press goes through the
-    /// directory even on a mounted engine, and publishes through `invalidate_from`.
+    /// Stores which rules of other spaces an event can start, before it commits.
     pub(super) fn stage_engine_rules(
         self: &Arc<Self>,
         store: &commonfabric_core_store::binding::Store,
@@ -5516,35 +5651,14 @@ impl Shared {
             };
             let session = match message {
                 ClientMessage::Event(event) if event.instance != live.instance => {
-                    (invocation, event_plan) = super::engine::invocation(
-                        live,
-                        peer,
-                        event,
-                        &self.policy,
-                        access == Role::Sender,
-                    );
-                    // Use the directory writer for a press that has readers.
-                    // The browser queue stages its own scan for a text edit.
-                    if invocation.is_none()
-                        && !crate::exec_core::is_refresh(event)
-                        && event.handler != commonfabric_core_abi::collaborative::EDIT
-                        && let Ok(instance) = event.instance.as_slice().try_into()
-                        && !live.readers(instance)?.is_empty()
-                    {
-                        invocation = Some(super::engine::Invocation::Action);
-                    }
-                    // Only dispatch diverts a press. The check for a Home
-                    // dependency can classify it again before it runs.
-                    #[cfg(feature = "measure")]
-                    if invocation.is_none()
-                        && let Some(count) = &self.policy.force_directory
-                    {
-                        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        invocation = Some(super::engine::Invocation::Action);
-                    }
+                    let target;
+                    (target, event_plan) =
+                        super::engine::invocation(live, peer, event, access == Role::Sender);
+                    let action = matches!(target, super::engine::Invocation::Action);
+                    invocation = Some(target);
                     // A handler number may resolve to an exported verb even
                     // when the signed request did not explicitly name one.
-                    if !matches!(invocation, Some(super::engine::Invocation::Export(_)))
+                    if action
                         && let Some(plan) = event.plan
                         && let Ok(instance) = event.instance.as_slice().try_into()
                     {
@@ -5561,19 +5675,11 @@ impl Shared {
                             }
                         }
                     }
-                    if !matches!(invocation, Some(super::engine::Invocation::Export(_)))
-                        && let Some(plan) = &event_plan
-                    {
-                        upgraded = super::engine::upgraded_plan(
-                            live,
-                            peer,
-                            event,
-                            &self.policy,
-                            plan,
-                            invocation.is_some(),
-                        )?;
+                    if action && let Some(plan) = &event_plan {
+                        upgraded =
+                            super::engine::upgraded_plan(live, peer, event, &self.policy, plan)?;
                     }
-                    invocation.is_none()
+                    false
                 }
                 ClientMessage::Subscribe(m)
                     if peer.engine && !options.rows && m.instance != live.instance =>
@@ -5620,12 +5726,6 @@ impl Shared {
                     return Ok(());
                 }
                 let mut message = message.clone();
-                if let ClientMessage::Event(event) = &mut message
-                    && let Some((hash, arguments)) = upgraded
-                {
-                    event.plan = Some(hash.0);
-                    event.arguments = arguments;
-                }
                 if let ClientMessage::Subscribe(m) = &mut message
                     && (options.generation.is_some_and(|g| g != live.generation)
                         || m.positions.is_some_and(|p| {
@@ -6644,11 +6744,6 @@ impl Shared {
                         return Ok(());
                     }
                 }
-                // A session whose bound hides the space is never sent its
-                // root, yet may write there (IDENT-17). The root is then
-                // tested as any other instance it was not sent. Admission
-                // still refuses each reference it was not sent.
-                let hidden = || peer.access(live).is_some() && peer.direct_read(live).is_none();
                 // A predicted name has no ID yet. The directory checks the
                 // resolved arguments and tab values against this session after
                 // looking up the press that created each row.
@@ -6664,17 +6759,13 @@ impl Shared {
                     && m.plan.is_some()
                     && !mounted_input
                     && !peer.permits_event(m)
-                    && (!hidden()
-                        && live
-                            .reader
-                            .borrow_mut()
-                            .read(|s| s.root_instance())?
-                            .is_some_and(|r| r.id.as_bytes() == m.instance.as_slice())
-                        || m.instance
-                            .as_slice()
-                            .try_into()
-                            .ok()
-                            .is_none_or(|id| live.instance_plan(peer, id, None).is_none()))
+                    // A session may address an instance that it was not sent
+                    // (CLIENT-18). Admission checks every other identifier.
+                    && m.instance
+                        .as_slice()
+                        .try_into()
+                        .ok()
+                        .is_none_or(|id| live.instance_plan(peer, id, None).is_none())
                     && target_of(&request).is_none_or(|id| live.withheld(peer, id, None).is_none())
                 {
                     peer.refuse(&request);
@@ -7557,6 +7648,11 @@ impl Live {
         mut subscriber: Option<&mut Subscriber>,
         release: &Release,
     ) -> HostResult<()> {
+        let mut batch = batch;
+        if let Some(outcomes) = split_outcomes(&mut batch, crate::protocol::MAX_FRAME_BYTES)? {
+            self.send_batch(peer, batch, ended, policies, subscriber, release)?;
+            return self.send_batch(peer, outcomes, &[], &[], None, release);
+        }
         let mut message = ServerMessage::Frame(batch);
         let mut changes = vec![];
         if peer.verified.live_edits
@@ -7682,6 +7778,30 @@ pub(super) struct Ingress {
     events: SenderQueueQuota,
     // Parking within a rate window must preserve its charges.
     pub(super) charged: Option<u64>,
+}
+
+/// Takes the outcomes out of a frame that is too large with its views. The views
+/// are sent first, as when they do not fit into the queue of the session.
+fn split_outcomes(batch: &mut FrameMessage, max: usize) -> HostResult<Option<FrameMessage>> {
+    let tables = &batch.dictionaries;
+    let views = batch.deltas.iter().map(|d| d.delta.len()).sum::<usize>()
+        + tables.plans.len()
+        + tables.identifiers.len()
+        + tables.labels.len();
+    if batch.deltas.is_empty() || batch.replies.is_empty() {
+        return Ok(None);
+    }
+    let outcomes = FrameMessage {
+        replies: std::mem::take(&mut batch.replies),
+        ..frame()
+    };
+    let size = ServerMessage::Frame(outcomes.clone()).encode()?.len();
+    // The header of each view takes less than 64 bytes.
+    if views + size + 64 * (batch.deltas.len() + 1) <= max {
+        batch.replies = outcomes.replies;
+        return Ok(None);
+    }
+    Ok(Some(outcomes))
 }
 
 pub(super) fn preview_quota(policy: &super::CreationPolicy) -> SenderQueueQuota {
@@ -13551,19 +13671,6 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
             EditorPage,
         ) -> HostResult<()>,
     ) -> HostResult<()> {
-        editor_page_with_policy(source, Default::default(), check)
-    }
-
-    fn editor_page_with_policy(
-        source: &str,
-        policy: super::super::CreationPolicy,
-        check: impl FnOnce(
-            &Shared,
-            &mut Turn,
-            [(&Arc<Peer>, &mut DeliveryQueue); 2],
-            EditorPage,
-        ) -> HostResult<()>,
-    ) -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, mut owner, mut inbox) = connect(&host);
         let (_other_lease, mut other, mut others) = connect_as(&host, AuthorityCase::Direct, 4);
@@ -13575,7 +13682,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
             root.path(),
             super::super::CreationPolicy {
                 default: Some(1),
-                ..policy
+                ..Default::default()
             },
         )?;
         let (id, _) = create_space(&directory, &owner)?;
@@ -13968,21 +14075,6 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
 
     #[test]
     fn a_part_serves_its_own_shared_text_to_another_writer() -> HostResult<()> {
-        check_part_editor(Default::default)?;
-        #[cfg(feature = "measure")]
-        {
-            let forced = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            check_part_editor(|| super::super::CreationPolicy {
-                force_directory: Some(forced.clone()),
-                ..Default::default()
-            })?;
-            // One missing and one mounted occurrence in each of two pages.
-            assert_eq!(forced.load(std::sync::atomic::Ordering::Relaxed), 4);
-        }
-        Ok(())
-    }
-
-    fn check_part_editor(policy: impl Fn() -> super::super::CreationPolicy) -> HostResult<()> {
         use commonfabric_core_exec::client::views::Edit;
         use commonfabric_core_ir::plan::SubPlanTarget;
         let source = r#"
@@ -14001,9 +14093,8 @@ export const Page=pattern((s:PatternState<State>)=>({
             } else {
                 source.to_owned()
             };
-            editor_page_with_policy(
+            with_editor_page(
                 &source,
-                policy(),
                 |shared, turn, [(owner, inbox), (other, others)], page| {
                     let plan = &page.plan.plan;
                     let view = crate::http::root_view(plan).unwrap();
@@ -18193,24 +18284,17 @@ export default pattern((s: PatternState<State>) => {{
         Ok(())
     }
 
-    #[test]
-    fn directory_group_splits_before_the_last_signed_setter() -> HostResult<()> {
+    /// Adds a pattern to the space `id` whose verb replaces a title. Returns what
+    /// makes the event `n` of a session that calls it.
+    fn setter_room(
+        shared: &Arc<Shared>,
+        peer: &Peer,
+        id: SpaceId,
+    ) -> HostResult<impl Fn(&Peer, u8, &str) -> EventMessage + use<>> {
         use crate::lifecycle::now;
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
-        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-        let (_lease, peer, _output) = connect(&host);
-        let root = tempfile::tempdir()?;
-        let directory = super::super::Directory::open(
-            root.path(),
-            super::super::CreationPolicy {
-                default: Some(1),
-                ..Default::default()
-            },
-        )?;
-        let (id, _) = create_space(&directory, &peer)?;
-        let shared = &directory.shared;
         let mut turn = shared.available(id).unwrap();
         turn.slot.wake(shared, id)?;
         let live = turn.slot.live.as_mut().unwrap();
@@ -18252,23 +18336,38 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
                 Some((&[33; 32], live.position + 1)),
             )
             .unwrap();
-        let instance = app.instance_id.as_bytes().to_vec();
+        let at = *app.instance_id.as_bytes();
         for label in crate::exec_core::principal_labels(actor.principal) {
             live.core.admin_class(label).unwrap();
         }
-        let message = |peer: &Peer, n, value: &str| {
-            peer.ids
-                .lock()
-                .unwrap()
-                .sent(id, *app.instance_id.as_bytes());
+        Ok(move |peer: &Peer, n, value: &str| {
+            peer.ids.lock().unwrap().sent(id, at);
             crate::protocol::EventMessage {
                 space: id.to_vec(),
-                instance: instance.clone(),
+                instance: at.to_vec(),
                 handler,
                 plan: Some(hash),
                 ..setter_message(n, value)
             }
-        };
+        })
+    }
+
+    #[test]
+    fn directory_group_splits_before_the_last_signed_setter() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let message = setter_room(shared, &peer, id)?;
+        let mut turn = shared.available(id).unwrap();
         let single = |live: Live, peer: &Peer, m: &crate::protocol::EventMessage| {
             let effects = live.application.effects.clone();
             let (live, outcome, _) =
@@ -18332,6 +18431,226 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
                     Ok(live)
                 }
             })?;
+        }
+        Ok(())
+    }
+
+    /// CORE-76 and T-SERVER-8. Several people write at once, and the handler of one
+    /// event makes the server panic. The sessions send their events again. After
+    /// its second panic that event is refused without running, and the others
+    /// commit.
+    #[tokio::test]
+    async fn an_event_that_panics_twice_is_refused_and_the_others_commit() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let tries = Arc::new(Mutex::new(vec![]));
+        let seen = tries.clone();
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            before_event: Some(Arc::new(move |event: &EventMessage| {
+                let event = event.client_event_id[0];
+                seen.lock().unwrap().push(event);
+                assert_ne!(event, 3, "injected panic");
+            })),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let (id, _) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let message = setter_room(shared, &peer, id)?;
+        // The test reopens the space itself.
+        let hold = std::sync::atomic::Ordering::Relaxed;
+        shared.hold_fences.store(true, hold);
+        let lookups = Arc::new(crate::http::lookup_pool()?);
+        let mut sessions = (0..5).map(|_| connect(&host)).collect::<Vec<_>>();
+        // Sends events `n` that wait together for the space. Returns each answer.
+        let mut send = async |events: &[u8]| -> HostResult<Vec<Outcome>> {
+            let turn = shared.turn(id).await.unwrap();
+            let mut waits = vec![];
+            for &n in events {
+                let peer = sessions[usize::from(n) - 1].1.clone();
+                let event = ClientMessage::Event(message(&peer, n, "title"));
+                let mut request = Request::View(event, Default::default());
+                let permit = shared.admit_local(id)?;
+                let place = Some(super::super::next_place());
+                let admission = shared.admit(&peer, &mut request, true, place).unwrap();
+                let (shared, lookups) = (shared.clone(), lookups.clone());
+                waits.push(tokio::spawn(async move {
+                    let admission = (admission, permit);
+                    shared
+                        .enqueue(&lookups, peer, admission, request, Default::default())
+                        .await
+                }));
+                tokio::task::yield_now().await;
+            }
+            drop(turn);
+            let mut outcomes = vec![];
+            for (wait, &n) in waits.into_iter().zip(events) {
+                wait.await??;
+                let (bytes, _) = sessions[usize::from(n) - 1].2.try_recv()?;
+                let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes)? else {
+                    panic!("expected the answer to an event")
+                };
+                let outcome = frame.replies.into_iter().chain(frame.outcomes).next();
+                let outcome = outcome.unwrap();
+                assert_eq!(outcome.client_event_id, [n; 32]);
+                outcomes.push(outcome.summary().kind);
+            }
+            Ok(outcomes)
+        };
+        let reopen = async || {
+            let turn = shared.turn(id).await.unwrap();
+            assert!(turn.slot.fenced());
+            shared.reopen_fenced(turn);
+            assert!(!shared.fenced(id));
+        };
+        let busy = |outcome: &Outcome| matches!(outcome, Outcome::Busy { .. });
+        let committed = |outcome: &Outcome| matches!(outcome, Outcome::Committed { .. });
+
+        // The first event holds the space. The others run as a group after it.
+        let outcomes = send(&[1, 2, 3, 4]).await?;
+        assert!(committed(&outcomes[0]), "{outcomes:?}");
+        assert!(outcomes[1..].iter().all(busy), "{outcomes:?}");
+        reopen().await;
+        let outcomes = send(&[2, 3, 4]).await?;
+        assert!(committed(&outcomes[0]), "{outcomes:?}");
+        assert!(outcomes[1..].iter().all(busy), "{outcomes:?}");
+        reopen().await;
+        let outcomes = send(&[3, 4]).await?;
+        assert!(matches!(outcomes[0], Outcome::Fault), "{outcomes:?}");
+        assert!(committed(&outcomes[1]), "{outcomes:?}");
+        assert_eq!(*tries.lock().unwrap(), [1, 2, 3, 2, 3, 4]);
+        // The refusal is the recorded outcome of the event.
+        let outcomes = send(&[3]).await?;
+        assert!(matches!(outcomes[0], Outcome::Fault), "{outcomes:?}");
+        assert!(shared.interrupted.lock().unwrap().is_empty());
+
+        // If the server panics for this event before it can store a refusal, the
+        // event is refused and nothing else happens.
+        let event = message(&peer, 4, "title");
+        let event = EventMessage {
+            client_event_id: vec![5; 32],
+            ..event
+        };
+        let key = super::super::application::attempt_key(peer.session.principal, &event);
+        shared.interrupted.lock().unwrap().insert(key.unwrap(), 3);
+        let before = tries.lock().unwrap().len();
+        let outcomes = send(&[5]).await?;
+        assert!(
+            matches!(&outcomes[0], Outcome::Refused { reason } if reason.class() == ReasonClass::Handler),
+            "{outcomes:?}"
+        );
+        assert_eq!(tries.lock().unwrap().len(), before);
+        Ok(())
+    }
+
+    /// An outcome goes into the frame of its views, unless the two are too large for
+    /// one frame.
+    #[test]
+    fn views_and_an_outcome_that_do_not_fit_into_one_frame_take_two() -> HostResult<()> {
+        let batch = || FrameMessage {
+            replies: vec![EventOutcome {
+                client_event_id: vec![1; 32],
+                kind: crate::queue::rejected(ReasonClass::Invalid),
+            }],
+            deltas: vec![SubscriptionDelta {
+                sub_id: 1,
+                request_id: None,
+                positions: Default::default(),
+                delta: vec![0; 1000],
+            }],
+            ..frame()
+        };
+        let mut whole = batch();
+        let max = ServerMessage::Frame(batch()).encode()?.len() + 128;
+        assert!(split_outcomes(&mut whole, max)?.is_none());
+        assert_eq!((whole.replies.len(), whole.deltas.len()), (1, 1));
+        let mut views = batch();
+        let outcomes = split_outcomes(&mut views, 1000)?.expect("two frames");
+        assert_eq!((views.replies.len(), views.deltas.len()), (0, 1));
+        assert_eq!((outcomes.replies.len(), outcomes.deltas.len()), (1, 0));
+        Ok(())
+    }
+
+    /// If another space has a rule about this one, a group has the events of one
+    /// session only. An event of another session that waits behind them runs after
+    /// a panic in the group, and the panic does not count for it.
+    #[tokio::test]
+    async fn a_panic_in_a_group_leaves_the_events_that_did_not_run() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            before_event: Some(Arc::new(|event: &EventMessage| {
+                assert_ne!(event.client_event_id[0], 11, "injected panic");
+            })),
+            ..three_spaces()
+        };
+        let directory =
+            super::super::Directory::with_effects(dir.path(), policy, Default::default())?;
+        let watcher = RuleSpace::install(&directory, &peer, WATCHER, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(watcher.id).await.unwrap();
+        watcher.act(shared, &mut turn, (2, &peer), "connect", Some(&board))?;
+        drop(turn);
+        assert!(shared.catalog.causes_rules(board.id)?);
+        shared
+            .hold_fences
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let lookups = Arc::new(crate::http::lookup_pool()?);
+        let mut sessions = (0..2).map(|_| connect(&host)).collect::<Vec<_>>();
+        let turn = shared.turn(board.id).await.unwrap();
+        let mut waits = vec![];
+        // The first event holds the space. The others wait together.
+        for (n, session) in [(10, 0), (11, 0), (12, 0), (13, 1)] {
+            let peer = sessions[session].1.clone();
+            peer.ids.lock().unwrap().sent(board.id, board.instance);
+            let event = ClientMessage::Event(board.message(n, "add", None));
+            let mut request = Request::View(event, Default::default());
+            let permit = shared.admit_local(board.id)?;
+            let place = Some(super::super::next_place());
+            let admission = shared.admit(&peer, &mut request, true, place).unwrap();
+            let (shared, lookups) = (shared.clone(), lookups.clone());
+            waits.push(tokio::spawn(async move {
+                shared
+                    .enqueue(
+                        &lookups,
+                        peer,
+                        (admission, permit),
+                        request,
+                        Default::default(),
+                    )
+                    .await
+            }));
+            tokio::task::yield_now().await;
+        }
+        drop(turn);
+        for wait in waits {
+            wait.await??;
+        }
+        let panics = [(0, 11), (0, 12), (1, 13)].map(|(session, n)| {
+            let peer: &Arc<Peer> = &sessions[session].1;
+            shared.panics_of(peer, &board.message(n, "add", None))
+        });
+        assert_eq!(panics, [1, 1, 0]);
+        for (session, answers) in [(0, 10..13), (1, 13..14)] {
+            for n in answers {
+                let (bytes, _) = sessions[session].2.try_recv()?;
+                let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes)? else {
+                    panic!("expected the answer to an event")
+                };
+                let outcome = frame.replies.iter().chain(&frame.outcomes).next().unwrap();
+                assert_eq!(outcome.client_event_id, [n; 32]);
+                let outcome = outcome.summary().kind;
+                assert_eq!(
+                    matches!(outcome, Outcome::Busy { .. }),
+                    n != 10,
+                    "{outcome:?}"
+                );
+            }
         }
         Ok(())
     }
@@ -24810,6 +25129,51 @@ export const Note=pattern((s:PatternState<{title:Default<string,"Hello">}>)=>({t
         Ok(())
     }
 
+    /// The catalog cannot take the rules of a committed change. The space closes
+    /// and starts them when it opens again, before it runs another event.
+    #[tokio::test]
+    async fn a_rule_runs_for_a_change_that_the_catalog_did_not_take() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let watcher = RuleSpace::install(&directory, &peer, WATCHER, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+        let shared = &directory.shared;
+        shared
+            .hold_fences
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut turn = shared.turn(watcher.id).await.unwrap();
+        watcher.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+        drop(turn);
+        let add = async |n| {
+            let turn = shared.turn(board.id).await.unwrap();
+            let request = ClientMessage::Event(board.message(n, "add", None));
+            shared.dispatch(
+                Some(turn),
+                Default::default(),
+                &peer,
+                Request::View(request, Default::default()),
+                Default::default(),
+                Default::default(),
+            )
+        };
+        let rename = |from, to| {
+            let writer = rusqlite::Connection::open(dir.path().join("catalog.sqlite"))?;
+            writer.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+        };
+        rename("rule_intents", "hidden")?;
+        assert!(add(2).await.is_err());
+        rename("hidden", "rule_intents")?;
+        let turn = shared.turn(board.id).await.unwrap();
+        assert!(turn.slot.fenced());
+        shared.reopen_fenced(turn);
+        add(3).await?;
+        rules_have_run(shared).await?;
+        assert_eq!(watcher.sent(dir.path())?, 1);
+        Ok(())
+    }
+
     /// The server stops while one evaluation of the rule waits for three changes.
     #[test]
     fn a_stop_leaves_one_event_for_the_changes_that_one_run_was_for() -> HostResult<()> {
@@ -29394,17 +29758,17 @@ export const Work=pattern((s:PatternState<State>)=>{
         )?;
         let effects = Arc::new(registry);
         let panic_once = std::sync::atomic::AtomicBool::new(true);
-        let before_invoke: crate::exec_core::BeforeInvoke = Arc::new(move |_, _| {
+        let before_event = move |_: &EventMessage| {
             if panic_once.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 panic!("injected pre-commit panic");
             }
-        });
+        };
         let directory = super::super::Directory::with_effects(
             dir.path(),
             super::super::CreationPolicy {
                 default: Some(4),
-                before_invoke: matches!(case, AuthorityCase::EngineWrite(EngineCase::Panic))
-                    .then_some(before_invoke),
+                before_event: matches!(case, AuthorityCase::EngineWrite(EngineCase::Panic))
+                    .then_some(Arc::new(before_event)),
                 ..Default::default()
             },
             effects.clone(),
@@ -29742,18 +30106,23 @@ export const Work=pattern((s:PatternState<State>)=>{
                 })
                 .unwrap();
                 let (EngineCase::Fail(table) | EngineCase::Reopen(table)) = engine_case else {
-                    let result = dispatch(ClientMessage::decode(&message)?);
+                    let press = || dispatch(ClientMessage::decode(&message)?);
                     if matches!(engine_case, EngineCase::Panic) {
-                        let error = result.unwrap_err();
-                        assert!(error.is::<super::super::engine::EnginePanic>(), "{error}");
-                        assert_eq!(
-                            binding::ParkedRead::open(path(source))?
-                                .head()
-                                .space_position,
-                            1
-                        );
+                        let hold = std::sync::atomic::Ordering::Relaxed;
+                        shared.hold_fences.store(true, hold);
+                        let failed = std::panic::AssertUnwindSafe(press);
+                        assert!(std::panic::catch_unwind(failed).is_err());
+                        let position = || -> HostResult<_> {
+                            let store = binding::ParkedRead::open(path(source))?;
+                            Ok(store.head().space_position)
+                        };
+                        assert_eq!(position()?, 0);
+                        assert!(shared.catalog.pending_rules(None)?.is_empty());
+                        shared.reopen_fenced(shared.turn(source).await.unwrap());
+                        press()?;
+                        assert_eq!(position()?, 1);
                     } else {
-                        result?;
+                        press()?;
                         assert!(output.try_recv().is_ok());
                     }
                     assert_eq!(shared.catalog.pending_rules(None)?.len(), 1);

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use commonfabric_core_abi::Core;
 use commonfabric_core_exec::client::{self, SessionResult};
 use commonfabric_core_kernel::{LabelDictionary, Stated};
-use commonfabric_core_protocol::{MAX_SESSION_VALUES, statement::Statement};
+use commonfabric_core_protocol::statement::Statement;
 
 use super::*;
 use crate::{
@@ -160,15 +160,13 @@ impl Live {
             statement = bytes;
         }
         let session_values = Core::encode_tab_values(&values, &causes);
-        Ok(
-            match session_values.filter(|bytes| bytes.len() <= MAX_SESSION_VALUES) {
-                Some(session_values) => Named::Filled {
-                    session_values,
-                    statement,
-                },
-                None => Named::Lacks,
+        Ok(match session_values {
+            Some(session_values) => Named::Filled {
+                session_values,
+                statement,
             },
-        )
+            None => Named::Lacks,
+        })
     }
 
     /// The plans of the results, or nothing if one is no longer the plan of its

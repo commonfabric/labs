@@ -102,21 +102,11 @@ async fn a_press_that_waited_names_the_row_that_the_server_chose() {
     }
 }
 
+/// The second tab stands for the first one after a reconnect.
 #[tokio::test]
-async fn the_directory_resolves_a_new_row_only_for_the_tab_that_added_it() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+async fn the_server_resolves_a_new_row_in_every_tab_of_the_person_who_added_it() {
     let plan = compile(&lines("PerSpace", &format!(r#"put("mine"); {CHOOSE}"#)));
-    let signers = [1, 1];
-    let dir = Harness::seed(&plan, &signers);
-    let count = Arc::new(AtomicUsize::new(0));
-    let policy = commonfabric_core_server::directory::CreationPolicy {
-        force_directory: Some(count.clone()),
-        ..Default::default()
-    };
-    let mut app = Harness::start_with_policy(dir, plan, &signers, Some(policy)).await;
+    let mut app = Harness::install(plan, &[1, 1]).await;
     app.never_waits(0);
     let added = app.submit(0, click("Add"));
     let pressed = app.submit(0, click("Strike"));
@@ -140,9 +130,18 @@ async fn the_directory_resolves_a_new_row_only_for_the_tab_that_added_it() {
     other.event.as_mut().unwrap().dependencies = dependencies;
     let result = app.settle(other).await;
     assert!(
-        matches!(result.outcome, Some(Outcome::Rejected { reason } | Outcome::Refused { reason }) if reason.class() == ReasonClass::Dependency)
+        matches!(result.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        result.outcome
     );
-    assert_eq!(count.load(Ordering::Relaxed), 3);
+    let mut unknown = app.submit(1, click("Close"));
+    unknown.event.as_mut().unwrap().dependencies = vec![vec![7; 32]];
+    let answer = app.settle(unknown).await;
+    assert!(
+        matches!(&answer.outcome, Some(Outcome::Refused { reason }) if reason.class() == ReasonClass::Dependency),
+        "{:?}",
+        answer.outcome
+    );
     app.shutdown().await;
 }
 

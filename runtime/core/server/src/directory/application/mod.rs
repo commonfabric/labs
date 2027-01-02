@@ -73,7 +73,7 @@ use commonfabric_core_store::{
     sequencer::{EventOverlay, RowKey, SpacePositions},
 };
 use commonfabric_core_verify::VerifiedPlan;
-pub(super) use event::{ISSUE_SCANS, RuleKey, RuleRetry, Setter};
+pub(super) use event::{ISSUE_SCANS, RuleKey, RuleRetry, Setter, attempt_key, gives_up};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -2558,13 +2558,7 @@ impl Execution<'_> {
                     || p.integrity != IntegrityExpr::None
             })
         {
-            Ui {
-                inputs: None,
-                edits: Default::default(),
-                named: Default::default(),
-                returned: Default::default(),
-            }
-            .bind(plan, &mut policy, &store, actor)?;
+            Ui::default().bind(plan, &mut policy, &store, actor)?;
         }
         if !configured || (!bindings.is_empty() && policy.inputs.is_empty()) {
             bind_resolved_inputs(

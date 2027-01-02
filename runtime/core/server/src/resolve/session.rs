@@ -541,6 +541,7 @@ impl Resolver<'_> {
         verified: Option<(PlanHash, PlanHash, &ExecutablePlan)>,
     ) -> Result<Datum, ReasonClass> {
         use ReasonClass::{Invalid, NotFound, Unavailable};
+        let value = checked_event_arguments(&event.arguments)?;
         // Each reference among the arguments is resolved under `access`.
         if self.writes_as(store).is_none()
             || event.space != self.space
@@ -577,7 +578,6 @@ impl Resolver<'_> {
             .get(&HandlerId(event.handler))
             .ok_or(NotFound)?
             .argument_row_type;
-        let value = checked_event_arguments(&event.arguments)?;
         self.argument(store, plan, ty, &value)
     }
 

@@ -548,6 +548,33 @@ fn only_a_sessions_own_event_adds_its_principals_authorship() {
     );
 }
 
+/// A verb can require integrity of the event itself, whoever sends it.
+#[test]
+fn a_verb_refuses_an_event_without_the_integrity_of_its_caller() {
+    let mut plan = attested_plan();
+    let mut required = plan.policies[&POLICY].clone();
+    required.integrity = authored_plan(&[POST, EDIT]).policies[&POLICY]
+        .integrity
+        .clone();
+    let caller = PolicyId(90);
+    plan.policies.insert(caller, required);
+    let post = plan.handlers.get_mut(&POST).unwrap();
+    post.exported_verb = Some(RECEIVE);
+    let mut verb = plan.interface.verbs[&VerbId(0)].clone();
+    verb.name = receive_contract(post.argument_row_type).verbs[&RECEIVE]
+        .name
+        .clone();
+    verb.argument_row_type = post.argument_row_type;
+    verb.handler = POST;
+    verb.effects = post.effects.clone();
+    plan.interface.verbs.insert(RECEIVE, verb);
+    assert!(create_and_edit(&plan, EventOrigin::Session, &[]).is_ok());
+    let verb = plan.interface.verbs.get_mut(&RECEIVE).unwrap();
+    verb.caller_requirements = Some(caller);
+    let refused = create_and_edit(&plan, EventOrigin::Session, &[]);
+    assert!(matches!(refused, Err(Refusal::Refused)), "{refused:?}");
+}
+
 fn written_for(principal: &str) -> IntegrityAtom {
     IntegrityAtom::AuthoredFor {
         principal: principal.into(),

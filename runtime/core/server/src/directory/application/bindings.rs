@@ -36,6 +36,8 @@ pub(in crate::directory) struct Ui {
     pub(super) named: std::cell::RefCell<BTreeMap<FieldUse, BTreeSet<[u8; 32]>>>,
     /// What the last run leaves in the tab of its event (CLIENT-54).
     pub(super) returned: std::cell::RefCell<Option<client::TabChanges>>,
+    /// The session of the event has no page that shows the instance.
+    pub(super) unseen: bool,
 }
 
 impl Ui {
@@ -842,7 +844,7 @@ pub(crate) fn resumed_controls(
     bytes: &[u8],
     labels: &LabelDictionary,
 ) -> Controls {
-    if bytes.is_empty() || bytes.len() > commonfabric_core_protocol::MAX_SESSION_VALUES {
+    if bytes.is_empty() {
         return Controls::default();
     }
     let fields = views::session_fields(plan, policy, plan.views.keys().copied());

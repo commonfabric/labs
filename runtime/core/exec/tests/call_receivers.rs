@@ -2,7 +2,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
-use commonfabric_core_exec::across::receiver::{Source, receivers};
+use commonfabric_core_exec::across::receiver::{Source, references};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_verify::InstalledPlan;
 
@@ -54,7 +54,9 @@ fn found(handler: &str, button: &str) -> Vec<Source> {
     let (Some(&handler), None) = (handlers.next(), handlers.next()) else {
         panic!("{:?}", plan.handlers)
     };
-    receivers(&plan, handler).into_iter().collect()
+    references(&plan, &plan.handlers[&handler])
+        .into_iter()
+        .collect()
 }
 
 /// The same for a handler with the given body.
@@ -98,9 +100,4 @@ fn a_handler_can_take_the_instance_from_a_list() {
     let sources =
         body("const first=s.entries.at(0); if (first!==undefined) first.board.add({by:1});");
     assert_eq!(sources.len(), 1, "{sources:?}");
-}
-
-#[test]
-fn a_handler_without_a_call_has_no_receiver() {
-    assert_eq!(body("if (s.board!==undefined) s.saved=s.board.n;"), []);
 }

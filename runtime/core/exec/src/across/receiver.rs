@@ -15,18 +15,8 @@ pub enum Source {
     Field(FieldUse),
 }
 
-/// Returns every place that `handler` can take the instance it calls from.
-/// The set is empty if the handler calls none.
-pub fn receivers(plan: &ExecutablePlan, handler: HandlerId) -> BTreeSet<Source> {
-    let handler = plan.handlers.get(&handler).filter(|def| {
-        let mut sends = def.effects.sends.iter();
-        sends.any(|send| matches!(send, EventTarget::Member { .. }))
-    });
-    handler.map_or_else(BTreeSet::new, |def| references(plan, def))
-}
-
 /// The places that a handler can take an instance reference from.
-pub(super) fn references(plan: &ExecutablePlan, def: &HandlerDef) -> BTreeSet<Source> {
+pub fn references(plan: &ExecutablePlan, def: &HandlerDef) -> BTreeSet<Source> {
     let reads = &def.effects.reads;
     let events = match plan.types.get(def.argument_row_type.0 as usize) {
         Some(TypeDef::Row { fields }) => Some(fields),

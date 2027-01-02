@@ -19,8 +19,6 @@ mod installed;
 #[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
-#[path = "support/stopped.rs"]
-mod stopped;
 
 use std::fs;
 
@@ -862,22 +860,13 @@ fn a_browser_seeks_both_private_windows() {
 const LISTS: [(u32, u8); 6] = [(10, 1), (100, 1), (1000, 1), (10, 3), (100, 3), (1000, 3)];
 
 /// The page of an instance loads a list when it first shows it. A change to one
-/// row then reads that row, however long the list is.
+/// row then reads that row, however long the list is, even when another thread
+/// updates a second page.
 #[test]
 fn a_page_reads_only_the_changed_row_of_a_long_list() {
-    check_list_reads("a_page_reads_only_the_changed_row_of_a_long_list", false);
-}
-
-/// A press through the directory also keeps the list between events, even
-/// when another thread updates a second page.
-#[test]
-fn a_directory_press_keeps_the_rows_of_an_open_list() {
-    check_list_reads("a_directory_press_keeps_the_rows_of_an_open_list", true);
-}
-
-fn check_list_reads(name: &str, directory: bool) {
+    let name = "a_page_reads_only_the_changed_row_of_a_long_list";
     if std::env::var_os("CF_LIST_CHILD").is_some() {
-        change_long_lists(directory);
+        change_long_lists();
         return;
     }
     let data = tempfile::tempdir().unwrap();
@@ -918,30 +907,26 @@ fn check_list_reads(name: &str, directory: bool) {
     }
     // The independent load oracle also reads the full snapshot.
     if std::env::var_os("CF_CHECK_LOADS").is_none() {
-        if directory {
-            // A warm change uses the instance found while routing the press
-            // and checks its ingress reservation once before admission.
-            assert!(alone.iter().all(|&[_, reads]| reads <= 25), "{alone:?}");
-            for series in decoded.values() {
-                assert!(
-                    series.iter().all(|reads| *reads == series[0]),
-                    "{decoded:?}"
-                );
-            }
-        } else {
-            assert!(alone.iter().all(|reads| *reads == alone[0]), "{alone:?}");
+        // A warm change uses the instance found while routing the press
+        // and checks its ingress reservation once before admission.
+        assert!(alone.iter().all(|&[_, reads]| reads <= 25), "{alone:?}");
+        for series in decoded.values() {
+            assert!(
+                series.iter().all(|reads| *reads == series[0]),
+                "{decoded:?}"
+            );
         }
     }
 }
 
 #[tokio::main]
-async fn change_long_lists(directory: bool) {
+async fn change_long_lists() {
     for (rows, pages) in LISTS {
-        change_a_list(rows, pages, directory).await;
+        change_a_list(rows, pages).await;
     }
 }
 
-async fn change_a_list(rows: u32, pages: u8, directory: bool) {
+async fn change_a_list(rows: u32, pages: u8) {
     let source = r#"
 import {handler, pattern, UI, type Default, type PatternState} from "@commonfabric/pattern-language";
 interface State { rows: Default<{key:number; text:string}[], []> }
@@ -964,16 +949,7 @@ export const Inbox = pattern((s: PatternState<State>) => ({
 "#;
     let (dir, ..) = seed_board();
     let (hash, lock, instance) = install_inbox_source(dir.path(), source);
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-    let forced = Arc::new(AtomicUsize::new(0));
-    let policy = commonfabric_core_server::directory::CreationPolicy {
-        force_directory: directory.then(|| forced.clone()),
-        ..Default::default()
-    };
-    let (addr, stop, task) = installed::serve_with_policy(dir.path(), policy).await;
+    let (addr, stop, task) = installed::serve_with_policy(dir.path(), Default::default()).await;
     let mut writer = socket::authenticate(addr, 7, 1).await;
     writer.instance = instance;
     let mut fill = socket::browser_event(&writer, 7, hash, &[8; 32]);
@@ -1000,7 +976,6 @@ export const Inbox = pattern((s: PatternState<State>) => ({
         assert!(contains(&painted, &format!("{rows} rows")));
         tabs.push((tab, core));
     }
-    forced.store(0, Ordering::Relaxed);
     let [added, more] = [1, 2].map(|n| format!("{} rows", rows + n));
     for (id, name, shown) in [
         (9, "add", added.as_str()),
@@ -1019,10 +994,6 @@ export const Inbox = pattern((s: PatternState<State>) => ({
             assert!(contains(&painted, shown), "{name} on page {page}: {shown}");
         }
     }
-    assert_eq!(
-        forced.load(Ordering::Relaxed),
-        if directory { 4 } else { 0 }
-    );
     drop(tabs);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -1715,11 +1686,7 @@ async fn a_click_of_an_older_page_runs_its_own_handler_once_after_a_markup_chang
     assert_eq!(upgraded.resent_before_mount, upgraded.first);
     assert_eq!(upgraded.resent, upgraded.first);
     expect_later_clicks(&upgraded);
-    let unmounted = &upgraded.unmounted;
-    assert!(
-        matches!(unmounted, Outcome::Committed { .. }),
-        "{unmounted:?}"
-    );
+    expect_unmounted_click(&upgraded);
     assert_eq!(
         stored(upgraded.dir.path(), &upgraded.lock, "count"),
         [number(3)]
@@ -1731,6 +1698,15 @@ fn expect_later_clicks(upgraded: &Upgraded) {
     let [stale, again] = &upgraded.stale;
     assert!(matches!(stale, Outcome::Committed { .. }), "{stale:?}");
     assert_eq!(again, stale);
+}
+
+/// Checks that a click of a session that has not opened the page yet committed.
+fn expect_unmounted_click(upgraded: &Upgraded) {
+    let unmounted = &upgraded.unmounted;
+    assert!(
+        matches!(unmounted, Outcome::Committed { .. }),
+        "{unmounted:?}"
+    );
 }
 
 /// `transfer` numbers its arguments in the order of their names.
@@ -1767,11 +1743,7 @@ async fn an_older_page_calls_a_verb_that_got_an_optional_argument() {
     assert_eq!(upgraded.resent_before_mount, upgraded.first);
     assert_eq!(upgraded.resent, upgraded.first);
     expect_later_clicks(&upgraded);
-    let unmounted = &upgraded.unmounted;
-    assert!(
-        matches!(unmounted, Outcome::Committed { .. }),
-        "{unmounted:?}"
-    );
+    expect_unmounted_click(&upgraded);
     assert_eq!(
         stored(upgraded.dir.path(), &upgraded.lock, "shown"),
         [shown("none, Ann to Bob, Ann to Bob 0, Ann to Bob 0")]
@@ -1832,9 +1804,10 @@ async fn a_resent_click_gets_its_receipt_when_its_handler_now_creates_an_instanc
     assert_eq!(upgraded.resent_before_mount, upgraded.first);
     assert_eq!(upgraded.resent, upgraded.first);
     expect_later_clicks(&upgraded);
+    expect_unmounted_click(&upgraded);
     let (dir, lock) = (upgraded.dir.path(), &upgraded.lock);
-    assert_eq!(stored(dir, lock, "count"), [number(2)]);
-    assert_eq!(stored(dir, lock, "piece").len(), 1);
+    assert_eq!(stored(dir, lock, "count"), [number(3)]);
+    assert_eq!(stored(dir, lock, "piece").len(), 2);
 }
 
 #[tokio::test]
@@ -1844,9 +1817,10 @@ async fn a_click_that_creates_an_instance_runs_once_across_an_upgrade() {
     assert_eq!(upgraded.resent_before_mount, upgraded.first);
     assert_eq!(upgraded.resent, upgraded.first);
     expect_later_clicks(&upgraded);
+    expect_unmounted_click(&upgraded);
     assert_eq!(
         stored(upgraded.dir.path(), &upgraded.lock, "piece").len(),
-        2
+        3
     );
 }
 

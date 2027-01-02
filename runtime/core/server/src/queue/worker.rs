@@ -73,6 +73,19 @@ pub struct FrameDelivery {
     pub deltas: Vec<SubscriptionDelta>,
 }
 
+impl FrameDelivery {
+    /// The bytes of the changes and of what they name.
+    pub(crate) fn size(&self) -> usize {
+        let Dictionaries {
+            plans,
+            identifiers,
+            labels,
+        } = &self.dictionaries;
+        let deltas = self.deltas.iter().map(|d| d.delta.len()).sum::<usize>();
+        deltas + plans.len() + identifiers.len() + labels.len()
+    }
+}
+
 /// A view that the client subscribes to again (CLIENT-25).
 #[derive(Debug, Eq, PartialEq)]
 pub struct Reopen {

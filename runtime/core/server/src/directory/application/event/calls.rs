@@ -29,10 +29,7 @@ use crate::{
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     Reference, RowKey, World,
-    across::{
-        page::{Inputs, Page, page},
-        receiver::{Source, receivers},
-    },
+    across::page::{Inputs, Page, page},
     client::views::Field,
     members::member_argument,
     runtime::{Observations, Run},
@@ -1228,99 +1225,6 @@ impl super::super::Worker {
 }
 
 impl Live {
-    /// Whether a page's event calls an instance of another space, or has made
-    /// a call that waits.
-    pub(in crate::directory) fn calls_elsewhere(
-        &self,
-        peer: &Peer,
-        event: &EventMessage,
-        instance: SpaceId,
-        installed: &InstancePlan,
-    ) -> bool {
-        // An upgrade can have changed what the handler does since the call.
-        if self
-            .waiting_call(peer, event)
-            .is_ok_and(|sequence| sequence.is_some())
-        {
-            return true;
-        }
-        let homes = &self.application.homes;
-        let person = peer.session.principal;
-        let elsewhere = |id| {
-            let known = BTreeMap::new();
-            !matches!(self.execution().foreign_instance(&known, id), Ok(None))
-                || homes.external(person, Some(&peer.verified), id).is_some()
-        };
-        let mut sources = receivers(&installed.plan, HandlerId(event.handler)).into_iter();
-        sources.any(|source| {
-            let possible = match &source {
-                // The caller's Home can name an instance of any space.
-                Source::Input(input) if wishes_home(&installed.plan.inputs[input]) => return true,
-                Source::Event(_) => true,
-                _ => {
-                    let mut reader = self.reader.borrow_mut();
-                    reader.read(|s| s.has_external_instances()).unwrap_or(true)
-                }
-            };
-            possible
-                && self
-                    .named_instances(peer, event, instance, installed, source)
-                    .is_some_and(|named| named.into_iter().any(elsewhere))
-        })
-    }
-
-    /// Whether a page's event can write to a list that another instance owns, itself or
-    /// through an instance that it calls.
-    pub(in crate::directory) fn writes_elsewhere(
-        &self,
-        peer: &Peer,
-        event: &EventMessage,
-        instance: SpaceId,
-        installed: &InstancePlan,
-    ) -> bool {
-        let handler = HandlerId(event.handler);
-        let lent = |id, plan: &ExecutablePlan| {
-            let mut reader = self.reader.borrow_mut();
-            super::super::inputs::lent_lists(plan, || reader.read(|s| s.bindings(id)))
-        };
-        let writes = |plan: &ExecutablePlan| {
-            let handler = plan.handlers.get(&handler);
-            handler.is_some_and(|h| super::writes_lent(h, &lent(Id::from_bytes(instance), plan)))
-        };
-        if writes(&installed.plan) {
-            return true;
-        }
-        let mut sources = receivers(&installed.plan, handler).into_iter();
-        sources.any(|source| {
-            let named = self.named_instances(peer, event, instance, installed, source);
-            named.into_iter().flatten().any(|id| {
-                let sends = &installed.plan.handlers[&handler].effects.sends;
-                sends.iter().any(|target| {
-                    let commonfabric_core_ir::plan::EventTarget::Member { interface, verb } =
-                        target
-                    else {
-                        return false;
-                    };
-                    let expected = &installed.plan.interface.requires[interface].verbs[verb];
-                    let passed = self.member_owner(
-                        peer,
-                        &self.path_reader(peer, None),
-                        *id.as_bytes(),
-                        &expected.name,
-                    );
-                    let Some((owner, called)) = passed.ok().and_then(|passed| passed.owner) else {
-                        return false;
-                    };
-                    let lists = lent(Id::from_bytes(owner), &called.plan);
-                    called.plan.interface.verbs.values().any(|export| {
-                        export.name.accepts(&expected.name)
-                            && super::writes_lent(&called.plan.handlers[&export.handler], &lists)
-                    })
-                })
-            })
-        })
-    }
-
     /// Whether an event could not read other spaces at one state, and this
     /// server serves all of those spaces.
     pub(super) fn missed_local_sources(&self) -> bool {
@@ -1331,62 +1235,6 @@ impl Live {
                 busy.iter()
                     .all(|&space| directory.admit_local(space).is_ok())
             })
-    }
-
-    /// The handles that an event's handler can find at `source`.
-    fn named_instances(
-        &self,
-        peer: &Peer,
-        event: &EventMessage,
-        instance: SpaceId,
-        installed: &InstancePlan,
-        source: Source,
-    ) -> Option<Vec<Id>> {
-        use commonfabric_core_abi::Core;
-        let mut labels = LabelDictionary::new();
-        let public = labels.public();
-        if let Source::Event(field) = source {
-            let arguments = Core::pending_arguments(&event.arguments, &public)?;
-            let Value::Record(fields) = &*arguments.value else {
-                return None;
-            };
-            return Some(fields.get(&field.0)?.instances());
-        }
-        let relations = match &source {
-            Source::Field(field) => BTreeSet::from([field.relation]),
-            _ => BTreeSet::new(),
-        };
-        let state = self.execution().project_with(
-            peer.session.principal,
-            Some(peer),
-            instance,
-            installed,
-            false,
-            &mut labels,
-            Some(super::super::cursor::Named::rows(relations)),
-            None,
-        )?;
-        let column = match source {
-            Source::Input(input) => state.policy.inputs.get(&input)?.clone(),
-            Source::Field(field) => field,
-            Source::Event(_) => return None,
-        };
-        // The page sends the session's fields with its event.
-        let tab = Core::tab_values(&event.session_values, &public, &Default::default())?;
-        // It can bring fields of a called instance too.
-        let policy = &state.policy;
-        let key = client::session_key(policy.instance, column.relation, policy.partition);
-        if let Some(value) = tab.fields.get(&(key, column.field)) {
-            return Some(value.instances());
-        }
-        if let Some(rows) = tab.lists.get(&column.relation) {
-            let named = rows.iter().filter_map(|row| row.fields.get(&column.field));
-            return Some(named.flat_map(Datum::instances).collect());
-        }
-        let rows = state.world.rows.iter();
-        let rows = rows.filter(|(key, _)| key.relation == column.relation);
-        let named = rows.filter_map(|(_, row)| row.fields.get(&column.field));
-        Some(named.flat_map(Datum::instances).collect())
     }
 
     /// Whether the called verb reads the caller's Home space, or `None` if no

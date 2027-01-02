@@ -70,7 +70,7 @@ async fn submit(
 ) -> (Vec<Id>, Vec<SubscriptionDelta>) {
     let mut event = Event {
         subscription: 1,
-        id: sequence.to_le_bytes().to_vec(),
+        id: socket::event_id(&sequence.to_le_bytes()),
         space: installed::id(1).to_vec(),
         instance: socket.instance.to_vec(),
         plan: hash,

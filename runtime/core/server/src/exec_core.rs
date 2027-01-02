@@ -4804,9 +4804,6 @@ pub trait Bindings {
     }
 }
 
-#[cfg(test)]
-pub(crate) type BeforeInvoke = Arc<dyn Fn(usize, &AdmittedRequest) + Send + Sync>;
-
 /// A single writer with verified assets and recipient-specific delivery.
 pub struct ExecSpaceCore<B = BrowserBindings> {
     assets: Arc<PlanAssets>,
@@ -4816,10 +4813,6 @@ pub struct ExecSpaceCore<B = BrowserBindings> {
     image: Option<MemoryImage>,
     members: Option<crate::plans::ReaderPlans>,
     observer: Option<Box<dyn Fn(usize, binding::Work) + Send>>,
-    #[cfg(test)]
-    pub(crate) before_invoke: Option<BeforeInvoke>,
-    #[cfg(test)]
-    pub(crate) guard_for_test: Option<fn(&mut EventOverlay)>,
 }
 
 impl ExecSpaceCore {
@@ -5450,10 +5443,6 @@ impl<B: Bindings> ExecSpaceCore<B> {
             image: None,
             members: None,
             observer: None,
-            #[cfg(test)]
-            before_invoke: None,
-            #[cfg(test)]
-            guard_for_test: None,
         }
     }
 }
@@ -5708,10 +5697,6 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         let mut provisional = None;
         let mut run = |queued: &QueuedEvent, overlay: &mut OverlayView<'_>| {
             let request = requests[&queued.ingress];
-            #[cfg(test)]
-            if let Some(hook) = &self.before_invoke {
-                hook(events.len(), request);
-            }
             // An upgrade can commit after admission but before this batch.
             if !self
                 .bindings
@@ -5799,10 +5784,6 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                     .map(|id| (id, classes.class_shape(id).unwrap().clone()))
                     .collect();
                 provisional = Some(queued.ingress);
-            }
-            #[cfg(test)]
-            if let Some(guard) = self.guard_for_test {
-                guard(&mut result);
             }
             Ok(result)
         };

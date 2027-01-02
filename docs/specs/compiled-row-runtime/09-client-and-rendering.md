@@ -348,7 +348,9 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
   arrive in one `frame`. The client removes the pending event and applies its
   confirmed writes in one step, so no row is counted twice and none is
   missing between the two. While another space that the page reads is in
-  use, the outcome comes first and the delta follows.
+  use, the outcome comes first and the delta follows. If the writes are too
+  large for one frame, the server replaces the views one by one (SERVER-12)
+  and then sends the outcome.
 - **CLIENT-17.** The client event identifier is the retry key of
   [Store and commit](06-store-and-commit.md#events). Independent cores on
   one session use distinct subscription identifiers in their event
@@ -491,8 +493,8 @@ states what a committed outcome and a refusal carry:
   When a mounted view receives a refusal with a bound for its `subscribe`,
   the client removes what the view showed, says which limit was reached,
   and keeps the subscription. A retry brings the values of the tab and their
-  provenance from that request until the view opens again. For views served
-  through the engine queue, the server keeps the subscription as one of the session's
+  provenance from that request until the view opens again. For a view that a
+  browser shows, the server keeps the subscription as one of the session's
   subscriptions, until the session ends, the client sends `unsubscribe`, the
   session has no free subscription for it, or the person may no longer read
   the space. When a commit changes, adds, or removes a row of the view's own
@@ -810,8 +812,9 @@ the only source of confirmed state.
   on a pending event it read nothing from.
   An event that carries session-scope values of another instance (CLIENT-53)
   depends on the pending events that changed those values, or the rows of a list
-  that it states. They can be events of that other instance. The server accepts
-  such a dependency if the event came from the same session.
+  that it states. They can be events of that other instance. The server finds
+  each of these events in its log by the person who sent it and its identifier,
+  so a dependency holds after a reconnect too.
 - **CLIENT-139.** An event can run before an earlier one of the same space if
   neither handler can change what the other reads or changes. The core decides
   this from what the plan states of the two handlers, which its verifier has
@@ -1132,8 +1135,11 @@ prediction and dependency tracking still follow CLIENT-42 through CLIENT-51.
 - **CLIENT-83.** An editor draws a highlight for each range its host
   passes, between the offsets the core gives for the range's anchors,
   mapped over the editor's unconfirmed edits. It never decides where an
-  anchor is and never writes one. Elements the host places beside the text
-  name a range and are laid out beside its first line.
+  anchor is and never writes one. Until new offsets arrive, the editor maps
+  the offsets that it has over each edit that arrives. So the server sends an
+  edit to a session before the view that holds the offsets after that edit.
+  Elements the host places beside the text name a range and are laid out
+  beside its first line.
 - **CLIENT-84.** A selection event from an editor carries its offsets, the
   version they are stated against, and whether unconfirmed edits lie
   before them. A handler makes anchors from it (DATA-85).
@@ -1266,8 +1272,8 @@ server's durable store (DATA-24).
   that this run called. It has the changed values of all other instances if
   the browser cannot run the handler, if the run read a value that the space
   stores, which the browser can lack, or if a called instance can pass the
-  call on to another one. The limit for all these values is 65,536 bytes. The
-  server keeps them with the event in its log. The message names a field
+  call on to another one. The browser sends at most 65,536 bytes of these values.
+  The server keeps them with the event in its log. The message names a field
   without its value, or a list without its rows, in these cases:
   - The value or the rows do not fit.
   - The server could not restore the confidentiality of the value from the

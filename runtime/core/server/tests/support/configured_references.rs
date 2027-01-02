@@ -1882,40 +1882,45 @@ async fn a_page_keeps_a_pattern_that_it_cannot_show() {
         assert_eq!(before.len(), 4, "{title}: {before:?}");
 
         let (mut tab, _) = Tab::open(&room.server, &title, app, &lock).await;
-        // Only an event that needs the pattern itself is refused.
-        for (button, runs) in [
-            ("add", true),
-            ("use", true),
-            ("drop", true),
-            ("copy", false),
-            ("match", false),
-            ("look", false),
-            ("same", false),
-            ("again", false),
-            ("swap", false),
+        for (button, count) in [
+            ("add", 1),
+            ("use", 1),
+            ("drop", 1),
+            // A handler reads the pattern on the server.
+            ("copy", 1),
+            ("match", 100),
+            ("add", 101),
+            ("look", 100),
+            ("add", 101),
+            ("same", 100),
+            ("again", 100),
+            ("swap", 100),
         ] {
-            assert_eq!(
-                room.press(&mut tab, button).await,
-                runs,
-                "{title}: {button}"
-            );
+            assert!(room.press(&mut tab, button).await, "{title}: {button}");
+            let count = format!("{count} added");
+            assert_eq!(room.page(&[&count]).await, [1], "{title}: {button}");
         }
         let shown = [
-            "1 added",
             "one: 1",
             "two: ",
             "three: 0",
+            "four: 0",
             "none",
             "a pattern",
         ];
-        assert_eq!(room.page(&shown).await, [1, 1, 0, 1, 0, 0], "{title}");
-        let (mut room, after) = kept(room).await;
-        assert!(before.remove("two").is_some(), "{title}: {before:?}");
+        assert_eq!(room.page(&shown).await, [1, 0, 1, 1, 0, 0], "{title}");
+        let (mut room, mut after) = kept(room).await;
+        let pattern = |entry: Option<(Value, u32)>| entry.map(|(value, _)| value);
+        let [one, two] = ["one", "two"].map(|name| pattern(before.remove(name)));
+        assert!(two.is_some(), "{title}: {before:?}");
+        let three = before.get("three").cloned();
+        assert_eq!(pattern(after.remove("one")), pattern(three), "{title}");
+        assert_eq!(pattern(after.remove("four")), one, "{title}");
         assert_eq!(after, before, "{title}");
 
         let (mut tab, _) = Tab::open(&room.server, &title, app, &lock).await;
         assert!(room.press(&mut tab, "clear").await, "{title}");
-        let shown = ["1 added", "one: 1", "none"];
+        let shown = ["100 added", "one: 1", "none"];
         assert_eq!(room.page(&shown).await, [1; 3], "{title}");
         room.server.stop().await;
     }
@@ -2086,10 +2091,11 @@ export default Page;"#
     };
     assert!(press("add").await);
     for (n, (ty, ..)) in kept.iter().enumerate() {
-        assert!(!press(&format!("read{n}")).await, "{ty}");
+        assert!(press(&format!("read{n}")).await, "{ty}");
+        assert!(press("add").await);
+        let (_, page) = Tab::open(&server, "the page", app, &lock).await;
+        assert_eq!(times(&page, "101 added"), 1, "{ty}");
     }
-    // The refusals do not stop the tab.
-    assert!(press("add").await);
     server.stop().await;
     let stored = references(dir.path(), space, app, &lock);
     // One is in the pool, and `y` and `z` hold one each.
@@ -2120,8 +2126,7 @@ export const Page = pattern((s:PatternState<State>)=>({
 export default Page;"#;
 
 /// The type of a `Writable` field contains `undefined` itself. A page keeps a pattern
-/// there as in any other field: a press on something else in its row leaves it, and
-/// one that reads it is refused. One that can only replace it is not.
+/// there as in any other field, and a press can read it, copy it or leave it.
 #[tokio::test]
 async fn a_page_keeps_a_pattern_in_a_writable_field() {
     let dir = tempfile::tempdir().unwrap();
@@ -2135,24 +2140,12 @@ async fn a_page_keeps_a_pattern_in_a_writable_field() {
     let (mut tab, first) = Tab::open(&server, "the page", app, &lock).await;
     let shown = |page: &[u8]| ["withheld", "absent", "present"].map(|text| times(page, text));
     assert_eq!(shown(&first), [1, 0, 0]);
-    let presses = [
-        ("add", true),
-        ("read", false),
-        ("copy", false),
-        ("maybe", true),
-    ];
-    for (n, (button, runs)) in presses.into_iter().enumerate() {
-        let outcome = tab
-            .press(&mut owner, app, &lock, button, 40 + n as u8)
-            .await;
-        assert_eq!(
-            matches!(outcome, Outcome::Committed { .. }),
-            runs,
-            "{button}"
-        );
+    for (n, button) in (40..).zip(["add", "read", "copy", "maybe"]) {
+        let outcome = tab.press(&mut owner, app, &lock, button, n).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{button}");
     }
     let (_, page) = Tab::open(&server, "the page", app, &lock).await;
-    assert_eq!((times(&page, "2 added"), shown(&page)), (1, [1, 0, 0]));
+    assert_eq!((times(&page, "101 added"), shown(&page)), (1, [1, 0, 0]));
     server.stop().await;
     let stored = references(dir.path(), space, app, &lock);
     assert_eq!(stored.len(), 2, "{stored:?}");

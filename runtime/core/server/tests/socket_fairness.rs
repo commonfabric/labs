@@ -273,7 +273,8 @@ async fn exercise() {
         }
         let (tasks, fds) = resources(&root, count.into());
         assert!(tasks <= one.0 + 8);
-        assert!(fds <= baseline.1 + 20 * usize::from(count) + 4);
+        // The queue and the directory each hold a connection to admit events.
+        assert!(fds <= baseline.1 + 22 * usize::from(count) + 4);
     }
     let batches = flood.received;
     drop(flood);

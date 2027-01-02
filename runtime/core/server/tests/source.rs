@@ -1609,7 +1609,8 @@ async fn click(session: &mut Socket, first: FirstMessage, survey: Survey) {
     };
     assert_eq!(event.client_event_id, id);
     assert!(matches!(event.kind, Outcome::Committed { .. }), "{event:?}");
-    assert!(!frame.deltas.is_empty());
+    // The board has no topics, so a longer list shows nothing new.
+    assert_eq!(frame.deltas.is_empty(), matches!(survey, Survey::Topics));
     let delivered = core.deliver(&ServerMessage::Frame(frame).encode().unwrap());
     assert!(delivered.starts_with(b"CRAB\x01\0"), "{delivered:?}");
 }
@@ -2765,7 +2766,7 @@ export const Form = pattern((s:PatternState<Fields>,{utcDay})=>({
     for (id, name) in [(1, "left"), (2, "right")] {
         let mut event = Event {
             subscription: 1,
-            id: vec![id],
+            id: event_id(&[id]),
             space: installed::id(7).to_vec(),
             instance: socket.instance.to_vec(),
             plan: hash,

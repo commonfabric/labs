@@ -549,9 +549,17 @@ export const Board=pattern((s:PatternState<State>)=>({
     bump(&mut author, hash, lock.handlers.active["entry#draft"], 1).await;
     let drafted = delta(&mut author, true).await;
     assert!(view_values(&drafted, true, 1).contains(&Value::text(&"private".into())));
-    // A shared write outside the projection must also leave the peer silent.
+    // A shared write outside the projection must also leave the peer silent. Its
+    // author gets the outcome alone.
     bump(&mut author, hash, lock.handlers.active["entry#hide"], 2).await;
-    delta(&mut author, true).await;
+    let ServerMessage::Frame(hidden) = socket::receive(&mut author).await else {
+        panic!()
+    };
+    assert!(
+        matches!(hidden.outcomes[0].kind, Outcome::Committed { .. }),
+        "{hidden:?}"
+    );
+    assert!(hidden.deltas.is_empty(), "{hidden:?}");
     bump(&mut author, hash, lock.handlers.active["entry#bump"], 3).await;
     delta(&mut author, true).await;
     let ServerMessage::Frame(frame) = socket::receive(&mut peer).await else {

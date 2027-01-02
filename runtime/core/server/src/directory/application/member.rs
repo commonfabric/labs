@@ -164,12 +164,7 @@ impl ProviderRead<'_> {
         if *installed != hash {
             return None;
         }
-        let ui = Ui {
-            inputs: Some(inputs.clone()),
-            edits: Default::default(),
-            named: Default::default(),
-            returned: Default::default(),
-        };
+        let ui = Ui::with_inputs(inputs.clone());
         let provider = catalog.assets.entries[&hash].installed.verified();
         let view = request
             .reader

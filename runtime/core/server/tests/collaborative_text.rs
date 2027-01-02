@@ -98,12 +98,6 @@ async fn generation_keeps_the_editor_stream_attached_to_the_session() {
 }
 
 async fn exercise_editors(source: &str) {
-    for directory in [false, true] {
-        exercise_writer(source, directory).await;
-    }
-}
-
-async fn exercise_writer(source: &str, directory: bool) {
     let dir = tempfile::tempdir().unwrap();
     let CompileResponse::Analyzed {
         executable: Some(executable),
@@ -151,12 +145,7 @@ async fn exercise_writer(source: &str, directory: bool) {
         batch
     };
     let before = durable_batch();
-    let forced = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let policy = commonfabric_core_server::directory::CreationPolicy {
-        force_directory: directory.then(|| forced.clone()),
-        ..Default::default()
-    };
-    let (addr, stop, task) = installed::serve_with_policy(dir.path(), policy).await;
+    let (addr, stop, task) = installed::serve_with_policy(dir.path(), Default::default()).await;
     let connect = |n| socket::connect_view(addr, 1, hash, n, false, view.0);
     let (mut alice, _) = connect(2).await;
     let (mut bob, _) = connect(3).await;
@@ -475,7 +464,4 @@ async fn exercise_writer(source: &str, directory: bool) {
     // The three edits and the refused submission each settle once.
     installed::wait_for_park(installed::path(dir.path(), 1));
     assert_eq!(durable_batch(), before + 4);
-    if directory {
-        assert_eq!(forced.load(std::sync::atomic::Ordering::Relaxed), 4);
-    }
 }

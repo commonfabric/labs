@@ -567,10 +567,17 @@ pub(super) async fn subscription(
     (socket, first)
 }
 
+/// The client event identifier for a short name. It has at least 16 bytes.
+pub(super) fn event_id(name: &[u8]) -> Vec<u8> {
+    let mut id = name.to_vec();
+    id.resize(name.len().max(16), 0);
+    id
+}
+
 pub(super) fn browser_event(socket: &Socket, space: u8, hash: PlanHash, id: &[u8]) -> Event {
     Event {
         subscription: 1,
-        id: id.to_vec(),
+        id: event_id(id),
         space: key(space).did().digest().to_vec(),
         instance: socket.instance.to_vec(),
         plan: hash,
@@ -607,7 +614,7 @@ pub(super) async fn outcome(socket: &mut Socket, id: &[u8]) -> Outcome {
         panic!("Expected frame")
     };
     assert_eq!(frame.outcomes.len(), 1);
-    assert_eq!(frame.outcomes[0].client_event_id, id);
+    assert_eq!(frame.outcomes[0].client_event_id, event_id(id));
     frame.outcomes.into_iter().next().unwrap().kind
 }
 
