@@ -828,7 +828,7 @@ pub(crate) fn uses_roles(plan: &ExecutablePlan) -> bool {
     plan.policies.values().any(names_role)
 }
 
-pub(super) fn names_role(policy: &PolicyDef) -> bool {
+pub(crate) fn names_role(policy: &PolicyDef) -> bool {
     policy_parameters(std::iter::once(policy)).any(|p| matches!(p, AtomParameter::Input { .. }))
 }
 
@@ -1176,7 +1176,7 @@ fn places_for(
     used.into_iter()
         .map(|input| {
             let place = places.get(&input).filter(|place| {
-                shared(place) && reader_rules(plan, place).is_some_and(|rules| public_rules(&rules))
+                shared(place) && reader_rules(plan, Some(place)).is_some_and(public_rules)
             });
             (input, place.cloned())
         })
@@ -1250,9 +1250,9 @@ fn role_people(
     binding_people(input, bindings, references, labels)
 }
 
-/// The policies that a plan declares for the values of one of its inputs: for
-/// the existence of the row, for all of its fields and for this one.
-pub(crate) fn policies<'a>(
+/// The rules that a plan declares about the readers of a stored field, which can be
+/// the source of an input.
+pub(crate) fn reader_rules<'a>(
     plan: &'a ExecutablePlan,
     column: Option<&FieldUse>,
 ) -> Option<Vec<&'a PolicyDef>> {
@@ -1261,34 +1261,15 @@ pub(crate) fn policies<'a>(
     }
     let column = column?;
     let relation = plan.relations.get(&column.relation)?;
-    let row = [
-        relation.policies.existence,
-        relation.policies.declared_floor,
-    ];
-    let field = relation.fields.get(&column.field)?.floor;
-    row.into_iter()
-        .chain([field])
-        .flatten()
-        .map(|id| plan.policies.get(&id))
-        .collect()
-}
-
-/// The rules that a plan declares about the readers of a stored field: its
-/// [`policies`] and the limit on what may be written there. A page reads a row with
-/// the same rules.
-fn reader_rules(plan: &ExecutablePlan, column: &FieldUse) -> Option<Vec<PolicyDef>> {
-    let ceiling = plan.relations.get(&column.relation)?.policies.write_ceiling;
-    let mut rules = policies(plan, Some(column))?;
-    if let Some(id) = ceiling {
-        rules.push(plan.policies.get(&id)?);
-    }
-    Some(rules.into_iter().cloned().collect())
+    let field = relation.fields.get(&column.field)?;
+    let rules = relation.reader_rules(Some(field));
+    rules.map(|id| plan.policies.get(&id)).collect()
 }
 
 /// Whether the declared labels let the server name the people of a role
 /// without relying on a particular viewer or on another role.
-fn public_rules(rules: &[PolicyDef]) -> bool {
-    rules.iter().all(|rule| {
+fn public_rules<'a>(rules: impl IntoIterator<Item = &'a PolicyDef>) -> bool {
+    rules.into_iter().all(|rule| {
         exec_core::audience(rule, "", &BTreeMap::new())
             .ok()
             .and_then(|label| FactoredLabel::try_from(label).ok())
@@ -1317,8 +1298,23 @@ pub(crate) fn policy_roles(
     bindings: &BTreeMap<InputId, Binding>,
     present: &Present,
     plan: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
-    mut depends: impl FnMut([u8; 32]),
+    depends: impl FnMut([u8; 32]),
 ) -> commonfabric_core_store::binding::Result<Roles> {
+    let roles = roles_until(snapshot, labels, policies, bindings, present, plan, depends)?;
+    Ok(roles.0)
+}
+
+/// [`policy_roles`] and the last second of each role that is linked to a row that
+/// expires.
+fn roles_until(
+    snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+    labels: &mut LabelStore,
+    policies: &[&PolicyDef],
+    bindings: &BTreeMap<InputId, Binding>,
+    present: &Present,
+    plan: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
+    mut depends: impl FnMut([u8; 32]),
+) -> commonfabric_core_store::binding::Result<(Roles, BTreeMap<InputId, i64>)> {
     let used = || policy_parameters(policies.iter().copied());
     let mut references = References::new();
     for parameter in used() {
@@ -1329,6 +1325,11 @@ pub(crate) fn policy_roles(
             && let Source::Reference(edge) = &binding.source
         {
             depends(edge.instance);
+            // Nobody has a role from an instance that was removed, although the store
+            // keeps its rows.
+            if snapshot.removed_instance(Id::from_bytes(edge.instance))? {
+                continue;
+            }
             if let Some(role) = reference(snapshot, labels, binding, &plan, |_| true)? {
                 for lender in &role.role_lenders {
                     depends(*lender.as_bytes());
@@ -1339,14 +1340,36 @@ pub(crate) fn policy_roles(
     }
     let now = (crate::lifecycle::now() / 1000) as i64;
     references.retain(|_, role| role.expiry.is_none_or(|end| end >= now));
+    let ends = references.iter();
+    let ends = ends.filter_map(|(&input, role)| Some((input, role.expiry?)));
+    let ends = ends.collect();
     let labels = Some(&*labels);
-    Ok(current_roles(
-        used(),
-        bindings,
-        present,
-        &references,
-        labels,
-    ))
+    let roles = current_roles(used(), bindings, present, &references, labels);
+    Ok((roles, ends))
+}
+
+/// The people who have the roles that `rules` name in an instance, as its stored lists
+/// and bindings say at this snapshot, and the last second of each role that expires.
+/// `plan` is the instance's own plan or an earlier one, and its hash finds the lock that
+/// names the lists.
+pub(crate) fn instance_roles(
+    snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+    labels: &mut LabelStore,
+    (instance, bindings): (Id, &BTreeMap<InputId, Binding>),
+    (hash, plan): (PlanHash, &ExecutablePlan),
+    rules: &[&PolicyDef],
+    plan_of: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
+    mut depends: impl FnMut([u8; 32]),
+) -> commonfabric_core_store::binding::Result<(Roles, BTreeMap<InputId, i64>)> {
+    let lenders = lenders(plan, bindings);
+    for lender in &lenders {
+        depends(*lender.as_bytes());
+    }
+    let lock = role_lock(plan, plan_lock_in(snapshot, hash)?.as_deref());
+    let present = Present::stored(snapshot, plan, lock.as_ref(), instance, bindings, &lenders)?;
+    roles_until(
+        snapshot, labels, rules, bindings, &present, plan_of, depends,
+    )
 }
 
 /// The people named by the binding of one role.
@@ -1523,9 +1546,10 @@ pub(crate) fn reference(
     let Some(plan) = plan(src.plan)? else {
         return Ok(None);
     };
-    let Some(rules) = reader_rules(&plan, &column) else {
+    let Some(rules) = reader_rules(&plan, Some(&column)) else {
         return Ok(None);
     };
+    let rules: Vec<PolicyDef> = rules.into_iter().cloned().collect();
     let names_role = |p: &AtomParameter| matches!(p, AtomParameter::Input { .. });
     let (bindings, present, role_lenders, role_rows) =
         if policy_parameters(rules.iter()).any(names_role) {

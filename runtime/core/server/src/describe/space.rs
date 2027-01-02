@@ -210,34 +210,44 @@ impl Resolver<'_> {
             .verified
             .map_or(self.actor, |verified| verified.access_principal());
         let mut labels = LabelStore::open(store).ok()?;
-        let (key, row, hash, plan) = store
+        let (key, mut row, found) = store
             .read(|snapshot| {
                 for key in snapshot.relations() {
-                    if let Some(mut row) = snapshot.get(key, &reference)?
-                        && let Some((hash, plan)) =
-                            crate::exec_core::plan_for_row(snapshot, key, &row)?
+                    if let Some(row) = snapshot.get(key, &reference)?
+                        && let Some(plan) = crate::exec_core::plan_for_row(
+                            snapshot,
+                            key,
+                            Id::from_bytes(row.owner),
+                        )?
                     {
-                        if !plan.interface.field_scopes.is_empty() {
-                            let mut rows = [ConfirmedRow {
-                                relation: key.relation,
-                                row: row.clone().into(),
-                            }];
-                            crate::exec_core::columns::flags(
-                                snapshot, &plan, &person.0, &mut rows,
-                            )?;
-                            let [ConfirmedRow { row: own, .. }] = rows;
-                            row.fields = own.fields;
-                            row.field_labels = own.field_labels;
-                            let links = own.reference_labels;
-                            row.reference_labels
-                                .retain(|field, _| links.contains_key(field));
-                        }
-                        return Ok(Some((key, row, hash, plan)));
+                        return Ok(Some((key, row, plan)));
                     }
                 }
                 Ok(None)
             })
             .ok()??;
+        let (holder, hash, plan) = self.declared(store, key, &row, found).ok()??;
+        if !plan.interface.field_scopes.is_empty() {
+            row = store
+                .read(|snapshot| {
+                    let Some(mut row) = snapshot.get(key, &reference)? else {
+                        return Ok(None);
+                    };
+                    let mut rows = [ConfirmedRow {
+                        relation: key.relation,
+                        row: row.clone().into(),
+                    }];
+                    crate::exec_core::columns::flags(snapshot, &plan, &person.0, &mut rows)?;
+                    let [ConfirmedRow { row: own, .. }] = rows;
+                    row.fields = own.fields;
+                    row.field_labels = own.field_labels;
+                    let links = own.reference_labels;
+                    row.reference_labels
+                        .retain(|field, _| links.contains_key(field));
+                    Ok(Some(row))
+                })
+                .ok()??;
+        }
         let def = plan.relations.get(&key.relation)?;
         match def.scope {
             Scope::PerSpace
@@ -250,7 +260,9 @@ impl Resolver<'_> {
         }
         let mut read = |field| {
             store
-                .read(|s| Ok(access.effective(s, &mut labels, key, &row, &plan, field)))
+                .read(|s| {
+                    Ok(access.effective(s, &mut labels, (key, holder), &row, (hash, &plan), field))
+                })
                 .ok()
                 .flatten()
         };

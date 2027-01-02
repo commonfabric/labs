@@ -1032,7 +1032,7 @@ impl BrowserBindings {
                 );
                 columns?.remove(&input)
             });
-            let Some(policies) = inputs::policies(&owner.plan, column.as_ref()) else {
+            let Some(policies) = inputs::reader_rules(&owner.plan, column.as_ref()) else {
                 break None;
             };
             let unassigned = Default::default();

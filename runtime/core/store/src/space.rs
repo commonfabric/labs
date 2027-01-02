@@ -10,11 +10,12 @@ pub mod writer_audit;
 pub use genesis::Genesis;
 
 use commonfabric_core_identity::{DelegationId, MAX_DELEGATION_CHAIN_LEN};
+use commonfabric_core_ir::identity::Id;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    binding::{Error, Result, Store, Writer},
+    binding::{Error, Result, Snapshot, Store, Writer},
     events::{AdmittedEvent, EventTarget, PrincipalId, find_retry},
     invitations::{self, InvitationId, Issue, PresentedDigest, Redeemed, Settings},
     log::{EventOutcome, LoggedArgument, LoggedEvent},
@@ -78,9 +79,16 @@ CREATE TABLE IF NOT EXISTS revocations(
 CREATE TABLE IF NOT EXISTS space_admin(
     batch INTEGER NOT NULL, actor BLOB NOT NULL, change BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS admin_batch ON space_admin(batch);
+CREATE INDEX IF NOT EXISTS admin_removal ON space_admin(change)
+    WHERE substr(change,1,8)=x'81a652656d6f7665';
 CREATE TABLE IF NOT EXISTS merge_replay(
     branch INTEGER NOT NULL, step INTEGER NOT NULL, outcome BLOB NOT NULL,
     PRIMARY KEY(branch,step)) WITHOUT ROWID;";
+
+/// Finds the record of one removal. Every such record starts with the eight bytes here,
+/// which select the small index of the removals. The journal also has each creation.
+const REMOVAL: &str = "SELECT 1 FROM space_admin
+    WHERE change=? AND substr(change,1,8)=x'81a652656d6f7665' LIMIT 1";
 
 /// Principal and ordered delegation chain supplied by the authenticated host.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -699,19 +707,36 @@ impl Writer<'_> {
     pub fn record_admin(&self, batch: u64, actor: PrincipalId, change: AdminChange) -> Result<()> {
         self.record_space_change(|| replay::Mutation::Admin(actor, change.clone()));
         self.write_op(|db| {
-            let bytes = rmp_serde::to_vec(&change)
-                .map_err(|_| Error::Format("Invalid administration record"))?;
+            let bytes = change.encode()?;
             // Stores with batch as the primary key need a row per change.
             if db.execute("INSERT OR IGNORE INTO space_admin VALUES(?,?,?)", params![batch, actor.0, &bytes])? == 0 {
                 db.batch("ALTER TABLE space_admin RENAME TO single_admin;
                     CREATE TABLE space_admin(batch INTEGER NOT NULL, actor BLOB NOT NULL, change BLOB NOT NULL);
                     INSERT INTO space_admin SELECT * FROM single_admin ORDER BY batch;
                     DROP TABLE single_admin;
-                    CREATE INDEX admin_batch ON space_admin(batch);")?;
+                    CREATE INDEX admin_batch ON space_admin(batch);
+                    CREATE INDEX admin_removal ON space_admin(change)
+                        WHERE substr(change,1,8)=x'81a652656d6f7665';")?;
                 db.execute("INSERT INTO space_admin VALUES(?,?,?)",params![batch,actor.0,bytes])?;
             }
             Ok(())
         })
+    }
+}
+
+impl AdminChange {
+    fn encode(&self) -> Result<Vec<u8>> {
+        rmp_serde::to_vec(self).map_err(|_| Error::Format("Invalid administration record"))
+    }
+}
+
+impl Snapshot<'_> {
+    /// Whether an event removed this instance from the space, whose store keeps its
+    /// record and its rows.
+    pub fn removed_instance(&self, id: Id) -> Result<bool> {
+        let removal = AdminChange::Remove(*id.as_bytes()).encode()?;
+        let found = self.db().query(REMOVAL, [removal], |_| Ok(()))?;
+        Ok(!found.is_empty())
     }
 }
 
@@ -734,5 +759,38 @@ impl Store {
                 ))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The journal grows with each instance and each binding of the space.
+    #[test]
+    fn a_removed_instance_is_found_without_the_rest_of_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space.sqlite")).unwrap();
+        let [kept, gone] = [[200; 32], [7; 32]];
+        store
+            .write(|writer| {
+                for instance in [kept, gone] {
+                    let bound = AdminChange::Bind { instance, input: 1 };
+                    writer.record_admin(1, PrincipalId([1; 32]), bound)?;
+                }
+                writer.record_admin(1, PrincipalId([1; 32]), AdminChange::Forget(kept))?;
+                writer.record_admin(1, PrincipalId([1; 32]), AdminChange::Remove(gone))
+            })
+            .unwrap();
+        let removed = |id| store.read(|snapshot| snapshot.removed_instance(Id::from_bytes(id)));
+        assert!(!removed(kept).unwrap());
+        assert!(removed(gone).unwrap());
+        let steps = store.read(|snapshot| {
+            let explain = format!("EXPLAIN QUERY PLAN {REMOVAL}");
+            let step = |row: &rusqlite::Row<'_>| row.get::<_, String>(3);
+            snapshot.db().query(&explain, [vec![0u8]], step)
+        });
+        let search = "SEARCH space_admin USING COVERING INDEX admin_removal (change=?)";
+        assert_eq!(steps.unwrap(), [search]);
     }
 }

@@ -5,6 +5,11 @@
 //! and which branch a handler takes. Each message to the second person's page must
 //! be the same on both servers (LABEL-35, LABEL-41).
 //!
+//! At the end the second person looks up each row that one of the servers has by its
+//! address. Somebody can send them the address of a row that they may not know of. The
+//! answer is then the one for a row that does not exist (DATA-61). `plans` has rows with
+//! public content, and only the list keeps them from the second person (LABEL-80).
+//!
 //! A handler that needs every row of a list may tell a reader that one is withheld,
 //! and nothing more (LABEL-85). So the second person presses such a handler only
 //! where both servers withhold a row.
@@ -27,15 +32,16 @@ use commonfabric_core_ir::{
 use commonfabric_core_kernel::Label;
 use commonfabric_core_protocol::{
     payload::{Changes, Edit, Field, read_edits},
+    resolve::{Resolve, Resolved, ResolvedMessage},
     wire::Reader,
 };
 use commonfabric_core_server::protocol::{
-    ClientMessage, FirstMessage, FrameMessage, ServerMessage, SubscribeMessage, ViewWindow,
-    WindowMessage,
+    ClientMessage, FirstMessage, FrameMessage, ReadOptions, ServerMessage, SubscribeMessage,
+    ViewWindow, WindowMessage,
 };
 use commonfabric_core_testgen::choices::Choices;
 use futures_util::{SinkExt, StreamExt};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 use tokio_tungstenite::tungstenite::Message;
 
 /// The first person, whose private values differ, and the one who looks.
@@ -45,7 +51,7 @@ const BEN: u8 = 2;
 const PAGE: &str = r#"
 import {
   type AllowListingSkip, type Confidential, type CurrentPrincipal, type Default, handler, hasError,
-  listWithSkip, pattern, type PatternState, type PerUser, UI,
+  listWithSkip, type MaxConfidentiality, pattern, type PatternState, type PerUser, UI,
 } from "@commonfabric/pattern-language";
 type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
 type Ada = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "ADA" }];
@@ -57,6 +63,7 @@ interface State {
   tasks: AllowListingSkip<Default<Task[], []>>;
   notes: AllowListingSkip<Confidential<Default<Note[], []>, Own>>;
   drafts: AllowListingSkip<Confidential<Default<Note[], []>, Ada>>;
+  plans: AllowListingSkip<MaxConfidentiality<Default<Note[], []>, Ada>>;
   secret: Confidential<Default<number, 0>, Ada>;
   own: PerUser<Confidential<Default<string, "">, Own>>;
 }
@@ -83,7 +90,10 @@ const hint = handler<Press, State>(({ n }, s) => {
 });
 const hide = handler<Press, State>(({ n }, s) => { s.secret = n; });
 const keep = handler<Press, State>(({ text, n }, s) => { s.own = `${text} ${n}`; });
-const rename = handler<Words, State>(({ text }, s) => { s.title = text; });
+const rename = handler<Words, State>(({ text }, s) => {
+  s.title = text;
+  s.plans.push({ text, rank: 1 });
+});
 const name = handler<Words, State>(({ text }, s) => { s.names = [...s.names, text]; });
 const leak = handler<Press, State>(({ text, n }, s) => {
   for (const note of s.notes) if (note.rank > n) s.title = text;
@@ -162,7 +172,7 @@ struct Press {
 
 /// One server with the second person's open page, if it was not refused.
 struct Side {
-    addr: std::net::SocketAddr,
+    addr: SocketAddr,
     stop: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
     dir: tempfile::TempDir,
@@ -418,6 +428,82 @@ impl Side {
         }
     }
 
+    /// The identifiers of the rows in all lists of the space, each with its table.
+    fn rows(&self) -> BTreeMap<[u8; 32], String> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let path = installed::path(self.dir.path(), 7);
+        let db = rusqlite::Connection::open_with_flags(path, flags).unwrap();
+        let lists = "SELECT m.name FROM sqlite_schema m WHERE m.type='table'
+            AND EXISTS (SELECT 1 FROM pragma_table_info(m.name) WHERE name='owner')
+            AND EXISTS (SELECT 1 FROM pragma_table_info(m.name) WHERE name='expiry')";
+        let mut lists = db.prepare(lists).unwrap();
+        let lists = lists.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        let mut rows = BTreeMap::new();
+        for list in lists.map(Result::unwrap) {
+            let mut ids = db.prepare(&format!("SELECT id FROM {list}")).unwrap();
+            let ids = ids.query_map([], |row| row.get::<_, [u8; 32]>(0)).unwrap();
+            rows.extend(ids.map(|id| (id.unwrap(), list.clone())));
+        }
+        rows
+    }
+
+    /// Where an address in the space leads for the person of this session.
+    async fn resolve(&self, tab: &mut socket::Socket, place: &str) -> Resolved {
+        let host = self.addr.to_string();
+        let space = socket::key(7).did().to_string();
+        let request = Resolve {
+            request_id: 1,
+            address: format!("cf://{host}/{space}{place}"),
+        };
+        let request = Message::Binary(request.encode().unwrap().into());
+        tab.send(request).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(60), tab.next());
+        let reply = reply.await.expect("The server did not answer");
+        let reply = reply.unwrap().unwrap().into_data();
+        let mut found = ResolvedMessage::decode(&reply).unwrap().result;
+        if let Resolved::Found { canonical, .. } = &mut found {
+            *canonical = canonical.replace(&host, "host");
+        }
+        found
+    }
+
+    /// What the second person gets for the address of a row: where it leads, and the
+    /// row itself.
+    async fn look_up(&self, row: [u8; 32]) -> (Resolved, ServerMessage) {
+        let mut tab = socket::authenticate(self.addr, 7, BEN).await;
+        // A session can name only what it has the identifier of.
+        let Resolved::Found { entity, .. } = self.resolve(&mut tab, "").await else {
+            panic!("The space has no address");
+        };
+        let place = format!("/cfrow1:{}", socket::hex(&row));
+        let found = self.resolve(&mut tab, &place).await;
+        let count = 1u32.to_le_bytes();
+        let length = 32u32.to_le_bytes();
+        let request = SubscribeMessage {
+            sub_id: 2,
+            request_id: 2,
+            space: installed::id(7).to_vec(),
+            instance: entity.to_vec(),
+            view: commonfabric_core_server::describe::ROW,
+            parameters: [&count[..], &[5], &length, &row].concat(),
+            window: ViewWindow {
+                cursor: vec![],
+                count: 1,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+            session_values: vec![],
+        };
+        let once = ReadOptions {
+            once: true,
+            ..Default::default()
+        };
+        let bytes = request.encode_read(&once).unwrap();
+        tab.send(Message::Binary(bytes.into())).await.unwrap();
+        (found, next(&mut tab).await)
+    }
+
     /// The page as each person gets it in a new tab.
     async fn opened(&self, view: u32) -> [ServerMessage; 2] {
         let open = async |person| {
@@ -492,6 +578,9 @@ struct Seen {
     opened: u64,
     refused: u64,
     changed: u64,
+    read: u64,
+    plans: u64,
+    hidden: u64,
 }
 
 /// Both servers start from the same store, so its identifiers are the same.
@@ -636,6 +725,26 @@ async fn compare(seed: u64) -> Option<Seen> {
     }
     let first = [sides[0].open(view).await, sides[1].open(view).await];
     same(&first[0], &first[1], &story);
+    let mut rows = sides[0].rows();
+    rows.extend(sides[1].rows());
+    let plans = plan.updated_lock.relations.active["entry#default.plans"];
+    let plans = format!("_{plans:08x}");
+    for (row, list) in rows {
+        let story = format!("{story}\nthe address of {}", socket::hex(&row));
+        let (one, other) = tokio::join!(sides[0].look_up(row), sides[1].look_up(row));
+        assert_eq!(one.0, other.0, "{story}");
+        same(&one.1, &other.1, &story);
+        // A row with a field that the person may not read is found, and not read.
+        let found = matches!(one.0, Resolved::Found { .. });
+        let read = matches!(one.1, ServerMessage::First(_));
+        assert!(found || !read, "{story}");
+        if list.ends_with(&plans) {
+            assert!(!found, "{story}");
+            seen.plans += 1;
+        }
+        seen.read += u64::from(read);
+        seen.hidden += u64::from(!found);
+    }
     for ((side, first), shown) in sides.into_iter().zip(&first).zip(shown) {
         if page.is_some() {
             assert_eq!(shown, Shown::after(first), "kept open, {story}");
@@ -666,12 +775,17 @@ async fn a_page_is_the_same_whatever_its_reader_may_not_see() {
         seen.opened += case.opened;
         seen.refused += case.refused;
         seen.changed += case.changed;
+        seen.read += case.read;
+        seen.plans += case.plans;
+        seen.hidden += case.hidden;
     }
     println!(
-        "{pages} cases: {} presses committed, {} pages opened, {} refused, {} changes",
-        seen.committed, seen.opened, seen.refused, seen.changed
+        "{pages} cases: {} presses committed, {} pages opened, {} refused, {} changes, \
+         {} rows read by address, {} not found",
+        seen.committed, seen.opened, seen.refused, seen.changed, seen.read, seen.hidden
     );
     if pages >= 4 {
         assert!(seen.committed > 0 && seen.opened > 0 && seen.changed > 0);
+        assert!(seen.read > 0 && seen.hidden > 0 && seen.plans > 0);
     }
 }

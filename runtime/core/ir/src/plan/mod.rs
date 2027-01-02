@@ -418,6 +418,18 @@ record! {
 }
 
 impl RelationDef {
+    /// The rules about who may read a field, or who may know of a row. The limit on
+    /// what may be written to a list also limits who may know of its rows (LABEL-80).
+    pub fn reader_rules(&self, field: Option<&FieldDef>) -> impl Iterator<Item = PolicyId> {
+        let row = &self.policies;
+        let content = field.and(row.declared_floor);
+        let rules = [row.existence, row.write_ceiling, content];
+        rules
+            .into_iter()
+            .chain([field.and_then(|f| f.floor)])
+            .flatten()
+    }
+
     /// Scope suffix used by the schema lock and singleton input bindings.
     pub fn scope_name(&self) -> &'static str {
         match self.scope {
