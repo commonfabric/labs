@@ -24,7 +24,7 @@ use std::{collections::BTreeMap, sync::OnceLock};
 use commonfabric_core_ir::plan::{LineageId, PlanHash};
 use commonfabric_core_store::{
     binding::{Error, Result, Store},
-    schema::outcome::ReasonClass,
+    schema::outcome::{Reason, ReasonClass},
 };
 
 pub use admin::*;
@@ -264,19 +264,15 @@ impl SpaceInstance {
         role(self.store.members(), principal)
     }
 
-    fn require_role(&self, principal: PrincipalId) -> std::result::Result<Role, ReasonClass> {
-        self.role(principal).ok_or(ReasonClass::NotFound)
+    fn require_role(&self, principal: PrincipalId) -> std::result::Result<Role, Reason> {
+        self.role(principal).ok_or(Reason::not_found())
     }
 
     /// The role of `principal`, if it is `needed` or a higher one.
-    fn require(
-        &self,
-        principal: PrincipalId,
-        needed: Role,
-    ) -> std::result::Result<Role, ReasonClass> {
+    fn require(&self, principal: PrincipalId, needed: Role) -> std::result::Result<Role, Reason> {
         let role = self.require_role(principal)?;
         if role < needed {
-            return Err(ReasonClass::missing_role(Some(role), needed));
+            return Err(Reason::missing_role(Some(role), needed));
         }
         Ok(role)
     }

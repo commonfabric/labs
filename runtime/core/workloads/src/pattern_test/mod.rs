@@ -269,6 +269,8 @@ struct Runner<'a> {
     store: effects::Writer,
     effects: effects::Effects,
     rules: rules::Rules,
+    // A test can expect a handler refusal. Show its cause only when the step fails.
+    handler_fault: Option<String>,
     labels: LabelDictionary,
     public: u32,
     seed: [u8; 32],
@@ -325,6 +327,7 @@ impl Runner<'_> {
 
     fn step(&mut self, action: &Action) -> Result<()> {
         self.rules.begin_step();
+        self.handler_fault = None;
         match action {
             Action::Mock(s, r) => {
                 self.effects.mock(s, r.clone());
@@ -424,21 +427,27 @@ impl Runner<'_> {
                     ) => self
                         .expect(*actor, Json::Null, expected)
                         .map_err(|e| format!("committed\n{e}")),
-                    _ => Err(describe(&result)),
+                    _ => Err(describe(&result, self.handler_fault.as_deref())),
                 }
             }
             Action::Activate(actor, target, action) => {
                 match self.activate(*actor, target, action, None)? {
                     None | Some(Disposition::Committed { .. }) => Ok(()),
-                    Some(other) => Err(describe(&other)),
+                    Some(other) => Err(describe(&other, self.handler_fault.as_deref())),
                 }
             }
         }
     }
 }
 
-fn describe(result: &Disposition) -> String {
+fn describe(result: &Disposition, cause: Option<&str>) -> String {
     match result {
+        Disposition::Refused { reason }
+            if reason.class() == ReasonClass::Handler
+                && let Some(fault) = cause =>
+        {
+            format!("refused handler (fault: {fault})")
+        }
         Disposition::Refused { reason } => {
             format!("refused {} ({reason:?})", reason.class().name())
         }

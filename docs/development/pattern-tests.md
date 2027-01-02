@@ -77,7 +77,7 @@ export const vote = test("a writer votes for the first flavor", (t) => {
     ben.sends(poll.vote, { flavor: "fig" }).refused("handler"),
     ada.sees(poll.tally, [{ name: "plum", votes: 1 }]),
     wait({ hours: 25 }),
-    ben.sends(poll.close, {}).refused("policy"),
+    ben.sends(poll.close, {}).refused("label"),
   ];
 });
 ```
@@ -101,7 +101,7 @@ The runner grants roles and signs reviewed actions with the test keys.
 It uses the core's admission, handler, commit, and labeled read paths.
 
 - `ben.sends(verb, event)` expects a commit. Append `.returns(undefined)`
-  to check a unit result or `.refused("policy")` to require that refusal
+  to check a unit result or `.refused("label")` to require that refusal
   class. A callback that destructures `read` can obtain a current value or
   row reference through the acting principal's exports. For an `InstanceRef`
   event field, pass a pattern applied in this test, as in

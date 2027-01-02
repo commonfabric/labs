@@ -67,12 +67,12 @@ fn read_not_kept(data: &[u8]) -> Option<Vec<NotKept>> {
 /// leave the retry key available.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Response {
-    Settled(Outcome),
+    Settled(ReceivedOutcome),
     Busy {
         retry_after_ms: u32,
     },
     Rejected {
-        reason: Reason,
+        reason: ReceivedReason,
     },
     /// A kind that this build does not know. It is only read.
     Unknown,
@@ -280,7 +280,7 @@ impl Response {
 }
 
 /// Writes the reason carried by a reply or a browser render command.
-pub fn write_reason(w: &mut Writer, reason: &Reason) -> Result<()> {
+pub fn write_reason(w: &mut Writer, reason: &ReceivedReason) -> Result<()> {
     w.byte(reason.class().code())?;
     let mut d = Writer::payload();
     match reason.class() {
@@ -311,12 +311,12 @@ pub fn write_reason(w: &mut Writer, reason: &Reason) -> Result<()> {
     blob_out(w, &d.finish())
 }
 
-fn read_reason(r: &mut Reader) -> Result<(Reason, bool)> {
+fn read_reason(r: &mut Reader) -> Result<(ReceivedReason, bool)> {
     use ReasonClass::*;
     let code = r.byte()?;
     let bytes = blob(r)?;
     if let Some(class) = stated(code, bytes) {
-        return Ok((Reason::new(class), false));
+        return Ok((ReceivedReason::plain(class), false));
     }
     let Some(class) = [
         Invalid,
@@ -324,7 +324,7 @@ fn read_reason(r: &mut Reader) -> Result<(Reason, bool)> {
         Expired,
         Dependency,
         Handler,
-        Policy,
+        Label,
         Guard,
         Evidence,
         Budget,
@@ -334,10 +334,10 @@ fn read_reason(r: &mut Reader) -> Result<(Reason, bool)> {
     .get(code as usize)
     .copied() else {
         // A future class has no interpretable detail in this client.
-        return Ok((Reason::new(Unavailable), !bytes.is_empty()));
+        return Ok((ReceivedReason::plain(Unavailable), !bytes.is_empty()));
     };
     if bytes.is_empty() {
-        return Ok((Reason::new(class), false));
+        return Ok((ReceivedReason::plain(class), false));
     }
     let mut d = Reader::payload(bytes);
     let detail = match class {
@@ -345,7 +345,7 @@ fn read_reason(r: &mut Reader) -> Result<(Reason, bool)> {
         Expired => Detail::Window(d.u64()?),
         Dependency => Detail::Dependency(identifier(&mut d)?.to_vec()),
         Handler => Detail::Handler(wire::text(d.text_bytes()?)),
-        Policy => Detail::Policy(PolicyDetail {
+        Label => Detail::Policy(LabelDetail {
             function: d.u32()?,
             instruction: d.u32()?,
             source: d.u32()?,
@@ -360,8 +360,8 @@ fn read_reason(r: &mut Reader) -> Result<(Reason, bool)> {
             // A later limit has no name in this client.
             return Ok((
                 match Limit::ALL.get(code as usize) {
-                    Some(&limit) => Reason::detailed(Detail::Limit { limit, value }),
-                    None => Reason::new(Budget),
+                    Some(&limit) => ReceivedReason::detailed(Detail::Limit { limit, value }),
+                    None => ReceivedReason::plain(Budget),
                 },
                 true,
             ));
@@ -371,7 +371,7 @@ fn read_reason(r: &mut Reader) -> Result<(Reason, bool)> {
         }
     };
     d.finish()?;
-    Ok((Reason::detailed(detail), true))
+    Ok((ReceivedReason::detailed(detail), true))
 }
 
 /// Reads a class that states a case beside its name. A class with a case that
@@ -395,7 +395,7 @@ fn stated(code: u8, bytes: &[u8]) -> Option<ReasonClass> {
     }
 }
 
-fn observation_tag(receipt: &Outcome) -> Option<u8> {
+fn observation_tag(receipt: &ReceivedOutcome) -> Option<u8> {
     match &receipt.disposition {
         Disposition::Committed {
             result: Shown::Value(_),

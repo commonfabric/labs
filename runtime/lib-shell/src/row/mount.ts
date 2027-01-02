@@ -131,9 +131,9 @@ export function refusalMessage(reason: Reason): string {
     case "handler":
       return reason.detail
         ? "The pattern says: " + reason.detail
-        : "The pattern refused this action.";
-    case "policy":
-      return "This action is not allowed by the space’s policy.";
+        : "The pattern could not finish this action.";
+    case "label":
+      return "The label on this data does not allow this action.";
     case "role":
       return reason.case
         ? holders[reason.case]

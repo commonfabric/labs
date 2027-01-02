@@ -1170,7 +1170,7 @@ pub(super) fn apply_release(
             request: None,
             generation: dest.live()?.generation,
             disposition: Disposition::Refused {
-                reason: commonfabric_core_store::schema::outcome::Reason::new(ReasonClass::Guard),
+                reason: commonfabric_core_store::schema::outcome::Reason::guard(),
             },
         });
     }

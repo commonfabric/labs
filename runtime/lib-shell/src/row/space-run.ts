@@ -48,15 +48,16 @@ export async function createRoom(
   const run = await spaceRun(journal, runId);
   await run.once("create", () => room.create());
   const root = await room.install(run.id);
-  const remaining = (await room.remaining()).filter((s) =>
-    !run.receipts.has("grant/" + s)
-  );
+  const pending = subjects.length ? await room.remaining() : [];
+  const remaining = pending.filter((s) => !run.receipts.has("grant/" + s));
   if (remaining.length) await room.review(remaining);
   for (const s of remaining) {
     await run.once("grant/" + s, (event) => room.grant(s, event));
   }
   await run.once("record-space", (event) => room.record(event));
   for (const s of subjects) {
+    // Only an individual principal has a Home to receive an offer.
+    if (s === "everyone") continue;
     await run.once("offer/" + s, (event) => room.offer(s, root, event));
   }
   await run.once("callback", (event) => room.callback(root, event));

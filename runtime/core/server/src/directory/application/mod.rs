@@ -1147,6 +1147,7 @@ type EventLabels = std::cell::Cell<Option<Box<LabelStore>>>;
 
 /// Reads the space for one evaluation, including the instances it calls.
 struct Execution<'a> {
+    fresh: event::calls::NewSpaces,
     /// A merge has the live space but no tab of the original writer.
     replaying: bool,
     /// The main writer lends its dictionary to the event's first projection.
@@ -1438,6 +1439,7 @@ impl Live {
 
     fn execution(&self) -> Execution<'_> {
         Execution {
+            fresh: Default::default(),
             replaying: false,
             event_labels: None,
             applied: None,
@@ -1628,16 +1630,24 @@ impl Execution<'_> {
         count.set(count.get() + 1);
         let plan = &installed.plan;
         let root_read = matches!(self.capture, Some(Capture::Root));
-        let delegated = peer.filter(|_| installed.branch.is_none()).and_then(|p| {
-            let core = self.core?;
-            let person = p.verified.reader(&core.space_id())?;
-            (core.role(person)?.can_read()
-                && p.verified
-                    .admits_read_space(&commonfabric_core_exec::roles::SpaceRoles::new(
-                        core.store().members(),
-                    )))
-            .then_some(person)
+        // The session that merges a branch can have a read grant of its
+        // own. It cannot lend that grant to the writer of a replayed event.
+        let reader_session = peer.filter(|p| {
+            !self.replaying
+                || p.session.principal == actor
+                || p.verified.unrestricted() && !p.verified.has_read_grant()
         });
+        let delegated = reader_session
+            .filter(|_| installed.branch.is_none())
+            .and_then(|p| {
+                let core = self.core?;
+                let person = p.verified.reader(&core.space_id())?;
+                (core.role(person)?.can_read()
+                    && p.verified.admits_read_space(
+                        &commonfabric_core_exec::roles::SpaceRoles::new(core.store().members()),
+                    ))
+                .then_some(person)
+            });
         let principal = actor.0;
         let partition = crate::exec_core::partition(actor);
         let mut reader = self.reader.borrow_mut();
@@ -2341,7 +2351,7 @@ impl Execution<'_> {
             partition,
             time,
             position: store.position(),
-            access: commonfabric_core_exec::cfc::Access {
+            access: commonfabric_core_exec::cfc::Stored {
                 limit: limit.cloned(),
                 ..Default::default()
             },
@@ -3166,7 +3176,7 @@ impl Execution<'_> {
             let homes = &self.application.homes;
             let fallback = homes.attach(
                 actor,
-                peer.map(|p| &p.verified),
+                reader_session.map(|p| &p.verified),
                 plan,
                 &installed.plan.parts.every(),
                 &mut world,

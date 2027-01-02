@@ -345,6 +345,25 @@ impl<'a> Checker<'a, '_> {
         );
         let args = args.as_slice();
         match (callee, args) {
+            (T::Author(n), [root]) if n == "createSpace" && ts.is_empty() => {
+                let T::Pattern(input, output) = self.expr(root, None)? else {
+                    return Err(self.error(s, "createSpace expects a root pattern"));
+                };
+                let Expression::Identifier(id) = root.get_inner_expression() else {
+                    return Err(self.error(s, "name the root pattern"));
+                };
+                self.require(
+                    &T::Record(Default::default()),
+                    &self.creation(&input, s)?,
+                    s,
+                )?;
+                self.application(s.start, id, None);
+                self.facts
+                    .instance_args
+                    .insert((self.file.clone(), s.start), (*output).clone());
+                self.write(s);
+                Ok(T::Instance(output))
+            }
             (T::Author(n), _) => {
                 let result = self.author(&n, &ts, args, s)?;
                 if let T::Pattern(_, output) = &result

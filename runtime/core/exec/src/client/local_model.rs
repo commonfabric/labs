@@ -33,7 +33,7 @@ struct Binding {
     role: Role,
     partition: u32,
     position: MemoPosition,
-    access: crate::cfc::Access,
+    access: crate::cfc::Stored,
     destination: Destination,
 }
 

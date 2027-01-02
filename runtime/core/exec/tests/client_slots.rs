@@ -132,7 +132,7 @@ fn an_unpublished_paint_does_not_consume_child_ids_or_events() {
     };
     assert_eq!(
         core.submit(gesture, 1.).err(),
-        Some(commonfabric_core_exec::Refusal::Refused)
+        Some(commonfabric_core_exec::Refusal::Unavailable)
     );
     assert!(core.tick_composed(2.).unwrap().children.is_empty());
 }

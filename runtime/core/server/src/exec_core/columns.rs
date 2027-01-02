@@ -309,7 +309,7 @@ type Encoded<T> = std::result::Result<T, commonfabric_core_exec::Refusal>;
 /// The stored form of `undefined` as the own value of a person or a session. The
 /// compiler numbers the members of a union from zero, so none has this number.
 /// The entry keeps the label that says who may learn that the value was removed.
-const ABSENT: Stored = Stored::Union(u32::MAX, None);
+pub(crate) const ABSENT: Stored = Stored::Union(u32::MAX, None);
 
 /// Encodes a value that a person or a session gives to a scoped field.
 pub fn encode(plan: &ExecutablePlan, field: &FieldDef, value: &Datum) -> Encoded<Stored> {
@@ -317,7 +317,7 @@ pub fn encode(plan: &ExecutablePlan, field: &FieldDef, value: &Datum) -> Encoded
     // default nobody can give it a value.
     let presence = field.storage == StorageClass::Presence;
     if presence && field.default.is_none() {
-        return Err(commonfabric_core_exec::Refusal::Refused);
+        return Err(commonfabric_core_exec::Refusal::Unsupported);
     }
     if !presence && field.ty.optional && matches!(*value.value, Value::Undefined) {
         return Ok(ABSENT);

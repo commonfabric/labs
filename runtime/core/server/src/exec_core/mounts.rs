@@ -1115,7 +1115,7 @@ fn mount(
         // same holds for any error of such a part.
         _ if looks_up => return Some(()),
         failed => {
-            let error = failed.err().unwrap_or(Refusal::Refused);
+            let error = failed.err().unwrap_or(Refusal::Unavailable);
             *failure = Failure::new("read_view", error);
             return None;
         }
@@ -1528,6 +1528,7 @@ pub(crate) fn captured_world(
     relations: &std::collections::BTreeSet<RelationId>,
 ) -> World {
     let mut world = World {
+        new_space: None,
         prediction_lists: None,
         issue_instance: parent.issue_instance,
         unread_states: parent.unread_states.clone(),

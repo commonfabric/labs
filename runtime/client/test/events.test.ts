@@ -1418,7 +1418,7 @@ describe("events", () => {
     const refused = {
       kind: "Refused",
       event: 42,
-      reason: { class: "policy" },
+      reason: { class: "label" },
     } as const;
     expect(
       renderer.apply([

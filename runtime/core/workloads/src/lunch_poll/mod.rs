@@ -4,7 +4,7 @@ pub mod meaning;
 
 use std::collections::BTreeMap;
 
-use commonfabric_core_abi::outcome::Reason;
+use commonfabric_core_abi::outcome::ReceivedReason as Reason;
 use commonfabric_core_kernel::FactoredLabel;
 
 /// An authenticated session's viewer within the poll fixture.
@@ -96,9 +96,9 @@ impl Request {
 
 /// The caller's result after clearance and commit checks.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Outcome {
+pub enum Outcome<R = Reason> {
     Accepted,
-    Refused(Reason),
+    Refused(R),
     Fault,
     Undisclosed,
 }
@@ -106,8 +106,8 @@ pub enum Outcome {
 /// Observable run data, including any reported deterministic timing buckets.
 /// Fuel and timing are optional observations at the delivery boundary.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Receipt {
-    pub outcome: Outcome,
+pub struct Receipt<R = Reason> {
+    pub outcome: Outcome<R>,
     pub visible_fuel: Option<u64>,
     pub reported_timing: Option<u64>,
 }

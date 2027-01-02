@@ -4495,11 +4495,11 @@ const repeat = "#,
     ]);
     let said = || column(&s.ok(&["read", &format!("{app}/said")]));
     assert_eq!(said(), [json!("First")]);
-    assert_eq!(stamp(2, 5, 25)["class"], "policy");
+    assert_eq!(stamp(2, 5, 27)["class"], "evidence");
     assert_eq!(stamp(1, 6, 0)["status"], "committed");
     assert_eq!(times(), [Some(6.0)]);
     // The value that is there does not open the field to somebody else.
-    assert_eq!(stamp(2, 7, 25)["class"], "policy");
+    assert_eq!(stamp(2, 7, 27)["class"], "evidence");
     assert_eq!(times(), [Some(6.0)]);
     assert_eq!(said(), [json!("First")]);
 }
