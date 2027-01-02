@@ -2,6 +2,8 @@
 
 mod first;
 pub mod groups;
+#[cfg(test)]
+mod tests;
 
 use crate::Refusal;
 use commonfabric_core_store::tables::RowScope;
