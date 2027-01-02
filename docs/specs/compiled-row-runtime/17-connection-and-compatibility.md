@@ -219,6 +219,11 @@ named features.
   such views finished. A server that does not offer it does the same for every
   page. A page that lists it also drops a finished window once the policy names
   its view.
+  With `computed-files`, these views can have files. The page then names the
+  file in the request for its bytes
+  ([EFFECT-59](10-effects-and-agents.md)). A page that does not list it gets
+  the views with files finished. A server that does not offer it does the same
+  for every page, and refuses a request that names a file.
   With `compact-views`, a browser reads an update that names the row just
   placed by its position in the edit sequence. A field with one label and
   no references can carry that label directly and its text as UTF-8.

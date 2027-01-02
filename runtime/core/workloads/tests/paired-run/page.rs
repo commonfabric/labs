@@ -4,8 +4,8 @@ use super::review::ReviewedPress;
 use commonfabric_core_abi::{
     Core,
     session::{
-        COMPUTED_LINKS, COMPUTED_VIEWS, ClientKind, Control, CoreSupport, LOOKED_UP_VALUES, Open,
-        TAB_LIST_CHANGES,
+        COMPUTED_FILES, COMPUTED_LINKS, COMPUTED_VIEWS, ClientKind, Control, CoreSupport,
+        LOOKED_UP_VALUES, Open, TAB_LIST_CHANGES,
     },
 };
 use commonfabric_core_client::{Entity, at, parse_lenient, random};
@@ -195,6 +195,7 @@ async fn open_session(addr: SocketAddr, key: &SigningKey, kind: ClientKind) -> R
             COMPUTED_VIEWS,
             COMPUTED_LINKS,
             LOOKED_UP_VALUES,
+            COMPUTED_FILES,
         ]
         .map(String::from)
         .into(),

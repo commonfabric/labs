@@ -320,6 +320,8 @@ pub struct Verified {
     pub(crate) computed_links: bool,
     /// Whether the page computes views from values that the server looked up.
     pub(crate) looked_up_values: bool,
+    /// Whether the page draws the files of these views.
+    pub(crate) computed_files: bool,
     /// Bytes the transport appends after the directory encodes a description.
     pub(crate) description_suffix_bytes: usize,
     pub(crate) validity: u64,
@@ -456,6 +458,7 @@ pub(crate) fn direct(
         computed_views: false,
         computed_links: false,
         looked_up_values: false,
+        computed_files: false,
         description_suffix_bytes: 0,
         validity: 0,
         interaction: None,
@@ -686,6 +689,7 @@ pub(crate) fn verify_delegated(
         computed_views: false,
         computed_links: false,
         looked_up_values: false,
+        computed_files: false,
         description_suffix_bytes: 0,
         validity: 0,
         interaction: None,

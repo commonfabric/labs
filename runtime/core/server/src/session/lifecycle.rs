@@ -21,9 +21,9 @@ use std::{
 };
 
 use commonfabric_core_abi::session::{
-    COMPACT_VIEWS, COMPUTED_LINKS, COMPUTED_VIEWS, ClientKind, Closing, Control, FIRST_DRAWING,
-    LOOKED_UP_VALUES, Limits, Nonce, Open, PARTS, RELEASE_SESSION, Refused, TAB_LIST_CHANGES,
-    UNANSWERED_EVENTS,
+    COMPACT_VIEWS, COMPUTED_FILES, COMPUTED_LINKS, COMPUTED_VIEWS, ClientKind, Closing, Control,
+    FIRST_DRAWING, LOOKED_UP_VALUES, Limits, Nonce, Open, PARTS, RELEASE_SESSION, Refused,
+    TAB_LIST_CHANGES, UNANSWERED_EVENTS,
 };
 
 use commonfabric_core_identity::{PublicKey, Revocation, SigningKey, verify_cose};
@@ -131,6 +131,7 @@ impl Requirements {
                     | COMPUTED_VIEWS
                     | COMPUTED_LINKS
                     | LOOKED_UP_VALUES
+                    | COMPUTED_FILES
             )
         });
         if !unsupported.is_empty() {
@@ -543,6 +544,7 @@ impl Deployment {
         let computed_views = supports(COMPUTED_VIEWS);
         let computed_links = supports(COMPUTED_LINKS);
         let looked_up_values = supports(LOOKED_UP_VALUES);
+        let computed_files = supports(COMPUTED_FILES);
         let mut requirements = Requirements {
             understands: m.understands,
             requires: m.requires,
@@ -652,6 +654,7 @@ impl Deployment {
             computed_views,
             computed_links,
             looked_up_values,
+            computed_files,
             release_session,
             held_plans: Default::default(),
             parts,
@@ -859,6 +862,7 @@ impl Deployment {
             computed_views: false,
             computed_links: false,
             looked_up_values: false,
+            computed_files: false,
             release_session: false,
             held_plans: Default::default(),
             parts: false,
@@ -902,6 +906,7 @@ pub(crate) struct Lease {
     pub computed_views: bool,
     pub computed_links: bool,
     pub looked_up_values: bool,
+    pub computed_files: bool,
     pub release_session: bool,
     /// The plans whose bytes the socket leaves out of each `first`.
     pub held_plans: crate::http::socket::HeldPlans,

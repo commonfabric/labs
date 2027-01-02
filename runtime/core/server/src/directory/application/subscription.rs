@@ -190,7 +190,34 @@ impl Subscription {
     }
 }
 
+/// Finds the file that a request asks for in what a page was sent last
+/// (EFFECT-59): in the finished view that shows it or, if the request names the
+/// file, in the values from which the page computes its views.
 pub(crate) fn delivered_file<'a>(
+    recipient: &'a Recipient,
+    sub: u32,
+    at: &crate::directory::files::Location,
+    slot: ViewId,
+    alias: bool,
+) -> Option<&'a commonfabric_core_store::schema::BlobRef> {
+    let placed = placed_file(recipient, sub, at, slot, alias);
+    let Some(named) = &at.file else {
+        return placed;
+    };
+    let rows = recipient.confirmed_rows(sub);
+    let rows = rows.flat_map(|entry| entry.row.fields.values());
+    let policy = recipient.policy(sub).into_iter();
+    let looked_up = policy.flat_map(|policy| policy.looked_up.values().flatten());
+    let looked_up = looked_up.filter_map(|found| found.value.value.as_ref());
+    let sent = commonfabric_core_store::schema::Value::files(rows.chain(looked_up));
+    placed
+        .into_iter()
+        .chain(sent)
+        .find(|file| named.names(file))
+}
+
+/// Finds the file at a place in a finished view.
+fn placed_file<'a>(
     recipient: &'a Recipient,
     sub: u32,
     at: &crate::directory::files::Location,
@@ -208,8 +235,8 @@ pub(crate) fn delivered_file<'a>(
         })?;
         row.fields.get(&at.column)
     });
-    // EFFECT-59 checks only delivered columns, both here and on the
-    // fresh release at fetch time. Support rows cannot supply a file.
+    // A place names a delivered column, both here and on the fresh release at
+    // fetch time. Support rows have no such place.
     let mounts = recipient.mounts(sub);
     let owner = image
         .get(&(slot, 0))
@@ -1505,6 +1532,7 @@ fn abilities(peer: &Peer) -> Abilities {
         computed_views: peer.verified.computed_views,
         computed_links: peer.verified.computed_links,
         looked_up_values: peer.verified.looked_up_values,
+        computed_files: peer.verified.computed_files,
         removed_rows: peer.verified.removed_rows,
     }
 }

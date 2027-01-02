@@ -1042,6 +1042,7 @@ export const understoodFeatures = [
   "computed-views",
   "computed-links",
   "looked-up-values",
+  "computed-files",
   "first-view",
   editorOccurrence,
   "first-drawing",
@@ -1074,6 +1075,7 @@ const coreFeatures: readonly Feature[] = [
   "computed-views",
   "computed-links",
   "looked-up-values",
+  "computed-files",
 ];
 
 /**

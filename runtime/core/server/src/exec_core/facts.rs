@@ -192,6 +192,7 @@ pub fn page(
         computed_views: true,
         computed_links: true,
         looked_up_values: true,
+        computed_files: true,
         removed_rows: true,
         ..Default::default()
     };

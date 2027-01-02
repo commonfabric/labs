@@ -133,8 +133,11 @@ that sends one makes that check first, as `web_fetch` does (EFFECT-76).
 
 For `POST /api/fetch`, use the same authorization header and a JSON body with
 the delivered `space`, `instance`, `view`, `row`, `column`, and any nested
-`path`. A single byte range is optional. The session must still have that
-subscription and permission to read the value. The server checks the page again
+`path`. A page that can have computed the view itself adds `file`, an object with
+the `space`, `hash` and `mediaType` of the file. The server then looks for that
+file in everything that it sent for the subscription. A single byte range is
+optional. The session must still have that subscription and permission to read the
+value. The server checks the page again
 with the same reader's wishes and the controls of the subscription that
 delivered the file. If the file belongs to another space, the session also needs
 a role that reads there. The server cannot yet fetch a file whose space another

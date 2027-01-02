@@ -360,7 +360,7 @@ These changes work on the present code, need no SQLite, and stay in use after R3
 | R2.12 | Views that show a pattern with values of their own. Built | `server/src/exec_core/holds.rs`, `server/src/directory/application/bindings.rs`, `exec/src/render/composition.rs`, `client/src/render/renderer.ts` | A list whose items are drawn by another pattern shows a press at once |
 | R2.13 | Lists that each person has for themselves. Built | `verify/src/prediction.rs`, `server/src/exec_core/{holds,world}.rs`, `exec/src/client/views.rs` | A person's own list of favorites shows a press at once |
 | R2.11 | Looked-up values as inputs of handlers | `verify/src/prediction.rs`, `server/src/exec_core/holds.rs`, `exec/src/client/{mod,lookups}.rs` | A comment that the press adds under the person's own profile shows at once |
-| R2.10 | Files in the browser | `holds.rs`, `server/src/directory/files.rs`, `server/src/directory/application/subscription.rs`, `exec/src/client/views.rs` | A list with pictures of people shows a press at once |
+| R2.10 | Files in the browser. Built | `server/src/exec_core/holds.rs`, `server/src/directory/{files,application/subscription}.rs`, `client/src/render/files.ts` | A list with pictures of people shows a press at once |
 
 **R2.1.** A page starts from finished views if `finished` in `demand.rs` finds a
 reason for it. `Holds::new` then decides for each view whether its rows go
@@ -369,7 +369,7 @@ it, or if this view needs something that the browser does not have:
 
 | Condition | What stays finished |
 | --- | --- |
-| A file | The view that has it, until R2.10 |
+| A file | The view that gives it to a guest. On a page of a version that cannot name a file in a request, every view that has one |
 | A reviewed control or a trusted surface | The view that has it |
 | Embedded patterns | The view that shows the pattern, if the server draws it, a value chooses it or the page is of a version that does not learn which views it computes |
 | Embedded instances and member interfaces | The view that shows the instance. 12.5 removes most of this |
@@ -524,14 +524,16 @@ waits as it does today. The server also sends the values that only the handlers 
 the page read.
 
 **R2.10.** The page asks for the bytes of a file by the place where it shows the
-file, and never by the file's hash (EFFECT-59). The server answers only for a
-place in a finished view that it sent. For a view that the page computes, it
-evaluates the view for this person when the request comes, and answers with the
-file that is there then. A place can have another file before the answer to a press
-than after it. So the page shows a file only if the confirmed view has the same
-file in the same place, and a picture that the press adds or moves appears with the
-answer. Most lists with pictures also read names from Home. This change comes
-after R2.3 for that reason: alone it completes 10 of the 849 controls.
+file (EFFECT-59). The server cannot find this place in a view that the page
+computed. So the page also names the file, and the server looks for it in the rows,
+the looked-up values and the finished views that it sent to this page. It checks
+this again when it reads the bytes, as it does for a place. A name alone gives no
+access: the server refuses a file that it did not send to the page. A press that
+moves or copies a picture shows it at once. The bytes of a picture that the person
+just added can be read only once its event is saved, so this picture appears with
+the answer. A guest still asks for a file by its place, and the server finishes the
+view of such a guest. Most lists with pictures also read names from Home. This
+change comes after R2.3 for that reason: alone it completes 10 of the 849 controls.
 
 ### R3. One store in memory
 
@@ -909,7 +911,7 @@ needs another one names it in its pull request.
 | --- | --- | --- |
 | Wait | A part that a press opens stays closed until the answer if it has a value that only the server can compute, in a view that the server finishes | R1.4 |
 | Wait | A link to a row that the press adds, or to an address that was just typed, shows as its text until the answer. Before, its whole view waited | R2.2 |
-| Wait | A file that a press adds or moves appears with the answer. Before, its whole view waited | R2.10 |
+| Wait | A file that the person just added appears with the answer. Before, its whole view waited | R2.10 |
 | Wait | An event is sent after it is saved on disk (REPLICA-33). The result is on the page before that | R4.6 |
 | Wait | A press waits if it puts an instance into a row and the page lacks a field of it that a view reads. Before, such a view waited at every press | R2.3 |
 | Wait | A press or typed text that a pattern inside a view handles itself waits for the answer that saves the row which it names or is in. Before, the whole view waited | R2.12 |
@@ -922,6 +924,7 @@ needs another one names it in its pull request.
 | Refusal | None beside the last line. A file that cannot be used turns saving off and refuses nothing | R4, R9 |
 | Label | None. `Expires` is set where an author wrote a lifetime | R1.2 |
 | State | A page learns which views it computes (`computed-views`), the addresses of the links in them (`computed-links`), and the values that the server looked up for them (`looked-up-values`) | R2.7, R2.2, R2.3 |
+| State | A page names the file that it asks for, if the server offers that (`computed-files`) | R2.10 |
 | State | The browser keeps for each row that it made the identifier under which it first showed the row | R2.12 |
 | State | A view is `stored` or `current` (REPLICA-14). The shell reads it, a pattern cannot | R4.3 |
 | State | A subscription is `held` (REPLICA-24) | R2.5 |

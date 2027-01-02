@@ -413,6 +413,9 @@ pub struct Abilities {
     /// It computes views from values that the server looked up.
     pub looked_up_values: bool,
 
+    /// It asks for the files of these views by naming them.
+    pub computed_files: bool,
+
     /// It learns which rows that the page refers to are removed.
     pub removed_rows: bool,
 }

@@ -635,6 +635,7 @@ impl Roots {
             computed_views: session.computed_views,
             computed_links: session.computed_links,
             looked_up_values: session.looked_up_values,
+            computed_files: session.computed_files,
             removed_rows: session.removed_rows,
         })
     }

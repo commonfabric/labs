@@ -66,6 +66,7 @@ export async function connectDirectory(
     return {
       socket,
       token: welcome.token.toHex(),
+      offers: welcome.offers,
       metadata: { ...metadata, viewers: keys.map((key) => key.did) },
     };
   } catch (error) {
@@ -85,7 +86,7 @@ export async function openSession(
   signers: SessionSigners,
   understands?: SessionOptions["understands"],
 ) {
-  const { socket, metadata, token } = await connectDirectory(
+  const { socket, metadata, token, offers } = await connectDirectory(
     origin,
     viewer,
     signers,
@@ -144,6 +145,7 @@ export async function openSession(
       if (key === instance.planHash && sha256(bytes).toHex() === key) {
         return {
           token,
+          offers,
           planHash: key,
           frame,
           request,

@@ -467,13 +467,14 @@ authenticated input before retaining its authorship
 
 ### File controls
 
-For file controls, pass `fileSession(base, token, space, instance)` as the
-renderer's `files` option. The base URL comes from the authenticated deployment.
-`token` is a function that returns the hex token of the current session's
-welcome, and each request calls it. A `cf-file` picker uploads the selection in
-order. One `cf-files` gesture carries the admitted entries and their receipts.
-The control shows progress and each refusal locally. A fully refused selection
-produces no gesture.
+For file controls, pass `fileSession(base, token, space, instance, takesNames)`
+as the renderer's `files` option. The base URL comes from the authenticated
+deployment. `token` is a function that returns the hex token of the current
+session's welcome, and each request calls it. `takesNames` returns whether the
+offers in that welcome include `computed-files`. A `cf-file` picker uploads the
+selection in order. One `cf-files` gesture carries the admitted entries and
+their receipts. The control shows progress and each refusal locally. A fully
+refused selection produces no gesture.
 
 The picker also draws a field for the web address of a picture. `bindPicker`
 sets the picker's `addPicture` property, and the field passes the address to it.
@@ -484,9 +485,10 @@ such field.
 
 A `BlobSource` hole targets `src` on `img`, `audio`, `video`, or a `cf-file`
 download button. The host asks for the current field by instance, view, list row
-and column. The session token travels in the authorization header. The renderer
-revokes the element's object URL when the value changes or the element is
-removed.
+and column. It also names the file if the server offers `computed-files`,
+because the server does not know a view that the page computes. The session
+token travels in the authorization header. The renderer revokes the element's
+object URL when the value changes or the element is removed.
 
 ### Editing and component bindings
 

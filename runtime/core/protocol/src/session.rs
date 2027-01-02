@@ -67,6 +67,10 @@ pub const COMPUTED_LINKS: &str = "computed-links";
 /// and fields of other instances, which the server sends (REPLICA-60).
 pub const LOOKED_UP_VALUES: &str = "looked-up-values";
 
+/// The feature name for the files in such views: a request for one names the file,
+/// which the server looks for in what it sent (EFFECT-59).
+pub const COMPUTED_FILES: &str = "computed-files";
+
 /// The feature name for a press before the page has the answer to an earlier one:
 /// the event names that one, and the server fills in what it left (CLIENT-53).
 pub const UNANSWERED_EVENTS: &str = "unanswered-events";

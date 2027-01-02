@@ -197,6 +197,10 @@ impl Target {
                 value = inner.clone();
                 value.label = label;
             }
+            // The server can serve this file only after it has saved it.
+            if matches!(*value.value, Value::Upload(_)) {
+                value = Datum::new(Value::Undefined, value.label);
+            }
             if let (TypeDef::Enum { cases }, Value::Enum(tag)) =
                 (&plan.types[ty.0 as usize], &*value.value)
             {

@@ -16,7 +16,8 @@ use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::plan::{HandlerId, PlanHash};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_protocol::session::{
-    COMPUTED_LINKS, COMPUTED_VIEWS, LOOKED_UP_VALUES, TAB_LIST_CHANGES, UNANSWERED_EVENTS,
+    COMPUTED_FILES, COMPUTED_LINKS, COMPUTED_VIEWS, LOOKED_UP_VALUES, TAB_LIST_CHANGES,
+    UNANSWERED_EVENTS,
 };
 use commonfabric_core_server::{auth::PROTOCOL, protocol::*};
 use futures_util::{SinkExt, StreamExt};
@@ -220,6 +221,7 @@ fn browser_features() -> Vec<String> {
         COMPUTED_VIEWS,
         COMPUTED_LINKS,
         LOOKED_UP_VALUES,
+        COMPUTED_FILES,
         UNANSWERED_EVENTS,
     ]
     .map(String::from)

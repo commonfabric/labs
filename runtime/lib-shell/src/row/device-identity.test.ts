@@ -755,6 +755,7 @@ describe("DeviceIdentity", () => {
     expect(await added(shell)).toContain("computed-views");
     expect(await added(shell)).toContain("computed-links");
     expect(await added(shell)).toContain("looked-up-values");
+    expect(await added(shell)).toContain("computed-files");
     expect(await added(shell)).not.toContain("parts");
     expect(await added(shell)).toEqual(await added(client));
   });

@@ -387,10 +387,13 @@ const unseen = (unseen: UnseenReview["unseen"], value?: string) =>
   ({ class: "evidence", unseen, value }) satisfies UnseenReview;
 
 describe("filesForView()", () => {
-  it("reads from each instance with the token of the current connection", async () => {
+  it("reads from each instance with the welcome of the current connection", async () => {
     const base = new URL("https://shell.invalid/page");
-    let token = "first";
-    const current = () => token;
+    let welcome = {
+      token: new Uint8Array([1]),
+      offers: undefined as string[] | undefined,
+    };
+    const current = () => welcome;
     const page = filesForView(base, current, {
       space: "page",
       instance: "one",
@@ -411,27 +414,29 @@ describe("filesForView()", () => {
       return Promise.resolve(new Response("picture"));
     });
     const location = { view: 3, row: "row", column: 4 };
+    const file = { space: "page", hash: "hash", mediaType: "image/png" };
     const { signal } = new AbortController();
-    await page!.read(location, signal);
-    token = "renewed";
-    await part!.read(location, signal);
+    await page!.read({ ...location, file }, signal);
+    welcome = { token: new Uint8Array([2]), offers: ["computed-files"] };
+    await part!.read({ ...location, file }, signal);
     expect(requests).toEqual([
-      ["https://shell.invalid/api/fetch", "Bearer first", "page", {
+      ["https://shell.invalid/api/fetch", "Bearer 01", "page", {
         space: "page",
         instance: "one",
         ...location,
       }],
-      ["https://shell.invalid/api/fetch", "Bearer renewed", "other", {
+      ["https://shell.invalid/api/fetch", "Bearer 02", "other", {
         space: "other",
         instance: "two",
         ...location,
+        file,
       }],
     ]);
   });
 
   it("offers no file session for a branch or a view without an instance", () => {
     const base = new URL("https://shell.invalid/");
-    const current = () => "token";
+    const current = () => ({ token: new Uint8Array() });
     expect(
       filesForView(base, current, {
         space: "page",

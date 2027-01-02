@@ -91,6 +91,16 @@ pub struct BlobRef {
     pub upload: Option<Box<Upload>>,
 }
 
+impl BlobRef {
+    /// Whether both refer to the same file, whoever uploaded it.
+    pub fn same(&self, other: &Self) -> bool {
+        self.space == other.space
+            && self.hash == other.hash
+            && self.media_type == other.media_type
+            && self.size == other.size
+    }
+}
+
 /// A present row value. Missing fields are omitted from records and rows.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(any(feature = "server", test), derive(Serialize, Deserialize))]
@@ -142,6 +152,25 @@ impl Value {
                 Self::Blob(v) => std::mem::size_of::<BlobRef>() + v.media_type.len(),
                 _ => 0,
             }
+    }
+
+    /// Yields each file reference that the values hold, at any depth.
+    pub fn files<'a>(
+        values: impl IntoIterator<Item = &'a Self>,
+    ) -> impl Iterator<Item = &'a BlobRef> {
+        let mut pending: Vec<_> = values.into_iter().collect();
+        std::iter::from_fn(move || {
+            while let Some(value) = pending.pop() {
+                match value {
+                    Self::Blob(file) => return Some(&**file),
+                    Self::Record(fields) => pending.extend(fields.values()),
+                    Self::Array(items) => pending.extend(items.iter().flatten()),
+                    Self::Union(_, Some(value)) => pending.push(value),
+                    _ => {}
+                }
+            }
+            None
+        })
     }
 
     /// Uses the operator library's code-point text representation.

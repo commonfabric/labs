@@ -81,9 +81,8 @@ impl Holds {
         }
         let mut holds = BTreeMap::new();
         let affected = affected_views(plan, policy, demand, &browser.handlers);
-        let links = told && abilities.computed_links;
         let lookups = told && abilities.looked_up_values;
-        let checked = checked_views(plan, demand, links);
+        let checked = checked_views(plan, demand, abilities);
         for &id in demand.remote.difference(&checked) {
             // Keep unrelated lists as windows. A control can change several
             // views, including a list outside the template of the button.
@@ -516,13 +515,18 @@ pub(crate) struct WholeRows {
     pub stored: Vec<ConfirmedRow>,
 }
 
-/// The views with a value that only the server checks or adds, such as a file.
-/// The browser gets them finished. Another view can still get the rows that
-/// such a view reads, because each of these rows needs the clearance of the
-/// person and of the display. The last argument says whether the browser can
-/// decide where a link leads. One that cannot takes the title of the page only
-/// from a finished view too.
-fn checked_views(plan: &ExecutablePlan, demand: &Demand, links: bool) -> BTreeSet<ViewId> {
+/// The views with a value that only the server checks or adds, such as the text
+/// of an editor. The browser gets them finished. Another view can still get the
+/// rows that such a view reads, because each of these rows needs the clearance
+/// of the person and of the display. A browser that cannot decide where a link
+/// leads takes the title of the page only from a finished view too.
+fn checked_views(
+    plan: &ExecutablePlan,
+    demand: &Demand,
+    abilities: demand::Abilities,
+) -> BTreeSet<ViewId> {
+    let links = abilities.computed_views && abilities.computed_links;
+    let files = abilities.computed_views && abilities.computed_files;
     let templates = plan.templates.iter().filter(|&(&id, template)| {
         template.has_reviewed_event()
             || template.holes.keys().any(|&hole| plan.shared_editor(id, hole).is_some())
@@ -532,7 +536,7 @@ fn checked_views(plan: &ExecutablePlan, demand: &Demand, links: bool) -> BTreeSe
                     commonfabric_core_verify::emptied_property(property.index_key())
                 }
                 SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title => !links,
-                sink => *sink == SinkClass::BlobSource,
+                sink => *sink == SinkClass::BlobSource && !files,
             })
             // The server draws the parts of this page, or the browser opens
             // each of them by itself.

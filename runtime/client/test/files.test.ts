@@ -12,11 +12,14 @@ const unavailable = (seconds = 1) =>
     headers: { "Retry-After": String(seconds) },
   });
 
+const picture = { space: "space", hash: "hash", mediaType: "image/png" };
+
 /** Reads one file from a server that gives these replies in order. */
 function read(
   replies: Response[],
   signal = new AbortController().signal,
   token = () => "token",
+  takesNames = () => true,
 ) {
   const server = stub(
     globalThis,
@@ -29,9 +32,10 @@ function read(
     token,
     "space",
     "instance",
+    takesNames,
   );
   const result = session
-    .read({ view: 0, row: "row", column: 0 }, signal)
+    .read({ view: 0, row: "row", column: 0, file: picture }, signal)
     .then((file) => file.text(), (error) => error);
   return { result, server };
 }
@@ -48,6 +52,7 @@ describe("fileSession", () => {
       () => "token",
       "space",
       "instance",
+      () => true,
     );
     const { signal } = new AbortController();
     const message = "The server could not store the file.";
@@ -68,6 +73,34 @@ describe("fileSession", () => {
     await time.tickAsync(1);
     expect(await result).toBe("picture");
     expect(server.calls.length).toBe(2);
+  });
+
+  it("names the file only to a server that looks for it", async () => {
+    using time = new FakeTime();
+    let named = false;
+    const { result, server } = read(
+      [unavailable(), new Response("picture")],
+      undefined,
+      undefined,
+      () => named,
+    );
+    using _server = server;
+    await time.tickAsync(0);
+    // The view can move to a session of another server.
+    named = true;
+    await time.tickAsync(1000);
+    expect(await result).toBe("picture");
+    const asked = server.calls.map(({ args: [, init] }) =>
+      JSON.parse(String(init?.body))
+    );
+    const place = {
+      space: "space",
+      instance: "instance",
+      view: 0,
+      row: "row",
+      column: 0,
+    };
+    expect(asked).toEqual([place, { ...place, file: picture }]);
   });
 
   it("repeats a read with the token of the session at that time", async () => {

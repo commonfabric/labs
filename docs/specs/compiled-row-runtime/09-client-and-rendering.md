@@ -907,13 +907,13 @@ the only source of confirmed state.
     ([REPLICA-10](30-client-replica.md#holds)). Of a list that each person has,
     these are the rows of this person, and only they count toward its length.
     The server decides this for each view. A view with a value that only the
-    server checks, such as a file, or with a reviewed control comes finished,
-    and the views beside it do not. A value that an input was given goes with
-    the row of the instance, under its own label. The row stays on the server if
-    an input in it is a link or a reference, because the server checks those
-    again at each read. If one row or field becomes unreadable, that same frame
-    removes the rows and supplies the finished windows of the views that read
-    them. A list goes with every list that its rows refer to. Its optional
+    server checks, such as a shared text, or with a reviewed control comes
+    finished, and the views beside it do not. A value that an input was given
+    goes with the row of the instance, under its own label. The row stays on the
+    server if an input in it is a link or a reference, because the server checks
+    those again at each read. If one row or field becomes unreadable, that same
+    frame removes the rows and supplies the finished windows of the views that
+    read them. A list goes with every list that its rows refer to. Its optional
     references can still name removed rows, and the server names these rows to a
     session with the feature `removed-rows`, so that the reference reads as
     absent in the browser too (DATA-15).
@@ -943,6 +943,11 @@ the only source of confirmed state.
     the page depends on the instance that the page shows, because a press can
     change that instance before the server looks up again. A press waits for the
     server if it puts an instance into a row whose fields the page lacks.
+  - To a session that also names the feature `computed-files`, a view with files
+    can go as rows, unless a guest gets one of the files. The page then names
+    the file when it asks for the bytes (EFFECT-59). A file that the person just
+    added has no bytes to fetch until its event is saved. The page shows its
+    element without a source until the answer.
   - To a session with the feature `looked-up-values`, a view that came finished
     can go back to the page with its inputs, once the page may have all of them
     again. Both sides then drop the finished window. On another page, a view that
