@@ -995,8 +995,8 @@ against a server that others use.
    s.draft })}`, and the handler stores `text` in a public field. The same
    handler is refused with `policy` if it reads `s.draft` itself. Nothing on the
    page has to say what the button does. Who can do it: whoever writes the
-   pattern, when the person presses. *Run for this report*, once, in `cf test`:
-   a writer then read the text. [Plan 3 of the runtime
+   pattern, when the person presses. *Run for this report*, twice, with two
+   sources in `cf test`: another person then read the text. [Plan 3 of the runtime
    layers](../runtime-layers/03-arguments-and-press.md) already lists the cause:
    an event carries no labels to the server.
 2. **The maker of an instance, and an owner, can give themselves the role that
