@@ -32,7 +32,8 @@ import {
 
 /**
  * Adds the sender to the page: under the name in their profile, or under the
- * name that they type. Somebody who joins again changes how they appear.
+ * name that they type. Somebody who joins again changes how they appear. The
+ * controls below offer only the first time, so that they take no room later.
  *
  * A person may have a private profile, whose name they may read and others may
  * not. The server refuses to store such a name where others can read it, so a

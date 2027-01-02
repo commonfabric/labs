@@ -33,7 +33,10 @@ function earsOf(animal: Animal): string {
   }
 }
 
-/** The hero looks at the sky. Each page of tonight has lit a star there. */
+/**
+ * The hero looks at the sky. Each page of tonight has lit a star there, up to
+ * the twelve that the sky has.
+ */
 export const Night = pattern((
   s: PatternState<{ animal: Animal; stars: number; asleep: boolean }>,
 ) => ({

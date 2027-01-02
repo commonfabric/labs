@@ -46,7 +46,10 @@ interface Card {
 }
 
 interface State {
-  /** Who can read the name after `hide` too. */
+  /**
+   * Who can read the name after `hide` too. A test can leave it out. A server
+   * creates an instance only with a list, such as `friends: []`.
+   */
   friends: Default<Principal[], []>;
 
   cards: Default<Card[], []>;
