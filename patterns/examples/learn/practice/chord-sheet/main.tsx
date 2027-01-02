@@ -79,6 +79,11 @@ const moveTo = handler<{ steps: number }, State>(({ steps }, s) => {
  * song twice.
  */
 const keepKey = handler<{ song: Song; key: string }, State>((e, s) => {
+  const home = keyOf(e.song.text);
+  const steps = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+  if (!steps.some((step) => keyAfter(home, step) === e.key)) {
+    throw new Error("A song cannot move to this key.");
+  }
   e.song.text = moved(e.song.text, e.key);
   s.steps = 0;
 });

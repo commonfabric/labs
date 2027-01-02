@@ -255,3 +255,27 @@ export const reads = test("lets a reader move a song for themselves", (t) => {
     ada.sees(folder.key, "G"),
   ];
 });
+
+export const strange = test("moves a song only to a key", (t) => {
+  const ada = t.owner("Ada");
+  const folder = ChordSheet({
+    songs: [{ text: "{title: Test}\n{key: C}\n[C]La [G7]la" }],
+  });
+  return [
+    ada.sends(folder.keepKey, ({ read }) => ({
+      song: read(folder.songs)[0],
+      key: "hello",
+    })).refused("handler"),
+    // A song in C does not become a minor one.
+    ada.sends(folder.keepKey, ({ read }) => ({
+      song: read(folder.songs)[0],
+      key: "Dm",
+    })).refused("handler"),
+    ada.sees(folder.chords, "C  G7\n"),
+    ada.sends(folder.keepKey, ({ read }) => ({
+      song: read(folder.songs)[0],
+      key: "Ab",
+    })),
+    ada.sees(folder.key, "Ab"),
+  ];
+});
