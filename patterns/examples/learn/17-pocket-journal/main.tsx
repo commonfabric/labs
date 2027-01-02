@@ -134,7 +134,6 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
             <cf-theme theme={{ colorScheme: "light" }}>
               <div style="color:var(--cf-theme-color-text)">
                 <cf-code-editor
-                  role="textbox"
                   aria-label="Open page"
                   placeholder="What do you want to remember?"
                   language="text/markdown"
