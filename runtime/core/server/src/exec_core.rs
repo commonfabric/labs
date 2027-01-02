@@ -915,6 +915,7 @@ impl BrowserBindings {
         let name = subject(actor.principal);
         policy.inputs.clone_from(&state.inputs);
         if let Some(directory) = &state.selection.directory {
+            policy.unlent = demand::unlent(plan, &directory.borrowed);
             let admits = self.roots.admits(actor, labels, policy.time);
             let keeps = |id: &InputId| {
                 crate::directory::application::inputs::keeps_readers(plan, state.inputs.get(id))

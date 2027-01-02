@@ -1647,6 +1647,7 @@ impl References<'_> {
             home.get_or_insert(relation);
             // The image has no rows of other people, and their rows are not gone.
             known &= def.scope == Scope::PerSpace || self.scope != Scope::PerSpace;
+            known &= !self.world.unlent.contains(&relation);
             // A row keeps the readers of the time at which it was made, and the
             // members of a role can be others now.
             known &= !has_readers_by_role(self.plan, def);

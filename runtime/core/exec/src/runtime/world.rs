@@ -605,6 +605,8 @@ pub struct World {
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub wishes: crate::wish::Sources,
     pub inputs: PlanTable<InputId, (RowKey, FieldId)>,
+    /// See `BrowserPolicy::unlent`.
+    pub unlent: std::sync::Arc<std::collections::BTreeSet<RelationId>>,
     /// Inputs the page leaves out. They read as their default or as absent.
     /// The elements of a default list get their identity from the ID.
     pub left_out: PlanTable<InputId, Id>,

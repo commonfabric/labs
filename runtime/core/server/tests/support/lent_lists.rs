@@ -1,8 +1,8 @@
 //! Cards that write to a list which their page gave them.
 
 use super::{
-    cross_space_verbs::refused,
-    instance_bindings::{database, instance, pattern, upgrade},
+    cross_space_verbs::{holds, refused},
+    instance_bindings::{database, instance, open_view, pattern, upgrade},
     part_lookups::{Tab, call, outcome, times},
     *,
 };
@@ -713,4 +713,83 @@ async fn a_card_writes_to_the_list_that_it_got_and_to_no_other() {
     let others = desk.lock.views.active["entry#Page.others"];
     let others = rows(&mut desk.owner, page, others, None).await;
     assert_eq!(times(&others, "Milk"), 0);
+}
+
+/// A page whose lines name notes. A card gets the lines, and the notes if `Lines` has
+/// them.
+const NOTES: &str = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternState} from "@commonfabric/pattern-language";
+interface Note {title:string}
+interface Line {text:string;note?:Note}
+type Lines = {GOT};
+interface Shown {[UI]:JSX.Element}
+const Card = pattern((s:PatternState<Lines>)=>{
+    const texts = s.lines.map(l=>({text:SAID}));
+    return {texts,[UI]:<ul>{s.lines.map(l=><li>{SAID}<i>{`card has ${l.text}`}</i></li>)}</ul>};
+});
+type State = {lines:Line[];notes:Note[];cards:Default<{card:InstanceRef<Shown>}[],[]>};
+const own = handler<{text:string},State>(({text},s)=>{
+    s.notes.push({title:text});
+    s.lines.push({text,note:s.notes.at(-1)});
+});
+const drop = handler<{text:string},State>(({text},s)=>{
+    for (const note of s.notes) if (note.title===text) s.notes.remove(note);
+});
+const make = handler<void,State>((_,s)=>{
+    const card:InstanceRef<Shown> = Card({GIVEN});
+    s.cards.push({card});
+});
+export const Page = pattern((s:PatternState<State>)=>({own:own(s),drop:drop(s),make:make(s),
+    texts:s.lines.map(l=>({text:SAID})),
+    [UI]:<main>{s.lines.map(l=><p>{SAID}<i>{`page has ${l.text}`}</i></p>)}{s.cards.map(c=><div>{c.card}</div>)}</main>}));
+"#;
+
+fn notes(got: &str, given: &str, said: &str) -> String {
+    let source = NOTES.replace("{GOT}", got).replace("{GIVEN}", given);
+    source.replace("SAID", said)
+}
+
+/// DATA-15. A card that shares the notes finds a removed one absent, as its page does. If
+/// it got the lines alone, it cannot say whether a note is there: the line keeps naming
+/// it, and what a view reads from the note is unavailable in that place.
+#[tokio::test]
+async fn a_card_takes_only_a_row_that_it_would_have_for_a_removed_one() {
+    let said = "`${l.text} ${l.note===undefined?\"alone\":\"noted\"}`";
+    let title = "`${l.text} ${l.note?.title ?? \"nothing\"}`";
+    let lines = ["{lines:Line[]}", "{lines:s.lines}"];
+    let both = [
+        "{lines:Line[];notes:Note[]}",
+        "{lines:s.lines,notes:s.notes}",
+    ];
+    for ([got, given], said, words, there, removed) in [
+        (lines, said, ["Milk alone", "Milk noted"], [0, 1], [0, 1]),
+        (both, said, ["Milk alone", "Milk noted"], [0, 1], [1, 0]),
+        (lines, title, ["Milk nothing", "Milk Milk"], [0, 0], [0, 0]),
+        (both, title, ["Milk nothing", "Milk Milk"], [0, 1], [1, 0]),
+    ] {
+        let mut desk = Desk::install(&notes(got, given, said)).await;
+        let page = desk.page;
+        let card = desk.make(page, "make").await;
+        assert_eq!(desk.press(1, page, "own", "Milk").await, None);
+        for (on_card, on_page) in [(there, [0, 1]), (removed, [1, 0])] {
+            for (place, expected) in [(card, on_card), (page, on_page)] {
+                let read = desk.read(1, place, words).await;
+                assert_eq!(read, expected, "{given} {said}, card {}", place == card);
+            }
+            // The page draws its own line and the one of the card. The rest of a line
+            // does not depend on the note.
+            let url = format!("ws://{}/ws", desk.server.addr);
+            let mut tab = socket::authenticate_url(url, 1).await;
+            let view = subscription(page.0, page.1, desk.lock.views.active["entry#Page.[UI]"]);
+            let drawn = open_view(&mut tab, view).await.encode().unwrap();
+            for word in ["card has Milk", "page has Milk"] {
+                assert!(holds(&drawn, word), "{given} {said} {word}");
+            }
+            for (n, word) in words.into_iter().enumerate() {
+                let expected = on_card[n] + on_page[n] > 0;
+                assert_eq!(holds(&drawn, word), expected, "{given} {said} {word}");
+            }
+            assert_eq!(desk.press(1, page, "drop", "Milk").await, None);
+        }
+    }
 }
