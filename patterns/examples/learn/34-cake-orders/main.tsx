@@ -13,23 +13,18 @@ import {
   type Default,
   handler,
   type InstanceRef,
-  isUnavailable,
   once,
   pattern,
   type PatternState,
   type PerSession,
   type Principal,
-  principalOf,
   TITLE,
   UI,
   type Wish,
 } from "@commonfabric/pattern-language";
-import { Cake, type Flavor } from "./cake.tsx";
 
-/** What a person's profile shows. */
-interface ProfileView {
-  profile?: { principal: Principal; displayName: string };
-}
+import { nameIn, type ProfileView } from "../people.ts";
+import { Cake, type Flavor } from "./cake.tsx";
 
 interface Order {
   flavor: Flavor;
@@ -96,8 +91,13 @@ const markStep = handler<{ order: Order; step: Step; done: boolean }, State>(
   },
 );
 
-/** No button sends this event. `once` does. */
+/**
+ * `once` sends this event. Anybody who may change the page can send it too, as
+ * with every verb that a page returns, so the handler checks the order itself.
+ */
 const announce = handler<{ order: Order }, State>(({ order }, s) => {
+  if (!isReady(order)) return;
+  if (s.notices.some((notice) => notice.order === order)) return;
   s.notices.push({ order });
 });
 
@@ -115,13 +115,8 @@ function isReady(order: Order): boolean {
 }
 
 function customerName(order: Order): string {
-  const shown = order.customerProfile;
-  if (shown === undefined || isUnavailable(shown.profile)) return "a friend";
-  const record = shown.profile;
-  return record !== undefined &&
-      principalOf(record.principal, "represents-principal") === order.customer
-    ? record.displayName
-    : "a friend";
+  const name = nameIn(order.customerProfile, order.customer);
+  return name === "" ? "a friend" : name;
 }
 
 function flavorName(flavor: Flavor): string {

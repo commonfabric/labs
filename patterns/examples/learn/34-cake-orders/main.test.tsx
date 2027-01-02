@@ -78,3 +78,41 @@ export const needsOccasion = test("asks what the cake is for", (t) => {
     ada.sees(shop.orders, []),
   ];
 });
+
+export const early = test("no notice before the cake is ready", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const shop = CakeOrders({});
+  return [
+    ada.sends(shop.order, { flavor: "lemon", occasion: "Picnic" }),
+    ben.sends(shop.tell, ({ read }) => ({ order: read(shop.orders)[0] })),
+    ada.sees(shop.notices, []),
+    ben.presses(button("Cake iced")),
+    ben.presses(button("Card written")),
+    ben.presses(button("Box folded")),
+    ben.sends(shop.tell, ({ read }) => ({ order: read(shop.orders)[0] })),
+    ada.sees(shop.notices, (rows) => rows.length === 1),
+  ];
+});
+
+export const collects = test("only the customer collects a cake", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const shop = CakeOrders({});
+  return [
+    ben.sends(shop.order, { flavor: "lemon", occasion: "Picnic" }),
+    ada.presses(button("Cake iced")),
+    ada.presses(button("Card written")),
+    ada.presses(button("Box folded")),
+    ada.sends(
+      shop.collect,
+      ({ read }) => ({ notice: read(shop.notices)[0] }),
+    ).refused("handler"),
+    ada.sees(shop.orders, (rows) => rows.length === 1),
+    ben.sends(
+      shop.collect,
+      ({ read }) => ({ notice: read(shop.notices)[0] }),
+    ),
+    ada.sees(shop.orders, []),
+  ];
+});
