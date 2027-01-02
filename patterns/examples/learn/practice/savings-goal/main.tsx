@@ -93,8 +93,8 @@ const pay = handler<{ out: boolean; day: string }, State>(
     if (cents === undefined) {
       throw new Error("Write an amount such as 40 or 12.50.");
     }
-    if (e.day === "") throw new Error("Choose the day.");
-    const date = Temporal.PlainDate.from(e.day);
+    // What the page shows can lack the last key that somebody pressed.
+    const date = Temporal.PlainDate.from(s.day ?? e.day);
     // `utcDay` is the day in UTC. In Sydney the next day has already begun for
     // half of that day, so the handler takes that day as well.
     if (dayNumber(date) > utcDay + 1) {
@@ -112,12 +112,29 @@ const pay = handler<{ out: boolean; day: string }, State>(
       cents: e.out ? -cents : cents,
       note: s.note.trim(),
     });
-    s.amount = "";
-    s.note = "";
-    s.day = undefined;
     s.passed = 0;
+    // After "Put in", `clearForm` does this.
+    if (e.out) {
+      s.amount = "";
+      s.note = "";
+      s.day = undefined;
+    }
   },
 );
+
+/**
+ * Empties the form after a press on "Put in". `pay` runs on the server, so its
+ * answer would come so late that it meets what the person types next. This
+ * handler only changes what belongs to the tab, and runs in the browser at once.
+ */
+const clearForm = handler<{ latest: string }, State>(({ latest }, s) => {
+  // `pay` refuses these, and then the fields stay as they are.
+  if (readCents(s.amount) === undefined) return;
+  if (s.day !== undefined && (s.day < "1900" || s.day > latest)) return;
+  s.amount = "";
+  s.note = "";
+  s.day = undefined;
+});
 
 const remove = handler<{ payment: Payment }, State>(({ payment }, s) => {
   // Somebody else may have removed it a moment ago.
@@ -288,7 +305,7 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
             role="form"
             aria-label="Put money in"
             onSubmit={() =>
-              payment({ out: false, day })}
+              clearForm(s)({ latest: dateOf(utcDay + 1).toString() })}
             style="display:grid;grid-template-columns:repeat(auto-fit, minmax(9rem, 1fr));align-items:end;gap:0.75rem"
           >
             <label style={LABEL}>
@@ -322,7 +339,14 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
               />
             </label>
             <div style="display:flex;gap:0.5rem;min-width:0">
-              <button type="submit" style={PUT_IN}>Put in</button>
+              <button
+                type="submit"
+                style={PUT_IN}
+                onClick={() =>
+                  payment({ out: false, day })}
+              >
+                Put in
+              </button>
               <button
                 type="button"
                 style={TAKE_OUT}

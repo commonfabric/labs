@@ -21,6 +21,8 @@ export const example = test("starts with an example", (t) => {
     ada.sees(page.forecast, "Reached by May 5, 2024"),
     ada.sees(page.pace, "if it goes on with €98.85 a month"),
     ada.fills(field("Amount in euros"), "12,5"),
+    ada.presses(button("Put in")),
+    // In a browser, the same press also submits the form, and that empties it.
     ada.presses(control("form", "Put money in")),
     ada.sees(page.balance, "€12.50"),
     ada.sees(page.isExample, false),
@@ -32,12 +34,14 @@ export const pace = test("moves the day when money goes out", (t) => {
   const page = SavingsGoal({ goal: 100000 });
   return [
     ada.fills(field("Amount in euros"), "400"),
+    ada.presses(button("Put in")),
     ada.presses(control("form", "Put money in")),
     wait({ days: 6 }),
     ada.sees(page.forecast, "When will it be enough?"),
     wait({ days: 24 }),
     ada.sees(page.forecast, "Not in sight yet"),
     ada.fills(field("Amount in euros"), "200"),
+    ada.presses(button("Put in")),
     ada.presses(control("form", "Put money in")),
     // €200 in 30 days: the missing €400 take 60 days from December 14.
     ada.sees(page.forecast, "Reached by February 12, 2024"),
@@ -59,11 +63,14 @@ export const reached = test("keeps the day on which it was enough", (t) => {
   return [
     ada.fills(field("Amount in euros"), "30"),
     ada.fills(field("Day"), "2023-11-01"),
+    ada.presses(button("Put in")),
     ada.presses(control("form", "Put money in")),
     ada.fills(field("Amount in euros"), "20"),
     ada.fills(field("Day"), "2023-11-10"),
+    ada.presses(button("Put in")),
     ada.presses(control("form", "Put money in")),
     ada.fills(field("Amount in euros"), "5"),
+    ada.presses(button("Put in")),
     ada.presses(control("form", "Put money in")),
     ada.sees(page.forecast, "Reached on November 10, 2023"),
     ada.fills(field("What it costs, in euros"), "1000"),
@@ -76,21 +83,24 @@ export const refuses = test("refuses what cannot be right", (t) => {
   const ada = t.owner("Ada");
   const page = SavingsGoal({});
   return [
-    ada.presses(control("form", "Put money in")).refused("handler"),
+    ada.presses(button("Put in")).refused("handler"),
     ada.fills(field("Amount in euros"), "1,200"),
-    ada.presses(control("form", "Put money in")).refused("handler"),
+    ada.presses(button("Put in")).refused("handler"),
     ada.fills(field("Amount in euros"), "-5"),
-    ada.presses(control("form", "Put money in")).refused("handler"),
+    ada.presses(button("Put in")).refused("handler"),
     ada.fills(field("Amount in euros"), "0"),
-    ada.presses(control("form", "Put money in")).refused("handler"),
+    ada.presses(button("Put in")).refused("handler"),
     ada.fills(field("Amount in euros"), "40"),
     // The day after tomorrow has not begun anywhere.
     ada.fills(field("Day"), "2023-11-16"),
-    ada.presses(control("form", "Put money in")).refused("handler"),
+    ada.presses(button("Put in")).refused("handler"),
+    // The same press submits the form in a browser. The amount stays.
+    ada.presses(control("form", "Put money in")),
     ada.fills(field("Day"), "0023-11-14"),
-    ada.presses(control("form", "Put money in")).refused("handler"),
+    ada.presses(button("Put in")).refused("handler"),
     ada.fills(field("Day"), "2023-11-15"),
     ada.presses(button("Take out")).refused("handler"),
+    ada.presses(button("Put in")),
     ada.presses(control("form", "Put money in")),
     ada.sees(page.payments, [{ day: 19676, cents: 4000 }]),
   ];
@@ -103,6 +113,7 @@ export const removes = test("removes a payment and takes it back", (t) => {
     ada.fills(field("Amount in euros"), "40"),
     ada.fills(field("What from or what for"), " Birthday "),
     ada.fills(field("Day"), "2023-11-01"),
+    ada.presses(button("Put in")),
     ada.presses(control("form", "Put money in")),
     ada.fills(field("Amount in euros"), "30"),
     ada.presses(button("Take out")),
