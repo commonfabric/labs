@@ -37,7 +37,12 @@ interface Place {
   /** The row of the recipe, from 0. */
   row: number;
 
-  /** The name that the cook joined with, which everybody may read. */
+  /**
+   * The name that the cook joined with, which everybody may read. The page of the
+   * cook sends it, so somebody who writes a page of their own can send another
+   * name. For now there is no better way: if the handler or the view looks the name
+   * up in `people`, no page shows the mark.
+   */
   name: string;
 }
 
@@ -129,6 +134,8 @@ const reopen = handler<{ step: Step }, Kitchen>(({ step }) => {
 });
 
 const nextBatch = handler<void, Kitchen>((_, s) => {
+  // A second cook may press when the next batch has begun already.
+  if (s.steps.some((step) => !step.done)) return;
   for (const step of s.steps) step.done = false;
 });
 

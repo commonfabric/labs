@@ -44,7 +44,6 @@ export const reader = test("lets a reader look and not change", (t) => {
     cleo.lacks(button("This is done")),
     cleo.presses(button("Salt the cabbage, done")),
     cleo.lacks(button("Not done yet")),
-    cleo.sends(kitchen.nextBatch, undefined).refused("role"),
     ada.sees(kitchen.left, 6),
     ada.sees(control("note", "Cleo, step 2").count, 0),
   ];
@@ -77,8 +76,14 @@ export const batches = test("takes a step back, and starts again", (t) => {
     ada.sees(kitchen.left, 0),
 
     cleo.lacks(button("Start another batch")),
+    cleo.sends(kitchen.nextBatch, undefined).refused("role"),
     ada.presses(button("Start another batch")),
     ben.sees(kitchen.left, 7),
+    // Ada has done the first step when the same press of Ben arrives.
+    ada.presses(button("Salt the cabbage")),
+    ada.presses(button("This is done")),
+    ben.sends(kitchen.nextBatch, undefined),
+    ben.sees(kitchen.left, 6),
   ];
 });
 
