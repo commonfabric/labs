@@ -70,10 +70,14 @@ const H2 = "margin:0;font-size:1.05rem;font-weight:600";
 const QUIET = "margin:0;color:var(--cf-theme-color-text-muted)";
 const ROW = "display:flex;flex-wrap:wrap;gap:0.6rem;align-items:center";
 
-/** People at the same tempo stand beside each other. */
+/**
+ * People at the same tempo stand beside each other. In the second half of the way
+ * they line up to the left, so that nobody stands outside the card.
+ */
 function markerStyle(percent: number, place: number): string {
+  const side = percent > 50 ? -1 : 1;
   return `position:absolute;top:0;margin-left:${
-    place * 0.9 - 0.75
+    side * place * 0.9 - 0.75
   }rem;transition:left 0.4s;left:${percent}%`;
 }
 

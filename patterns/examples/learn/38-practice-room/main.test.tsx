@@ -7,6 +7,7 @@ import {
   test,
 } from "@commonfabric/pattern-language/test";
 
+import { Full } from "./full.fixture.tsx";
 import PracticeRoom from "./main.tsx";
 
 export const practices = test("logs a practice for both people", (t) => {
@@ -98,5 +99,30 @@ export const quick = test("counts each of two quick presses", (t) => {
     ada.sees(room.tempo, 80),
     ada.sends(room.step, { from: 80, by: -400 }),
     ada.sees(room.tempo, 30),
+  ];
+});
+
+export const full = test("takes 6,000 entries and no more", (t) => {
+  const ada = t.owner("Ada");
+  const room = Full({});
+  return [
+    ada.sends(room.join, { name: "Ada" }),
+    ada.sends(room.fill, { count: 1000 }),
+    ada.sends(room.fill, { count: 1000 }),
+    ada.sends(room.fill, { count: 1000 }),
+    ada.sends(room.fill, { count: 1000 }),
+    ada.sends(room.fill, { count: 1000 }),
+    ada.sends(room.fill, { count: 999 }),
+    ada.sends(room.typeMinutes, { value: "10" }),
+    ada.sends(room.save, ({ read }) => ({
+      piece: read(room.pieces)[0],
+      tempo: 72,
+    })),
+    ada.sends(room.typeMinutes, { value: "10" }),
+    ada.sends(room.save, ({ read }) => ({
+      piece: read(room.pieces)[0],
+      tempo: 72,
+    })).refused("handler"),
+    ada.sees(room.count, 6000),
   ];
 });
