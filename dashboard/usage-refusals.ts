@@ -182,11 +182,11 @@ export const REFUSAL_KINDS: readonly RefusalKind[] = [
     group: "ours",
     byReason: true,
     of: ({ outcome }) => outcome === "unanswered",
-    name: "Nobody had an answer",
-    did: "waited for an answer, and nobody had one",
+    name: "Most requests had no answer",
+    did: "waited for an answer, and most requests had none",
     meaning:
-      "In ten minutes, clients waited for their reads or for their saves until they left, and a router gave no answer to any of them.",
-    right: "One or two people use the router, and both leave early.",
+      "In ten minutes, several clients waited long for their reads or for their saves. They left more requests without an answer than a router answered.",
+    right: "A few people close a slow page at the same time.",
     wrong: "Many clients wait. Then the hosts of spaces do not answer.",
     todo:
       "Look at the hosts of spaces first. The router refused nothing, so its journal shows only whether its connections to them broke.",
@@ -428,6 +428,9 @@ export interface Refusals {
 const mostClients = (lines: readonly RefusalLine[]): number =>
   maxOf([0, ...lines.map(({ clients }) => clients)]);
 
+const clientsOfAll = (lines: readonly RefusalLine[]): number =>
+  lines.reduce((sum, { clients }) => sum + clients, 0);
+
 /** At least how many met one kind in one hour, and the lines that say so. */
 interface Counted {
   least: number;
@@ -437,8 +440,9 @@ interface Counted {
 /**
  * At least how many met each kind: the hourly number, or the highest of a line,
  * because one client can be in several lines. An older hourly number has no
- * reasons. It counts for the one kind whose lines are on the same refusals. When
- * it is higher than those of several such kinds, it stays as a kind of its own.
+ * reasons. It counts for the kinds whose lines are on the same refusals: those of
+ * its clients that are in no line of the other kinds met this one. When the lines
+ * of several kinds have too few clients for it, it stays as a kind of its own.
  */
 function countsIn({ report, lines }: RouterRecord): Map<RefusalKind, Counted> {
   const counts = new Map<RefusalKind, Counted>();
@@ -451,13 +455,18 @@ function countsIn({ report, lines }: RouterRecord): Map<RefusalKind, Counted> {
   }
   for (const kind of REFUSAL_KINDS.filter(({ coarse }) => coarse)) {
     const least = hourly(kind) ?? 0;
-    const same = [...counts].filter(([, { lines }]) => lines.some(kind.of));
-    const [[only, count] = []] = same;
-    if (only && count && same.length === 1 && hourly(only) === undefined) {
-      count.least = Math.max(count.least, least);
-    }
-    if (same.every(([, other]) => other.least < least)) {
-      counts.set(kind, { least, lines: [] });
+    const same = [...counts].map(([other, count]) => {
+      const exact = hourly(other) !== undefined;
+      const clients = clientsOfAll(count.lines.filter(kind.of));
+      // The lines can count a client again, and an hourly number does not.
+      const most = exact ? Math.min(clients, count.least) : clients;
+      return { exact, count, clients: most };
+    }).filter(({ clients }) => clients > 0);
+    const all = same.reduce((sum, { clients }) => sum + clients, 0);
+    const told = all >= least || same.length === 1 && !same[0].exact;
+    if (!told) counts.set(kind, { least, lines: [] });
+    for (const { count, clients } of told ? same : []) {
+      count.least = Math.max(count.least, least - (all - clients));
     }
   }
   return counts;
@@ -594,7 +603,9 @@ function judged(
     (reasons.length === 0 || !moves ||
       movesOn([...previous?.record.lines ?? [], ...reasons]));
   const group = moves && !lasts ? "moved" : kind.group;
-  const many = previous !== undefined && reachesMany(previous.count);
+  // A move that ended does not make another fault of this hour an old one.
+  const many = previous !== undefined && reachesMany(previous.count) &&
+    (moves || !allMoves(previous.record.lines.filter(kind.of)));
   return {
     ...met,
     urgent,
@@ -620,8 +631,10 @@ function parted(met: Met): Met {
   const others = met.reasons.filter((line) => !is(line));
   if (urgent.length === 0 || others.length === 0) return met;
   const part = (reasons: RefusalLine[], rest: readonly RefusalLine[]) => {
-    const elsewhere = rest.reduce((sum, { clients }) => sum + clients, 0);
-    const least = Math.max(mostClients(reasons), met.count.least - elsewhere);
+    const least = Math.max(
+      mostClients(reasons),
+      met.count.least - clientsOfAll(rest),
+    );
     return judged({ ...met, reasons, count: { ...met.count, least } });
   };
   const parts = [part(urgent, others), part(others, urgent)]

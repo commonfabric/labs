@@ -22,6 +22,7 @@ import { maxOf, minOf } from "@commonfabric/collections/math";
 import {
   ROUTER_USAGE_HOURS,
   USAGE_HISTORY_DAYS,
+  USAGE_MANY_CLIENTS,
   USAGE_NEAR,
 } from "./config.ts";
 import { isTableName, tableRows } from "./gcp.ts";
@@ -105,7 +106,7 @@ export interface RouterRecord {
   /** Until when the lines reach, if there is no report. */
   until?: number;
 
-  /** The refusals by reason, and the ten minutes in which nobody had an answer. */
+  /** The refusals by reason, and the ten minutes that `unanswered()` takes. */
   lines: RefusalLine[];
 
   /** How many clients and addresses the router had. */
@@ -250,11 +251,12 @@ const since = (interval: string) =>
 
 /**
  * The SQL for whether a line has response times that no event needs. One needs the
- * ten minutes in which clients waited and nobody had an answer.
+ * ten minutes that `unanswered()` takes.
  */
 const TIMES = `REGEXP_CONTAINS(textPayload, 'memory-router-usage-time') ` +
-  `AND NOT COALESCE(${field("answered", "[0-9]+")} = '0' ` +
-  `AND ${field("waited", "[0-9]+")} != '0', FALSE)`;
+  `AND NOT COALESCE(SAFE_CAST(${field("waited", "[0-9]+")} AS INT64) >= ` +
+  `${USAGE_MANY_CLIENTS} AND SAFE_CAST(${field("unanswered", "[0-9]+")} AS INT64) > ` +
+  `SAFE_CAST(${field("answered", "[0-9]+")} AS INT64), FALSE)`;
 
 /**
  * The SQL for whether a line on a reason is one that no event needs: it refused
@@ -263,7 +265,7 @@ const TIMES = `REGEXP_CONTAINS(textPayload, 'memory-router-usage-time') ` +
 const FEWER = `REGEXP_CONTAINS(textPayload, 'memory-router-usage-refusals') ` +
   String.raw`AND (NOT REGEXP_CONTAINS(textPayload, r'\boutcome\\?":\\?"refused') ` +
   `OR ROW_NUMBER() OVER (PARTITION BY TO_JSON_STRING(labels), ` +
-  ["reason", "group", "scope"].map((name) =>
+  ["reason", "group", "outcome", "scope"].map((name) =>
     String.raw`REGEXP_EXTRACT(textPayload, r'\b${name}\\?":\\?"([a-z0-9-]+)'), `
   ).join("") +
   `DIV(SAFE_CAST(${field("from", "[0-9]+")} AS INT64), 3600) ` +

@@ -25,13 +25,14 @@ function kept(text: string): boolean {
   const start = sql.indexOf(before) + before.length;
   const end = sql.indexOf(", FALSE) OR ", start);
   const quiet = sql.slice(start, end);
-  const [, times, answered, waited, refusals, refused] = sql.slice(end).match(
-    /^, FALSE\) OR \(REGEXP_CONTAINS\(textPayload, '(.*?)'\) AND NOT COALESCE\(REGEXP_EXTRACT\(textPayload, r'(.*?)'\) = '0' AND REGEXP_EXTRACT\(textPayload, r'(.*?)'\) != '0', FALSE\)\) OR COALESCE\(REGEXP_CONTAINS\(textPayload, '(.*?)'\) AND \(NOT REGEXP_CONTAINS\(textPayload, r'(.*?)'\) OR ROW_NUMBER/,
+  const [, times, waited, many, left, answered, refusals, refused] = sql.slice(end).match(
+    /^, FALSE\) OR \(REGEXP_CONTAINS\(textPayload, '(.*?)'\) AND NOT COALESCE\(SAFE_CAST\(REGEXP_EXTRACT\(textPayload, r'(.*?)'\) AS INT64\) >= ([0-9]+) AND SAFE_CAST\(REGEXP_EXTRACT\(textPayload, r'(.*?)'\) AS INT64\) > SAFE_CAST\(REGEXP_EXTRACT\(textPayload, r'(.*?)'\) AS INT64\), FALSE\)\) OR COALESCE\(REGEXP_CONTAINS\(textPayload, '(.*?)'\) AND \(NOT REGEXP_CONTAINS\(textPayload, r'(.*?)'\) OR ROW_NUMBER/,
   )!;
   const has = (pattern: string) => new RegExp(pattern).test(text);
-  const numberOf = (pattern: string) => text.match(new RegExp(pattern))?.[1];
+  const numberOf = (pattern: string) =>
+    Number(text.match(new RegExp(pattern))?.[1]);
   if (has(times)) {
-    return numberOf(answered) === "0" && Number(numberOf(waited)) > 0;
+    return numberOf(waited) >= Number(many) && numberOf(left) > numberOf(answered);
   }
   if (has(refusals) && !has(refused)) return false;
   const terms = quiet.split(/ AND (?![^(]*IS NULL)/);
@@ -91,10 +92,11 @@ describe("routerSql()", () => {
       kept(line(HOST, HOUR, { event: `memory-router-usage-${kind}`, ...fields })[2]);
     expect(["times", "time-ranges"].map((kind) => minutes(kind)))
       .toEqual([false, false]);
-    const waited = { waited: 9, waited_over_ms: 2000 };
+    const waited = { waited: 3, waited_over_ms: 2000, unanswered: 4 };
     expect(minutes("times", { answered: 0, ...waited })).toBe(true);
-    expect(minutes("times", { answered: 3, ...waited })).toBe(false);
-    expect(minutes("times", { answered: 0, ...waited, waited: 0 })).toBe(false);
+    expect(minutes("times", { answered: 3, ...waited })).toBe(true);
+    expect(minutes("times", { answered: 4, ...waited })).toBe(false);
+    expect(minutes("times", { answered: 0, ...waited, waited: 2 })).toBe(false);
     expect(["refused", "not-found", "client-left", "would-refuse"]
       .map((outcome) => minutes("refusals", { outcome })))
       .toEqual([true, false, false, false]);
@@ -118,7 +120,7 @@ describe("routerSql()", () => {
   it("takes of the old lines on one reason in one hour the one with the most clients", () => {
     const sql = routerSql("p.d.t");
     expect(sql).toMatch(
-      /PARTITION BY TO_JSON_STRING\(labels\), [^;]*reason[^;]*group[^;]*scope[^;]*from[^;]*, 3600\) ORDER BY SAFE_CAST\([^;]*clients[^;]*DESC\) > 1/,
+      /PARTITION BY TO_JSON_STRING\(labels\), [^;]*reason[^;]*group[^;]*outcome[^;]*scope[^;]*from[^;]*, 3600\) ORDER BY SAFE_CAST\([^;]*clients[^;]*DESC\) > 1/,
     );
     // A number that is too large fails the whole query with the plain CAST.
     expect(sql).not.toMatch(/[^_]CAST\(/);

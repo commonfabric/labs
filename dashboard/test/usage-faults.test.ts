@@ -143,6 +143,23 @@ describe("an hour that no router has reported", () => {
     expect(calm.status).toBe("unknown");
   });
 
+  it("counts for two hours after its last line, not after its first", () => {
+    const rows = [outage, ours("directory-unavailable", 4, NEXT + 5 * TEN)];
+    const last = NEXT + 61 * 60_000;
+    expect(titles(rows, last + 2 * HOUR_MS - 60_000)).toHaveLength(1);
+    expect(titles(rows, last + 2 * HOUR_MS + 60_000)).toEqual([]);
+  });
+
+  it("does not hide a router that has reported only the hour before", () => {
+    const rows = [
+      ...hourOf(B, HOUR - HOUR_MS, 9, { "refused-by-us": 5 }),
+      ours("directory-unavailable", 5, HOUR - TEN, B),
+      ...hourOf(A, HOUR, 9),
+    ];
+    expect(titles(rows)).toHaveLength(1);
+    expect(titles(rows)[0]).toContain("At least 5 clients");
+  });
+
   it("counts no longer two hours after its last line", () => {
     expect(titles([outage], NEXT + 2 * HOUR_MS)).toHaveLength(1);
     expect(titles([outage], NEXT + 3 * HOUR_MS)).toEqual([]);
@@ -339,6 +356,53 @@ describe("the hourly counts without reasons", () => {
     expect(titles(rows)[0]).toBe(unknown);
   });
 
+  it("are no kind of their own when the lines of several kinds explain them", () => {
+    const two = refusalLine(A, HOUR, "toolshed-denied", "unknown", { clients: 2 });
+    const limit = refusalLine(A, HOUR, "space-limit", "limit");
+    const of = (refusals: number, ...lines: Rows) =>
+      [...hourOf(A, HOUR, 9, { refusals }), ...lines];
+    expect(titles(of(3, two, limit))).toEqual([
+      "At least 2 clients had requests refused for a reason that does not say whose fault it is",
+    ]);
+    expect(statusOf(of(3, two, limit))).toBe("warn");
+    expect(titles(of(4, two, limit))[0]).toContain("At least 4 clients");
+    expect(titles(of(4, two, limit))[0]).toContain("had to try again");
+
+    const moved = ours("ownership-changed", 4, HOUR);
+    expect(statusOf(of(5, moved, limit))).toBe("warn");
+    // Of the 7 clients, one at most met only the limit.
+    const often = [0, 1, 2, 3].map((index) =>
+      refusalLine(A, HOUR + index * TEN, "toolshed-denied", "unknown", {
+        clients: 2,
+      })
+    );
+    expect(titles(of(7, ...often, limit))).toEqual([
+      "At least 6 clients had requests refused for a reason that does not say whose fault it is",
+    ]);
+    expect(titles(of(7, limit, ...often))).toEqual(titles(of(7, ...often, limit)));
+  });
+
+  it("leave a kind alone that has an hourly number of its own", () => {
+    const rows = [
+      ...hourOf(A, HOUR, 9, { refusals: 9, "refused-by-us": 2 }),
+      ours("dial-failed", 2, HOUR),
+    ];
+    expect(titles(rows)).toEqual([
+      unknown,
+      "At least 2 clients had requests refused by a fault of ours",
+    ]);
+  });
+
+  it("are not explained by lines that count the same clients again", () => {
+    const rows = [
+      ...hourOf(A, HOUR, 9, { refusals: 9, "refused-by-us": 2 }),
+      ...eachTen("dial-failed", 2, HOUR),
+      refusalLine(A, HOUR, "toolshed-denied", "unknown", { clients: 2 }),
+    ];
+    expect(titles(rows)[0]).toBe(unknown);
+    expect(statusOf(rows)).toBe("bad");
+  });
+
   it("do not vanish for a line on something else", () => {
     const rows = [
       ...hourOf(A, HOUR, 9, { "streams-refused-by-host": 9 }),
@@ -406,6 +470,18 @@ describe("one odd line", () => {
     expect(readAiUsage(finalLines(NOW, 0, NOW, { loom: 5 })).damaged).toEqual([]);
   });
 
+  it("of a scope or an outcome that is not known is damaged, and not calm", () => {
+    for (const odd of [{ scope: "space" }, { outcome: "dropped" }]) {
+      const line = refusalLine(A, HOUR, "host-fault", "ours", {
+        clients: 9,
+        ...odd,
+      });
+      const { page, damaged } = views([...hourOf(A, HOUR, 9), line]);
+      expect(damaged).toHaveLength(1);
+      expect(page.status).toBe("warn");
+    }
+  });
+
   it("of a group that is not known counts as not known", () => {
     const of = (clients: number) =>
       pageOf([
@@ -419,26 +495,39 @@ describe("one odd line", () => {
 });
 
 describe("clients that had no answer", () => {
-  const silent = (waited: number, clients: number, from = HOUR, answers = 0) =>
-    timesLines(A, from, "save", "all", [1, ...(answers ? [answers] : [])], {
+  const silent = (
+    waited: number,
+    clients: number,
+    from = HOUR,
+    answers = 0,
+    who = "all",
+  ) =>
+    timesLines(A, from, "save", who, [1, ...(answers ? [answers] : [])], {
       clients,
       waited,
       unanswered: 300,
     });
 
-  it("are a fault of ours when many waited and nobody had one", () => {
+  it("are a fault of ours when many waited and most requests had none", () => {
     const rows = [...hourOf(A, HOUR, 9), ...silent(9, 9)];
     const page = pageOf(rows);
     expect(page.status).toBe("bad");
     expect(headline(page)).toBe(
-      "At least 9 clients waited for an answer, and nobody had one, from 09:00 UTC",
+      "At least 9 clients waited for an answer, and most requests had none, from 09:00 UTC",
     );
     expect(page.body).toContain("In it, no client had requests refused.");
     expect(page.body).toContain("grep -E 'stream-lost|link-lost|stream-stalled'");
-    expect(statusOf([...hourOf(A, HOUR, 9), ...silent(2, 9)])).toBe("warn");
+    expect(statusOf([...hourOf(A, HOUR, 9), ...silent(3, 9)])).toBe("bad");
+    expect(statusOf([...hourOf(A, HOUR, 9), ...silent(2, 9)])).toBe("good");
     expect(statusOf([...hourOf(A, HOUR, 90), ...silent(3, 90)])).toBe("warn");
-    expect(statusOf([...hourOf(A, HOUR, 9), ...silent(9, 9, HOUR, 1)]))
-      .toBe("good");
+    const answered = (answers: number) =>
+      statusOf([...hourOf(A, HOUR, 9), ...silent(9, 9, HOUR, answers)]);
+    expect([1, 299, 300].map(answered)).toEqual(["bad", "bad", "good"]);
+  });
+
+  it("are counted among all clients alone", () => {
+    const others = silent(9, 9, HOUR, 0, "others");
+    expect(statusOf([...hourOf(A, HOUR, 9), ...others])).toBe("good");
   });
 
   it("are said to be our own fault, without waiting whether it goes on", () => {
@@ -451,7 +540,7 @@ describe("clients that had no answer", () => {
 
   it("are in the history too", () => {
     expect(limitEvents(silent(9, 9)).map(({ text }) => text)).toEqual([
-      "9 clients waited for an answer, and nobody had one, from 09:00 to 09:10 UTC.",
+      "9 clients waited for an answer, and most requests had none, from 09:00 to 09:10 UTC.",
     ]);
   });
 });
@@ -552,6 +641,18 @@ describe("a space that moves", () => {
     const on = pageOf(moves("space-moved", ...across, HOUR + TEN));
     expect(on.status).toBe("bad");
     expect(headline(on)).toContain("through a fault of ours");
+  });
+
+  it("does not make another fault of the next hour an old one", () => {
+    const next = (...before: string[]) => [
+      ...hourOf(A, HOUR - HOUR_MS, 9, { "refused-by-us": 4 }),
+      ...before.map((reason) => ours(reason, 4, HOUR - TEN)),
+      ...hourOf(A, HOUR, 9, { "refused-by-us": 4 }),
+      ours("stream-lost", 4, HOUR),
+    ];
+    expect(statusOf(next("space-moved"))).toBe("warn");
+    expect(statusOf(next("space-moved", "stream-lost"))).toBe("bad");
+    expect(statusOf(next())).toBe("bad");
   });
 
   it("is known by reasons that only a move has", () => {

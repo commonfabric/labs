@@ -10,6 +10,8 @@
  * refused.
  */
 
+import { USAGE_MANY_CLIENTS } from "./config.ts";
+
 export const TEN_MINUTES_MS = 600_000;
 
 /** How far a router's clock may be ahead of the time a line was written. */
@@ -23,6 +25,9 @@ export const ENDS = [
   "not_followed",
 ] as const;
 export type End = typeof ENDS[number];
+
+const OUTCOMES = ["refused", "would-refuse", "not-found", "client-left"];
+const SCOPES = ["principal", "address"];
 
 /** How one reason met the clients of a router in ten minutes. */
 export interface RefusalLine {
@@ -138,6 +143,13 @@ function fromIn(event: Fields, written: number): number {
   return from;
 }
 
+/** A word that the page must know, because it says what the line counts. */
+function wordIn(event: Fields, field: string, words: readonly string[]): string {
+  const word = textIn(event, field);
+  if (!words.includes(word)) throw new Error(`a ${field} that is not known`);
+  return word;
+}
+
 /** A group that is not known here does not tell who has to act. */
 function groupIn(event: Fields): string {
   const group = textIn(event, "group");
@@ -187,8 +199,8 @@ export function readMinutes(
         written,
         reason: reasonIn(event),
         group: groupIn(event),
-        outcome: textIn(event, "outcome"),
-        scope: textIn(event, "scope"),
+        outcome: wordIn(event, "outcome", OUTCOMES),
+        scope: wordIn(event, "scope", SCOPES),
         clients: numberIn(event, "clients"),
         requests: numberIn(event, "requests"),
         times: numberIn(event, "times"),
@@ -231,13 +243,13 @@ export function readMinutes(
 }
 
 /**
- * The ten minutes of `times` in which clients waited long for one kind of request
- * and nobody had an answer, as lines on a reason. The router has no line on it,
- * because it refused nothing.
+ * The ten minutes of `times` in which many clients waited long for one kind of
+ * request and left more requests than had an answer, as lines on a reason. The
+ * router has no line on it, because it refused nothing.
  */
 export const unanswered = (times: readonly TimesLine[]): RefusalLine[] =>
-  times.filter(({ who, answered, waited }) =>
-    who === "all" && answered === 0 && waited > 0
+  times.filter(({ who, answered, unanswered, waited }) =>
+    who === "all" && waited >= USAGE_MANY_CLIENTS && unanswered > answered
   ).map(({ from, written, waited, unanswered }) => ({
     from,
     written,
