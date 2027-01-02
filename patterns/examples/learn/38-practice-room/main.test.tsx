@@ -24,6 +24,9 @@ export const practices = test("logs a practice for both people", (t) => {
     ada.sees(room.minutes, "2"),
     ada.fills(field("Note"), "Left hand alone"),
     ada.presses(button("Save practice")),
+    // A browser submits the form with the same press, and that empties it.
+    ada.presses(control("form", "Practice")),
+    ada.presses(button("Save practice")),
     ben.sees(room.log, [{ minutes: 2, tempo: 76, note: "Left hand alone" }]),
     ada.sees(room.minutes, ""),
     // Ben has not practiced, so the metronome stays at the start for him.
@@ -58,17 +61,18 @@ export const checks = test("refuses what is no practice", (t) => {
   const room = PracticeRoom({});
   return [
     // Ada has not joined, so the log could not say who practiced.
-    ada.fills(field("Minutes"), "10"),
     ada.sends(room.save, ({ read }) => ({
       piece: read(room.pieces)[0],
       tempo: 72,
+      minutes: "10",
+      note: "",
     })).refused("handler"),
     ada.sends(room.join, { name: "Ada" }),
     ada.fills(field("Minutes"), "0"),
-    ada.sends(room.save, ({ read }) => ({
-      piece: read(room.pieces)[0],
-      tempo: 72,
-    })).refused("handler"),
+    ada.presses(button("Save practice")).refused("handler"),
+    // What was refused stays in the form.
+    ada.presses(control("form", "Practice")),
+    ada.sees(room.minutes, "0"),
     ada.sends(room.stopped, { seconds: -5 }).refused("handler"),
     ada.sends(room.setTempo, { tempo: 900 }),
     ada.sees(room.tempo, 240),
@@ -83,6 +87,7 @@ export const newPiece = test("adds a piece at the present tempo", (t) => {
     ada.fills(field("Title"), "Ode to Joy, Beethoven"),
     ada.fills(field("Goal"), "120"),
     ada.presses(button("Add")),
+    ada.presses(control("form", "New piece")),
     ada.presses(button("Ode to Joy, Beethoven, 72 of 120")),
     ada.sees(room.beats, 4),
     ada.sees(room.pieces, (pieces) => pieces.length === 4),
@@ -113,15 +118,17 @@ export const full = test("takes 6,000 entries and no more", (t) => {
     ada.sends(room.fill, { count: 1000 }),
     ada.sends(room.fill, { count: 1000 }),
     ada.sends(room.fill, { count: 999 }),
-    ada.sends(room.typeMinutes, { value: "10" }),
     ada.sends(room.save, ({ read }) => ({
       piece: read(room.pieces)[0],
       tempo: 72,
+      minutes: "10",
+      note: "",
     })),
-    ada.sends(room.typeMinutes, { value: "10" }),
     ada.sends(room.save, ({ read }) => ({
       piece: read(room.pieces)[0],
       tempo: 72,
+      minutes: "10",
+      note: "",
     })).refused("handler"),
     ada.sees(room.count, 6000),
   ];

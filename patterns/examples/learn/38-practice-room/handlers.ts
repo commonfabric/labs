@@ -81,23 +81,45 @@ export const typeNote = handler<{ value: string }, State>(({ value }, s) => {
   s.note = value;
 });
 
-export const save = handler<{ piece: Piece; tempo: number }, State>(
-  ({ piece, tempo }, s, { issuer, utcDay }) => {
+/** The minutes in a text, or 0 if it has no number from 1 to 600. */
+function minutesIn(text: string): number {
+  const minutes = Math.round(Number(text));
+  return minutes >= 1 && minutes <= 600 ? minutes : 0;
+}
+
+/**
+ * Empties the form after a press on "Save practice". If `save` did this, it would
+ * come from the server, so late that it meets what the person types next. This
+ * handler changes only what belongs to the tab, so it runs in the browser at once.
+ */
+export const clearEntry = handler<void, State>((_, s) => {
+  // `save` refuses such an entry, and then the form stays.
+  if (minutesIn(s.minutes) === 0) return;
+  s.seconds = 0;
+  s.minutes = "";
+  s.note = "";
+});
+
+export const save = handler<
+  { piece: Piece; tempo: number; minutes: string; note: string },
+  State
+>(
+  (e, s, { issuer, utcDay }) => {
+    // The second of two quick presses finds the form empty.
+    if (e.minutes === "" && e.note === "") return;
     const me = s.people.find((p) => p.principal === issuer);
     if (me === undefined) throw new Error("Join the room first.");
-    const minutes = Math.round(Number(s.minutes));
-    if (!(minutes >= 1 && minutes <= 600)) {
+    const minutes = minutesIn(e.minutes);
+    if (minutes === 0) {
       throw new Error("Enter how many minutes you practiced, such as 15.");
     }
     // The page reads the whole log, and it does not open if that is too much work.
     // These are four entries a day for four years.
     if (s.log.length >= 6000) throw new Error("The log is full.");
-    const note = s.note.trim();
+    const { piece, tempo } = e;
+    const note = e.note.trim();
     // Days are UTC days: late in the evening in America, it is already tomorrow.
     s.log.push({ piece, by: me, minutes, tempo, note, day: utcDay });
-    s.seconds = 0;
-    s.minutes = "";
-    s.note = "";
   },
 );
 
@@ -130,20 +152,33 @@ export const pickBeats = handler<{ value: string }, State>(({ value }, s) => {
   s.newBeats = value;
 });
 
-export const addPiece = handler<{ start: number }, State>(({ start }, s) => {
-  const title = s.newTitle.trim();
-  const goal = Math.round(Number(s.newGoal));
+/** The tempo in a text, or 0 if it has none that the metronome can play. */
+function goalIn(text: string): number {
+  const goal = Math.round(Number(text));
+  return goal >= SLOWEST && goal <= FASTEST ? goal : 0;
+}
+
+export const clearPiece = handler<void, State>((_, s) => {
+  if (s.newTitle.trim() === "" || goalIn(s.newGoal) === 0) return;
+  s.adding = false;
+  s.newTitle = "";
+  s.newGoal = "";
+});
+
+export const addPiece = handler<
+  { title: string; goal: string; beats: string; start: number },
+  State
+>((e, s) => {
+  const title = e.title.trim();
+  const goal = goalIn(e.goal);
   if (title === "") throw new Error("Enter the title of the piece.");
-  if (!(goal >= SLOWEST && goal <= FASTEST)) {
+  if (goal === 0) {
     throw new Error("Enter a goal from 30 to 240 beats in a minute.");
   }
   s.pieces.push({
     title,
-    beats: Number(s.newBeats),
-    start: Math.min(start, goal),
+    beats: Number(e.beats),
+    start: Math.min(e.start, goal),
     goal,
   });
-  s.adding = false;
-  s.newTitle = "";
-  s.newGoal = "";
 });

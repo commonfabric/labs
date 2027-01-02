@@ -25,6 +25,8 @@ import type { MetronomeContract } from "./contract.ts";
 import {
   addPiece,
   choose,
+  clearEntry,
+  clearPiece,
   closeForm,
   forget,
   openForm,
@@ -69,6 +71,9 @@ const COLUMN = "display:grid;gap:1rem;flex:1 1 20rem;min-width:0";
 const H2 = "margin:0;font-size:1.05rem;font-weight:600";
 const QUIET = "margin:0;color:var(--cf-theme-color-text-muted)";
 const ROW = "display:flex;flex-wrap:wrap;gap:0.6rem;align-items:center";
+/** A form submits only with a native button. */
+const SUBMIT =
+  "min-height:2.125rem;padding:0 0.75rem;border:0;border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-primary);color:var(--cf-theme-color-primary-foreground);font-family:inherit;font-size:0.8125rem;cursor:pointer";
 
 /**
  * People at the same tempo stand beside each other. In the second half of the way
@@ -156,7 +161,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
     [TITLE]: "Practice room",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#8a4b1f", dark: "#eab07c" } }}>
-        <main style="display:grid;gap:1rem;box-sizing:border-box;width:100%;max-width:62rem;margin:0 auto;padding:1.25rem 1rem 3rem">
+        <div style="display:grid;gap:1rem;box-sizing:border-box;width:100%;max-width:62rem;margin:0 auto;padding:1.25rem 1rem 3rem">
           <header style="display:flex;flex-wrap:wrap;gap:0.75rem;align-items:center;justify-content:space-between">
             <h1 style="margin:0;font-size:1.6rem">Practice room</h1>
           </header>
@@ -232,7 +237,12 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                   {" "}
                   Your tempo is {tempo}.
                 </p>
-                <div style={ROW}>
+                <form
+                  role="form"
+                  aria-label="Practice"
+                  onSubmit={clearEntry(s)}
+                  style={ROW}
+                >
                   <cf-input
                     type="number"
                     aria-label="Minutes"
@@ -248,16 +258,22 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                     oncf-input={(e) => typeNote(s)({ value: e.value })}
                     style="flex:1 1 12rem"
                   />
-                </div>
-                {piece !== undefined && me !== undefined && (
-                  <cf-button
-                    color="primary"
-                    variant="solid"
-                    onClick={() => store({ piece, tempo })}
-                  >
-                    Save practice
-                  </cf-button>
-                )}
+                  {piece !== undefined && me !== undefined && (
+                    <button
+                      type="submit"
+                      style={SUBMIT}
+                      onClick={() =>
+                        store({
+                          piece,
+                          tempo,
+                          minutes: s.minutes,
+                          note: s.note,
+                        })}
+                    >
+                      Save practice
+                    </button>
+                  )}
+                </form>
                 {me === undefined && (
                   <p style={QUIET}>Join the room to keep a log.</p>
                 )}
@@ -292,7 +308,12 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                   </cf-button>
                 )}
                 {s.adding && (
-                  <div style={ROW}>
+                  <form
+                    role="form"
+                    aria-label="New piece"
+                    onSubmit={clearPiece(s)}
+                    style={ROW}
+                  >
                     <cf-input
                       aria-label="Title"
                       placeholder="Title and composer"
@@ -318,12 +339,19 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                       <option value="4">4 beats</option>
                       <option value="6">6 beats</option>
                     </select>
-                    <cf-button
-                      variant="outline"
-                      onClick={() => add({ start: tempo })}
+                    <button
+                      type="submit"
+                      style={SUBMIT}
+                      onClick={() =>
+                        add({
+                          title: s.newTitle,
+                          goal: s.newGoal,
+                          beats: s.newBeats,
+                          start: tempo,
+                        })}
                     >
                       Add
-                    </cf-button>
+                    </button>
                     <cf-button variant="ghost" onClick={closeForm(s)}>
                       Cancel
                     </cf-button>
@@ -332,7 +360,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                       {tempo}, the tempo of the metronome, or at the goal if
                       that is slower.
                     </p>
-                  </div>
+                  </form>
                 )}
               </section>
 
@@ -387,15 +415,19 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                           </div>
                           {entry.note !== "" && <div>{entry.note}</div>}
                         </div>
+                        {/* Closed, so that a double click removes one entry. */}
                         {entry.by.principal === viewer && (
-                          <cf-button
-                            size="sm"
-                            variant="ghost"
-                            aria-label={label}
-                            onClick={() => drop({ entry })}
-                          >
-                            Remove
-                          </cf-button>
+                          <details style="text-align:right">
+                            <summary style={QUIET}>More</summary>
+                            <cf-button
+                              size="sm"
+                              variant="outline"
+                              aria-label={label}
+                              onClick={() => drop({ entry })}
+                            >
+                              Remove
+                            </cf-button>
+                          </details>
                         )}
                       </div>
                     );
@@ -404,7 +436,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
               )}
             </div>
           </div>
-        </main>
+        </div>
       </cf-theme>
     ),
   };
