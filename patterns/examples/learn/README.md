@@ -35,7 +35,8 @@ app=$(bin/cf instantiate "$space" "$lineage" | jq -er .instance)
 echo "http://127.0.0.1:8090/$(printf %s "$app" | jq -sRr @uri)"
 ```
 
-Add `--bindings '{"children":[]}'` to `cf instantiate` for 36.
+Add `--bindings '{"children":[]}'` to `cf instantiate` for 36, and
+`--bindings '{"readers":[]}'` for `quiz-night` in `practice/`.
 
 After that, change something in `main.tsx` and see what happens, and then write
 a pattern of your own.
