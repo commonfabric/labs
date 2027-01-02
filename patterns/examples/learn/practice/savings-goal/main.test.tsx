@@ -170,3 +170,13 @@ export const many = test("shows many payments in parts", (t) => {
     ada.sees(button("Remove €1.13 of Sep 13, 2023").count, 1),
   ];
 });
+
+export const strange = test("stays at the first page of the list", (t) => {
+  const ada = t.owner("Ada");
+  const page = SavingsGoal({});
+  return [
+    ada.sends(page.turn, { by: -5 }),
+    ada.sends(page.turn, { by: 1000 }),
+    ada.sees(page.payments, []),
+  ];
+});
