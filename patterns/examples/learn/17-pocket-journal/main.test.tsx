@@ -35,6 +35,10 @@ export const writesLater = test("keeps a page for another day", (t) => {
     ada.sends(journal.write, { text: "Too tired yesterday." }),
     ada.sends(journal.setDay, { day: "2026-02-30" }).refused("handler"),
     ada.sends(journal.setDay, { day: "2026-02-28" }),
+    ada.sends(journal.setDay, { day: "0202-02-28" }),
+    ada.sends(journal.setDay, { day: "" }),
+    ada.sends(journal.setDay, { day: "2026-02-28" }),
+    ada.sends(journal.setDay, { day: "0202-02-28" }),
     ada.presses(button("Close the page")),
     ada.sees(journal.entries, [
       { day: "2026-02-28", text: "Too tired yesterday." },
@@ -82,5 +86,35 @@ export const finds = test("marks the words that a search found", (t) => {
     ]),
     ada.fills(field("Search the journal"), "submarine"),
     ada.sees(journal.found, []),
+  ];
+});
+
+export const keepsMarkdown = test("marks no word inside an address", (t) => {
+  const ada = t.owner("Ada");
+  const journal = PocketJournal({
+    entries: [{
+      day: "2026-05-01",
+      text: "A heron, see [heron facts](https://heron.example/heron), " +
+        "https://heron.example and `heron`. Café Zürich. 日本語の日記。",
+    }],
+  });
+  return [
+    ada.fills(field("Search the journal"), "heron"),
+    ada.sees(journal.found, [
+      "A **heron**, see [**heron** facts](https://heron.example/heron), " +
+      "https://heron.example and `heron`. Café Zürich. 日本語の日記。",
+    ]),
+    // A search reads past accents and punctuation.
+    ada.fills(field("Search the journal"), "zurich, cafe!"),
+    ada.sees(journal.found, [
+      "A heron, see [heron facts](https://heron.example/heron), " +
+      "https://heron.example and `heron`. **Café** **Zürich**. 日本語の日記。",
+    ]),
+    // Each character of a Chinese or Japanese text is a word of its own.
+    ada.fills(field("Search the journal"), "日記"),
+    ada.sees(journal.found, [
+      "A heron, see [heron facts](https://heron.example/heron), " +
+      "https://heron.example and `heron`. Café Zürich. **日**本語の**日記**。",
+    ]),
   ];
 });

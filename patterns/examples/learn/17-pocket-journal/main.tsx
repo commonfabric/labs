@@ -44,7 +44,10 @@ interface State {
    */
   page: Default<Text, "">;
 
-  /** The day that the page is for, or "" for today. */
+  /**
+   * The day that the page is for, or "" for today. Today is the day in UTC, so an
+   * evening in America counts as tomorrow. The date field corrects that.
+   */
   pageDay: Default<string, "">;
 
   query: PerSession<Default<string, "">>;
@@ -65,10 +68,16 @@ const closePage = handler<void, State>((_, s, ctx) => {
   s.pageDay = "";
 });
 
-/** Writes about another day, such as yesterday. */
+/** Writes about another day, such as yesterday, or about today for "". */
 const setDay = handler<{ day: string }, State>(({ day }, s) => {
+  if (day === "") {
+    s.pageDay = "";
+    return;
+  }
   // `from` refuses a text that is no day, such as "2027-02-30".
-  s.pageDay = Temporal.PlainDate.from(day).toString();
+  const date = Temporal.PlainDate.from(day);
+  // A date field also sends the year 202 while somebody types 2026.
+  if (date.year >= 1000) s.pageDay = date.toString();
 });
 
 /** Takes an entry out of the journal and puts its text on the open page. */
