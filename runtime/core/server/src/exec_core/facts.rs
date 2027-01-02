@@ -28,8 +28,6 @@ pub enum Need {
     Instances,
     /// It shows a view of another instance, or a pattern that the server draws.
     Mounts,
-    /// It reads a list that each person has for themselves.
-    Own,
     /// It searches a text or by similarity.
     Search,
     /// It reads the answer to a request.
@@ -339,11 +337,7 @@ impl Facts<'_> {
                 | ViewInput::ThroughField {
                     target: relation, ..
                 } => {
-                    let list = !self.is_own(relation);
-                    reads_rows |= list;
-                    if list && plan.relations[&relation].scope == Scope::PerUser {
-                        needs.insert(Need::Own);
-                    }
+                    reads_rows |= !self.is_own(relation);
                     if self.is_private(relation) {
                         needs.insert(Need::Private);
                     }

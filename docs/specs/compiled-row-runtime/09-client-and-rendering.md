@@ -904,18 +904,19 @@ the only source of confirmed state.
     that the page's inputs are bound to. The client cannot decode the page
     without them, so the page is refused if the person may not read one.
   - A connected page can hold the complete rows of a short list
-    ([REPLICA-10](30-client-replica.md#holds)). The server decides this for
-    each view. A view with a value that only the server checks, such as a
-    file, or with a reviewed control comes finished, and the views beside it
-    do not. A value that an input was given goes with the row of the instance,
-    under its own label. The row stays on the server if
+    ([REPLICA-10](30-client-replica.md#holds)). Of a list that each person has,
+    these are the rows of this person, and only they count toward its length.
+    The server decides this for each view. A view with a value that only the
+    server checks, such as a file, or with a reviewed control comes finished,
+    and the views beside it do not. A value that an input was given goes with
+    the row of the instance, under its own label. The row stays on the server if
     an input in it is a link or a reference, because the server checks those
-    again at each read. If one row or field becomes unreadable, that same
-    frame removes the rows and supplies the finished windows of the views
-    that read them. A list goes with every list that its rows refer to. Its
-    optional references can still name removed rows, and the server names these
-    rows to a session with the feature `removed-rows`, so that the reference
-    reads as absent in the browser too (DATA-15).
+    again at each read. If one row or field becomes unreadable, that same frame
+    removes the rows and supplies the finished windows of the views that read
+    them. A list goes with every list that its rows refer to. Its optional
+    references can still name removed rows, and the server names these rows to a
+    session with the feature `removed-rows`, so that the reference reads as
+    absent in the browser too (DATA-15).
   - To a session that names the feature `computed-views`, the server states which
     views the page computes. The page keeps sending the session-scope fields that
     these views read, as it does for a finished view, so that the server draws a

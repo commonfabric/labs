@@ -1089,27 +1089,28 @@ async fn a_throw_before_the_clock_read_stays_local() {
     app.shutdown().await;
 }
 
-/// The page can show a personal row without holding it. An edit that needs
+/// The page can show a row of a long list without holding it. An edit that needs
 /// the row before the clock and the draft must still send the draft.
 #[tokio::test]
 async fn a_missing_row_before_the_clock_read_still_sends_the_draft() {
+    let marker = r#"s.lines.push({name: "marker", at: s.start - 1000});"#;
+    let more = r#"for (let i = 0; i < 50; i++) s.lines.push({name: "more", at: s.start});"#;
     let source = CLOCK
         .replace("GUARD", "")
-        .replace("type PerSession,", "type PerSession, type PerUser,")
-        .replace("lines: Default<Line[], []>", "lines: PerUser<Default<Line[], []>>")
+        .replace(marker, &[marker, more].concat())
         .replace(
             r#"handler<{line: Line}, State>(({line}) => { line.name = "edited";"#,
-            "handler<{line: Line}, State>(({line}, s) => { line.name = line.name + s.draft; line.at = Date.now();",
+            "handler<{line: Line}, State>(({line}, s) => { line.name = line.name + s.draft; line.at = Date.now() - 5000;",
         );
     let mut app = Harness::install(compile(&source), &[1]).await;
     app.fire(0, click("Start")).await;
-    let edit = app.submit(0, click("Edit"));
-    assert_eq!(texts(&edit.predicted, "p"), ["marker"]);
+    let edit = app.submit(0, click("Edit").nth(0));
+    assert_eq!(texts(&edit.predicted, "p")[0], "marker");
     assert!(matches!(
         app.settle(edit).await.outcome,
         Some(Outcome::Committed { .. })
     ));
-    assert_eq!(texts(app.view(0), "p"), ["markertyped"]);
+    assert_eq!(texts(app.view(0), "p")[0], "markertyped");
     app.shutdown().await;
 }
 

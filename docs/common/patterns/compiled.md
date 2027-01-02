@@ -3151,11 +3151,12 @@ times 1,000). The page uses the time of the press on its clock. The server
 uses its own clock, so the confirmed time may move a row in a sorted list.
 A handler that uses `ctx.random()` waits for the server.
 
-Counting a shared list, finding an item by a field and removing completed
-items can show at once when the page holds the complete list. A complete
-empty list counts as zero. With only a finished view, even an empty one,
-the page waits for the server. It also waits for personal lists and for
-writes to shared rows that depend on a list of this tab.
+Counting a list, finding an item by a field and removing completed items can
+show at once when the page holds the complete list. For a list that each person
+has (`PerUser`), these are the items of this person. A complete empty list
+counts as zero. With only a finished view, even an empty one, the page waits for
+the server. It also waits for writes to shared rows that depend on a list of
+this tab.
 
 `cf check` and `cf save` give a `CLIENT-50` notice for a binding that cannot
 run on the page. A binding that can run may still wait for a missing row or

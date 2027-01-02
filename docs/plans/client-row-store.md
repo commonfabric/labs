@@ -358,7 +358,7 @@ These changes work on the present code, need no SQLite, and stay in use after R3
 | R2.8 | Rows for pages that the directory evaluates. Built | `server/src/directory/application/`, `server/src/exec_core/holds.rs` | A list on a page with embedded instances changes before the answer |
 | R2.9 | Writes to fields that limit their readers. Built | `verify/src/prediction.rs` | A note that only its owner may read shows at once when the owner writes it |
 | R2.12 | Views that show a pattern with values of their own. Built | `server/src/exec_core/holds.rs`, `server/src/directory/application/bindings.rs`, `exec/src/render/composition.rs`, `client/src/render/renderer.ts` | A list whose items are drawn by another pattern shows a press at once |
-| R2.13 | Lists that each person has for themselves | `holds.rs`, `server/src/directory/application/` | A person's own list of favorites shows a press at once |
+| R2.13 | Lists that each person has for themselves. Built | `verify/src/prediction.rs`, `server/src/exec_core/{holds,world}.rs`, `exec/src/client/views.rs` | A person's own list of favorites shows a press at once |
 | R2.11 | Looked-up values as inputs of handlers | `verify/src/prediction.rs`, `server/src/exec_core/holds.rs`, `exec/src/client/{mod,lookups}.rs` | A comment that the press adds under the person's own profile shows at once |
 | R2.10 | Files in the browser | `holds.rs`, `server/src/directory/files.rs`, `server/src/directory/application/subscription.rs`, `exec/src/client/views.rs` | A list with pictures of people shows a press at once |
 
@@ -447,11 +447,14 @@ press that runs it waits until the row is saved (CLIENT-141). A press that calls
 verb of the page does not wait.
 
 **R2.13.** A list with the scope `PerUser` has rows of every person in one table.
-`whole` in `holds.rs` refuses it, because a count over that table would let the rows
-of others decide how the page is sent. The server reads only the rows of the person
-for the finished view, and the index of
-[labs#11722](https://github.com/commonfabric/labs/pull/11722) finds them. The page
-gets these rows with the same limits as those of a list of the space.
+The page gets the rows of its person with the same limits as those of a list of the
+space. The rows of others must not decide how the page is sent, so the server never
+counts over the table. A page that the engine evaluates takes the rows from its
+evaluation, which has selected them by their owner (`Worlds::collection`). A page
+that the directory evaluates can read a list later, and then the store finds the
+rows by their owner (`owned` in `holds.rs`). A field that each person has, and whose
+declaration limits its readers, still keeps its views finished, because only the
+server checks the default that it starts with.
 
 **R2.4.** `Holds::deliver` numbers the rows of a list from zero, so removing the
 first row changes every other one, and each is sent again. With 1,000 rows that is
@@ -858,7 +861,7 @@ not keep a space awake (REPLICA-28).
 ## Order
 
 ```text
-R1.4 ─ R2.1 ─ R2.6 ─ R2.7 ─ R2.8 ─ R2.9 ─ R2.2 ─ R2.3 ─ R2.12 ─ R2.10 ─ R2.13 ─ R2.11 ─ R2.4
+R1.4 ─ R2.1 ─ R2.6 ─ R2.7 ─ R2.8 ─ R2.9 ─ R2.2 ─ R2.3 ─ R2.12 ─ R2.13 ─ R2.10 ─ R2.11 ─ R2.4
 R1.3 ─ R3.1
 R2.4, R3.1 ─ R3.2 ─ R3.3 ─ R3.4 ─ R3.5
 R1.1, R1.2, R3.5 ─ R4 ─ R9

@@ -312,10 +312,10 @@ finished view can hide rows, so the page waits for the server and shows none
 of the handler's writes, including those before the read.
 
 A tab has its own lists. When a handler scans one and writes stored rows,
-the server checks the rows that the event can state (CLIENT-53). Personal
-lists arrive as finished views, so a handler that scans one waits for
-the answer. A following press can still
-name a personal row that the first press created and chose (CLIENT-46).
+the server checks the rows that the event can state (CLIENT-53). A list that
+each person has goes to the page with the rows of this person only, and a
+handler can scan them as it scans a shared list. A following press can name a
+personal row that the first press created and chose (CLIENT-46).
 
 ### 5. Long lists
 
