@@ -154,8 +154,20 @@ export const byHand = test("takes a line without a model", (t) => {
       .refused("handler"),
     ada.sees(page.book, [{ item: "Rye bread" }, { item: "Käse", cents: 405 }]),
     ada.presses(button("Strike out Käse")),
-    ada.presses(button("Strike out Rye bread")),
-    ada.sees(page.book, []),
+    ada.sees(page.total, 340),
+    ada.presses(button("Count Käse again")),
+    ada.sees(page.total, 745),
+  ];
+});
+
+export const quick = test("asks once for two quick presses", (t) => {
+  const ada = t.owner("Ada");
+  const page = Receipts({});
+  return [
+    // The page still showed the first state when the second press came.
+    ada.sends(page.read, { attempt: 0 }),
+    ada.sends(page.read, { attempt: 0 }),
+    ada.sees(page.attempt, 1),
   ];
 });
 
@@ -218,13 +230,13 @@ export const pages = test("shows the latest 50 lines first", (t) => {
     ],
   });
   return [
+    ada.sees(page.total, 260),
     ada.sees(button("Strike out 52").count, 1),
     ada.sees(button("Strike out 3").count, 1),
     ada.lacks(button("Strike out 2")),
     ada.presses(button("Show more")),
     ada.sees(button("Strike out 52").count, 1),
-    ada.presses(button("Strike out 2")),
+    ada.sees(button("Strike out 2").count, 1),
     ada.lacks(button("Show more")),
-    ada.sees(page.book, (book) => book.length === 51),
   ];
 });

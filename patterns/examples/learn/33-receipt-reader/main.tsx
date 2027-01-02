@@ -64,7 +64,9 @@ const edit = handler<{ value: string }, State>(({ value }, s) => {
   s.text = value;
 });
 
-const read = handler<void, State>((_, s) => {
+/** `attempt` is as in 32, so that two quick presses ask only once. */
+const read = handler<{ attempt: number }, State>(({ attempt }, s) => {
+  if (attempt !== s.attempt) return;
   if (s.text.trim() === "") throw new Error("Paste the text of a receipt.");
   s.asked = s.text;
   s.attempt += 1;
@@ -123,9 +125,15 @@ const writeDown = handler<{ line: string; category: Category }, State>(
   },
 );
 
-const strike = handler<{ purchase: Purchase }, State>(({ purchase }, s) => {
-  s.book.remove(purchase);
-});
+/**
+ * A line that is struck out stays in its place and no longer counts. If it left
+ * the list, a second quick press would strike out the line that moves up.
+ */
+const strike = handler<{ purchase: Purchase; struck: boolean }, State>(
+  ({ purchase, struck }) => {
+    purchase.struck = struck;
+  },
+);
 
 /**
  * The book grows for years, and a page that has too much to do is refused. So it
@@ -136,6 +144,13 @@ const MOST = 500;
 const showMore = handler<void, State>((_, s) => {
   s.shown = Math.min(s.shown + 50, MOST);
 });
+
+function lineStyle(struck: boolean): string {
+  const look = struck
+    ? "text-decoration:line-through;opacity:0.6"
+    : "opacity:1";
+  return `display:grid;flex:1;min-width:0;overflow-wrap:anywhere;${look}`;
+}
 
 /** Draws the share of a category in everything that was spent. */
 function barStyle(cents: number, total: number): string {
@@ -165,7 +180,9 @@ export default pattern((s: PatternState<State>) => {
 
   return {
     book: s.book,
+    total,
     text: s.text,
+    attempt: s.attempt,
     waiting: answer.pending,
     problem: answer.error,
     reading,
@@ -176,7 +193,7 @@ export default pattern((s: PatternState<State>) => {
     [TITLE]: "Receipts",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#1f7a5c", dark: "#7fd6b4" } }}>
-        <main style="display:grid;grid-template-columns:repeat(auto-fit, minmax(19rem, 1fr));align-items:start;gap:2.5rem;width:100%;max-width:64rem;box-sizing:border-box;margin:0 auto;padding:2rem 1rem">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(19rem, 1fr));align-items:start;gap:2.5rem;width:100%;max-width:64rem;box-sizing:border-box;margin:0 auto;padding:2rem 1rem">
           <section
             aria-label="Receipt"
             style="display:grid;gap:1rem;justify-self:center;width:100%;max-width:21rem;box-sizing:border-box;padding:1.5rem 1.25rem;border:1px solid var(--cf-theme-color-border);border-top:4px dashed var(--cf-theme-color-border);border-bottom:4px dashed var(--cf-theme-color-border);box-shadow:0 6px 20px rgba(0, 0, 0, 0.12)"
@@ -236,7 +253,7 @@ export default pattern((s: PatternState<State>) => {
                     color="primary"
                     variant="solid"
                     disabled={answer.pending}
-                    onClick={read(s)}
+                    onClick={() => read(s)({ attempt: s.attempt })}
                   >
                     Read the receipt
                   </cf-button>
@@ -270,7 +287,7 @@ export default pattern((s: PatternState<State>) => {
             <ul style="display:grid;margin:0;padding:0">
               {latestFirst.slice(0, s.shown).map((purchase) => (
                 <li style="display:flex;align-items:center;gap:0.75rem;padding:0.5rem 0;border-top:1px solid var(--cf-theme-color-border)">
-                  <span style="display:grid;flex:1">
+                  <span style={lineStyle(purchase.struck === true)}>
                     <span>{purchase.item}</span>
                     <small style="color:var(--cf-theme-color-text-muted)">
                       {purchase.day}, {purchase.shop}
@@ -282,11 +299,13 @@ export default pattern((s: PatternState<State>) => {
                   <cf-button
                     variant="ghost"
                     size="sm"
-                    aria-label={`Strike out ${purchase.item}`}
+                    aria-label={purchase.struck
+                      ? `Count ${purchase.item} again`
+                      : `Strike out ${purchase.item}`}
                     onClick={() =>
-                      strike(s)({ purchase })}
+                      strike(s)({ purchase, struck: !purchase.struck })}
                   >
-                    ×
+                    {purchase.struck ? "↺" : "×"}
                   </cf-button>
                 </li>
               ))}
@@ -325,7 +344,7 @@ export default pattern((s: PatternState<State>) => {
               />
             </div>
           </section>
-        </main>
+        </div>
       </cf-theme>
     ),
   };

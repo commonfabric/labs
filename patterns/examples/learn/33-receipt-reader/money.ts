@@ -15,6 +15,9 @@ export interface Purchase {
 
   /** The day as YYYY-MM-DD. Such texts sort in the order of the days. */
   day: string;
+
+  /** Struck out by somebody. Then it does not count. */
+  struck?: boolean;
 }
 
 /** The purchases that a new page starts with. */
@@ -80,7 +83,9 @@ export function money(cents: number): string {
 export function spentOn(book: Purchase[], category: Category): number {
   let cents = 0;
   for (const purchase of book) {
-    if (purchase.category === category) cents += purchase.cents;
+    if (purchase.category === category && !purchase.struck) {
+      cents += purchase.cents;
+    }
   }
   return cents;
 }
