@@ -870,7 +870,7 @@ impl Wire for Bytes {
 }
 
 /// Binary64 bits with one NaN and distinct encodings for the two zeros.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Number(u64);
 
 impl Number {
@@ -900,7 +900,7 @@ impl Wire for Number {
 }
 
 /// Finite binary32 vector component.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Component(u32);
 
 impl Component {
