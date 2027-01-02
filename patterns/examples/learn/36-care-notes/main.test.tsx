@@ -100,6 +100,36 @@ export const limits = test("only an owner changes the group", (t) => {
   ];
 });
 
+export const removes = test("only its writer removes a note", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const page = CareNotes({ children: [ada] });
+  return [
+    ada.sends(page.join, { name: "Ada" }),
+    ben.sends(page.join, { name: "Ben" }),
+    ben.sends(page.tellChildren, { message: "Private" }),
+    ada.sees(control("note", "Private note").count, 1),
+    ada.lacks(button("Remove")),
+    ben.presses(button("Remove")),
+    ada.sees(control("note", "Private note").count, 0),
+    ben.sends(page.tellEverybody, { message: "Public" }),
+    ada.lacks(button("Remove")),
+    ben.presses(button("Remove")),
+    ada.sees(page.notes, []),
+  ];
+});
+
+export const visitor = test("a reader is not asked to join", (t) => {
+  const ada = t.owner("Ada");
+  const kim = t.reader("Kim");
+  const page = CareNotes({ children: [ada] });
+  return [
+    ada.sees(field("Your name").count, 1),
+    kim.sees(field("Your name").count, 0),
+    kim.sends(page.join, { name: "Kim" }).refused("role"),
+  ];
+});
+
 export const top = test("a note can move to the top", (t) => {
   const ada = t.owner("Ada");
   const page = CareNotes({ children: [], facts: [] });

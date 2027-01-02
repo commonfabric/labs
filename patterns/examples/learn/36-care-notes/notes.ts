@@ -61,7 +61,9 @@ export interface State extends People {
 
   /**
    * The group of readers. Everybody here has to be able to read this list: the
-   * server refuses a page whose readers are named in a private one.
+   * server refuses a page whose readers are named in a private one. Whoever
+   * installs the page passes the first list, which can be `[]`. A role has to
+   * have a value from the start, and a `Default` does not count.
    */
   children: Principal[];
 
@@ -81,9 +83,10 @@ export interface State extends People {
   notes: Default<Note[], []>;
 
   /**
-   * `Confidential` gives the whole list its readers, so that the existence of a
-   * note is private too. Without `AllowListingSkip`, one note that a person may
-   * not read would refuse that person the list.
+   * `Confidential` on the whole list makes each row private and not only its
+   * text, so the page does not show that a note is missing. Without
+   * `AllowListingSkip`, one note that a person may not read would refuse that
+   * person the list.
    */
   privateNotes: AllowListingSkip<
     Confidential<Default<PrivateNote[], []>, Readers>

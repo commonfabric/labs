@@ -12,15 +12,20 @@
  *
  * What is protected: the server sends a private note only to the person who
  * wrote it and to the people who were in the group at that moment. For anybody
- * else the page looks as if the note did not exist, and a program that asks for
- * the list or for its length is refused. An owner of the space has no
- * exception, and cannot install a version of this pattern that names more
- * readers.
+ * else the page looks as if the note did not exist. An owner of the space has no
+ * exception: no later version of this pattern gives a stored note more readers.
  *
  * What is not protected:
  * - Everybody can see who is in the group, and that private notes are possible.
+ * - A program can find out that there is a private note. It may read the list
+ *   while the list is empty, and is refused once it holds a note that its person
+ *   may not read. It learns neither the text nor the writer.
+ * - The history of the space, which owners can open, shows when something was
+ *   written, also if it was a private note.
  * - An owner decides who is in the group, and can add themselves. They then
  *   read the notes that follow.
+ * - An owner can install a version that also sends the next note somewhere else.
+ *   Whoever writes here has to trust the owners with what they type.
  * - Somebody who leaves the group gets no new notes and keeps the earlier ones.
  * - Whoever runs the server can read what it stores.
  */
@@ -74,12 +79,12 @@ const LINE =
 export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   const me = s.people.find((person) => person.principal === viewer);
   const ownName = nameIn(s.profile, viewer);
-  const isChild = s.children.includes(viewer);
-  const isOwner = myRole() === "owner";
-  const group = listed(
-    s.people.filter((person) => s.children.includes(person.principal))
-      .map((person) => nameOf(person)),
-  );
+  const role = myRole();
+  const isOwner = role === "owner";
+  const canWrite = role === "owner" || role === "writer";
+  const children = s.people
+    .filter((person) => s.children.includes(person.principal))
+    .map((person) => nameOf(person));
   return {
     people: s.people,
     facts: s.facts,
@@ -88,7 +93,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
       text: note.text,
       name: note.name,
     })),
-    group,
+    group: listed(children),
     join: join(s),
     tellEverybody: tellEverybody(s),
     tellChildren: tellChildren(s),
@@ -113,7 +118,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                 <li style="display:block;flex:1 1 15rem">
                   <p style="margin:0;font-weight:600">{fact.text}</p>
                   <div style={LINE}>
-                    <span style={QUIET}>{fact.source}</span>
+                    <span style="font-size:0.875rem">{fact.source}</span>
                     {me !== undefined && (
                       <cf-button
                         size="sm"
@@ -130,7 +135,10 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
             </ul>
           </section>
 
-          {me === undefined && (
+          {!canWrite && (
+            <p style={QUIET}>You can read this page, but not write on it.</p>
+          )}
+          {canWrite && me === undefined && (
             <section aria-label="Join" style={SECTION}>
               <p style="margin:0">
                 Join to write notes. The others see your name beside them.
@@ -169,7 +177,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
               {me !== undefined && (
                 <cf-message-input
                   aria-label="Note for everybody"
-                  placeholder="How is today going?"
+                  placeholder="How is today?"
                   buttonText="Tell everybody"
                   oncf-send={tellEverybody(s)}
                 />
@@ -237,16 +245,12 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                 For the children only
               </h2>
               <p style={QUIET}>
-                {group === ""
-                  ? "Nobody is in the group yet, so only you would read your note."
-                  : isChild
-                  ? `${group} can read these, and the person who wrote a note.`
-                  : `You write to ${group}. Nobody else can read it.`}
+                Only {listed([...children, "the writer"])} can read a new note.
               </p>
               {me !== undefined && (
                 <cf-message-input
                   aria-label="Note for the children"
-                  placeholder={`What should ${s.parent} not have to read?`}
+                  placeholder="A private note"
                   buttonText="Tell the children"
                   oncf-send={tellChildren(s)}
                 />
