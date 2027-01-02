@@ -158,6 +158,22 @@ to compare with after an own attempt.
 | 8 | `flat-hunt` | Friends look for a flat, and the ratings of each one open when everybody has rated it |
 | 8 | `choir` | A choir plans rehearsals, and each singer keeps private notes on the songs. Added after a new reader wrote it |
 
+The last ten were written by new readers of the finished material, each for a use
+that was still missing:
+
+| Level | Pattern | Use |
+| --- | --- | --- |
+| 3 | `keep-in-touch` | Friends far away, and whom to call next |
+| 3 | `tasting-notes` | The taste of cheeses as shapes, and which are near each other |
+| 4 | `job-hunt` | What to do next in a search for a job |
+| 4 | `meter-readings` | Electricity, gas and water, and the next bill |
+| 4 | `school-timetable` | The week of a child at school, and the bag for the next day |
+| 5 | `find-a-date` | Friends find an evening for a dinner |
+| 5 | `four-in-a-row` | A game for two on two devices |
+| 5 | `our-cat` | Who fed the cat, her weight, and the vet |
+| 7 | `interview-practice` | One question at a time, with a model or without |
+| 8 | `wish-list` | Birthday wishes, where the person who wishes does not see what is taken |
+
 ## Order of work
 
 1. Build 01 alone, with the tools for tests and browser checks that the others
