@@ -93,47 +93,48 @@ another part of life. Write your own version first and then compare.
 | 7     | [reading-digest](practice/reading-digest/main.tsx)           | Pages to read later, each with a short summary                                           |
 | 8     | [house-rules](practice/house-rules/main.tsx)                 | A flat share proposes rules, and a rule needs everybody's yes                            |
 | 8     | [message-in-a-bottle](practice/message-in-a-bottle/main.tsx) | Letters that only the person they are for can read                                       |
+| 8     | [flat-hunt](practice/flat-hunt/main.tsx)                     | Friends look for a flat, and the ratings of each one open when everybody has rated       |
 
 ## Find an example by what you need
 
 A name without a number is a practice pattern.
 
-| To                                                   | See                |
-| ---------------------------------------------------- | ------------------ |
-| Store a value and change it with a button            | 01, 02             |
-| Keep a value for one tab, or one for each person     | 03, 18             |
-| Read a number, a price or a date that somebody types | 03, 15, 20         |
-| Refuse an action and say why                         | 05, 15             |
-| Add, change, remove and group rows                   | 06, 07, 08         |
-| Show all groups with their rows at once              | `day-plan`         |
-| Show rows inside rows that people add                | `moving-boxes`, 26 |
-| Link rows to each other                              | 10, 23             |
-| Filter, sort or search                               | 08, 17             |
-| Work with days and clocks                            | 09, 11, 13, 20     |
-| Use the day where the person lives, not the UTC day  | `medicines`, 40    |
-| Draw a picture or a chart from data                  | 01, 10, 12, 20     |
-| Undo a removal                                       | 13                 |
-| Drag and drop                                        | 14                 |
-| Show Markdown, or edit one text together             | 16, 17             |
-| Import a file that another program wrote             | 19                 |
-| Show people by their own names                       | 21                 |
-| Give each person one vote                            | 22                 |
-| Let only one of two people take the last one         | `potluck`          |
-| Keep answers closed until everybody has answered     | `quiz-night`       |
-| Count a yes only for the words that a person saw     | `house-rules`      |
-| Keep something from some of the people on a page     | 24, 36             |
-| See who is here now                                  | 25                 |
-| Use a pattern inside another one                     | 26, 27, 29         |
-| Show instances of patterns that you do not know      | 28, 29             |
-| Read the data of another instance                    | 30                 |
-| Ask a web service                                    | 31                 |
-| Use a language model, and check its answer           | 32, 33             |
-| Do something once when a row meets a condition       | 34                 |
-| Let an agent work on the page                        | 35                 |
-| Ask an owner for approval                            | 37                 |
-| Embed a web page of your own, or play sound          | 38                 |
-| Store pictures and files                             | 39                 |
-| Make one application out of several patterns         | 40                 |
+| To                                                   | See                                                      |
+| ---------------------------------------------------- | -------------------------------------------------------- |
+| Store a value and change it with a button            | 01, 02                                                   |
+| Keep a value for one tab, or one for each person     | 03, 18                                                   |
+| Read a number, a price or a date that somebody types | 03, 15, 20                                               |
+| Refuse an action and say why                         | 05, 15                                                   |
+| Add, change, remove and group rows                   | 06, 07, 08                                               |
+| Show all groups with their rows at once              | `day-plan`                                               |
+| Show rows inside rows that people add                | `moving-boxes`, 26                                       |
+| Link rows to each other                              | 10, 23                                                   |
+| Filter, sort or search                               | 08, 17                                                   |
+| Work with days and clocks                            | 09, 11, 13, 20                                           |
+| Use the day where the person lives, not the UTC day  | `medicines`, 40                                          |
+| Draw a picture or a chart from data                  | 01, 10, 12, 20                                           |
+| Undo a removal                                       | 13                                                       |
+| Drag and drop                                        | 14                                                       |
+| Show Markdown, or edit one text together             | 16, 17                                                   |
+| Import a file that another program wrote             | 19                                                       |
+| Show people by their own names                       | 21                                                       |
+| Give each person one vote                            | 22                                                       |
+| Let only one of two people take the last one         | `potluck`                                                |
+| Keep answers closed until everybody has answered     | `quiz-night`, and `flat-hunt` for one secret in each row |
+| Count a yes only for the words that a person saw     | `house-rules`                                            |
+| Keep something from some of the people on a page     | 24, 36                                                   |
+| See who is here now                                  | 25                                                       |
+| Use a pattern inside another one                     | 26, 27, 29                                               |
+| Show instances of patterns that you do not know      | 28, 29                                                   |
+| Read the data of another instance                    | 30                                                       |
+| Ask a web service                                    | 31                                                       |
+| Use a language model, and check its answer           | 32, 33                                                   |
+| Do something once when a row meets a condition       | 34                                                       |
+| Let an agent work on the page                        | 35                                                       |
+| Ask an owner for approval                            | 37                                                       |
+| Embed a web page of your own, or play sound          | 38                                                       |
+| Store pictures and files                             | 39                                                       |
+| Make one application out of several patterns         | 40                                                       |
 
 Most examples from level 5 on share two files. `people.ts` has the people on a
 page with their names and pictures, and `join.tsx` has the controls with which
