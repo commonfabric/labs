@@ -105,7 +105,18 @@ impl Invocation {
         refusal: Option<ReasonClass>,
         run: impl FnOnce(&SpaceTransaction<'_, '_>) -> binding::Result<Value>,
     ) -> binding::Result<Outcome> {
-        self.submit_in(store, review, refusal.map(Reason::new), None, run)
+        self.submit_in(
+            store,
+            review,
+            refusal
+                .map(|class| {
+                    Reason::from_class(class)
+                        .ok_or(binding::Error::Format("Missing kernel refusal"))
+                })
+                .transpose()?,
+            None,
+            run,
+        )
     }
 
     /// Commits a change that the caller then applies to its own state. The
@@ -264,12 +275,29 @@ impl SpaceInstance {
         class: ReasonClass,
         time: i64,
     ) -> binding::Result<Outcome> {
-        self.invocation(actor, verb, None, [0; 32], time)?.submit(
-            &mut self.store,
-            None,
-            Some(class),
-            |_| unreachable!(),
+        self.refuse_reason(
+            actor,
+            verb,
+            Reason::from_class(class).ok_or(binding::Error::Format("Missing kernel refusal"))?,
+            time,
         )
+    }
+
+    pub fn refuse_reason(
+        &mut self,
+        actor: PrincipalId,
+        verb: SpaceVerbId,
+        reason: Reason,
+        time: i64,
+    ) -> binding::Result<Outcome> {
+        self.invocation(actor, verb, None, [0; 32], time)?
+            .submit_in(
+                &mut self.store,
+                None,
+                Some(reason),
+                None,
+                |_| unreachable!(),
+            )
     }
 
     /// Submits the signed home-space statement and its receipt in one batch.

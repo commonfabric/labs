@@ -631,10 +631,10 @@ fn t_data_17_22_pattern_references_round_trip_and_instances_share_only_the_bound
         MemoPosition::default(),
         None,
     );
-    assert_eq!(
+    assert!(matches!(
         field_reference(&link(1), id(30), &classes, Some(&floor), &mut labels),
-        Err(Refusal::Refused)
-    );
+        Err(Refusal::Denied(_))
+    ));
     assert_eq!(
         field_reference(&link(1), id(99), &classes, None, &mut labels),
         Err(Refusal::Missing)

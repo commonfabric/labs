@@ -334,8 +334,8 @@ Checks run in four places:
   calls, and for what an earlier call changed. The engine runs the event, and if
   a handler changed something that was not checked against the reads of the
   others, it runs the event again with the joined label. If a change still lacks
-  a part of the joined label after that, the event is refused with `policy`, and
-  the server logs a fault.
+  a part of the joined label after that, the event stops with a fault, and the
+  server logs it.
 
   Open problem: a value can also decide how much fuel a handler uses, and so
   whether the event runs out of it. The check of a write does not count that, for
@@ -356,7 +356,8 @@ Checks run in four places:
 
   This requirement is proposed, and is listed under
   [Rulings needed](#rulings-needed).
-- **LABEL-74.** A check that lacks an input it needs refuses. This holds
+- **LABEL-74.** A check that lacks an input it needs stops the operation with
+  a fault. Only a decision of the kernel can give the reason `label`. This holds
   for a missing baseline in a comparison of declared labels, a missing set
   of members, a grant lookup that names no resource or no grantee, a
   missing time, and missing context for evidence.

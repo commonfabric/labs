@@ -43,13 +43,64 @@ pub use crate::runtime::{Datum, Reference, Row, RowKey, Value, World};
 use commonfabric_core_ir::plan::PlanTable;
 pub use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
 
-/// Fixed outcomes of an executor boundary.
+/// The executor could not complete a check.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Internal {
+    Kernel(commonfabric_core_kernel::KernelFault),
+    Missing(&'static str),
+}
+
+/// The outcome of an executor boundary. Only a kernel decision can carry a denial.
+#[derive(Debug, Eq, PartialEq)]
 pub enum Refusal {
-    Refused,
+    Denied(commonfabric_core_kernel::Denied),
+    /// A decision the machine already attached to a fault observation.
+    #[cfg(not(target_arch = "wasm32"))]
+    Observed(Box<commonfabric_core_store::schema::outcome::Reason>),
+    Fault(Internal),
     InvalidInput,
     Limit,
     Missing,
+    Evidence,
+    Unsupported,
+    Unavailable,
+    Handler,
+}
+
+impl From<commonfabric_core_kernel::KernelFault> for Refusal {
+    fn from(fault: commonfabric_core_kernel::KernelFault) -> Self {
+        Self::Fault(Internal::Kernel(fault))
+    }
+}
+
+impl Refusal {
+    /// A cached view can stay withheld. Its denial belongs to the original
+    /// check and cannot supply the reason for a new invocation.
+    pub fn withheld(&self) -> Self {
+        match self {
+            Self::Denied(_) | Self::Unavailable => Self::Unavailable,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Observed(_) => Self::Unavailable,
+            Self::Fault(cause) => Self::Fault(*cause),
+            Self::Limit => Self::Limit,
+            Self::InvalidInput => Self::InvalidInput,
+            Self::Evidence => Self::Evidence,
+            Self::Missing => Self::Missing,
+            Self::Handler => Self::Handler,
+            Self::Unsupported => Self::Unsupported,
+        }
+    }
+
+    pub fn fault(part: &'static str) -> Self {
+        Self::Fault(Internal::Missing(part))
+    }
+
+    pub fn checked(access: commonfabric_core_kernel::Access) -> Result<(), Self> {
+        match access {
+            commonfabric_core_kernel::Access::Allowed => Ok(()),
+            commonfabric_core_kernel::Access::Refused(denied) => Err(Self::Denied(denied)),
+        }
+    }
 }
 
 // Only lookup and first occurrence matter. Never enumerate these tables

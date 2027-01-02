@@ -2351,7 +2351,7 @@ impl Execution<'_> {
             partition,
             time,
             position: store.position(),
-            access: commonfabric_core_exec::cfc::Access {
+            access: commonfabric_core_exec::cfc::Stored {
                 limit: limit.cloned(),
                 ..Default::default()
             },

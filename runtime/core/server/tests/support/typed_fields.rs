@@ -128,7 +128,9 @@ async fn invalid(tab: &mut Socket, edit: EventMessage) {
     assert_eq!(
         frame.replies[0].kind,
         Outcome::Rejected {
-            reason: Reason::new(ReasonClass::Invalid)
+            reason: commonfabric_core_store::schema::outcome::ReceivedReason::plain(
+                ReasonClass::Invalid
+            )
         }
     );
     assert!(frame.deltas.is_empty());

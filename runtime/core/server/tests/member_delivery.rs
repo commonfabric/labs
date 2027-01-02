@@ -270,19 +270,16 @@ async fn exercise(kind: Call) {
         fixture::VIEW.0,
     )
     .await;
-    assert!(matches!(
-        call(&mut sender, parent, 10, Id::from_bytes([10; 32])).await,
-        Outcome::Refused { .. }
-    ));
+    let unknown = call(&mut sender, parent, 10, Id::from_bytes([10; 32])).await;
+    assert!(
+        matches!(&unknown, Outcome::Refused { reason }
+        if reason.class() == ReasonClass::NotFound),
+        "{unknown:?}"
+    );
     let receipt = call(&mut sender, parent, 42, child_id).await;
     if kind != Call::Admitted {
-        // The same class as for an event that a person sends to the verb.
-        let expected = match kind {
-            Call::Unproved => ReasonClass::NotFound,
-            _ => ReasonClass::Policy,
-        };
         assert!(
-            matches!(&receipt, Outcome::Refused { reason } if reason.class() == expected),
+            matches!(&receipt, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence),
             "{receipt:?}"
         );
     } else {

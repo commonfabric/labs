@@ -456,7 +456,7 @@ fn check_topics_views(board: Board) {
         .unwrap();
     assert!(matches!(
         result,
-        Err(commonfabric_core_exec::Refusal::Refused)
+        Err(commonfabric_core_exec::Refusal::Denied(_))
     ));
 }
 
@@ -680,7 +680,7 @@ fn topics_activity_filters_by_instance_before_limiting_the_prefix() {
                     }
                     assert!(matches!(
                         reference,
-                        Err(commonfabric_core_exec::Refusal::Refused)
+                        Err(commonfabric_core_exec::Refusal::Denied(_))
                     ));
                     assert_eq!(result.err(), reference.err());
                     continue;

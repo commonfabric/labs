@@ -777,9 +777,9 @@ impl Verified {
         redact_for_viewer(label, self.issuer().as_str(), reader, &self.redaction)
     }
 
-    pub(crate) fn bind_observation(
+    pub(crate) fn bind_observation<R>(
         &self,
-        receipt: &mut commonfabric_core_store::schema::outcome::Outcome,
+        receipt: &mut commonfabric_core_store::schema::outcome::Outcome<R>,
         label: Label,
     ) {
         use commonfabric_core_store::schema::outcome::Disposition;
@@ -988,7 +988,7 @@ impl Verified {
     /// Returns the cap in milliseconds if the link exceeds it. A server
     /// without a delegation policy accepts no link.
     pub(crate) fn delegation_limit(&self, link: &Delegation) -> Result<Option<u64>, ReasonClass> {
-        let policy = self.policy.as_ref().ok_or(ReasonClass::Policy)?;
+        let policy = self.policy.as_ref().ok_or(ReasonClass::Unavailable)?;
         Ok(policy.exceeded_lifetime_limit(link))
     }
 

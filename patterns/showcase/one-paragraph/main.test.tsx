@@ -86,7 +86,7 @@ export const gestures = test("nobody signs for somebody else", (t) => {
     anouk.sends(page.agree, ({ read }) => ({
       wording: read(page.wordings)[0],
       words: read(page.wordings)[0].text,
-    })).refused("policy"),
+    })).refused("evidence"),
     // Mats has no profile, and the guest is not on the list.
     mats.lacks(button("Agree to these words", page)),
     guest.lacks(button("Agree to these words", page)),

@@ -8,7 +8,7 @@ use std::{
     num::NonZeroU64,
 };
 
-use commonfabric_core_abi::outcome::{Detail, Disposition, Reason, ReasonClass};
+use commonfabric_core_abi::outcome::{Disposition, Reason, ReasonClass, ReceivedReason};
 use commonfabric_core_ir::{
     identity::{Cause, Id, SpaceIdentity, mint},
     plan::{
@@ -296,7 +296,7 @@ impl ReferenceSubject {
         if snapshot.host() != request.session {
             return Ok(Commit {
                 receipts: vec![receipt(
-                    Outcome::Refused(Reason::new(ReasonClass::Policy)),
+                    Outcome::Refused(ReceivedReason::plain(ReasonClass::Label)),
                     None,
                 )],
                 ..Default::default()
@@ -860,8 +860,9 @@ impl<'a> Interpreter<'a> {
         run(self, handler, arguments, ingress)
     }
 
-    fn visible(&mut self, run: &Run) -> Result<Receipt, SubjectError> {
-        Ok(Self::receipt(&self.visible_run(run)?))
+    fn visible(&mut self, run: &Run) -> Result<Receipt<Reason>, SubjectError> {
+        let visible = self.visible_run(run)?;
+        Ok(self.receipt(&visible, run))
     }
 
     fn visible_run(&mut self, run: &Run) -> Result<VisibleRun, SubjectError> {
@@ -869,21 +870,34 @@ impl<'a> Interpreter<'a> {
             .map_err(backend)
     }
 
-    fn receipt(visible: &VisibleRun) -> Receipt {
+    fn receipt(&mut self, visible: &VisibleRun, run: &Run) -> Receipt<Reason> {
         let outcome = match &visible.outcome {
             Visible::Readable(Ok(_)) => Outcome::Accepted,
             Visible::Readable(Err(fault)) => match fault {
                 RunFault::FailedAssertion(message) => {
-                    Outcome::Refused(Reason::detailed(Detail::Handler(message.to_utf16())))
+                    Outcome::Refused(Reason::message(message.to_utf16()))
                 }
                 RunFault::MissingRow | RunFault::ReadRefused => {
-                    Outcome::Refused(Reason::new(ReasonClass::NotFound))
+                    Outcome::Refused(Reason::not_found())
                 }
                 RunFault::FuelExhausted | RunFault::ResourceLimit | RunFault::CallDepth => {
-                    Outcome::Refused(Reason::new(ReasonClass::Budget))
+                    Outcome::Refused(Reason::budget())
                 }
-                RunFault::WriteRefused(_) | RunFault::PolicyUnavailable => {
-                    Outcome::Refused(Reason::new(ReasonClass::Policy))
+                // The fixture gives every vote field the same ceiling. Ask the
+                // kernel about the observed write in either interpreter.
+                RunFault::WriteRefused(_) => {
+                    let value = &run.result.as_ref().unwrap_err().label;
+                    match self
+                        .world
+                        .existence_ceilings
+                        .get(&VOTES)
+                        .and_then(|ceiling| self.labels.check_write(value, ceiling).ok())
+                    {
+                        Some(commonfabric_core_kernel::Access::Refused(denied)) => {
+                            Outcome::Refused(Reason::label(denied, None))
+                        }
+                        _ => Outcome::Fault,
+                    }
                 }
                 _ => Outcome::Fault,
             },
@@ -920,7 +934,7 @@ fn execute(
     request: &Request,
     ingress: u64,
     visible_runs: &mut Vec<Vec<u8>>,
-) -> Result<(Receipt, RowWrites), SubjectError> {
+) -> Result<(Receipt<Reason>, RowWrites), SubjectError> {
     use Action::*;
     let actor = request.session;
     let profile = snapshot.profile(actor);
@@ -932,16 +946,42 @@ fn execute(
         lineage: plan.header.lineage,
         relation,
     };
+    // The reference subject models a host-only operation and a members-only
+    // operation as reads of those groups' labels.
+    let check = |members: Vec<Viewer>| -> Result<Option<Reason>, SubjectError> {
+        let user = |viewer: Viewer| Atom::User(profile_id(viewer).to_string());
+        let mut dictionary = LabelDictionary::new();
+        let policy = dictionary
+            .intern(Label {
+                confidentiality: vec![members.into_iter().map(user).collect()],
+                ..Default::default()
+            })
+            .map_err(backend)?;
+        let facts = [user(actor)];
+        let principal = make_principal(request.at as u64, &facts);
+        let clearance = Clearance::new(&principal, &[], Default::default(), None);
+        Ok(
+            match dictionary
+                .check_read(&clearance, &policy)
+                .map_err(backend)?
+            {
+                commonfabric_core_kernel::Access::Allowed => None,
+                commonfabric_core_kernel::Access::Refused(denied) => {
+                    Some(Reason::label(denied, None))
+                }
+            },
+        )
+    };
     if matches!(request.action, AddOption { .. } | RemoveOption(_) | Reset)
-        && snapshot.host() != actor
+        && let Some(reason) = check(vec![snapshot.host()])?
     {
-        return refusal(Outcome::Refused(Reason::new(ReasonClass::Policy)));
+        return refusal(Outcome::Refused(reason));
     }
     let mut reply = receipt(Outcome::Accepted, None);
     match request.action {
         Join | Leave => {
             let Some(profile) = profile else {
-                return refusal(Outcome::Refused(Reason::new(ReasonClass::NotFound)));
+                return refusal(Outcome::Refused(Reason::not_found()));
             };
             let mut profile = profile.clone();
             let joining = request.action == Join;
@@ -952,8 +992,8 @@ fn execute(
             edits.upserts.push((key(PROFILES), profile));
         }
         ClaimHost => {
-            if !joined {
-                return refusal(Outcome::Refused(Reason::new(ReasonClass::Policy)));
+            if let Some(reason) = check(joined.then_some(actor).into_iter().collect())? {
+                return refusal(Outcome::Refused(reason));
             }
             control.fields.insert(HOST.0, Stored::Int(actor.0.into()));
         }
@@ -985,15 +1025,15 @@ fn execute(
             .deletes
             .extend(snapshot.relation(VOTES).map(|row| (key(VOTES), row.id))),
         Cast(option, color) | PairedCast(_, option, color) => {
-            let (visible, writes) =
+            let (visible, answer, writes) =
                 run_cast(plan, labels, snapshot, request, option, color, ingress)?;
-            reply = Interpreter::receipt(&visible);
+            reply = answer;
             edits = writes;
             visible_runs.push(visible.comparison_bytes());
         }
         Clear(option) => {
             if profile.is_none() {
-                return refusal(Outcome::Refused(Reason::new(ReasonClass::NotFound)));
+                return refusal(Outcome::Refused(Reason::not_found()));
             }
             if let Some(prior) = prior_vote(snapshot, actor, option) {
                 let mut machine =
@@ -1014,7 +1054,7 @@ fn execute(
                     ingress,
                 )?;
                 let visible = machine.visible_run(&run)?;
-                reply = Interpreter::receipt(&visible);
+                reply = machine.receipt(&visible, &run);
                 visible_runs.push(visible.comparison_bytes());
                 edits = vote_edits(&machine, run, Some(prior), actor)?;
             }
@@ -1045,7 +1085,7 @@ fn run_cast(
     option: OptionId,
     vote_color: Color,
     ingress: u64,
-) -> Result<(VisibleRun, RowWrites), SubjectError> {
+) -> Result<(VisibleRun, Receipt<Reason>, RowWrites), SubjectError> {
     let viewer = request.session;
     let mut machine =
         Interpreter::new(plan, labels, snapshot.clearance(labels, viewer, request.at));
@@ -1104,8 +1144,9 @@ fn run_cast(
     };
     let run = machine.run(handler, arguments, ingress)?;
     let visible = machine.visible_run(&run)?;
+    let answer = machine.receipt(&visible, &run);
     let edits = vote_edits(&machine, run, prior, viewer)?;
-    Ok((visible, edits))
+    Ok((visible, answer, edits))
 }
 
 fn durable_class(
@@ -1339,7 +1380,7 @@ fn handler(action: &Action) -> u32 {
     }
 }
 
-fn receipt(outcome: Outcome, fuel: Option<u64>) -> Receipt {
+fn receipt<R>(outcome: Outcome<R>, fuel: Option<u64>) -> Receipt<R> {
     Receipt {
         outcome,
         visible_fuel: fuel,
@@ -1347,7 +1388,7 @@ fn receipt(outcome: Outcome, fuel: Option<u64>) -> Receipt {
     }
 }
 
-fn encode_receipt(receipt: &Receipt) -> EventOutcome {
+fn encode_receipt(receipt: &Receipt<Reason>) -> EventOutcome {
     match &receipt.outcome {
         Outcome::Accepted => EventOutcome::Accepted(
             receipt
@@ -1377,7 +1418,7 @@ fn decode_receipt(stored: &EventOutcome) -> Receipt {
 
 fn declined(disposition: Disposition) -> Receipt {
     let outcome = match disposition {
-        Disposition::Refused { reason } => Outcome::Refused(reason),
+        Disposition::Refused { reason } => Outcome::Refused(reason.into()),
         Disposition::Fault => Outcome::Fault,
         Disposition::Undisclosed => Outcome::Undisclosed,
         other => panic!("unexpected disposition {other:?}"),

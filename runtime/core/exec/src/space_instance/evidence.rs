@@ -7,10 +7,7 @@ use commonfabric_core_ir::{
     identity::{Cause, SiteId, mint},
 };
 use commonfabric_core_kernel::trusted::SessionCrypto;
-use commonfabric_core_store::{
-    binding::Error,
-    schema::outcome::{Detail, Reason, ReasonClass},
-};
+use commonfabric_core_store::{binding::Error, schema::outcome::Reason};
 
 use super::{PrincipalId, Session, SpaceInstance, SpaceVerb};
 use commonfabric_core_kernel::trusted::interaction::{Act, ActRefusal, SignedAct};
@@ -95,7 +92,7 @@ impl SpaceInstance {
         Reason,
     > {
         let role = self.role(session.principal);
-        let invalid = || Reason::new(ReasonClass::Evidence);
+        let invalid = || Reason::evidence();
         let change = Act {
             space: self.space_id(),
             verb: verb.id() as u32,
@@ -112,9 +109,7 @@ impl SpaceInstance {
         let allowed =
             commonfabric_core_store::space::Permitted::check(change.space, verb, role, shown)
                 .map_err(|error| match error {
-                    ActRefusal::Role => {
-                        Reason::new(ReasonClass::missing_role(role, super::Role::Owner))
-                    }
+                    ActRefusal::Role => Reason::missing_role(role, super::Role::Owner),
                     ActRefusal::Evidence => invalid(),
                 })?;
         let proof = match evidence.ok_or_else(invalid)? {
@@ -147,7 +142,7 @@ impl SpaceInstance {
                     verb: change.verb,
                     expires_at_ms: i64::try_from(signed.until_ms).map_err(|_| invalid())?,
                 };
-                let unavailable = |_| Reason::new(ReasonClass::Unavailable);
+                let unavailable = |_| Reason::unavailable();
                 self.store
                     .register_act(claim, now_ms)
                     .map_err(unavailable)?;
@@ -180,8 +175,8 @@ impl SpaceInstance {
         evidence: Option<&SignedReview>,
         now_ms: i64,
     ) -> Result<VerifiedReview, Reason> {
-        let invalid = || Reason::new(ReasonClass::Evidence);
-        let field = |id| Reason::detailed(Detail::Field(id));
+        let invalid = || Reason::evidence();
+        let field = |id| Reason::field(id);
         if session.acts_for {
             return Err(invalid());
         }
@@ -208,7 +203,7 @@ impl SpaceInstance {
         let issued = self
             .store
             .review_nonce(review.nonce, now_ms)
-            .map_err(|_| Reason::new(ReasonClass::Unavailable))?
+            .map_err(|_| Reason::unavailable())?
             .ok_or_else(|| field(4))?;
         if issued.space != review.space_id
             || issued.principal != session.principal
@@ -255,17 +250,17 @@ impl ReviewNonceStore<'_> {
         ttl_ms: i64,
     ) -> Result<ReviewNonce, ReviewError> {
         let space = &mut *self.0;
-        let refuse = |class| ReviewError::Refused(Reason::new(class));
+        let refuse = ReviewError::Refused;
         if space.space_id() != space_id || space.role(principal) != Some(super::Role::Owner) {
-            return Err(refuse(ReasonClass::NotFound));
+            return Err(refuse(Reason::not_found()));
         }
         if acts_for || !verb_id.reviewed() {
-            return Err(refuse(ReasonClass::Evidence));
+            return Err(refuse(Reason::evidence()));
         }
         let expires_at_ms = now_ms
             .checked_add(ttl_ms)
             .filter(|&end| end > now_ms)
-            .ok_or_else(|| refuse(ReasonClass::Invalid))?;
+            .ok_or_else(|| refuse(Reason::invalid()))?;
         let ingress = space.admission(principal)?.ingress();
         let id = mint(
             &space.store.space_identity()?,
@@ -304,7 +299,7 @@ impl ReviewNonceStore<'_> {
         now_ms: i64,
     ) -> Result<VerifiedReview, ReviewError> {
         if self.0.role(session.principal).is_none() {
-            return Err(ReviewError::Refused(Reason::new(ReasonClass::NotFound)));
+            return Err(ReviewError::Refused(Reason::not_found()));
         }
         let proof = self
             .0

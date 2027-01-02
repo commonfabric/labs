@@ -30,11 +30,7 @@ pub struct Access<'a> {
 
 impl Access<'_> {
     fn check(&mut self, value: &Datum) -> Result<(), Refusal> {
-        if cfc::readable(value, self.session.clearance(), self.labels) == Ok(true) {
-            Ok(())
-        } else {
-            Err(Refusal::Refused)
-        }
+        cfc::require_read(value, self.session.clearance(), self.labels)
     }
 
     /// Resolves a field reference for a handler or view at this snapshot.
@@ -56,7 +52,7 @@ impl Access<'_> {
         if definition.scope != commonfabric_core_ir::plan::Scope::PerSpace
             && self.world.partitions.get(row).map(Vec::as_slice) != Some(self.session.partition())
         {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Unavailable);
         }
         let ty = &definition
             .fields
@@ -67,7 +63,7 @@ impl Access<'_> {
         let data = match self.world.references.get(row) {
             Some(read) => Some(read.get(self.session).map_err(|reason| match reason {
                 commonfabric_core_ir::plan::UnavailableReason::Syncing => Refusal::Missing,
-                _ => Refusal::Refused,
+                _ => Refusal::Unavailable,
             })?),
             None => self.world.target(row),
         };
@@ -77,28 +73,19 @@ impl Access<'_> {
                 .rows
                 .get(source)
                 .and_then(|r| r.fields.get(column))
-                .ok_or(Refusal::Refused)?;
-            observation = self
-                .labels
-                .join_ids(&observation, &text.label)
-                .map_err(|_| Refusal::Refused)?;
+                .ok_or(Refusal::Unavailable)?;
+            observation = self.labels.join_ids(&observation, &text.label)?;
         }
         for label in std::iter::once(&link.label)
             .chain(data.map(|r| &r.existence))
             .chain(self.world.tombstones.get(row))
         {
-            observation = self
-                .labels
-                .join_ids(&observation, label)
-                .map_err(|_| Refusal::Refused)?;
+            observation = self.labels.join_ids(&observation, label)?;
         }
-        if self
-            .labels
-            .can_access_id(self.session.clearance(), &observation)
-            != Ok(true)
-        {
-            return Err(Refusal::Refused);
-        }
+        Refusal::checked(
+            self.labels
+                .check_read(self.session.clearance(), &observation)?,
+        )?;
         let Some(data) = data else {
             // A partial image need not contain the target. Only a tombstone
             // says that it is gone.
@@ -119,24 +106,24 @@ impl Access<'_> {
                 .plan
                 .relations
                 .get(&source.relation)
-                .ok_or(Refusal::Refused)?;
+                .ok_or(Refusal::Unavailable)?;
             if relation.scope != commonfabric_core_ir::plan::Scope::PerSpace
                 && self.world.partitions.get(source).map(Vec::as_slice)
                     != Some(self.session.partition())
             {
-                return Err(Refusal::Refused);
+                return Err(Refusal::Unavailable);
             }
             let membership = cfc::row_membership(self.world, source, self.labels)?;
             observation = cfc::join(self.labels, &observation, &membership)?;
-            let text = self.world.rows.get(source).ok_or(Refusal::Refused)?;
-            let source_value = text.fields.get(column).ok_or(Refusal::Refused)?;
+            let text = self.world.rows.get(source).ok_or(Refusal::Unavailable)?;
+            let source_value = text.fields.get(column).ok_or(Refusal::Unavailable)?;
             for label in [
                 &text.existence,
                 &source_value.label,
                 self.world
                     .field_labels
                     .get(&(source.relation, *column))
-                    .ok_or(Refusal::Refused)?,
+                    .ok_or(Refusal::Unavailable)?,
             ] {
                 observation = cfc::join(self.labels, &observation, label)?;
             }
@@ -170,9 +157,7 @@ impl Access<'_> {
         self.check(value)?;
         let mut remaining = vec![value];
         while let Some(item) = remaining.pop() {
-            if self.labels.can_write_ids(&item.label, ceiling) != Ok(true) {
-                return Err(Refusal::Refused);
-            }
+            Refusal::checked(self.labels.check_write(&item.label, ceiling)?)?;
             remaining.extend(item.children());
         }
         Ok(value.clone())

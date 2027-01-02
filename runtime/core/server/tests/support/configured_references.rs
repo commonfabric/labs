@@ -456,7 +456,7 @@ async fn a_chat_stays_readable_when_a_bound_team_is_removed() {
     room.remove(blues).await;
     assert_eq!(room.page(&["one", "Blues"]).await, [1, 0]);
     assert_eq!(room.export("names", &["one"]).await, [1]);
-    assert_eq!(room.try_open("one").await, Some(ReasonClass::Policy));
+    assert_eq!(room.try_open("one").await, Some(ReasonClass::NotFound));
     room.offer(first, "two", false).await;
     tab.follow("the chat", vec!["two", "Reds"]).await;
     let texts = ["one", "two", "Reds", "Blues"];
@@ -1347,7 +1347,7 @@ async fn an_offer_of_a_pattern_that_the_source_no_longer_has_gives_nothing() {
     let without = changed(&own.source, &[(OWN_OFFERS, NO_OFFERS)]);
     own.save(&without).await;
     assert_eq!(own.room.page(&["one", "Reds"]).await, [1, 0]);
-    assert_eq!(own.room.try_open("one").await, Some(ReasonClass::Policy));
+    assert_eq!(own.room.try_open("one").await, Some(ReasonClass::NotFound));
 }
 
 /// Two patterns that have only a view, a list that keeps chosen ones, and the
@@ -1638,7 +1638,10 @@ async fn an_offer_from_before_an_unfit_change_cannot_be_opened() {
     ];
     // Without its banner, or with it.
     let gone = ["entry#Banner", "entry#Reply"];
-    for (change, removed, shown) in [(renamed, &gone[..], 0), (another_input, &[], 1)] {
+    for (change, removed, shown, reason) in [
+        (renamed, &gone[..], 0, ReasonClass::NotFound),
+        (another_input, &[], 1, ReasonClass::Invalid),
+    ] {
         let mut room = Room::new().await;
         let installer = room.installer(room.teams).await;
         room.offer(installer, "one", false).await;
@@ -1646,7 +1649,7 @@ async fn an_offer_from_before_an_unfit_change_cannot_be_opened() {
         let mut lock = (room.installer.clone(), 1);
         assert!(room.save_without(&offers, &mut lock, removed).await);
         assert_eq!(room.page(&["one", "Reds"]).await, [1, shown]);
-        assert_eq!(room.try_open("one").await, Some(ReasonClass::Policy));
+        assert_eq!(room.try_open("one").await, Some(reason));
         room.offer(installer, "two", true).await;
         assert_eq!(room.page(&["one", "two", "Blues"]).await, [1; 3]);
         room.open("two").await;

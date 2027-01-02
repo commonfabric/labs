@@ -161,7 +161,7 @@ impl Reply<'_> {
             seq: 1,
             request_id: self.id,
             result,
-            outcome: outcome.map(Box::new),
+            outcome: outcome.map(|receipt| Box::new(receipt.into())),
         };
         // The socket can still append a tag, a length and a session number.
         let encode = |frame: &SourceMessage, options: &Options| {

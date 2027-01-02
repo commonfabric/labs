@@ -971,7 +971,7 @@ impl World {
             return Ok(None);
         };
         let label = labels.join_ids(&place, &value.label);
-        label.map(Some).map_err(|_| crate::Refusal::Refused)
+        label.map(Some).map_err(crate::Refusal::from)
     }
 
     /// The label of a field of a row, also where the field has no value. `None`
@@ -990,9 +990,7 @@ impl World {
         };
         let mut label = crate::cfc::row_membership(self, key, labels)?;
         for part in [&row.existence, declared] {
-            label = labels
-                .join_ids(&label, part)
-                .map_err(|_| crate::Refusal::Refused)?;
+            label = labels.join_ids(&label, part)?;
         }
         Ok(Some(label))
     }

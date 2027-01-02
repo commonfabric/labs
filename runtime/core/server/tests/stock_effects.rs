@@ -40,6 +40,7 @@ use commonfabric_core_server::{
         ViewWindow,
     },
 };
+use commonfabric_core_store::schema::outcome::Unsupported;
 use commonfabric_core_store::{
     binding::{SourceFiles, SourcePlan, Store},
     events::{PrincipalId, pending_internal},
@@ -1171,9 +1172,12 @@ async fn signed_branch_records_an_unsent_effect_and_dispatches_only_on_merge() {
 
 #[tokio::test]
 async fn signed_branch_merge_rechecks_the_recipient_before_committing_rows() {
-    timeout(LIMIT, branch_effect(Some(ReasonClass::Policy)))
-        .await
-        .unwrap();
+    timeout(
+        LIMIT,
+        branch_effect(Some(ReasonClass::Unsupported(Unsupported::Service))),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -1275,7 +1279,7 @@ async fn branch_effect(refusal: Option<ReasonClass>) {
         config["services"]["delivery"]["paid"] = json!(true);
         config["daily_limits"] = json!({"people": 0});
         fs::write(path, config.to_string()).unwrap();
-    } else if refusal == Some(ReasonClass::Policy) {
+    } else if refusal == Some(ReasonClass::Unsupported(Unsupported::Service)) {
         // Not everybody may read this space.
         let mut services = delivery(sink.listener.local_addr().unwrap(), false);
         services["delivery"]["recipient"] = json!("everyone");
@@ -1731,10 +1735,7 @@ export const Page"#,
         )
         .replace("tell:tell(s)", "tell:tell(s),lift:lift(s)");
     timeout(LIMIT * 2, async {
-        for (recipient, small) in [
-            ("deployment", None),
-            ("everyone", Some(ReasonClass::Policy)),
-        ] {
+        for (recipient, small) in [("deployment", None), ("everyone", Some(ReasonClass::Label))] {
             let mut mailer = Mailer::new(&source, recipient).await;
             let refused = |outcome: &Outcome| match outcome {
                 Outcome::Refused { reason } => Some(reason.class()),
