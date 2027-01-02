@@ -32,8 +32,11 @@ export interface Page {
 /** The model gets at most this many characters of a page. */
 export const GIVEN = 4000;
 
-/** A longer text is refused. */
-const LONGEST = 50_000;
+/**
+ * A longer text is not kept. An event holds 65,536 bytes, a press on "Save"
+ * sends the text about twice, and some scripts need three bytes for a character.
+ */
+export const LONGEST = 10_000;
 
 /** A longer summary is cut, because it would be no summary. */
 const SUMMARY = 500;
@@ -49,12 +52,15 @@ export function instructions(): string {
 
 /**
  * Removes characters that nobody can see but that a model reads, and those that
- * turn the direction of a line around. People and the model then get the same.
+ * turn the direction of a line around. Two joiners and the selector for emoji
+ * stay, because emoji and some scripts need them. So a little can still be
+ * hidden in a text, and what the model writes stays a claim.
  */
 function visible(text: string): string {
   return text
     .replace(
-      /[\r\u007f-\u009f\u00ad\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff\u{e0000}-\u{e01ef}]/gu,
+      // deno-lint-ignore no-control-regex
+      /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0e\ufeff\uffa0\ufff9-\ufffb\u{e0000}-\u{e0fff}]/gu,
       "",
     )
     .trim();
@@ -67,7 +73,7 @@ function oneLine(text: string, longest: number): string {
 }
 
 /** Cuts a text after the last whole word, if there is one. */
-function cut(text: string, longest: number): string {
+export function cut(text: string, longest: number): string {
   if (text.length <= longest) return text;
   // An emoji has two units, and the first one alone is no character.
   const last = text.charCodeAt(longest - 1);
@@ -106,10 +112,10 @@ export interface NewPage {
 
 /** Makes a row out of what was entered, or refuses it. */
 export function pageFrom(page: NewPage) {
-  const text = page.text.trim();
-  if (text.length > LONGEST) {
+  if (page.text.length > LONGEST) {
     throw new Error("This is too long. Paste the part that you want to read.");
   }
+  const text = page.text.trim();
   const start = cut(text, GIVEN);
   const given = visible(start);
   if (given === "") throw new Error("Paste the text of the page.");
@@ -133,7 +139,7 @@ export function pageFrom(page: NewPage) {
 export function explain(problem: string): string {
   switch (problem) {
     case "MissingService":
-      return "This server has no language model. The page is saved without a summary.";
+      return "This server has no language model. The page is saved.";
     case "Timeout":
       return "The model took too long to answer. The page is saved.";
     default:

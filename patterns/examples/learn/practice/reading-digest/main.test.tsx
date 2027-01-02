@@ -22,6 +22,8 @@ export const summarizes = test("keeps the summary of a page", (t) => {
       ask: true,
     }),
     ben.sees(digest.pages, [{ title: "Bread", waiting: true, summary: "" }]),
+    // The model gets the text and not the title.
+    ben.sees(digest.questions, [{ prompt: "Starch forms crystals." }]),
     wait(1),
     // The answer is one line, so it cannot look like other parts of the page.
     ben.sees(digest.pages, [{
@@ -77,8 +79,8 @@ export const survivesFailure =
       mock("model", { error: "Timeout" }),
       mock("model", { ok: "A summary" }),
       mock("model", { ok: "  \n " }),
-      ada.presses(button("Add “Why bread goes stale”")),
-      ada.lacks(button("Add “Why bread goes stale”")),
+      ada.presses(button("Add and summarize “Why bread goes stale”")),
+      ada.lacks(button("Add and summarize “Why bread goes stale”")),
       ada.sees(digest.pages, [{ waiting: true }]),
       wait(1),
       ada.sees(digest.pages, [{
@@ -131,12 +133,12 @@ export const strangeText = test("takes strange text only as text", (t) => {
     // Some of these characters are invisible, and one turns the line around.
     ada.sends(digest.add, {
       title: "Free\n\n\u202eSave and summarize",
-      text: "<b>Hi</b>\u200b\u{e0041}\r\n\r\nBye 👩‍👧",
+      text: "<b>Hi</b>\u200b\u{e0041}\u3164\ufe01\u0007\u2800\r\n\r\nBye 👩‍👧 ❤️",
       ask: false,
     }),
     ada.sees(digest.pages, [{
       title: "Free Save and summarize",
-      given: "<b>Hi</b>\n\nBye 👩‍👧",
+      given: "<b>Hi</b>\n\nBye 👩‍👧 ❤️",
     }]),
     ada.sends(digest.add, { title: "A", text: " ", ask: true })
       .refused("handler"),
@@ -176,15 +178,14 @@ export const longText = test("divides a long page", (t) => {
   const ada = t.owner("Ada");
   const long = LongPages({});
   return [
-    ada.sends(long.save, { word: " word", times: 2000 }),
-    ada.sends(long.save, { word: "🦊", times: 5000 }),
+    ada.sends(long.save, { word: " word", times: 1999 }),
+    ada.sends(long.save, { word: "🦊", times: 4999 }),
     // The cut falls between two words, and never inside an emoji.
     ada.sees(long.sizes, [
-      { title: 117, given: 3996, rest: 6005, summary: 497 },
-      { title: 120, given: 3999, rest: 6002, summary: 500 },
+      { title: 117, given: 3996, rest: 6000, summary: 497 },
+      { title: 120, given: 3999, rest: 6000, summary: 500 },
     ]),
-    ada.sends(long.save, { word: " word", times: 9999 }),
-    ada.sends(long.save, { word: " word", times: 10_000 }).refused("handler"),
+    ada.sends(long.save, { word: " word", times: 2000 }).refused("handler"),
   ];
 });
 

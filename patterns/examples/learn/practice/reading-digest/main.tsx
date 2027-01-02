@@ -23,10 +23,12 @@ import {
 } from "@commonfabric/pattern-language";
 import { PageText } from "./page-text.tsx";
 import {
+  cut,
   explain,
   GIVEN,
   hostOf,
   instructions,
+  LONGEST,
   type NewPage,
   type Page,
   pageFrom,
@@ -52,6 +54,9 @@ interface State {
   // What this tab has entered for the next page.
   title: PerSession<Default<string, "">>;
   text: PerSession<Default<string, "">>;
+
+  /** Whether this tab entered a longer text than a page can have. */
+  long: PerSession<Default<boolean, false>>;
 }
 
 const add = handler<NewPage, State>((page, s) => {
@@ -67,14 +72,17 @@ const save = handler<{ ask: boolean }, State>(({ ask }, s) => {
   );
   s.title = "";
   s.text = "";
+  s.long = false;
 });
 
 const enterTitle = handler<{ value: string }, State>(({ value }, s) => {
-  s.title = value;
+  s.title = value.slice(0, 200);
 });
 
+/** Keeps the beginning of a long text. The page says so below the field. */
 const enterText = handler<{ value: string }, State>(({ value }, s) => {
-  s.text = value;
+  s.text = cut(value, LONGEST);
+  s.long = value.length > LONGEST;
 });
 
 /** `attempt` is the last question that the page knew. A second press is late. */
@@ -87,7 +95,11 @@ const ask = handler<{ page: Page; attempt: number }, State>(
   },
 );
 
-/** No button sends this event. `once` does, when there is an answer. */
+/**
+ * No button sends this event. `once` does, when there is an answer. A writer can
+ * also send it with a program, so a reader trusts the writers of this space for
+ * "Written by the model".
+ */
 const takeAnswer = handler<
   { page: Page; attempt: number; answer: string; problem: string },
   State
@@ -140,11 +152,12 @@ export default pattern((s: PatternState<State>) => {
   // below only if no other constant stands in front of it.
   return {
     pages: s.pages,
-    // One question for each page that waits for an answer.
-    waiting: s.pages.map((page) => {
+    // One question for each page that waits for an answer, and what is sent.
+    questions: s.pages.map((page) => {
+      const prompt = page.waiting ? page.given : undefined;
       const answer = generateText({
         system: instructions(),
-        prompt: page.waiting ? page.given : undefined,
+        prompt,
         key: { of: page, attempt: page.attempt },
       });
       const event = answer.result !== undefined || answer.error !== undefined
@@ -155,7 +168,7 @@ export default pattern((s: PatternState<State>) => {
           problem: answer.error ?? "",
         }
         : undefined;
-      return once(take, event, page.attempt).pending;
+      return { prompt, pending: once(take, event, page.attempt).pending };
     }),
     add: add(s),
     ask: ask(s),
@@ -197,7 +210,7 @@ export default pattern((s: PatternState<State>) => {
                       <div style={rowStyle}>
                         <cf-button
                           variant="outline"
-                          aria-label={`Add “${sample.title}”`}
+                          aria-label={`Add and summarize “${sample.title}”`}
                           onClick={() =>
                             add(s)({
                               title: sample.title,
@@ -205,7 +218,7 @@ export default pattern((s: PatternState<State>) => {
                               ask: true,
                             })}
                         >
-                          Add this page
+                          Add and summarize
                         </cf-button>
                       </div>
                     )}
@@ -262,7 +275,6 @@ export default pattern((s: PatternState<State>) => {
                   <PageText
                     given={page.given}
                     rest={page.rest}
-                    asked={page.attempt > 0}
                   />
                 )}
                 <div style={rowStyle}>
@@ -321,6 +333,12 @@ export default pattern((s: PatternState<State>) => {
                 value={s.text}
                 oncf-input={enterText(s)}
               />
+              {s.long && (
+                <p role="status" style={mutedStyle}>
+                  This is too long. Only the first {s.text.length}{" "}
+                  characters are kept.
+                </p>
+              )}
               <div style={rowStyle}>
                 <cf-button
                   color="primary"
@@ -337,9 +355,10 @@ export default pattern((s: PatternState<State>) => {
                 </cf-button>
               </div>
               <p style={mutedStyle}>
-                For a summary, the model of this server gets the first {GIVEN}
+                For a summary, the model of this server gets at most the first
                 {" "}
-                characters of the text and the words below. It does not get the
+                {GIVEN}{" "}
+                characters of the text, and the words below. It does not get the
                 title, the address or your other pages. It can only answer with
                 text, and nothing here does what that text says.
               </p>
