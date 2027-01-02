@@ -7,95 +7,32 @@
  * places with it.
  *
  * New here: an element that can be dragged, a place where it can be dropped,
- * and buttons that do the same for people who do not drag.
+ * and buttons that do the same for people who do not drag. The dinners and their
+ * handlers are in `dinners.ts`.
  */
 
 import {
-  type Default,
-  handler,
   pattern,
   type PatternState,
-  type PerSession,
   TITLE,
   UI,
 } from "@commonfabric/pattern-language";
 
-type Evening =
-  | "Monday"
-  | "Tuesday"
-  | "Wednesday"
-  | "Thursday"
-  | "Friday"
-  | "Saturday"
-  | "Sunday";
-
-interface Dinner {
-  name: string;
-  picture: string;
-
-  /** The evening it is planned for, if any. */
-  evening?: Evening;
-}
-
-interface State {
-  dinners: Default<Dinner[], [
-    { name: "Lentil soup"; picture: "🍲"; evening: "Monday" },
-    { name: "Fish tacos"; picture: "🌮"; evening: "Wednesday" },
-    { name: "Homemade pizza"; picture: "🍕"; evening: "Friday" },
-    { name: "Mushroom risotto"; picture: "🍚" },
-    { name: "Green curry"; picture: "🍛" },
-    { name: "Spaghetti with tomatoes"; picture: "🍝" },
-    { name: "Omelette and salad"; picture: "🍳" },
-    { name: "Roast chicken"; picture: "🍗" },
-    { name: "Ramen with an egg"; picture: "🍜" },
-  ]>;
-
-  /** The dinner whose Move button was pressed in this tab. */
-  moving?: PerSession<Dinner>;
-}
+import {
+  add,
+  choose,
+  clearWeek,
+  type Evening,
+  plan,
+  remove,
+  type State,
+} from "./dinners.ts";
 
 /**
  * The kind of thing that is dragged. A place takes a drop only if its `accept`
  * names the same kind. The page shows this text beside the pointer.
  */
 const DINNER = "🍽️";
-
-/**
- * A drop and the buttons both end here, so they follow the same rules. Without
- * an evening, the dinner leaves the week.
- */
-const plan = handler<{ dinner: Dinner; evening?: Evening }, State>(
-  ({ dinner, evening }, s) => {
-    if (evening !== undefined) {
-      // The dinner that was there goes where the new one came from.
-      const other = s.dinners.find((row) => row.evening === evening);
-      if (other !== undefined) other.evening = dinner.evening;
-    }
-    dinner.evening = evening;
-    s.moving = undefined;
-  },
-);
-
-/** The Move button sends its dinner, and Cancel sends none. */
-const choose = handler<{ dinner?: Dinner }, State>(({ dinner }, s) => {
-  s.moving = dinner;
-});
-
-const add = handler<{ message: string }, State>(({ message }, s) => {
-  const name = message.trim();
-  if (name === "") throw new Error("Write the name of a dinner first.");
-  s.dinners.push({ name, picture: "🍽️" });
-});
-
-const remove = handler<{ dinner: Dinner }, State>(({ dinner }, s) => {
-  s.dinners.remove(dinner);
-  s.moving = undefined;
-});
-
-const clearWeek = handler<void, State>((_, s) => {
-  for (const dinner of s.dinners) dinner.evening = undefined;
-  s.moving = undefined;
-});
 
 const DAY =
   "display:flex;flex-direction:column;align-items:center;gap:0.5rem;height:100%;box-sizing:border-box;padding:0.75rem 0.375rem;text-align:center;background-color:var(--cf-theme-color-surface);border:1px solid var(--cf-theme-color-border);border-radius:var(--cf-theme-border-radius)";

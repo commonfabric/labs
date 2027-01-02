@@ -7,101 +7,37 @@
  *
  * New here: the server says who sent an event and who looks at the page, each
  * person appears with the name from their own profile (see `../people.ts`), and
- * the role of a person decides what they may change.
+ * the role of a person decides what they may change. What the page stores and its
+ * handlers are in `chores.ts`.
  */
 
 import {
-  type Default,
-  handler,
   myRole,
   pattern,
   type PatternState,
-  type PerSession,
-  type RequiresOwner,
   TITLE,
   UI,
 } from "@commonfabric/pattern-language";
 
-import { join, nameIn, nameOf, type People, pictureOf } from "../people.ts";
+import { join, nameIn, nameOf, pictureOf } from "../people.ts";
+import {
+  addChore,
+  chooseEvery,
+  finish,
+  removeChore,
+  type State,
+  undo,
+} from "./chores.ts";
 import { big, cardStyle, face, grow, heading, quiet } from "./styles.ts";
 import {
-  type Chore,
   dayOf,
   daysLeft,
   inDays,
   latest,
   rhythm,
-  type Turn,
   turnText,
   whoseTurn,
 } from "./turns.ts";
-
-/** `People` adds the list of people and the viewer's own profile. */
-interface State extends People {
-  chores: Default<Chore[], [
-    { title: "Wash the dishes"; icon: "🍽️"; every: 1 },
-    { title: "Feed the cat"; icon: "🐈"; every: 1 },
-    { title: "Take out the trash"; icon: "🗑️"; every: 3 },
-    { title: "Water the plants"; icon: "🪴"; every: 4 },
-    { title: "Clean the bathroom"; icon: "🛁"; every: 7 },
-  ]>;
-  turns: Default<Turn[], []>;
-  newEvery: PerSession<Default<number, 7>>;
-}
-
-/**
- * Records that the sender did a chore. `issuer` is the principal of whoever
- * sent the event. It comes from the server and not from the page, so nobody
- * can record a chore for somebody else.
- */
-const finish = handler<{ chore: Chore }, State>(
-  ({ chore }, s, { issuer, time, utcDay }) => {
-    if (!s.people.some((p) => p.principal === issuer)) {
-      throw new Error("Join the family first.");
-    }
-    if (!s.chores.includes(chore)) throw new Error("That chore is gone.");
-    const turns = s.turns.filter((t) => t.chore === chore);
-    if (daysLeft(chore, turns, utcDay) > 0) {
-      throw new Error("Somebody has just done that.");
-    }
-    s.turns.push({ chore, by: issuer, at: time });
-  },
-);
-
-/** Takes back the latest turn of a chore, if it was the sender's own. */
-const undo = handler<{ chore: Chore }, State>(({ chore }, s, { issuer }) => {
-  const last = latest(s.turns.filter((t) => t.chore === chore));
-  if (last === undefined) return;
-  if (last.by !== issuer) throw new Error("Somebody else did this one.");
-  s.turns.remove(last);
-});
-
-/**
- * Everybody who is let into a space gets a role there. An owner may do
- * everything, a writer may change what is shared, and a reader may look. The
- * server refuses shared changes by a reader without any code here. It refuses a
- * handler with `RequiresOwner` for everybody who is not an owner.
- */
-const addChore = handler<RequiresOwner<{ title: string }>, State>(
-  ({ title }, s) => {
-    const trimmed = title.trim();
-    if (trimmed === "") throw new Error("What is there to do?");
-    s.chores.push({ title: trimmed, icon: "🧹", every: s.newEvery });
-  },
-);
-
-const removeChore = handler<RequiresOwner<{ chore: Chore }>, State>(
-  ({ chore }, s) => {
-    for (const turn of s.turns.filter((t) => t.chore === chore)) {
-      s.turns.remove(turn);
-    }
-    s.chores.remove(chore);
-  },
-);
-
-const chooseEvery = handler<{ days: number }, State>(({ days }, s) => {
-  s.newEvery = days;
-});
 
 // `viewer` is the principal of whoever looks at the page.
 export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
