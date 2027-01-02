@@ -111,6 +111,8 @@ A name without a number is a practice pattern.
 | Store a value and change it with a button            | 01, 02                                                   |
 | Keep a value for one tab, or one for each person     | 03, 18                                                   |
 | Read a number, a price or a date that somebody types | 03, 15, 20                                               |
+| Check a number against the entries before and after  | `meter-readings`                                         |
+| Use a slider, or rank rows by how near they are      | `tasting-notes`                                          |
 | Refuse an action and say why                         | 05, 15                                                   |
 | Send a form with one field, or with several          | 06, 11                                                   |
 | Add, change, remove and group rows                   | 06, 07, 08                                               |
@@ -119,20 +121,27 @@ A name without a number is a practice pattern.
 | Link rows to each other                              | 10, 23                                                   |
 | Filter, sort or search                               | 08, 17                                                   |
 | Work with days and clocks                            | 09, 11, 13, 20                                           |
-| Use the day where the person lives, not the UTC day  | `medicines`, 40                                          |
+| Choose days on a calendar                            | `find-a-date`                                            |
+| Use the day where the person lives, not the UTC day  | `medicines`, `our-cat`, 40                               |
 | Show an example until the first real entry           | 12, 13                                                   |
+| Show examples whose days do not get old              | `keep-in-touch`, `job-hunt`                              |
 | Draw a picture or a chart from data                  | 01, 10, 12, 20                                           |
-| Let its writer or an owner remove an entry           | 36                                                       |
+| Let its writer or an owner remove an entry           | 36, `our-cat`                                            |
 | Undo a removal                                       | 11, 13                                                   |
+| Undo a change to a row                               | `car-care`                                               |
+| Open a link that somebody typed                      | `reading-digest`, `job-hunt`                             |
 | Drag and drop                                        | 14                                                       |
 | Show Markdown, or edit one text together             | 16, 17                                                   |
 | Import a file that another program wrote             | 19                                                       |
 | Show people by their own names                       | 21                                                       |
 | Give each person one vote                            | 22                                                       |
 | Let only one of two people take the last one         | `potluck`                                                |
+| Keep both entries when two people act at once        | `our-cat`                                                |
+| Take turns, and refuse a move that comes too late    | `four-in-a-row`                                          |
 | Keep answers closed until everybody has answered     | `quiz-night`, and `flat-hunt` for one secret in each row |
 | Count a yes only for the words that a person saw     | `house-rules`                                            |
 | Keep something from some of the people on a page     | 24, 36                                                   |
+| Keep something from one person on the same page      | `wish-list`                                              |
 | Keep a private note of each person on a shared row   | `choir`                                                  |
 | See who is here now                                  | 25                                                       |
 | Use a pattern inside another one                     | 26, 27, 29                                               |
@@ -140,6 +149,7 @@ A name without a number is a practice pattern.
 | Read the data of another instance                    | 30                                                       |
 | Ask a web service                                    | 31                                                       |
 | Use a language model, and check its answer           | 32, 33                                                   |
+| Go on when a model is slow, fails or answers oddly   | `interview-practice`                                     |
 | Do something once when a row meets a condition       | 34                                                       |
 | Let an agent work on the page                        | 35                                                       |
 | Ask an owner for approval                            | 37                                                       |

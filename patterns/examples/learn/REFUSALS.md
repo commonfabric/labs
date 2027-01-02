@@ -1,10 +1,10 @@
 # What the compiler refuses, and what to write instead
 
-Search this page for the text of a message. `bin/cf test DIRECTORY` prints the
-message after the file, the line and the column. It stops at the first refusal,
-so the next run can show another one. `deno check FILE` lists all errors of
-TypeScript at once, such as missing imports, but it accepts many sources that
-the compiler refuses.
+Read the first table before you write, and search this page for the text of a
+message after that. `bin/cf test DIRECTORY` prints the message after the file,
+the line and the column. It stops at the first refusal, so the next run can show
+another one. `deno check FILE` lists all errors of TypeScript at once, such as
+missing imports, but it accepts many sources that the compiler refuses.
 
 Words in capitals, such as `NAME`, stand for the changing part of a message. The
 compiler has its own words for types:
@@ -35,19 +35,382 @@ interface State {
 }
 ```
 
-The number after "Example" is a directory beside this page.
+The number after "Example" is a directory beside this page, and a name is a
+pattern in [practice](practice).
+
+## What refuses most first patterns
+
+| You write                                                       | Do this                                                                                                |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| a list of rows inside another list                              | See [A list inside a list](#a-list-inside-a-list). Plan for this before you write the page.            |
+| `align-content`, `list-style`, `font` or `outline` in a style   | Look at [what a style can hold](#a-style-cannot-hold-the-declaration-namevalue).                       |
+| `min`, `checked`, `key` or `autoFocus` on a native element      | See [`invalid attribute NAME`](#invalid-attribute-name).                                               |
+| an array, an object or a text in backticks at the top of a file | Put it into a function. See [Names from outside a function](#names-from-outside-a-function).           |
+| much content in each entry of a long list that you wrote out    | Store the entries as starting rows. See [`work budget exhausted`](#work-budget-exhausted).             |
+| an `interface` for something that you compute                   | Use `type`. An `interface` is a stored row. See [Storing data](#storing-data).                         |
+| a date, a list or a person in a starting row                    | See [Starting rows](#starting-rows).                                                                   |
+| `s.count < 3 && add(s)({ by: 1 })` in an event                  | Put the condition into the handler. See [Handlers and events](#handlers-and-events).                   |
+| a type imported from a file that imports from this one          | The message is `cyclic import`. Put shared types into a file that imports nothing.                     |
+| `rows.find(…)` or `text.includes(…)` in `sees`                  | See [`unsupported or ill-typed pure test expression`](#unsupported-or-ill-typed-pure-test-expression). |
+
+## Lists in the view
+
+### A list inside a list
+
+A list of rows inside another list cannot use the entry of the outer list: not
+in `filter`, not in its elements, and not in an event there. The message is
+``cannot capture `NAME` here because it is not a scalar literal``, and a `const`
+with the outer value does not help. A list that is written out in the source can
+use the outer entry. So can one value, such as the result of `find` or `length`.
+
+```text
+// Refused
+{s.boxes.map((box) => (
+  <section>
+    <h2>{box.title}</h2>
+    {s.donuts.filter((donut) => donut.box === box).map((donut) => (
+      <p>{donut.name}</p>
+    ))}
+  </section>
+))}
+```
+
+Four forms work. If the groups are fixed, store them as starting rows. Make one
+list for each group above the view, and choose among the lists by a field of the
+group. A test can press the buttons of the inner rows. Example
+[day-plan](practice/day-plan/main.tsx).
+
+```text
+// Works
+interface Tray { name: string }
+interface State {
+  trays: Default<Tray[], [{ name: "Left" }, { name: "Sold" }]>;
+  donuts: Default<Donut[], []>;
+}
+const sell = handler<{ donut: Donut }, State>(({ donut }) => {
+  donut.sold = true;
+});
+const sold = s.donuts.filter((donut) => donut.sold === true);
+const left = s.donuts.filter((donut) => donut.sold !== true);
+{s.trays.map((tray) => (
+  <section>
+    <h2>{tray.name}</h2>
+    {(tray.name === "Sold" ? sold : left).map((donut) => (
+      <button type="button" onClick={() => sell(s)({ donut })}>
+        Sell {donut.name}
+      </button>
+    ))}
+  </section>
+))}
+```
+
+If people can add groups, use a pattern for each group, and pass it the whole
+list. Example [moving-boxes](practice/moving-boxes/main.tsx).
+
+```text
+// Works
+interface BoxInput { box: Box; donuts: Donut[] }
+const BoxCard = pattern((p: PatternState<BoxInput>) => ({
+  [UI]: (
+    <section>
+      <h2>{p.box.title}</h2>
+      {p.donuts.filter((donut) => donut.box === p.box).map((donut) => (
+        <p>{donut.name}</p>
+      ))}
+    </section>
+  ),
+}));
+{s.boxes.map((box) => <BoxCard box={box} donuts={s.donuts} />)}
+```
+
+If names are enough, make one text with `join`. If a group has at most a few
+rows, write out their places:
+`[0, 1, 2].map((place) => {
+  const donut = …filter(…).at(place); … })`.
+
+```text
+// Works
+{s.boxes.map((box) => (
+  <p>
+    {box.title}: {s.donuts.filter((donut) => donut.box === box)
+      .map((donut) => donut.name).join(", ")}
+  </p>
+))}
+```
+
+### `unsupported list source`
+
+Also `expected collection`, for the result of `split`. Only a list of the state,
+also after `filter`, `toSorted` and `slice`, and an array literal can become
+elements. A list that a function returns cannot. Show it as one text, or write
+out the places if there is a largest number of entries. Or let a handler store
+rows, as 19 does.
+
+```text
+// Refused
+function words(text: string): string[] {
+  return text.split(" ");
+}
+<ul>{words(s.text).map((word) => <li>{word}</li>)}</ul>
+
+// Works
+<p style="white-space:pre-line">{s.text.split(" ").join("\n")}</p>
+
+// Works
+const words = s.text.split(" ");
+<ul>
+  {[0, 1, 2].map((place) => {
+    const word = words[place];
+    return word !== undefined && <li>{word}</li>;
+  })}
+</ul>
+```
+
+### `expected a list pipeline`
+
+The list is a field of a row, or of the answer of a model. Show it as one text,
+or give it to a pattern of its own. The message also comes for a list that is
+cut after a choice, `(s.open ? a : b).slice(0, 3).map(…)`. Cut both lists before
+the choice.
+
+```text
+// Refused
+interface Treat { name: string; tags: string[] }
+interface State { treats: Default<Treat[], []> }
+{s.treats.map((treat) => (
+  <div>{treat.tags.map((tag) => <i>{tag}</i>)}</div>
+))}
+
+// Works
+interface Treat { name: string; tags: string[] }
+interface State { treats: Default<Treat[], []> }
+{s.treats.map((treat) => <div>{treat.tags.join(", ")}</div>)}
+
+// Works
+interface Treat { name: string; tags: string[] }
+interface State { treats: Default<Treat[], []> }
+const Tags = pattern((p: PatternState<{ tags: string[] }>) => ({
+  [UI]: <div>{p.tags.map((tag) => <i>{tag}</i>)}</div>,
+}));
+{s.treats.map((treat) => <Tags tags={treat.tags} />)}
+```
+
+### `work budget exhausted`
+
+This is a limit on the work of the compiler, and not on the page. The place is
+always 1:1, and the file in the message is not the cause: it is the file that
+the compiler was reading when the work ran out, often one that you only import.
+
+Look for a list that is written out in the source. The compiler repeats the
+content of its callback for each entry, and a literal list in a literal list
+multiplies. It compiles the content once for a list of stored rows. So if the
+entries are fixed groups or days with buttons, store them as starting rows, as
+in [A list inside a list](#a-list-inside-a-list). Otherwise move what you
+compute for each entry into a function, or the content into a pattern that you
+use as an element. A test cannot press a button in such a pattern.
+
+```text
+// Works, and is refused with the content of nameAt in place of its call
+function nameAt(rows: readonly Donut[], day: number, place: number): string {
+  return rows.filter((d) => d.cents > day).at(place)?.name ?? "";
+}
+{[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20].map(
+  (day) => (
+    <p>
+      {[0, 1, 2, 3, 4, 5].map((place) => <i>{nameAt(s.donuts, day, place)}</i>)}
+    </p>
+  ),
+)}
+```
+
+### `write a string enum or tagged record union`
+
+Two sides of a condition have types that do not fit together. In a view this is
+often a list of examples beside the list of stored rows. Show them in two
+places. The message also comes for `&&` in an event, which is under
+[Handlers and events](#handlers-and-events), and for a `new Map(…)` without its
+types that holds rows.
+
+```text
+// Refused
+const shown = s.donuts.length === 0
+  ? [{ donut: undefined, cents: 150 }]
+  : s.donuts.map((donut) => ({ donut, cents: donut.cents }));
+<p>{shown.length}</p>
+
+// Works
+<div>
+  {s.donuts.length === 0 && <p>For example, a plain one for 150</p>}
+  {s.donuts.map((donut) => <p>{donut.name}: {donut.cents}</p>)}
+</div>
+```
+
+### Other messages about lists
+
+| Message                                                                                                                                                                     | Refused                                                                                                    | Write                                                                                  |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `A keyed JSX list needs row identity`                                                                                                                                       | `[1, 2, 3].filter((n) => n <= s.count).map(…)`                                                             | `[1, 2, 3].map((n) => n <= s.count && <i>{n}</i>)`. This also draws stars. Example 31. |
+| `a keyed JSX list has no index`                                                                                                                                             | `s.donuts.map((donut, index) => …)`                                                                        | `s.donuts.indexOf(donut) + 1`. Example 27.                                             |
+| `unsupported statement, use const, if, a call or a state assignment`, `use a conditional expression or a final callback return`, or `` Unsupported value type `Template` `` | `if (donut.sold) return null;` in the callback of a `map`                                                  | One `return` at the end: `return donut.sold !== true && <p>{donut.name}</p>;`          |
+| `` Unsupported value type `Template` ``                                                                                                                                     | a callback that returns another `map`                                                                      | Put an element around the inner `map`.                                                 |
+| `duplicate mounted child position`, or `missing child application site`                                                                                                     | a pattern as an element in a list that a condition chooses, `(s.open ? a : b).map((donut) => <Label … />)` | Write the elements in place, and compute their texts in functions.                     |
+
+## Styles and attributes
+
+### `` a style cannot hold the declaration `NAME:VALUE` ``
+
+These are refused. Most of them have another form that works:
+
+| Refused                                                                                 | Write                                                                                                                     |
+| --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `align-content`, `place-content`, `place-self`                                          | `align-items` and `justify-content`, or `align-items:start` in a grid                                                     |
+| `list-style:none`                                                                       | `<li style="display:block">`                                                                                              |
+| `font:inherit`                                                                          | `font-family:inherit;font-size:inherit`                                                                                   |
+| `outline`, `appearance`, `resize`, `accent-color`, `pointer-events`, `touch-action`     | nothing                                                                                                                   |
+| `border-top-width:6px`, `border-bottom-color:red`                                       | `border-top:6px solid`, `border-bottom:1px solid red`                                                                     |
+| `margin-inline`, `padding-inline`, `padding-block`, `flex-flow`, `columns`, `order`     | the single properties, such as `margin-left` and `flex-wrap`                                                              |
+| `grid-auto-flow`, `grid-auto-rows`, `grid-area`, `grid-template-areas`                  | `grid-template-columns`, `grid-column` and `grid-row`                                                                     |
+| `float`, `position:fixed`, `text-wrap`, `text-shadow`, `filter`, `animation`            | `flex`, `position:sticky`, or nothing                                                                                     |
+| `background:var(--cf-theme-color-surface)`, `background:none`, `background-image`       | `background-color:var(--cf-theme-color-surface)`. `background` takes only a hex color, `white`, `black` or `transparent`. |
+| `border-collapse`, `border-spacing`, `table-layout`                                     | a grid of `div`s                                                                                                          |
+| `fill`, `stroke`                                                                        | the attributes `fill` and `stroke` of the shape                                                                           |
+| `minmax(min(100%, 19rem), 1fr)`, `max()`, `clamp()`, `color-mix()`, `url()`, a gradient | `flex:1 1 19rem;min-width:0` in a wrapping flex. `calc()`, `rgb()` and `hsl()` work.                                      |
+| `var(--name, 1rem)`                                                                     | `var(--name)`                                                                                                             |
+| `font-variant-numeric:lining-nums`                                                      | `normal`, `tabular-nums` or `proportional-nums`                                                                           |
+
+A style can hold these properties, and variables of your own, such as
+`--gap:1rem`. `z-index` goes from -1000 to 1000. The list is in
+`runtime/core/verify/src/css.rs`.
+
+```text
+align-items align-self aspect-ratio background background-color border
+border-bottom border-color border-left border-radius border-right border-style
+border-top border-width bottom box-shadow box-sizing color column-gap contain
+cursor display flex flex-basis flex-direction flex-grow flex-shrink flex-wrap
+font-family font-size font-style font-variant-numeric font-weight gap
+grid-column grid-row grid-template-columns grid-template-rows height inset
+justify-content justify-items justify-self left letter-spacing line-height
+margin margin-bottom margin-left margin-right margin-top max-height max-width
+min-height min-width object-fit opacity overflow overflow-wrap overflow-x
+overflow-y padding padding-bottom padding-left padding-right padding-top
+place-items position right row-gap text-align text-decoration text-overflow
+text-transform top transform transform-origin transition user-select
+vertical-align visibility white-space width word-break z-index
+```
+
+### `invalid attribute style`
+
+The value is a condition between two texts. Put the condition into a text in
+backticks, or into a function that returns `string`. Example 07.
+
+```text
+// Refused
+<p style={s.open ? "color:green" : "color:red"}>Donuts</p>
+
+// Works
+<p style={`color:${s.open ? "green" : "red"}`}>Donuts</p>
+
+// Works
+function look(open: boolean): string {
+  return open ? "color:green" : "color:red";
+}
+<p style={look(s.open)}>Donuts</p>
+```
+
+### `invalid attribute NAME`
+
+The editor offers more attributes than the compiler takes. These work. The lists
+are in `runtime/core/compiler/src/types/jsx.rs` for all elements and in
+`table.rs` beside it for each `cf-` component.
+
+| Element                                           | Attributes                                                                                                                                                |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| every element except drawings                     | `id`, `class`, `className`, `title`, `role`, `slot`, `style`, `aria-label`, `aria-pressed`, `onClick`, `onInput`, `onChange`, `onSubmit`, `onPointerMove` |
+| elements without a hyphen, except drawings        | also `lang`, `dir`, the other `aria-` attributes, `onPointerDown`, `onPointerUp`                                                                          |
+| `input`, `button`, `textarea`, `select`, `option` | also `type`, `name`, `value`, `placeholder`, `disabled`                                                                                                   |
+| `textarea`                                        | also `rows`                                                                                                                                               |
+| `a`                                               | also `href`                                                                                                                                               |
+| `img`                                             | also `src` with a stored file, and `alt`                                                                                                                  |
+| `audio`, `video`                                  | also `src` with a stored file, and `controls`                                                                                                             |
+| `time`                                            | also `dateTime`                                                                                                                                           |
+| `progress`                                        | also `value`, `max`                                                                                                                                       |
+| `svg` and the shapes in it                        | `role`, `aria-label`, `aria-hidden`, and the attributes of the shape, such as `d`, `points`, `fill`, `stroke` and `transform`                             |
+
+So these are refused on native elements:
+
+- on every element: `key`, `hidden`, `tabIndex`, `draggable`, `inert`, `data-`
+  attributes other than those for a reviewed press, `onKeyDown`, `onBlur`,
+  `onFocus`, `onDoubleClick`
+- on fields: `htmlFor`, `checked`, `selected`, `multiple`, `min`, `max`, `step`,
+  `maxLength`, `inputMode`, `spellCheck`, `required`, `readOnly`, `pattern`,
+  `autoComplete`, `autoFocus`, `cols`
+- elsewhere: `target`, `rel` and `download` on `a`, `name` and `open` on
+  `details`, `colSpan` and `scope` in a table
+- in a drawing: `stroke-dasharray`, `stroke-miterlimit`, `pathLength` and
+  `style`, and with the messages `A drawing has no attribute NAME` and
+  `A drawing handles no events` also `id`, `class` and every event. Put these on
+  an element around the `svg`, and write dashes as pieces of the `d` of a
+  `path`.
+
+A `cf-input` takes `min`, `max`, `step`, `maxlength`, `inputmode` and
+`spellcheck`, in small letters. All but `spellcheck` are texts. A native
+checkbox cannot show its state. Example 06.
+
+```text
+// Works
+<cf-input
+  type="range"
+  aria-label="Donuts"
+  min="1"
+  max="12"
+  value={s.text}
+/>
+
+// Works
+const setOpen = handler<{ open: boolean }, State>(({ open }, s) => {
+  s.open = open;
+});
+<cf-checkbox
+  role="checkbox"
+  checked={s.open}
+  onClick={() => setOpen(s)({ open: !s.open })}
+>
+  Open
+</cf-checkbox>
+```
+
+`cf-select` is refused in every form, with `invalid attribute value`, `$value`
+or `items`. Use a native `select`. `cf-avatar` takes no `src`. Show an `img` if
+there is a picture. Example 21. `aria-pressed` on a `cf-` component takes a flag
+and not a text, or the message is `Enum is not assignable to Bool`. Example 02.
+
+### `unregistered component`
+
+The element does not exist for a pattern, such as `figure`, `dialog`, `dl` or
+`text` in a drawing. Use a `div` with a `role`. These exist. The list is at the
+end of `runtime/core/compiler/src/table.rs`, and the `cf-` components are above
+it.
+
+```text
+article aside blockquote div h1 h2 h3 h4 h5 h6 li nav ol p section span ul
+button form textarea img audio video input label a main header footer strong
+em b i code pre small br hr table thead tbody tr td th select option details
+summary time progress svg path circle rect line g ellipse polyline polygon
+```
 
 ## Names from outside a function
 
 ### ``cannot capture `NAME` here because it is not a scalar literal``
 
-This message has four causes. Look at where `NAME` is declared.
+This message has four causes. Its place is where `NAME` is used. Look at where
+`NAME` is declared.
 
-**At the top of a file.** Only a plain number, a flag or a text in quotation
-marks can be a constant there. An array, an object, a text in backticks, a
-negative number, a sum such as `24 * 3600` and a namespace (`import * as look`)
-are refused. An array with `as const` gives
-`expected an array or a constant key`.
+**At the top of a file,** also of a file that you import from. Only a plain
+number, a flag or a text in quotation marks can be a constant there. An array,
+an object, a text in backticks, a negative number, a sum such as `24 * 3600` and
+a namespace (`import * as look`) are refused. An array with `as const` gives
+`expected an array or a constant key`. Write the theme of a page in the
+attribute, `<cf-theme theme={{ … }}>`. Example 01.
 
 ```text
 // Refused
@@ -65,20 +428,6 @@ function flavor(n: number): string {
 <p>{flavor(s.count)}</p>
 ```
 
-The same holds for the theme of a page. Write the object in the attribute.
-Example 01.
-
-```text
-// Refused
-const TINT = { accentColor: { light: "#2a7fb8", dark: "#7cc4ee" } };
-<cf-theme theme={TINT}>Hi</cf-theme>
-
-// Works
-<cf-theme theme={{ accentColor: { light: "#2a7fb8", dark: "#7cc4ee" } }}>
-  Hi
-</cf-theme>
-```
-
 **The entry of a list around this list.** See
 [A list inside a list](#a-list-inside-a-list).
 
@@ -89,11 +438,6 @@ const TINT = { accentColor: { light: "#2a7fb8", dark: "#7cc4ee" } };
 Choose between two sorted lists. Example 08.
 
 ```text
-// Refused
-{s.donuts
-  .toSorted((a, b) => s.open ? a.cents - b.cents : b.cents - a.cents)
-  .map((donut) => <p>{donut.name}</p>)}
-
 // Works
 const sorted = s.open
   ? s.donuts.toSorted((a, b) => a.cents - b.cents)
@@ -146,39 +490,14 @@ const price = { cents: s.count };
 <p>{double(price)}</p>
 ```
 
-A `map` in a constant needs the result type on its callback, if the function
-takes an `interface`.
-
-```text
-// Refused
-interface Point { x: number; y: number }
-function width(points: readonly Point[]): number {
-  return points.reduce((most, point) => Math.max(most, point.x), 0);
-}
-const points = s.donuts.map((donut) => ({ x: donut.cents, y: 1 }));
-<p>{width(points)}</p>
-
-// Works
-interface Point { x: number; y: number }
-function width(points: readonly Point[]): number {
-  return points.reduce((most, point) => Math.max(most, point.x), 0);
-}
-const points = s.donuts.map((donut): Point => ({ x: donut.cents, y: 1 }));
-<p>{width(points)}</p>
-```
+If the type has to stay an `interface`, a `map` in a constant needs the type on
+its callback: `s.donuts.map((donut): Price => ({ cents: donut.cents }))`.
 
 A function that reads stored rows takes the interface of that list, or a `type`
 with the fields that it needs. A second interface with the same fields is
 refused.
 
 ```text
-// Refused
-interface Price { cents: number }
-function sum(prices: readonly Price[]): number {
-  return prices.reduce((all, price) => all + price.cents, 0);
-}
-<p>{sum(s.donuts)}</p>
-
 // Works
 type Price = { cents: number };
 function sum(prices: readonly Price[]): number {
@@ -190,12 +509,6 @@ function sum(prices: readonly Price[]): number {
 A function that changes the state takes `PatternState<State>`.
 
 ```text
-// Refused
-function close(state: State) {
-  state.open = false;
-}
-close(s);
-
 // Works
 function close(state: PatternState<State>) {
   state.open = false;
@@ -227,44 +540,6 @@ const choose = handler<{ value: string }, State>(({ value }, s) => {
 });
 ```
 
-### `An array of Enum is not assignable to a mutable array of Enum`
-
-A handler cannot assign a list of a union, not even an empty one. Neither of the
-two repairs that the message names helps. Store texts, or rows with one field.
-
-```text
-// Refused
-type Kind = "ring" | "filled";
-interface State { kinds: Default<Kind[], []> }
-const clear = handler<void, State>((_, s) => {
-  s.kinds = [];
-});
-
-// Works
-type Kind = "ring" | "filled";
-interface State { kinds: Default<string[], []> }
-const add = handler<{ kind: Kind }, State>(({ kind }, s) => {
-  s.kinds = [...s.kinds, kind];
-});
-```
-
-### `write one value`
-
-`moveBefore`, `insertBefore` and `insertAfter` are declared for a stored list,
-and the compiler takes none of them. It takes `push`, `remove` and `moveAfter`.
-
-```text
-// Refused
-const [first, second] = [s.donuts[0], s.donuts[1]];
-if (first === undefined || second === undefined) return;
-s.donuts.moveBefore(second, first);
-
-// Works
-const [first, second] = [s.donuts[0], s.donuts[1]];
-if (first === undefined || second === undefined) return;
-s.donuts.moveAfter(first, second);
-```
-
 ### `A record cannot be changed`
 
 In a handler that changes a stored row, this means that two lists of the state
@@ -292,6 +567,39 @@ const sell = handler<{ donut: Donut }, State>(({ donut }) => {
 });
 ```
 
+### `give each record a distinct literal tag`
+
+A field holds rows of several types. Use one field for each type.
+
+```text
+// Refused
+interface State {
+  boxes: Default<Box[], []>;
+  donuts: Default<Donut[], []>;
+  picked?: PerSession<Box | Donut>;
+}
+<p>{s.picked === undefined ? "Nothing" : "Something"}</p>
+
+// Works
+interface State {
+  boxes: Default<Box[], []>;
+  donuts: Default<Donut[], []>;
+  pickedBox?: PerSession<Box>;
+  pickedDonut?: PerSession<Donut>;
+}
+<p>{s.pickedBox === undefined ? "Nothing" : s.pickedBox.title}</p>
+```
+
+### Other messages about stored data
+
+| Message                                                         | Cause, and what to write                                                                                                                                                                   |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `` write a literal default or `[]` ``                           | A record cannot have a `Default`. Write `size?: Size`, and read `s.size ?? { wide: 2 }`.                                                                                                   |
+| `An array of Enum is not assignable to a mutable array of Enum` | A handler cannot assign a list of a union, not even an empty one, and the repairs in the message do not help. Store `string[]`, or rows with one field.                                    |
+| `write one value`                                               | The compiler takes `push`, `remove` and `moveAfter`, and not `moveBefore`, `insertBefore` or `insertAfter`.                                                                                |
+| `use named fields`                                              | `push` takes no spread. Write out the fields: `s.donuts.push({ name: old.name, cents: 0 })`.                                                                                               |
+| `Incompatible upgrade`, from `cf save`                          | A field got another type. One more text in a union counts too, also for a field of the tab with a default. Use `string` for a field whose values may grow, or add a field with a new name. |
+
 ## Starting rows
 
 A list can start with rows, as in
@@ -309,6 +617,9 @@ of such a list can have.
 | `Principal`, `InstanceRef` or `BlobRef`, also optional        | no                                                                             |
 | `string[]` with entries, as in `Default<string[], ["plain"]>` | no, the message is `write a tuple of literal records for a collection default` |
 | a field with a `Default`                                      | no, use an optional field                                                      |
+
+A starting row cannot hold "tomorrow". Store a number of days, and count it from
+today. Example [keep-in-touch](practice/keep-in-touch/main.tsx).
 
 ### `starting rows require a per-space collection of plain scalar fields`
 
@@ -339,501 +650,20 @@ interface State {
 The name in parentheses at the end of the message says more than its place,
 which is the whole pattern.
 
-| In parentheses         | Cause, and what to do                                                                                                                 |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `InvalidInputKind`     | A pattern with starting rows calls `once` or `agent`. Start with an empty list. Example 34.                                           |
-| `UndeclaredQueryInput` | A request uses the answer of another request. Store the first answer with `once`, and build the second request from the stored value. |
-| `InvalidBinding`       | A `cf-theme` with a `theme` stands inside a condition. Put the condition inside the `cf-theme`.                                       |
-| `InvalidEventBinding`  | A button for a reviewed press stands inside a condition. See [People and privacy](#people-and-privacy).                               |
-
-```text
-// Refused
-<div>
-  {s.open && <cf-theme theme={{ fontFamily: "serif" }}>Hi</cf-theme>}
-</div>
-
-// Works
-<cf-theme theme={{ fontFamily: "serif" }}>{s.open && <p>Hi</p>}</cf-theme>
-```
+| In parentheses         | Cause, and what to do                                                                                                                                                |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `InvalidBinding`       | A part gets a handler, and the type in its `Verb` leaves out a field of the event. Name every field, also the optional ones: `Verb<{ day: number; note?: string }>`. |
+| `InvalidBinding`       | A part has a `Verb` that names a row, `Verb<{ box: Box }>`, and no input with such a row. Give it `box: Box` or `boxes: Box[]` too.                                  |
+| `InvalidBinding`       | A `cf-theme` with a `theme` stands inside a condition. Put the condition inside the `cf-theme`.                                                                      |
+| `InvalidInputKind`     | A pattern with starting rows calls `once` or `agent`. Start with an empty list. Example 34.                                                                          |
+| `UndeclaredQueryInput` | A request uses the answer of another request. Store the first answer with `once`, and build the second request from the stored value.                                |
+| `InvalidEventBinding`  | A button for a reviewed press stands inside a condition. See [People and privacy](#people-and-privacy).                                                              |
 
 ### `declares starting rows, which only the entry pattern can do`
 
 Nothing can be imported from a file whose pattern has starting rows, not even a
 type. Move the state, its rows and the handlers to a file without a pattern.
 Both patterns can then use them. Examples 06 and 40.
-
-## Lists in the view
-
-### `unsupported list source`
-
-Also `expected collection`, for the result of `split`. Only some lists can
-become elements:
-
-- a list of the state, also after `filter`, `toSorted` and `slice`, and also
-  through a constant in the body of the pattern
-- an array literal, written in the view or in the body of the pattern
-
-A list that a function returns cannot.
-
-```text
-// Refused
-function words(text: string): string[] {
-  return text.split(" ");
-}
-<ul>{words(s.text).map((word) => <li>{word}</li>)}</ul>
-```
-
-Choose one of these. Example 19 stores rows.
-
-```text
-// Works: one text with line breaks
-<p style="white-space:pre-line">{s.text.split(" ").join("\n")}</p>
-
-// Works: a literal list of places, if there is a largest number of entries
-const words = s.text.split(" ");
-<ul>
-  {[0, 1, 2].map((place) => {
-    const word = words[place];
-    return word !== undefined && <li>{word}</li>;
-  })}
-</ul>
-
-// Works: rows that a handler stores
-interface Word { word: string }
-interface State { text: Default<string, "">; words: Default<Word[], []> }
-const read = handler<void, State>((_, s) => {
-  for (const old of s.words) s.words.remove(old);
-  for (const word of s.text.split(" ")) s.words.push({ word });
-});
-<ul>{s.words.map((row) => <li>{row.word}</li>)}</ul>
-```
-
-### `expected a list pipeline`
-
-The list is a field of something else: of a row, or of the answer of a model. It
-can be shown as one text. A list of texts in a row can also go to a pattern of
-its own.
-
-```text
-// Refused
-interface Treat { name: string; tags: string[] }
-interface State { treats: Default<Treat[], []> }
-{s.treats.map((treat) => (
-  <div>{treat.tags.map((tag) => <i>{tag}</i>)}</div>
-))}
-
-// Works
-interface Treat { name: string; tags: string[] }
-interface State { treats: Default<Treat[], []> }
-{s.treats.map((treat) => <div>{treat.tags.join(", ")}</div>)}
-
-// Works
-interface Treat { name: string; tags: string[] }
-interface State { treats: Default<Treat[], []> }
-const Tags = pattern((p: PatternState<{ tags: string[] }>) => ({
-  [UI]: <div>{p.tags.map((tag) => <i>{tag}</i>)}</div>,
-}));
-{s.treats.map((treat) => <Tags tags={treat.tags} />)}
-```
-
-### `A keyed JSX list needs row identity`
-
-An array literal cannot be filtered or sorted in a view. Put the condition
-inside the `map`. This also draws a number of equal things, such as stars.
-Example 31.
-
-```text
-// Refused
-{[1, 2, 3, 4, 5].filter((n) => n <= s.count).map((n) => <i>{n}</i>)}
-
-// Works
-{[1, 2, 3, 4, 5].map((n) => n <= s.count && <i>{n}</i>)}
-```
-
-### `a keyed JSX list has no index`
-
-Ask the list for the place of the row. Example 27.
-
-```text
-// Refused
-{s.donuts.map((donut, index) => <p>{index + 1} {donut.name}</p>)}
-
-// Works
-{s.donuts.map((donut) => <p>{s.donuts.indexOf(donut) + 1} {donut.name}</p>)}
-```
-
-### `unsupported statement, use const, if, a call or a state assignment`
-
-Also `` Unsupported value type `Template` ``. The callback of a `map` in a view
-has one `return`, at its end. Return a condition. In a function outside of the
-view, the same mistake gives
-`use a conditional expression or a final callback return`.
-
-```text
-// Refused
-{s.donuts.map((donut) => {
-  if (donut.sold) return null;
-  return <p>{donut.name}</p>;
-})}
-
-// Works
-{s.donuts.map((donut) => donut.sold !== true && <p>{donut.name}</p>)}
-```
-
-### `write a string enum or tagged record union`
-
-Two sides of a condition have types that do not fit together. In a view this is
-often a list of examples beside the list of stored rows. Show them in two
-places. Two other causes are a condition around the call in an event, which is
-under [Handlers and events](#handlers-and-events), and `new Map(…)` without its
-types, which is under [Other messages](#other-messages).
-
-```text
-// Refused
-const shown = s.donuts.length === 0
-  ? [{ donut: undefined, cents: 150 }]
-  : s.donuts.map((donut) => ({ donut, cents: donut.cents }));
-<p>{shown.length}</p>
-
-// Works
-<div>
-  {s.donuts.length === 0 && <p>For example, a plain one for 150</p>}
-  {s.donuts.map((donut) => <p>{donut.name}: {donut.cents}</p>)}
-</div>
-```
-
-### `work budget exhausted`
-
-This is a limit on the work of the compiler, and not on the page. The place is
-always 1:1, and the file in the message is not the cause: it is the file that
-the compiler was reading when the work ran out, often one that you only import.
-
-Look for a list that is written out in the source. The compiler repeats the
-content of its callback for each entry, and a literal list in a literal list
-multiplies. It compiles the content once for a list of stored rows. So if the
-entries are fixed groups with buttons, store the groups as starting rows, as in
-[A list inside a list](#a-list-inside-a-list). Otherwise move the content into a
-function, or into a pattern that you use as an element. A test cannot press a
-button in such a pattern.
-
-```text
-// Refused
-{[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20].map(
-  (day) => (
-    <p>
-      {[0, 1, 2, 3, 4, 5].map((place) => (
-        <i>{s.donuts.filter((d) => d.cents > day).at(place)?.name ?? ""}</i>
-      ))}
-    </p>
-  ),
-)}
-
-// Works
-function nameAt(rows: readonly Donut[], day: number, place: number): string {
-  return rows.filter((d) => d.cents > day).at(place)?.name ?? "";
-}
-{[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20].map(
-  (day) => (
-    <p>
-      {[0, 1, 2, 3, 4, 5].map((place) => <i>{nameAt(s.donuts, day, place)}</i>)}
-    </p>
-  ),
-)}
-```
-
-### A list inside a list
-
-A list of rows inside another list cannot use the entry of the outer list: not
-in `filter`, not in its elements, and not in an event there. The message is
-``cannot capture `NAME` here because it is not a scalar literal``, and a `const`
-with the outer value does not help. A list that is written out in the source can
-use the outer entry. So can one value, such as the result of `find` or `length`.
-
-```text
-// Refused
-{s.boxes.map((box) => (
-  <section>
-    <h2>{box.title}</h2>
-    {s.donuts.filter((donut) => donut.box === box).map((donut) => (
-      <p>{donut.name}</p>
-    ))}
-  </section>
-))}
-```
-
-Five forms work. If the groups are fixed, store them as starting rows. Make one
-list for each group above the view, and choose among the lists by a field of the
-group. A test can press the buttons of the inner rows. Practice pattern
-[day-plan](practice/day-plan/main.tsx).
-
-```text
-// Works
-interface Tray { name: string }
-interface State {
-  trays: Default<Tray[], [{ name: "Left" }, { name: "Sold" }]>;
-  donuts: Default<Donut[], []>;
-}
-const sell = handler<{ donut: Donut }, State>(({ donut }) => {
-  donut.sold = true;
-});
-const sold = s.donuts.filter((donut) => donut.sold === true);
-const left = s.donuts.filter((donut) => donut.sold !== true);
-{s.trays.map((tray) => (
-  <section>
-    <h2>{tray.name}</h2>
-    {(tray.name === "Sold" ? sold : left).map((donut) => (
-      <button type="button" onClick={() => sell(s)({ donut })}>
-        Sell {donut.name}
-      </button>
-    ))}
-  </section>
-))}
-```
-
-The same choice works in a list that is written out, `["Left", "Sold"].map(…)`.
-Use that only for a few groups with little in them, because the compiler repeats
-the content for each group.
-
-If people can add groups, use a pattern for each group, and pass it the whole
-list. Practice pattern [moving-boxes](practice/moving-boxes/main.tsx).
-
-```text
-// Works
-interface BoxInput { box: Box; donuts: Donut[] }
-const BoxCard = pattern((p: PatternState<BoxInput>) => ({
-  [UI]: (
-    <section>
-      <h2>{p.box.title}</h2>
-      {p.donuts.filter((donut) => donut.box === p.box).map((donut) => (
-        <p>{donut.name}</p>
-      ))}
-    </section>
-  ),
-}));
-{s.boxes.map((box) => <BoxCard box={box} donuts={s.donuts} />)}
-```
-
-If names are enough, make one text. If a group has at most a few rows, write out
-their places.
-
-```text
-// Works
-{s.boxes.map((box) => (
-  <p>
-    {box.title}: {s.donuts.filter((donut) => donut.box === box)
-      .map((donut) => donut.name).join(", ")}
-  </p>
-))}
-
-// Works
-{s.boxes.map((box) => (
-  <section>
-    <h2>{box.title}</h2>
-    {[0, 1, 2].map((place) => {
-      const donut = s.donuts.filter((donut) => donut.box === box).at(place);
-      return donut !== undefined && <p>{donut.name}</p>;
-    })}
-  </section>
-))}
-```
-
-### `duplicate mounted child position`
-
-Also `missing child application site`. A pattern stands as an element in a list
-that a condition chooses, `(tray === "Sold" ? sold : left).map(…)`. The first
-message comes inside a list that is written out, the second one elsewhere. Write
-the elements in place, and compute their texts in functions.
-
-```text
-// Refused
-const Label = pattern((p: PatternState<{ name: string }>) => ({
-  [UI]: <b>{p.name}</b>,
-}));
-const sold = s.donuts.filter((donut) => donut.sold === true);
-const left = s.donuts.filter((donut) => donut.sold !== true);
-{["Left", "Sold"].map((tray) => (
-  <section>
-    {(tray === "Sold" ? sold : left).map((donut) => <Label name={donut.name} />)}
-  </section>
-))}
-
-// Works
-const sold = s.donuts.filter((donut) => donut.sold === true);
-const left = s.donuts.filter((donut) => donut.sold !== true);
-{["Left", "Sold"].map((tray) => (
-  <section>
-    {(tray === "Sold" ? sold : left).map((donut) => <b>{donut.name}</b>)}
-  </section>
-))}
-```
-
-## Styles and attributes
-
-### `` a style cannot hold the declaration `NAME:VALUE` ``
-
-A style can hold these properties. The list is in
-`runtime/core/verify/src/css.rs`.
-
-```text
-align-items align-self aspect-ratio background background-color border
-border-bottom border-color border-left border-radius border-right border-style
-border-top border-width bottom box-shadow box-sizing color column-gap contain
-cursor display flex flex-basis flex-direction flex-grow flex-shrink flex-wrap
-font-family font-size font-style font-variant-numeric font-weight gap
-grid-column grid-row grid-template-columns grid-template-rows height inset
-justify-content justify-items justify-self left letter-spacing line-height
-margin margin-bottom margin-left margin-right margin-top max-height max-width
-min-height min-width object-fit opacity overflow overflow-wrap overflow-x
-overflow-y padding padding-bottom padding-left padding-right padding-top
-place-items position right row-gap text-align text-decoration text-overflow
-text-transform top transform transform-origin transition user-select
-vertical-align visibility white-space width word-break z-index
-```
-
-It can also set variables of your own, such as `--gap:1rem`. Some values are
-limited:
-
-- `background` takes only a hex color, `white`, `black` or `transparent`. Use
-  `background-color` for a variable.
-- There is no `url()`, no gradient, and no `min()`, `max()`, `clamp()` or
-  `color-mix()`. `calc()`, `rgb()` and `hsl()` work.
-- `var(--name)` takes no second value.
-- `position` is `static`, `relative`, `absolute` or `sticky`.
-- `z-index` goes from -1000 to 1000.
-
-| Refused                                    | Works                                            |
-| ------------------------------------------ | ------------------------------------------------ |
-| `list-style:none`                          | `<li style="display:block">`                     |
-| `font:inherit`                             | `font-family:inherit;font-size:inherit`          |
-| `border-top-width:6px`                     | `border-top:6px solid`                           |
-| `background:var(--cf-theme-color-surface)` | `background-color:var(--cf-theme-color-surface)` |
-| `minmax(min(100%, 19rem), 1fr)`            | `flex:1 1 19rem;min-width:0` in a wrapping flex  |
-
-```text
-// Refused
-<ul style="list-style:none"><li>Plain</li></ul>
-
-// Works
-<ul style="padding:0"><li style="display:block">Plain</li></ul>
-
-// Works
-<div style="display:flex;flex-wrap:wrap;gap:1rem">
-  <p style="flex:1 1 19rem;min-width:0">Plain</p>
-</div>
-```
-
-### `invalid attribute style`
-
-The value is a condition between two texts. Put the condition into a function
-that returns `string`, or into a text in backticks. Example 07.
-
-```text
-// Refused
-<p style={s.open ? "color:green" : "color:red"}>Donuts</p>
-
-// Works
-function look(open: boolean): string {
-  return open ? "color:green" : "color:red";
-}
-<p style={look(s.open)}>Donuts</p>
-
-// Works
-<p style={`color:${s.open ? "green" : "red"}`}>Donuts</p>
-```
-
-### `invalid attribute NAME`
-
-The editor offers more attributes than the compiler takes. These work. The lists
-are in `runtime/core/compiler/src/types/jsx.rs` for all elements and in
-`table.rs` beside it for each `cf-` component.
-
-| Element                                           | Attributes                                                                                                                                                |
-| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| every element except drawings                     | `id`, `class`, `className`, `title`, `role`, `slot`, `style`, `aria-label`, `aria-pressed`, `onClick`, `onInput`, `onChange`, `onSubmit`, `onPointerMove` |
-| elements without a hyphen, except drawings        | also `lang`, `dir`, the other `aria-` attributes, `onPointerDown`, `onPointerUp`                                                                          |
-| `input`, `button`, `textarea`, `select`, `option` | also `type`, `name`, `value`, `placeholder`, `disabled`                                                                                                   |
-| `textarea`                                        | also `rows`                                                                                                                                               |
-| `a`                                               | also `href`                                                                                                                                               |
-| `img`                                             | also `src` with a stored file, and `alt`                                                                                                                  |
-| `audio`, `video`                                  | also `src` with a stored file, and `controls`                                                                                                             |
-| `time`                                            | also `dateTime`                                                                                                                                           |
-| `progress`                                        | also `value`, `max`                                                                                                                                       |
-| `svg` and the shapes in it                        | `role`, `aria-label`, `aria-hidden`, and the attributes of the shape, such as `d`, `points`, `fill`, `stroke` and `transform`                             |
-
-So `key`, `htmlFor`, `hidden`, `target`, `tabIndex`, `checked`, `selected`,
-`min`, `max`, `step`, `maxLength`, `inputMode`, `spellCheck`, `onKeyDown` and
-`onBlur` are refused on native elements. A `cf-input` takes `min`, `max`,
-`step`, `maxlength`, `inputmode` and `spellcheck`, in small letters. All but
-`spellcheck` are texts.
-
-```text
-// Refused
-<input type="range" aria-label="Donuts" min="1" max="12" value={s.text} />
-
-// Works
-<cf-input
-  type="range"
-  aria-label="Donuts"
-  min="1"
-  max="12"
-  value={s.text}
-/>
-```
-
-A native checkbox cannot show its state. Example 06.
-
-```text
-// Refused
-<input type="checkbox" aria-label="Open" checked={s.open} />
-
-// Works
-const setOpen = handler<{ open: boolean }, State>(({ open }, s) => {
-  s.open = open;
-});
-<cf-checkbox
-  role="checkbox"
-  checked={s.open}
-  onClick={() => setOpen(s)({ open: !s.open })}
->
-  Open
-</cf-checkbox>
-```
-
-`cf-select` is refused in every form, with `invalid attribute value`, `$value`
-or `items`. Use a native `select`. `cf-avatar` takes no `src`. Show an `img` if
-there is a picture. Example 21.
-
-### `Enum is not assignable to Bool`
-
-`aria-pressed` on a `cf-` component takes a flag and not a text. Example 02.
-
-```text
-// Refused
-<cf-button aria-pressed={s.open ? "true" : "false"}>Open</cf-button>
-
-// Works
-<cf-button aria-pressed={s.open}>Open</cf-button>
-```
-
-### `unregistered component`
-
-The element does not exist for a pattern. These do. The list is at the end of
-`runtime/core/compiler/src/table.rs`, and the `cf-` components are above it.
-
-```text
-article aside blockquote div h1 h2 h3 h4 h5 h6 li nav ol p section span ul
-button form textarea img audio video input label a main header footer strong
-em b i code pre small br hr table thead tbody tr td th select option details
-summary time progress svg path circle rect line g ellipse polyline polygon
-```
-
-```text
-// Refused
-<figure>Plain</figure>
-
-// Works
-<div role="figure" aria-label="Plain">Plain</div>
-```
 
 ## Handlers and events
 
@@ -842,17 +672,9 @@ summary time progress svg path circle rect line g ellipse polyline polygon
 Also `write a string enum or tagged record union`, for `&&`. The arrow of an
 event is one call of one handler. Put the condition into the handler, or around
 the control. To choose between two handlers, put the condition outside of the
-arrow.
+arrows.
 
 ```text
-// Refused
-const add = handler<{ by: number }, State>(({ by }, s) => {
-  s.count += by;
-});
-<button type="button" onClick={() => s.count < 3 && add(s)({ by: 1 })}>
-  Add
-</button>
-
 // Refused
 const add = handler<{ by: number }, State>(({ by }, s) => {
   s.count += by;
@@ -879,34 +701,27 @@ const add = handler<{ by: number }, State>(({ by }, s) => {
 </button>
 
 // Works
-const open = handler<void, State>((_, s) => {
-  s.open = true;
+const add = handler<{ by: number }, State>(({ by }, s) => {
+  s.count += by;
 });
-const close = handler<void, State>((_, s) => {
-  s.open = false;
+const empty = handler<void, State>((_, s) => {
+  s.count = 0;
 });
-<button type="button" onClick={s.open ? close(s) : open(s)}>Door</button>
-```
-
-### `throw an Error with a literal message`
-
-The message of a refusal is one fixed text in quotation marks. A text in
-backticks with a value and a constant are refused. Show the number on the page
-instead. Example 05.
-
-```text
-// Refused
-if (s.count > 2) throw new Error(`Only ${s.count} are left.`);
-
-// Works
-if (s.count > 2) throw new Error("Not enough donuts are left.");
+<button
+  type="button"
+  onClick={s.count < 3 ? () => add(s)({ by: 1 }) : empty(s)}
+>
+  Add
+</button>
 ```
 
 ### `the event sends no value`
 
 A `cf-input` and a `cf-textarea` have their own events. `oncf-input` runs while
 somebody types, and `oncf-change` when they are done. A native `input` has
-`onInput` and `onChange`. Example 16.
+`onInput` and `onChange`. Example 16. `the event sends no target` has a related
+cause: the value is in the event itself. Write `e.value`, and not
+`e.target.value`.
 
 ```text
 // Refused
@@ -922,20 +737,7 @@ const type = handler<{ value: string }, State>(({ value }, s) => {
 <cf-input aria-label="Name" value={s.text} oncf-input={type(s)} />
 ```
 
-`the event sends no target` has a related cause: the value is in the event
-itself. Write `e.value`, and not `e.target.value`.
-
 ```text
-// Refused
-const type = handler<{ value: string }, State>(({ value }, s) => {
-  s.text = value;
-});
-<input
-  aria-label="Name"
-  value={s.text}
-  onInput={(e) => type(s)({ value: e.target.value })}
-/>
-
 // Works
 const type = handler<{ value: string }, State>(({ value }, s) => {
   s.text = value;
@@ -968,6 +770,14 @@ const sell = handler<{ donut: Donut }, State>(({ donut }) => {
   <button type="button" onClick={() => sell(s)({ donut })}>Sell</button>
 ))}
 ```
+
+### Other messages about handlers
+
+| Message                                         | What to write                                                                                                                                    |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `throw an Error with a literal message`         | One fixed text in quotation marks. A text in backticks with a value and a constant are refused. Show the number on the page instead. Example 05. |
+| `use a record literal for the event`            | Write the fields in the call, `save(s)({ text: "Plain" })`, and not a constant that holds them.                                                  |
+| `A function outside a handler cannot add a row` | Declare the function inside the handler, as an arrow function in a `const`.                                                                      |
 
 ## Functions
 
@@ -1030,23 +840,6 @@ of the library of JavaScript. The methods that exist are in
 | `encodeURIComponent(text)`   | `new TextEncoder().encode(text).toHex().replace(/(..)/g, "%$1")` |
 | `new Date()`                 | `Temporal`. See [Dates](#dates).                                 |
 
-```text
-// Refused
-<p>{s.donuts.toSorted((a, b) => a.name.localeCompare(b.name)).length}</p>
-
-// Works
-<p>
-  {s.donuts.toSorted((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
-    .length}
-</p>
-
-// Works
-function encoded(text: string): string {
-  return new TextEncoder().encode(text).toHex().replace(/(..)/g, "%$1");
-}
-<p>{encoded(s.text)}</p>
-```
-
 ### `A view or derived value cannot call a function that writes state`
 
 The function may not write any state. This also comes if it changes a field of a
@@ -1054,28 +847,10 @@ record that it made itself. Put a new record in its place.
 
 ```text
 // Refused
-function spans(text: string): number {
-  const marks: { end: number }[] = [];
-  for (const letter of text) {
-    const last = marks.at(-1);
-    if (last !== undefined) last.end = letter.length;
-    else marks.push({ end: 0 });
-  }
-  return marks.length;
-}
-<p>{spans(s.text)}</p>
+if (last !== undefined) last.end = letter.length;
 
 // Works
-function spans(text: string): number {
-  const marks: { end: number }[] = [];
-  for (const letter of text) {
-    const last = marks.at(-1);
-    if (last !== undefined) marks[marks.length - 1] = { end: letter.length };
-    else marks.push({ end: 0 });
-  }
-  return marks.length;
-}
-<p>{spans(s.text)}</p>
+if (last !== undefined) marks[marks.length - 1] = { end: letter.length };
 ```
 
 ### `unknown field NAME`
@@ -1086,76 +861,41 @@ that has the field.
 
 ```text
 // Refused
-type Typed =
-  | { kind: "price"; cents: number }
-  | { kind: "bad" }
-  | { kind: "no" };
-function read(text: string): Typed {
-  if (text === "") return { kind: "no" };
-  const cents = Number.parseInt(text, 10);
-  return Number.isNaN(cents) ? { kind: "bad" } : { kind: "price", cents };
-}
-const typed = read(s.text);
-if (typed.kind === "no") return;
 if (typed.kind === "bad" || typed.cents === 0) return;
 s.count = typed.cents;
 
 // Works
-type Typed =
-  | { kind: "price"; cents: number }
-  | { kind: "bad" }
-  | { kind: "no" };
-function read(text: string): Typed {
-  if (text === "") return { kind: "no" };
-  const cents = Number.parseInt(text, 10);
-  return Number.isNaN(cents) ? { kind: "bad" } : { kind: "price", cents };
-}
-const typed = read(s.text);
 if (typed.kind !== "price" || typed.cents === 0) return;
 s.count = typed.cents;
 ```
 
-### `invalid scalar conversion`
+### Other messages about functions
 
-`String(…)` takes one kind of value. Decide about the absent number first.
-
-```text
-// Refused
-interface State { cents?: number }
-<input aria-label="Price" value={String(s.cents ?? "")} />
-
-// Works
-interface State { cents?: number }
-const cents = s.cents;
-<input aria-label="Price" value={cents === undefined ? "" : String(cents)} />
-```
+| Message                                              | Cause, and what to write                                                                                                                                                                                                            |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `invalid scalar conversion`                          | `String(…)` and `Number(…)` take one kind of value. Decide about the absent one first: `cents === undefined ? "" : String(cents)`, or `Number(parts[0] ?? "")`.                                                                     |
+| `Map and Set must stay in the function`              | A function cannot return a `Map`. Make it in the body of the pattern, or write a function that answers the question for one row. Example 23.                                                                                        |
+| `Enum is not assignable to Number`, for `sizes[key]` | A field cannot be read by a name that a union holds. Use `key === "small" ? sizes.small : sizes.large`, or a `switch`.                                                                                                              |
+| `cyclic import`                                      | Two files import from each other. An `import type` counts too, which `deno check` accepts. Put shared types into a file that imports nothing. A type with `typeof save`, for a reviewed press, belongs in the file of that handler. |
+| `call a resolved helper`                             | The line computes something and does not use it. Store the result or return it.                                                                                                                                                     |
+| `write Map<K,V> or Set<T> type arguments`            | Name the types, `new Map<string, number>(…)`.                                                                                                                                                                                       |
+| `expected an array`, for a loop through a `Set`      | `for (const name of [...names])`                                                                                                                                                                                                    |
+| `unsupported type NAME; write a concrete type`       | Import the type.                                                                                                                                                                                                                    |
+| `` outside bundle `../NAME` ``                       | A file outside the directory of the pattern. Copy it beside the pattern, or name a directory around both with `--root DIR`.                                                                                                         |
 
 ## Dates
 
 A handler reads `context.time`, in seconds, or `context.utcDay`. A view gets
 `utcDay` as its second argument. Both are in UTC, so in the evening in America
 the day is already tomorrow's. Example 09 has the function that turns `utcDay`
-into a date. Compare dates with `equals` and `Temporal.PlainDate.compare`.
-Example 11.
+into a date. Example [medicines](practice/medicines/main.tsx) has the day where
+the person lives.
 
-### `String is not assignable to PlainDate`
-
-A date field sends a text. Turn it into a date in the handler. Leave out the
-empty text, which is not a date and would refuse the event. Example 09.
-
-```text
-// Refused
-interface State { day?: Temporal.PlainDate }
-const choose = handler<{ value: string }, State>(({ value }, s) => {
-  s.day = value;
-});
-
-// Works
-interface State { day?: Temporal.PlainDate }
-const choose = handler<{ value: string }, State>(({ value }, s) => {
-  if (value !== "") s.day = Temporal.PlainDate.from(value);
-});
-```
+| Message                                                 | What to write                                                                                                                                             |
+| ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `String is not assignable to PlainDate`                 | A date field sends a text: `if (value !== "") s.day = Temporal.PlainDate.from(value);`. The empty text is no date and would refuse the event. Example 09. |
+| `` `===` cannot use two values of Temporal.PlainDate `` | `day.equals(other)`, or `Temporal.PlainDate.compare(day, other) < 0` for before. Example 11.                                                              |
+| ``Temporal has no `Now` in a pattern``                  | `context.time` or `context.utcDay`                                                                                                                        |
 
 ## Patterns used inside a pattern
 
@@ -1188,14 +928,6 @@ const first = Label({ name: "Plain" });
 const second = Label({ name: "Glazed" });
 <p>{first[UI]}{second[UI]}</p>
 ```
-
-### `unresolved value declaration`
-
-A handler cannot call a pattern that has no name, as in
-`export default pattern(…)`. Write `export const Label = pattern(…)` and import
-it with `import { Label }`. A file with two patterns and a test needs a default
-too, or the message is `export the entry pattern as default`. Add
-`export default Label;`. Example 26.
 
 ### `a view passes a stored collection here`
 
@@ -1246,6 +978,15 @@ the handler. While the pattern is only an element of a page, this can compile,
 and the message comes when a test makes an instance of it. Keep types and
 functions in one file, and the handlers that use them in another.
 
+### `unresolved value declaration` and `export the entry pattern as default`
+
+A handler cannot call a pattern that has no name, as in
+`export default pattern(…)`. Write `export const Label = pattern(…)` and import
+it with `import { Label }`. Write one file for each pattern. A file with two
+needs a default, `export default Label;`, and a test can then import only that
+one. For the other, the test says `unknown pattern or test function`.
+Example 26.
+
 ### Reading an output of a part
 
 A page cannot read an output of a part that has a view. The message is
@@ -1272,6 +1013,25 @@ const Tag = pattern((p: PatternState<{ cents: number }>) => ({
 <p>{price(s.count)}<Tag cents={s.count} /></p>
 ```
 
+### `declare a request in the pattern body or in a map over stored rows`
+
+A pattern can return a list with one request for each row,
+`replies: s.talks.map((talk) => { … generateText(…) … })`. Then no constant that
+is computed may stand above the `return`, not even one that the callback does
+not use, such as `myRole()` or a filtered list. A bound handler may. If the page
+needs such constants, send one request in the body, for a row that a handler has
+chosen. Examples [reading-digest](practice/reading-digest/main.tsx) and
+[interview-practice](practice/interview-practice/main.tsx).
+
+```text
+// Works
+interface Talk { sent: string }
+interface State { talks: Default<Talk[], []>; asked?: Talk }
+const long = s.talks.filter((talk) => talk.sent.length > 80);
+const reply = generateText({ prompt: s.asked?.sent });
+<p>{long.length}: {reply.result ?? "No answer yet"}</p>
+```
+
 ## Tests
 
 ### `unsupported or ill-typed pure test expression`
@@ -1285,26 +1045,48 @@ export the answer from the pattern.
 // Refused
 ada.sees(app.donuts, (rows) => rows[0]?.name === "Plain"),
 
-// Refused
-ada.sees(app.text, (text) => text.includes("Plain")),
-
 // Works
 ada.sees(app.donuts, []),
 ada.sees(app.donuts, (rows) => rows.every((row) => row.cents > 0)),
 ada.sees(app.donuts, (rows) => rows.length === 0 || rows[0].name === "Plain"),
 ```
 
-The same message comes for two more things that a test cannot do:
+The same message comes for three more things that a test cannot do:
 
 | In the test                                                    | What to do                                                                                                               |
 | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
 | `Card({ name: app.name })`, an export as an input              | Write the value: `Card({ name: "Plain" })`. An input that is an `InstanceRef` takes the instance, `Card({ shop: app })`. |
 | `(rows) => rows[0].card.open`, a field of an instance in a row | Read the instance itself, `ada.sees(card.open, true)`, or export `s.rows.map((row) => row.card.open)`.                   |
+| `(people) => people[0] === ada`, a person in an export         | Export the name, or compare the `length` of the list.                                                                    |
 
-### `unsupported non-row handler effect`
+### `control not found`
 
-The handler calls another instance, and `cf test` does not run that. Test the
-other instance with `sends`, and the call in a browser.
+The message lists the controls that the test sees. `button("…")` needs the whole
+name, which is the `aria-label` if there is one. Other causes:
+
+| Control                  | What the test needs                                                                                                                                 |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cf-checkbox`            | `role="checkbox"` and `onClick`. Without the role it is not found, and with `oncf-change` alone the message is `no activation binding`. Example 06. |
+| a `form`                 | `role="form"` and `aria-label`, and then `control("form", "NAME")`. Example 11.                                                                     |
+| `<button type="submit">` | `ada.presses(control("form", "NAME"))`. A press on the button runs only its `onClick`, and gives `no activation binding` without one.               |
+| a control in a part      | Send the event to the handler that the page exports. `cf test` does not draw parts.                                                                 |
+
+### Other messages in a test
+
+| Message                                                    | Cause, and what to write                                                                                                                                                |
+| ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `expected a control and an unambiguous instance`           | The test has two instances. Name the one that you mean, last in `button`, `field` or `control`: `button("Buy", shop)`.                                                  |
+| `expected an exported test constant`, or `expected a call` | A test file holds only tests, and a test only people, patterns and its list of steps. Repeat a text in place of a constant or a helper.                                 |
+| `apply a pattern and declare an owner`                     | Each test needs `const ada = t.owner("Ada");`, also if only others act.                                                                                                 |
+| `declare principals and applied patterns with const`       | One `const` for each person and each pattern, and no `let`.                                                                                                             |
+| `invalid test step or outcome`                             | `fills` takes no `.refused("handler")`. Export the handler, and send the event with `sends`.                                                                            |
+| `refused handler`, where you expect `role`                 | The handler runs before the role is checked. If it throws for a reader, the class is `handler`. The numbers in `Handler([78, 111, …])` are the letters of your message. |
+| `unexpected or ambiguous control`, from `lacks`            | A disabled button is still there. Write `ada.sees(button("More").disabled, true)`.                                                                                      |
+| `` missing field `NAME` ``                                 | A row in a test needs every field, also one with a `Default`.                                                                                                           |
+| `unsupported non-row handler effect`                       | The handler calls another instance, and `cf test` does not run that. Test the other instance with `sends`, and the call in a browser.                                   |
+
+`deno check` reports `.refused` after `presses` as an error of the types.
+`cf test` accepts it.
 
 ### A part that takes a `Verb`
 
@@ -1315,41 +1097,11 @@ An export, `buy: app.buy`, gives
 `cf test` does not draw parts. A list of parts in an export gives
 `pass an input or a constant to a value library`.
 
-Test the handler through the page, which exports it, and look at the button in a
-browser:
-
-```text
-// Works: files
-// card.tsx
-interface CardInput { name: string; buy: Verb<{ by: number }> }
-export const Card = pattern((p: PatternState<CardInput>) => ({
-  [UI]: (
-    <button type="button" onClick={() => p.buy({ by: 2 })}>Buy {p.name}</button>
-  ),
-}));
-// main.tsx
-import { Card } from "./card.tsx";
-interface State { count: Default<number, 0> }
-const buy = handler<{ by: number }, State>(({ by }, s) => {
-  s.count += by;
-});
-export default pattern((s: PatternState<State>) => ({
-  count: s.count,
-  buy: buy(s),
-  [UI]: <main><Card name="Plain" buy={buy(s)} /></main>,
-}));
-// main.test.tsx
-import Shop from "./main.tsx";
-export const buys = test("buys two", (t) => {
-  const ada = t.owner("Ada");
-  const shop = Shop({});
-  return [ada.sends(shop.buy, { by: 2 }), ada.sees(shop.count, 2)];
-});
-```
-
-If a test has to press the button, keep the button in the page. A part without a
-`Verb` can have a test of its own: `Card({ donuts: [{ name: "Plain" }] })` gives
-it rows, and the test can press the buttons that run the handlers of the part.
+So let the page export the handler, `buy: buy(s)`, and test it there with
+`ada.sends(shop.buy, { by: 2 })`. Look at the button in a browser. If a test has
+to press the button, keep the button in the page. A part without a `Verb` can
+have a test of its own: `Card({ donuts: [{ name: "Plain" }] })` gives it rows,
+and the test can press the buttons that run the handlers of the part.
 
 ### `module syntax limit exceeded (2049 markers, maximum 2048)`
 
@@ -1405,51 +1157,12 @@ list into the fixture. Then look at the page in a step after the rows are there,
 such as `ada.lacks(button("nothing"))`. Without such a step the test passes,
 even if the page is over the limit.
 
-### `expected an exported test constant`
-
-Also `expected a call`. A test file holds only tests, and a test holds only
-people, patterns and its list of steps. A constant for a text, a helper function
-and a function that returns steps are refused. Repeat the text.
-
-### `control not found`
-
-The message lists the controls that the test sees. Causes that the list does not
-explain:
-
-| Control                  | What the test needs                                                                                                                                 |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `cf-checkbox`            | `role="checkbox"` and `onClick`. Without the role it is not found, and with `oncf-change` alone the message is `no activation binding`. Example 06. |
-| a `form`                 | `role="form"` and `aria-label`, and then `control("form", "NAME")`. Example 11.                                                                     |
-| `<button type="submit">` | `ada.presses(control("form", "NAME"))`. A press on the button gives `no activation binding`.                                                        |
-| a control in a part      | send the event to the handler that the page exports. `cf test` does not draw parts.                                                                 |
-
-### `expected a control and an unambiguous instance`
-
-The test has two instances. Name the one that you mean, last in `button`,
-`field` or `control`.
-
-```text
-// Refused
-const shop = Shop({});
-const other = Shop({});
-return [ada.presses(button("Buy"))];
-
-// Works
-const shop = Shop({});
-const other = Shop({});
-return [ada.presses(button("Buy", shop))];
-```
-
-### `invalid test step or outcome`
-
-`fills` has no `.refused("handler")`. Export the handler from the pattern, and
-send the event with `sends`, which has it.
-
 ### A mocked request stays without an answer
 
 The result is still `undefined` after `wait`, and the test says `received null`.
 The pattern sends a request, to a service or to a model, only after a step has
-read something of it. Read the result or `pending` once before the `wait`.
+read something of it. Read the result or `pending` once before the `wait`. For a
+model the name is `"model"`. Example 33.
 
 ```text
 return [
@@ -1460,125 +1173,10 @@ return [
 ];
 ```
 
-For a model the name is `"model"`. Example 33.
-
 ## People and privacy
 
-### `(InvalidEventBinding)`
-
-A button for a reviewed press stands inside a condition, and a part of its three
-names stands on an element around the condition. Put all three on the button.
-Example 37.
-
-```text
-// Refused
-interface State {
-  open: Default<boolean, true>;
-  sold: TrustedActionWrite<Default<number, 0>, typeof buy, "Buy", "Shop">;
-}
-const buy = handler<void, State>((_, s) => {
-  s.sold += 1;
-});
-<main data-ui-pattern="Shop" data-ui-event-integrity="Shop">
-  {s.open && (
-    <button type="button" data-ui-action="Buy" onClick={buy(s)}>Buy</button>
-  )}
-</main>
-
-// Works
-interface State {
-  open: Default<boolean, true>;
-  sold: TrustedActionWrite<Default<number, 0>, typeof buy, "Buy", "Shop">;
-}
-const buy = handler<void, State>((_, s) => {
-  s.sold += 1;
-});
-<main>
-  {s.open && (
-    <button
-      type="button"
-      data-ui-pattern="Shop"
-      data-ui-event-integrity="Shop"
-      data-ui-action="Buy"
-      onClick={buy(s)}
-    >
-      Buy
-    </button>
-  )}
-</main>
-```
-
-### `a disclosed value must fill a hole in the same template`
-
-The place is 1:1. `discloses` and the text of the button each compute the value.
-Compute it once in a constant, and use that constant in both. Example 37.
-
-```text
-// Refused
-interface State {
-  cents: Default<number, 150>;
-  sold: TrustedActionWrite<Default<number, 0>, typeof buy, "Buy", "Shop">;
-}
-function price(cents: number): string {
-  return `${cents} cents`;
-}
-const buy = handler<void, State>((_, s) => {
-  s.sold += 1;
-});
-<button
-  type="button"
-  data-ui-pattern="Shop"
-  data-ui-event-integrity="Shop"
-  data-ui-action="Buy"
-  discloses={[price(s.cents)]}
-  onClick={buy(s)}
->
-  Buy for {price(s.cents)}
-</button>
-
-// Works
-interface State {
-  cents: Default<number, 150>;
-  sold: TrustedActionWrite<Default<number, 0>, typeof buy, "Buy", "Shop">;
-}
-function price(cents: number): string {
-  return `${cents} cents`;
-}
-const buy = handler<void, State>((_, s) => {
-  s.sold += 1;
-});
-const words = price(s.cents);
-<button
-  type="button"
-  data-ui-pattern="Shop"
-  data-ui-event-integrity="Shop"
-  data-ui-action="Buy"
-  discloses={[words]}
-  onClick={buy(s)}
->
-  Buy for {words}
-</button>
-```
-
-### `` a list with listWithSkip needs `AllowListingSkip<T>` ``
-
-A private row refers to a row of another list. Store the text that you need in
-the private row. Example 36.
-
-### `refused policy` and `projection refused: Refused` in a test
-
-These are refusals of the server, which `cf test` repeats.
-
-- `refused policy` for an event: the handler stores something that depends on a
-  private value in a field with more readers, such as a public flag beside a
-  private text. Write the two fields in two events, as below. Or it writes a
-  `TrustedActionWrite` field without a press.
-- `projection refused: Refused` for a page: the view shows a field or a list
-  that this person may not read. For a list, put a condition around it, as in
-  `{s.team.includes(viewer) && …}`. For a single value a condition is not
-  enough, which only a server shows. See the next section.
-
-The next three messages name no place. Their sources share these types:
+These messages name no place, except the last one. Most are refusals of the
+server, which `cf test` repeats. The sources share these types:
 
 ```text
 type Me = readonly [{
@@ -1596,11 +1194,25 @@ interface State {
 }
 ```
 
+### `projection refused: Refused` and `query refused: Refused`
+
+The view shows a field or a list that this person may not read. For a list, put
+a condition around it, as in `{s.team.includes(viewer) && …}`. For a single
+value a condition is not enough, which only a server shows. See
+[the table below](#accepted-by-the-compiler-and-wrong-in-the-browser).
+
+It also comes for a person who joins a group of readers later, if a handler read
+the private list before it added a row, as in
+`if (s.gifts.length < 9) s.gifts.push({ … })`. The new row then gets only the
+readers of that moment. Add the row without reading the list, and let the page
+sort out entries that are there twice.
+
 ### `display refused: Refused`
 
 A row or a view reads a private value, and a `cf-` component in it has a
 computed property, such as `aria-label`. What is computed beside a private value
 counts as private too. Show the private value in a part of its own. Example 21.
+`cf test` also accepts a native `<button>` there.
 
 ```text
 // Refused
@@ -1626,10 +1238,13 @@ const MyNote = pattern((p: PatternState<NoteInput>) => ({
 ))}
 ```
 
-### `refused policy` for one press that reads a private value
+### `refused policy`
 
-The handler reads a note and also stores the public field `open`. One press can
-send two events: `onClick` of the submit button, and `onSubmit` of its form.
+The handler stores something that depends on a private value in a field with
+more readers, here the public field `open` after it has read a note. One press
+can send two events: `onClick` of the submit button, and `onSubmit` of its form.
+The message also comes for a `TrustedActionWrite` field that is written without
+a press.
 
 ```text
 // Refused
@@ -1654,24 +1269,49 @@ const show = handler<void, State>((_, s) => {
 
 ### `refused invalid`
 
-The event leaves out an optional field that is `Confidential`. Make the field
-required, and send `""`.
+The event leaves out an optional field that is `Confidential`, as in
+`text?: Confidential<string, Me>`. Make the field required, and send `""`.
+
+### `(InvalidEventBinding)`
+
+A button for a reviewed press stands inside a condition, and a part of its three
+names stands on an element around the condition. Put all three on the button.
+Example 37.
 
 ```text
-// Refused
-const save = handler<{ name: string; text?: Confidential<string, Me> }, State>(
-  ({ name, text }, s) => {
-    s.notes.push({ name, text: text ?? "" });
-  },
-);
-
 // Works
-const save = handler<{ name: string; text: Confidential<string, Me> }, State>(
-  ({ name, text }, s) => {
-    s.notes.push({ name, text });
-  },
-);
+interface State {
+  open: Default<boolean, true>;
+  sold: TrustedActionWrite<Default<number, 0>, typeof buy, "Buy", "Shop">;
+}
+const buy = handler<void, State>((_, s) => {
+  s.sold += 1;
+});
+<main>
+  {s.open && (
+    <button
+      type="button"
+      data-ui-pattern="Shop"
+      data-ui-event-integrity="Shop"
+      data-ui-action="Buy"
+      onClick={buy(s)}
+    >
+      Buy
+    </button>
+  )}
+</main>
 ```
+
+### `a disclosed value must fill a hole in the same template`
+
+`discloses` and the text of the button each compute the value. Compute it once
+in a constant, `const words = price(s.cents);`, and use that constant in both:
+`discloses={[words]}` and `Buy for {words}`. Example 37.
+
+### `` a list with listWithSkip needs `AllowListingSkip<T>` ``
+
+A private row refers to a row of another list. Store the text that you need in
+the private row. Example 36.
 
 ### No message: somebody removes the entry of another person
 
@@ -1711,23 +1351,6 @@ ben.sends(page.removeMeal, ({ read }) => ({ meal: read(page.meals)[0] }))
   .refused("handler"),
 ```
 
-## Other messages
-
-| Message                                                 | What to write                                                                                                                        |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `` outside bundle `../NAME` ``                          | A file outside the directory of the pattern. Copy it beside the pattern, or name a directory around both with `--root DIR`.          |
-| `use named fields`                                      | `push` takes no spread. Write out the fields: `s.donuts.push({ name: old.name, cents: 0 })`.                                         |
-| `use a record literal for the event`                    | Write the fields in the call, `save(s)({ text: "Plain" })`, and not a constant that holds them.                                      |
-| `A function outside a handler cannot add a row`         | Declare the function inside the handler, as an arrow function in a `const`.                                                          |
-| `call a resolved helper`                                | The line computes something and does not use it. Store the result or return it.                                                      |
-| `write Map<K,V> or Set<T> type arguments`               | Name the types, `new Map<string, number>(…)`. If the entries hold rows, the message is `write a string enum or tagged record union`. |
-| `expected an array`, for a loop through a `Set`         | `for (const name of [...names])`                                                                                                     |
-| `unsupported type NAME; write a concrete type`          | Import the type.                                                                                                                     |
-| `` A drawing has no attribute `NAME` ``                 | Put the `style`, `id` or `class` on an element around the `svg`.                                                                     |
-| `` `===` cannot use two values of Temporal.PlainDate `` | `day.equals(other)`, or `Temporal.PlainDate.compare(day, other) < 0` for before.                                                     |
-| ``Temporal has no `Now` in a pattern``                  | `context.time` or `context.utcDay`. See [Dates](#dates).                                                                             |
-| `` missing field `NAME` ``, in a test                   | A row in a test needs every field, also one with a `Default`.                                                                        |
-
 ## Accepted by the compiler, and wrong in the browser
 
 `cf test` passes for these, except where the table says that it can show the
@@ -1735,26 +1358,26 @@ fault. The last column names the file in
 `docs/history/plans/learning-examples/notes/` that describes the case. Each of
 them was seen in a second run.
 
-| What you see                                                                                             | Cause, and what to write                                                                                                                                                                                                                                                                                                                                                                                                                                          | Notes                                 |
-| -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
-| "This page does not exist, or you cannot open it.", for everybody except the person who may read a field | The view shows a `Confidential` field of its own instance, also behind a condition. Put the value into an instance of its own, and show it in a part with `isUnavailable`. Example 24.                                                                                                                                                                                                                                                                            | `p8.md`                               |
-| The same message in place of a `cf-progress` or another `cf-` component                                  | One of its properties, such as `value` or `aria-label`, comes from an instance in another space, even if this person may read it. Show the value as text or in a native element. Example 30 draws the bar with two `div`.                                                                                                                                                                                                                                         | `b28-30.md`                           |
-| The same message in place of a form                                                                      | The form is a part that gets a list of the page and keeps a `PerSession` draft, and the browser draws the part. Keep the form in the page. Practice pattern [reading-digest](practice/reading-digest/main.tsx).                                                                                                                                                                                                                                                   | `p7.md`                               |
-| A press on a button changes nothing, and no message appears                                              | A part binds a handler to its own state and gives it to a part inside it. Bind the handler in the page, and hand it through. Example 40.                                                                                                                                                                                                                                                                                                                          | `b40.md`                              |
-| "This action does not accept what the page sent."                                                        | A part calls a handler of an instance that it got as an input. Call it in a handler of the page, and give that handler to the part.                                                                                                                                                                                                                                                                                                                               | `b28-30.md`                           |
-| The same message, and a text that somebody typed is not stored                                           | The handler reads a `PerSession<Confidential<…>>` field. The browser does not always send such a value with the press. Declare the field as `PerUser`. Practice pattern [choir](practice/choir/choir.ts).                                                                                                                                                                                                                                                         | `choir.md`                            |
-| "What this action needs does not exist, or you cannot open it."                                          | The page shows a stored value and also a value computed from `present(…)`, such as its length. Show live entries only with `present(…).map(…)`. Example 25.                                                                                                                                                                                                                                                                                                       | `b23-25.md`                           |
-| Two entries are stored as one, or an entry lacks its last letter                                         | Somebody typed quickly. A handler that stores and also empties the field joins entries, and a button that sends the text of the page loses letters. Let the handler read the stored `PerSession` fields, and empty them in a second handler on `onSubmit`, which changes only the tab. Keep the submit button on the page. Example 04, and [lent-things](practice/lent-things/main.tsx) for several fields. For one text, `cf-message-input` is enough, as in 06. | `f1.md`, `vp5.md`                     |
-| The second press of a double click removes the next row, or presses another button                       | After the first press, something else is under the pointer. Show "Remove" only for a selected row (18), take such buttons away after one press (15), or give opposite buttons places of their own (04).                                                                                                                                                                                                                                                           | `f3.md`, `f4.md`                      |
-| A `cf-button` with `type="submit"` does nothing in a `form`                                              | The component does not know the native form. Use `<button type="submit">`, or give the `cf-button` an `onClick`. Examples 11 and 04. A test that presses the button shows it.                                                                                                                                                                                                                                                                                     | `b02-04.md`                           |
-| A `select` is empty, although its value is set                                                           | Its options come from a `map`. Write out the options. Example 19.                                                                                                                                                                                                                                                                                                                                                                                                 | `b19-20.md`                           |
-| A date field stores the year 0202                                                                        | The field sends an event for each digit of the year. Leave out years before 1000. Example 09.                                                                                                                                                                                                                                                                                                                                                                     | `b08-10.md`                           |
-| A field shows a value that is not stored                                                                 | The handler refused it with `throw`, and the field keeps what somebody typed. Show the stored value beside the field.                                                                                                                                                                                                                                                                                                                                             | `p2.md`                               |
-| A screen reader says an old name of a button, or none                                                    | The text of a `cf-button` is computed. Set `aria-label` to the same text. Example 15.                                                                                                                                                                                                                                                                                                                                                                             | `b11-13.md`, `b14-15.md`, `b38-39.md` |
-| The error `Decode` from `fetchJson`, for an answer that looks right                                      | The service sends a field that your type does not declare. Use `fetchText` and `JSON.parse`, which leave it out. Example 31. A test with a mocked answer shows it.                                                                                                                                                                                                                                                                                                | `b31-33.md`                           |
-| `data-pending-text` shows nothing while the server works                                                 | The button is inside a `cf-theme`. Do not rely on it there.                                                                                                                                                                                                                                                                                                                                                                                                       | `b23-25.md`                           |
-| The text in `cf-code-editor` cannot be read in dark mode                                                 | The editor is white and takes the color of its text from the page. Put it into a `cf-theme` with `colorScheme: "light"`, and set the color there. Example 17.                                                                                                                                                                                                                                                                                                     | `b16-18.md`                           |
-| The console warns about "Pattern rendering issues"                                                       | The `d` of a `path` is an empty text. Use `M0 0` for a path that draws nothing.                                                                                                                                                                                                                                                                                                                                                                                   | `p1.md`                               |
+| What you see                                                                                             | Cause, and what to write                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Notes                                 |
+| -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| "This page does not exist, or you cannot open it.", for everybody except the person who may read a field | The view shows a `Confidential` field of its own instance, also behind a condition. Put the value into an instance of its own, and show it in a part with `isUnavailable`. Example 24.                                                                                                                                                                                                                                                                                                                                                | `p8.md`                               |
+| The same message in place of a `cf-progress` or another `cf-` component                                  | One of its properties, such as `value` or `aria-label`, comes from an instance in another space, even if this person may read it. Show the value as text or in a native element. Example 30 draws the bar with two `div`.                                                                                                                                                                                                                                                                                                             | `b28-30.md`                           |
+| The same message in place of a form                                                                      | The form is a part that gets a list of the page and keeps a `PerSession` draft, and the browser draws the part. Keep the form in the page. Practice pattern [reading-digest](practice/reading-digest/main.tsx).                                                                                                                                                                                                                                                                                                                       | `p7.md`                               |
+| A press on a button changes nothing, and no message appears                                              | A part binds a handler to its own state and gives it to a part inside it. Bind the handler in the page, and hand it through. Example 40.                                                                                                                                                                                                                                                                                                                                                                                              | `b40.md`                              |
+| "This action does not accept what the page sent."                                                        | A part calls a handler of an instance that it got as an input. Call it in a handler of the page, and give that handler to the part.                                                                                                                                                                                                                                                                                                                                                                                                   | `b28-30.md`                           |
+| The same message, and a text that somebody typed is not stored                                           | The handler reads a `PerSession<Confidential<…>>` field. The browser does not always send such a value with the press. Declare the field as `PerUser`. Practice pattern [choir](practice/choir/choir.ts).                                                                                                                                                                                                                                                                                                                             | `choir.md`                            |
+| "What this action needs does not exist, or you cannot open it."                                          | The page shows a stored value and also a value computed from `present(…)`, such as its length. Show live entries only with `present(…).map(…)`. Example 25.                                                                                                                                                                                                                                                                                                                                                                           | `b23-25.md`                           |
+| Two entries are stored as one, or an entry lacks its last letter                                         | Somebody typed quickly. A handler that stores and also empties the field joins entries, and a button that sends the text of the page loses letters. Let the handler read the stored `PerSession` fields, and empty them in a second handler on `onSubmit`, which changes only the tab and checks the same conditions, or the text is lost after a refusal. Keep the submit button on the page. Example 04, and [lent-things](practice/lent-things/main.tsx) for several fields. For one text, `cf-message-input` is enough, as in 06. | `f1.md`, `vp5.md`                     |
+| The second press of a double click removes the next row, or presses another button                       | After the first press, something else is under the pointer. Show "Remove" only for a selected row (18), take such buttons away after one press (15), or give opposite buttons places of their own (04). A page that gets shorter moves other buttons under the pointer too, so put "Done" above the fields that it closes.                                                                                                                                                                                                            | `f3.md`, `f4.md`, `keep-in-touch.md`  |
+| A `cf-button` with `type="submit"` does nothing in a `form`                                              | The component does not know the native form. Use `<button type="submit">`, or give the `cf-button` an `onClick`. Examples 11 and 04. A test that presses the button shows it.                                                                                                                                                                                                                                                                                                                                                         | `b02-04.md`                           |
+| A `select` is empty, although its value is set                                                           | Its options come from a `map`. Write out the options. Example 19.                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | `b19-20.md`                           |
+| A date field stores the year 0202                                                                        | The field sends an event for each digit of the year. Leave out years before 1000. Example 09.                                                                                                                                                                                                                                                                                                                                                                                                                                         | `b08-10.md`                           |
+| A field shows a value that is not stored                                                                 | The handler refused it with `throw`, and the field keeps what somebody typed. Show the stored value beside the field.                                                                                                                                                                                                                                                                                                                                                                                                                 | `p2.md`                               |
+| A screen reader says an old name of a button, or none                                                    | The text of a `cf-button` is computed. Set `aria-label` to the same text. Example 15.                                                                                                                                                                                                                                                                                                                                                                                                                                                 | `b11-13.md`, `b14-15.md`, `b38-39.md` |
+| The error `Decode` from `fetchJson`, for an answer that looks right                                      | The service sends a field that your type does not declare. Use `fetchText` and `JSON.parse`, which leave it out. Example 31. A test with a mocked answer shows it.                                                                                                                                                                                                                                                                                                                                                                    | `b31-33.md`                           |
+| `data-pending-text` shows nothing while the server works                                                 | The button is inside a `cf-theme`. Do not rely on it there.                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `b23-25.md`                           |
+| The text in `cf-code-editor` cannot be read in dark mode                                                 | The editor is white and takes the color of its text from the page. Put it into a `cf-theme` with `colorScheme: "light"`, and set the color there. Example 17.                                                                                                                                                                                                                                                                                                                                                                         | `b16-18.md`                           |
+| The console warns about "Pattern rendering issues"                                                       | The `d` of a `path` is an empty text. Use `M0 0` for a path that draws nothing.                                                                                                                                                                                                                                                                                                                                                                                                                                                       | `p1.md`                               |
 
 ### `projection refused: Limit` and `query refused: Limit`
 
