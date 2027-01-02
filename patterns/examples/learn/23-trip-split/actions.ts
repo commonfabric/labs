@@ -30,9 +30,24 @@ export interface State extends People {
   payments: Default<Payment[], []>;
   absences: Default<Absence[], []>;
   transfers: Default<Transfer[], []>;
+
+  /**
+   * The first expense that this tab shows, counted from the end of the list as a
+   * number below zero. Without it, the tab shows the latest ones.
+   */
+  first?: PerSession<number>;
   newTitle: PerSession<Default<string, "">>;
   newAmount: PerSession<Default<string, "">>;
 }
+
+/** The page shows this many expenses at once. */
+export const SHOWN = 30;
+
+/** Goes to later expenses, or to earlier ones with a negative number. */
+export const turn = handler<{ by: number }, State>(({ by }, s) => {
+  const first = (s.first ?? -SHOWN) + by;
+  s.first = Math.min(-SHOWN, Math.max(-s.expenses.length, first));
+});
 
 /** "I paid this." Nobody can say it for somebody else. */
 export const claim = handler<{ expense: Expense }, State>(
@@ -108,13 +123,14 @@ export const add = handler<{ title: string; amount: string }, State>(
     if (name.length > 80) throw new Error("Use a shorter name.");
     // The page computes all balances from this list, and it has to stay small
     // enough for that.
-    if (s.expenses.length >= 100) throw new Error("This list is full.");
+    if (s.expenses.length >= 300) throw new Error("This list is full.");
     if (cents === 0) throw new Error("Write the amount like 12.50.");
     s.expenses.push({ title: name, icon: "🧾", cents });
     const expense = s.expenses.at(-1);
     if (expense !== undefined) s.payments.push({ expense, by: me });
     s.newTitle = "";
     s.newAmount = "";
+    s.first = undefined;
   },
 );
 

@@ -16,13 +16,14 @@ export const settles = test("splits what three people paid", (t) => {
     cleo.sends(trip.join, { name: "Cleo" }),
     ada.presses(button("I paid: Cabin by the lake, two nights")),
     ben.presses(button("I paid: Groceries for the weekend")),
-    // $318.00 and $86.45 make $404.45. The cents that remain go to the first two.
+    // $318.00 and $86.45 make $404.45. Ben pays the two cents that remain,
+    // because Ben paid for the groceries.
     cleo.sees(trip.people, [
-      { name: "Ada", cents: 18318 },
-      { name: "Ben", cents: -4837 },
+      { name: "Ada", cents: 18319 },
+      { name: "Ben", cents: -4838 },
       { name: "Cleo", cents: -13481 },
     ]),
-    ada.sees(trip.mine, 18318),
+    ada.sees(trip.mine, 18319),
     cleo.sees(trip.mine, -13481),
 
     // The button knows what the page will say after the press.
@@ -32,7 +33,7 @@ export const settles = test("splits what three people paid", (t) => {
     ),
     cleo.presses(button("I gave it to Ada")),
     cleo.sees(trip.mine, 0),
-    ada.sees(trip.mine, 4837),
+    ada.sees(trip.mine, 4838),
     ada.presses(button("I got it from Ben")),
     ben.sees(trip.mine, 0),
 
@@ -83,9 +84,9 @@ export const changes = test("stays right when the trip changes", (t) => {
     ada.sends(trip.add, { title: "Ice cream", amount: "7.01" }),
     // Groceries, gas and ice cream leave 1, 2 and 1 cents over.
     ben.sees(trip.people, [
-      { name: "Ada", cents: 19405 },
+      { name: "Ada", cents: 19407 },
       { name: "Ben", cents: -4449 },
-      { name: "Cleo", cents: -6363 },
+      { name: "Cleo", cents: -6365 },
       { name: "Dan", cents: -8593 },
     ]),
 
@@ -101,9 +102,9 @@ export const changes = test("stays right when the trip changes", (t) => {
     // Then Dan says that the ice cream was without them.
     dan.presses(button("Without me: Ice cream")),
     ben.sees(trip.people, [
-      { name: "Ada", cents: 10754 },
-      { name: "Ben", cents: -4508 },
-      { name: "Cleo", cents: -6421 },
+      { name: "Ada", cents: 10755 },
+      { name: "Ben", cents: -4507 },
+      { name: "Cleo", cents: -6423 },
       { name: "Dan", cents: 175 },
     ]),
 
@@ -111,9 +112,9 @@ export const changes = test("stays right when the trip changes", (t) => {
     ada.presses(button("Not paid by me: Ice cream")),
     ada.presses(button("Remove: Ice cream")),
     ben.sees(trip.people, [
-      { name: "Ada", cents: 10287 },
+      { name: "Ada", cents: 10289 },
       { name: "Ben", cents: -4274 },
-      { name: "Cleo", cents: -6188 },
+      { name: "Cleo", cents: -6190 },
       { name: "Dan", cents: 175 },
     ]),
 
@@ -177,8 +178,8 @@ export const adds = test("adds something that the sender paid", (t) => {
     ben.presses(button("Add")),
     ada.sees(trip.total, 50876),
     ada.sees(trip.people, [
-      { name: "Ada", cents: -351 },
-      { name: "Ben", cents: 351 },
+      { name: "Ada", cents: -350 },
+      { name: "Ben", cents: 350 },
     ]),
 
     // A wrong entry goes in two steps. What somebody has paid stays.

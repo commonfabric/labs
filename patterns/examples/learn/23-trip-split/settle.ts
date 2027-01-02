@@ -42,48 +42,47 @@ export type Balance = { person: Person; cents: number };
 /** A payment that is still to be made. It is computed and never stored. */
 export type Debt = { from: Person; to: Person; cents: number };
 
-/** The people who share an expense. */
-export function sharers(books: Books, expense: Expense): Person[] {
-  const away = books.absences.filter((a) => a.expense === expense);
-  return books.people.filter((person) =>
-    !away.some((a) => a.person === person)
-  );
-}
-
 /**
  * What each person paid for the others, minus what the others paid for them.
  * The balances of all people add up to zero.
  *
- * Three people cannot divide $10.00 evenly, so the first ones in the list take
- * one cent more until the sum is right.
+ * Three people cannot divide $10.00 evenly. Each of them then takes $3.33, and
+ * whoever paid loses the cent that is left.
  *
- * The page computes this again after each change. It therefore looks up the
- * sharers once for each payment, and not once more for each person. A page that
- * needs too much work is refused, and then nobody can open it.
+ * The page computes this again after each change, and a page that needs too much
+ * work is refused. So this goes once over each list, and not once for each
+ * person. It begins as if everybody shared everything, and gives the share back to
+ * those who were absent.
  */
 export function balances(books: Books): Balance[] {
-  let all: Balance[] = books.people.map((person) => ({ person, cents: 0 }));
+  const { people } = books;
+  const away = new Map<Expense, Person[]>();
+  for (const { expense, person } of books.absences) {
+    away.set(expense, [...(away.get(expense) ?? []), person]);
+  }
+  const cents = new Map<Person, number>();
+  const give = (person: Person, more: number) => {
+    cents.set(person, (cents.get(person) ?? 0) + more);
+  };
+  let everybody = 0;
   for (const { expense, by } of books.payments) {
-    const group = sharers(books, expense);
+    const absent = away.get(expense) ?? [];
+    const count = people.length - absent.length;
     // If everybody is absent, nobody owes the buyer anything.
-    if (group.length === 0) continue;
-    const even = Math.floor(expense.cents / group.length);
-    const rest = expense.cents % group.length;
-    all = all.map(({ person, cents }) => {
-      const paid = person === by ? expense.cents : 0;
-      const place = group.indexOf(person);
-      const share = place === -1 ? 0 : even + (place < rest ? 1 : 0);
-      return { person, cents: cents + paid - share };
-    });
+    if (count === 0) continue;
+    const share = Math.floor(expense.cents / count);
+    everybody += share;
+    for (const person of absent) give(person, share);
+    give(by, share * count);
   }
   for (const { from, to, cents: given } of books.transfers) {
-    all = all.map(({ person, cents }) => ({
-      person,
-      cents: cents + (person === from ? given : 0) -
-        (person === to ? given : 0),
-    }));
+    give(from, given);
+    give(to, -given);
   }
-  return all;
+  return people.map((person) => ({
+    person,
+    cents: (cents.get(person) ?? 0) - everybody,
+  }));
 }
 
 /**

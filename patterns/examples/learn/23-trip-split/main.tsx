@@ -19,7 +19,7 @@ import {
 } from "@commonfabric/pattern-language";
 
 import { Join } from "../join.tsx";
-import { join, nameOf } from "../people.ts";
+import { join, nameOf, type Person } from "../people.ts";
 import {
   add,
   claim,
@@ -27,13 +27,15 @@ import {
   editTitle,
   record,
   removeExpense,
+  SHOWN,
   type State,
   takeBack,
   takePart,
+  turn,
   unclaim,
 } from "./actions.ts";
 import { dollars } from "./money.ts";
-import { balances, owed, settle, sharers } from "./settle.ts";
+import { balances, type Expense, owed, settle } from "./settle.ts";
 
 /** What a balance means for the person who has it. */
 function standing(cents: number): string {
@@ -79,6 +81,15 @@ export default pattern((s: PatternState<State>, { viewer }) => {
   const role = myRole();
   const canWrite = role === "owner" || role === "writer";
 
+  // Who paid each expense, and who takes no share of it. One loop over each list
+  // costs much less than a search through all of it for every expense.
+  const payers = new Map<Expense, Person>();
+  for (const { expense, by } of s.payments) payers.set(expense, by);
+  const away = new Map<Expense, Person[]>();
+  for (const { expense, person } of s.absences) {
+    away.set(expense, [...(away.get(expense) ?? []), person]);
+  }
+
   const all = balances(s);
   const plan = settle(all);
   const people = s.people.map((person) => ({
@@ -88,6 +99,10 @@ export default pattern((s: PatternState<State>, { viewer }) => {
   }));
   const most = all.reduce((m, b) => Math.max(m, Math.abs(b.cents)), 0);
   const mine = all.find((b) => b.person === me)?.cents ?? 0;
+  // A long trip has more expenses than a page can show at once.
+  const first = s.first ?? -SHOWN;
+  const before = Math.max(0, s.expenses.length + first);
+  const end = Math.min(s.expenses.length, before + SHOWN);
   const total = s.expenses.reduce((sum, e) => sum + e.cents, 0);
 
   // The tint leaves out the section "You", because the immediate feedback there
@@ -102,6 +117,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
   const added = add(s);
   const recorded = record(s);
   const back = takeBack(s);
+  const go = turn(s);
 
   return {
     people,
@@ -224,10 +240,31 @@ export default pattern((s: PatternState<State>, { viewer }) => {
         <cf-theme theme={lake}>
           <div style="display:grid;gap:1.75rem">
             <section aria-label="Expenses">
-              {s.expenses.map((expense) => {
-                const payer = s.payments.find((p) => p.expense === expense)?.by;
-                const group = sharers(s, expense);
-                const shares = group.some((p) => p === me);
+              {s.expenses.length > SHOWN && (
+                <div style={line}>
+                  <span style={grow}>
+                    {before + 1} to {end} of {s.expenses.length}
+                  </span>
+                  <cf-button
+                    variant="ghost"
+                    disabled={before === 0}
+                    onClick={() => go({ by: -SHOWN })}
+                  >
+                    Earlier
+                  </cf-button>
+                  <cf-button
+                    variant="ghost"
+                    disabled={end === s.expenses.length}
+                    onClick={() => go({ by: SHOWN })}
+                  >
+                    Later
+                  </cf-button>
+                </div>
+              )}
+              {s.expenses.slice(first).slice(0, SHOWN).map((expense) => {
+                const payer = payers.get(expense);
+                const absent = away.get(expense) ?? [];
+                const shares = !absent.some((p) => p === me);
                 // A button takes only values that everybody here may read, so
                 // the labels come before the name, which can be private.
                 const paidLabel = `I paid: ${expense.title}`;
@@ -248,7 +285,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                               : payer === me
                               ? "You"
                               : nameOf(payer),
-                            group.length,
+                            s.people.length - absent.length,
                             s.people.length,
                           )}
                         </div>
