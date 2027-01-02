@@ -14,8 +14,7 @@ export const floats = test("a bottle goes from the hand to the sea", (t) => {
   const cleo = t.writer("Cleo");
   const shore = Shore({});
   return [
-    ada.fills(field("Your name"), "Ada"),
-    ada.presses(field("Your name")),
+    ada.sends(shore.join, { name: "Ada" }),
     ben.sends(shore.join, { name: "Ben" }),
     cleo.sends(shore.join, { name: "Cleo" }),
     ada.lacks(button("For Ada")),
@@ -29,6 +28,8 @@ export const floats = test("a bottle goes from the hand to the sea", (t) => {
     cleo.sees(button("Bottle for Ben from Ada").count, 1),
     ben.presses(button("Open the letter from Ada")),
     ben.sees(button("Roll up the letter from Ada").count, 1),
+    ben.presses(button("Roll up the letter from Ada")),
+    ben.sees(button("Open the letter from Ada").count, 1),
     ada.sees(button("For Cleo").count, 1),
   ];
 });
@@ -64,8 +65,6 @@ export const visitor = test("a reader only walks along", (t) => {
   const kim = t.reader("Kim");
   const shore = Shore({});
   return [
-    ada.sees(field("Your name").count, 1),
-    kim.sees(field("Your name").count, 0),
     ada.sends(shore.join, { name: "Ada" }),
     kim.sees(button("For Ada").count, 0),
   ];

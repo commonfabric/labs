@@ -52,6 +52,7 @@ const cork = handler<{ text: Confidential<string, Both> }, State>(
     if (issuer !== s.from) throw new Error("This is not your bottle.");
     if (s.corked) throw new Error("There is a letter in it already.");
     if (text.trim() === "") throw new Error("Write something first.");
+    if (text.length > 20000) throw new Error("This does not fit in a bottle.");
     s.text = text.trim();
     s.corked = true;
   },

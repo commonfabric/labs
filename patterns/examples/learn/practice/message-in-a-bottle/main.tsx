@@ -38,13 +38,8 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import {
-  join,
-  nameIn,
-  nameOf,
-  type People,
-  type Person,
-} from "../../people.ts";
+import { Join } from "../../join.tsx";
+import { join, nameOf, type People, type Person } from "../../people.ts";
 import Bottle, { type Me } from "./bottle.tsx";
 import Letter, { type BottleRef } from "./letter.tsx";
 import Sea from "./sea.tsx";
@@ -110,15 +105,13 @@ const putBack = handler<{ find: Find }, State>(({ find }, s, { issuer }) => {
   s.finds.remove(find);
 });
 
-const look = handler<{ find: Find; open: boolean }, State>(
-  ({ find, open }, s) => {
-    s.open = open ? find : undefined;
-  },
-);
+/** Opens a bottle, or closes it if this tab has it open. */
+const look = handler<{ find: Find }, State>(({ find }, s) => {
+  s.open = s.open === find ? undefined : find;
+});
 
 export default pattern((s: PatternState<State>, { viewer }) => {
   const me = s.people.find((person) => person.principal === viewer);
-  const ownName = nameIn(s.profile, viewer);
   const role = myRole();
   const canWrite = role === "owner" || role === "writer";
   const inHand = s.finds.find((f) => f.from.principal === viewer && !f.afloat);
@@ -150,46 +143,12 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                   You can walk along the shore, but not throw anything in.
                 </p>
               )}
-              {canWrite && me === undefined && (
-                <section aria-label="Your name" style={stack}>
-                  <p style="margin:0">
-                    Write your name in the sand. Then the others can send you a
-                    bottle, and you can send them one.
-                  </p>
-                  {ownName !== "" && (
-                    <cf-button
-                      color="primary"
-                      variant="solid"
-                      size="lg"
-                      onClick={() => join(s)({})}
-                    >
-                      <span style={wrap}>I am {ownName}</span>
-                    </cf-button>
-                  )}
-                  <cf-message-input
-                    aria-label="Your name"
-                    placeholder={ownName === ""
-                      ? "Your name"
-                      : "Or under another name"}
-                    buttonText="Write it"
-                    oncf-send={(e) =>
-                      join(s)({ name: e.message })}
-                  />
-                </section>
-              )}
-
-              {me !== undefined && me.profile === undefined && ownName !== "" &&
-                (
-                  <cf-button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => join(s)({})}
-                  >
-                    <span style={wrap}>
-                      Use the name in my profile, {ownName}
-                    </span>
-                  </cf-button>
-                )}
+              <Join
+                why="Write your name in the sand. Then the others can send you a bottle, and you can send them one."
+                people={s.people}
+                profile={s.profile}
+                join={join(s)}
+              />
               {inHand !== undefined && (
                 <section aria-label="In your hand" style={stack}>
                   <h2 style={heading}>
@@ -268,8 +227,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                           } the letter from ${nameOf(find.from)}`}
                           color="primary"
                           variant={s.open === find ? "outline" : "solid"}
-                          onClick={() =>
-                            look(s)({ find, open: s.open !== find })}
+                          onClick={() => look(s)({ find })}
                         >
                           {s.open === find
                             ? "Roll it up again"
@@ -331,7 +289,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                       }`}
                       aria-pressed={s.open === find}
                       style={glass}
-                      onClick={() => look(s)({ find, open: s.open !== find })}
+                      onClick={() => look(s)({ find })}
                     >
                       <span style="color:var(--cf-theme-color-primary)">
                         <svg viewBox="0 0 90 60" width="90" height="60">

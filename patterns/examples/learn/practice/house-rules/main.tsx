@@ -36,16 +36,17 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import { join, nameIn, nameOf } from "../../people.ts";
+import { Join } from "../../join.tsx";
+import { join, nameOf } from "../../people.ts";
 import {
   counts,
   earlierWords,
   hasMovedOut,
+  inFavor,
   missing,
   moveOut,
   propose,
   reword,
-  saysYes,
   sayYes,
   setAside,
   type State,
@@ -68,10 +69,10 @@ import {
   tape,
   wrap,
 } from "./styles.ts";
+import { Waiting } from "./waiting.tsx";
 
 export default pattern((s: PatternState<State>, { viewer }) => {
   const me = s.people.find((person) => person.principal === viewer);
-  const ownName = nameIn(s.profile, viewer);
   const role = myRole();
   const isOwner = role === "owner";
   const canWrite = role === "owner" || role === "writer";
@@ -81,9 +82,13 @@ export default pattern((s: PatternState<State>, { viewer }) => {
     rule.aside !== true && !counts(s.people, s.yeses, rule)
   );
   const aside = s.rules.filter((rule) => rule.aside === true);
-  const forMe = me === undefined
-    ? 0
-    : onTheTable.filter((rule) => !saysYes(s.yeses, rule, me)).length;
+  // Each person has at most one yes to a rule.
+  const open = s.rules.filter((rule) => rule.aside !== true).length;
+  const given = s.yeses.filter((yes) =>
+    me !== undefined && yes.person === me && !yes.takenBack &&
+    yes.rule.aside !== true && yes.words === yes.rule.text
+  ).length;
+  const forMe = open - given;
 
   return {
     people: s.people,
@@ -91,7 +96,9 @@ export default pattern((s: PatternState<State>, { viewer }) => {
       rule,
       text: rule.text,
       counts: counts(s.people, s.yeses, rule),
-      missing: missing(s.people, s.yeses, rule),
+      missing: rule.aside === true
+        ? ""
+        : missing(s.people, inFavor(s.people, s.yeses, rule)),
     })),
     join: join(s),
     propose: propose(s),
@@ -125,7 +132,8 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     size="sm"
                     variant="ghost"
                     aria-label={`Take back my yes: ${rule.text}`}
-                    onClick={() => takeBack(s)({ rule })}
+                    onClick={() =>
+                      takeBack(s)({ rule })}
                   >
                     Take back my yes
                   </cf-button>
@@ -137,35 +145,12 @@ export default pattern((s: PatternState<State>, { viewer }) => {
           {!canWrite && (
             <p style={quiet}>You can read the rules, but not vote on them.</p>
           )}
-          {canWrite && me === undefined && (
-            <section aria-label="Move in" style={stack}>
-              <p style="margin:0">
-                Do you live here? Hang up your key. From then on no rule counts
-                without your yes.
-              </p>
-              {ownName !== "" && (
-                <div>
-                  <cf-button
-                    color="primary"
-                    variant="solid"
-                    size="lg"
-                    onClick={() => join(s)({})}
-                  >
-                    <span style={wrap}>Move in as {ownName}</span>
-                  </cf-button>
-                </div>
-              )}
-              <cf-message-input
-                aria-label="Your name"
-                placeholder={ownName === ""
-                  ? "Your name"
-                  : "Or under another name"}
-                buttonText="Move in"
-                oncf-send={(e) =>
-                  join(s)({ name: e.message })}
-              />
-            </section>
-          )}
+          <Join
+            why="Do you live here? Hang up your key. From then on no rule counts without your yes."
+            people={s.people}
+            profile={s.profile}
+            join={join(s)}
+          />
 
           <section aria-label="On the table" style={stack}>
             <h2 style={heading}>On the kitchen table</h2>
@@ -180,7 +165,8 @@ export default pattern((s: PatternState<State>, { viewer }) => {
             )}
             <div style={table}>
               {onTheTable.map((rule) => {
-                const mine = me !== undefined && saysYes(s.yeses, rule, me);
+                const yes = inFavor(s.people, s.yeses, rule);
+                const mine = me !== undefined && yes.includes(me);
                 const before = me === undefined
                   ? ""
                   : earlierWords(s.yeses, rule, me);
@@ -189,12 +175,10 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     <div aria-hidden="true" style={tape} />
                     <p style={slipText}>{rule.text}</p>
                     {s.people.length > 0 && (
-                      <p style={quiet}>
-                        Waiting for {missing(s.people, s.yeses, rule)}
-                        {rule.wordedBy === undefined
-                          ? ""
-                          : `. Words by ${rule.wordedBy}`}
-                      </p>
+                      <Waiting people={s.people} yeses={s.yeses} rule={rule} />
+                    )}
+                    {rule.wordedBy !== undefined && (
+                      <p style={quiet}>Words by {rule.wordedBy}</p>
                     )}
                     {before !== "" && (
                       <p style={quiet}>
@@ -361,11 +345,6 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                   </div>
                 </div>
               </details>
-            )}
-            {me !== undefined && me.profile === undefined && ownName !== "" && (
-              <cf-button variant="ghost" size="sm" onClick={() => join(s)({})}>
-                <span style={wrap}>Use the name in my profile, {ownName}</span>
-              </cf-button>
             )}
           </section>
         </div>

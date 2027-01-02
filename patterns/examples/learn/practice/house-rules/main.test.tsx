@@ -1,11 +1,6 @@
 /** Checks when a rule counts, and that only a press makes a yes. */
 
-import {
-  button,
-  control,
-  field,
-  test,
-} from "@commonfabric/pattern-language/test";
+import { button, control, test } from "@commonfabric/pattern-language/test";
 
 import HouseRules from "./main.tsx";
 
@@ -14,8 +9,7 @@ export const everybody = test("a rule counts with everybody's yes", (t) => {
   const ben = t.writer("Ben");
   const page = HouseRules({ rules: [{ text: "Shoes off." }] });
   return [
-    ada.fills(field("Your name"), "Ada"),
-    ada.presses(field("Your name")),
+    ada.sends(page.join, { name: "Ada" }),
     ben.sends(page.join, { name: "Ben" }),
     ada.sees(page.rules, [{ counts: false, missing: "Ada, Ben" }]),
     ada.presses(button("Yes to “Shoes off.”")),
@@ -163,10 +157,60 @@ export const visitor = test("a reader only reads", (t) => {
   const kim = t.reader("Kim");
   const page = HouseRules({ rules: [{ text: "Shoes off." }] });
   return [
-    ada.sees(field("Your name").count, 1),
-    kim.sees(field("Your name").count, 0),
     ada.sends(page.join, { name: "Ada" }),
+    ada.sees(button("Yes to “Shoes off.”").count, 1),
     kim.lacks(button("Yes to “Shoes off.”")),
     kim.sees(page.rules, [{ missing: "Ada" }]),
+  ];
+});
+
+export const limits = test("the page stays small enough to open", (t) => {
+  const ada = t.owner("Ada");
+  const page = HouseRules({
+    rules: [
+      { text: "Rule 1" },
+      { text: "Rule 2" },
+      { text: "Rule 3" },
+      { text: "Rule 4" },
+      { text: "Rule 5" },
+      { text: "Rule 6" },
+      { text: "Rule 7" },
+      { text: "Rule 8" },
+      { text: "Rule 9" },
+      { text: "Rule 10" },
+      { text: "Rule 11" },
+      { text: "Rule 12" },
+      { text: "Rule 13" },
+      { text: "Rule 14" },
+      { text: "Rule 15" },
+      { text: "Rule 16" },
+      { text: "Rule 17" },
+      { text: "Rule 18" },
+      { text: "Rule 19" },
+      { text: "Rule 20" },
+      { text: "Rule 21" },
+      { text: "Rule 22" },
+      { text: "Rule 23" },
+      { text: "Rule 24" },
+      { text: "Rule 25" },
+      { text: "Rule 26" },
+      { text: "Rule 27" },
+      { text: "Rule 28" },
+      { text: "Rule 29" },
+      { text: "Rule 30" },
+    ],
+  });
+  return [
+    ada.sends(page.join, { name: "Ada" }),
+    ada.sends(page.propose, { message: "Rule 31" }).refused("handler"),
+    ada.presses(button("Set aside: Rule 1")),
+    ada.sends(page.propose, { message: "Rule 31" }),
+    ada.presses(button("Bring back: Rule 1")).refused("handler"),
+    ada.presses(button("Set aside: Rule 2")),
+    // 301 characters.
+    ada.sends(page.propose, {
+      message:
+        "and it goes on with more words and it goes on with more words and it goes on with more words and it goes on with more words and it goes on with more words and it goes on with more words and it goes on with more words and it goes on with more words and it goes on with more words and it goes on with mo",
+    }).refused("handler"),
   ];
 });

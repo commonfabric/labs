@@ -13,7 +13,11 @@ import { nameOf, type People, type Person } from "../../people.ts";
 export interface Rule {
   text: string;
 
-  /** Who wrote the words as they are now. Absent for the first rules. */
+  /**
+   * Who wrote the words as they are now, under the name given on joining. The
+   * name in a profile can be private, and the server does not store a private
+   * name where others can read it. Absent for the first rules.
+   */
   wordedBy?: string;
 
   /** True while nobody wants to talk about it. */
@@ -48,18 +52,21 @@ export interface State extends People {
 }
 
 /**
- * A yes belongs to a person who lives here and to the words that they read. So
- * it stops counting when the words change, and counts again if they come back.
+ * The people who say yes to a rule as it is now. A yes belongs to a person who
+ * lives here and to the words that they read. So it stops counting when the
+ * words change, and counts again if they come back.
  */
-export function saysYes(
+export function inFavor(
+  people: readonly Person[],
   yeses: readonly Yes[],
   rule: Rule,
-  person: Person,
-): boolean {
-  return yeses.some((yes) =>
-    yes.rule === rule && yes.person === person && !yes.takenBack &&
-    yes.words === rule.text
+): Person[] {
+  // First the few yeses to this rule, then the people: with many rules, going
+  // through every yes for each person is more work than a page may do.
+  const own = yeses.filter((yes) =>
+    yes.rule === rule && !yes.takenBack && yes.words === rule.text
   );
+  return people.filter((person) => own.some((yes) => yes.person === person));
 }
 
 /** A rule counts while everybody who lives here says yes to its words. */
@@ -69,16 +76,15 @@ export function counts(
   rule: Rule,
 ): boolean {
   return people.length > 0 && rule.aside !== true &&
-    people.every((person) => saysYes(yeses, rule, person));
+    inFavor(people, yeses, rule).length === people.length;
 }
 
-/** The names of those whose yes is missing, such as "Ada, Ben". */
+/** The names of those who are not in `yes`, such as "Ada, Ben". */
 export function missing(
   people: readonly Person[],
-  yeses: readonly Yes[],
-  rule: Rule,
+  yes: readonly Person[],
 ): string {
-  return people.filter((person) => !saysYes(yeses, rule, person))
+  return people.filter((person) => !yes.includes(person))
     .map((person) => nameOf(person)).join(", ");
 }
 
@@ -94,13 +100,28 @@ export function earlierWords(
   )?.words ?? "";
 }
 
+/**
+ * A page that needs too much work to compute does not open for anybody, and then
+ * nobody can repair it. With 30 rules on which everybody agreed, the page still
+ * opened in a test with four people and the longest texts, and with ten people
+ * and short texts. Many more people can still be too much.
+ */
+const MOST_RULES = 30;
+const MOST_CHARACTERS = 300;
+
+function isFull(rules: readonly Rule[]): boolean {
+  return rules.filter((rule) => rule.aside !== true).length >= MOST_RULES;
+}
+
 export const propose = handler<{ message: string }, State>(
   ({ message }, s, { issuer }) => {
     const me = s.people.find((person) => person.principal === issuer);
     const text = message.trim();
     if (me === undefined) throw new Error("Move in first.");
     if (text === "") throw new Error("Write the rule first.");
-    s.rules.push({ text, wordedBy: nameOf(me) });
+    if (text.length > MOST_CHARACTERS) throw new Error("Make it shorter.");
+    if (isFull(s.rules)) throw new Error("Set one of the others aside first.");
+    s.rules.push({ text, wordedBy: me.name });
   },
 );
 
@@ -142,12 +163,13 @@ export const reword = handler<
     const text = message.trim();
     if (me === undefined) throw new Error("Move in first.");
     if (text === "") throw new Error("Write the new words first.");
+    if (text.length > MOST_CHARACTERS) throw new Error("Make it shorter.");
     if (rule.text !== was) {
       throw new Error("Somebody else has changed the words. Read them again.");
     }
     if (text === was) return;
     rule.text = text;
-    rule.wordedBy = nameOf(me);
+    rule.wordedBy = me.name;
   },
 );
 
@@ -159,6 +181,9 @@ export const setAside = handler<{ rule: Rule; aside: boolean }, State>(
     }
     if (aside && counts(s.people, s.yeses, rule)) {
       throw new Error("This rule counts. Somebody has to take a yes back.");
+    }
+    if (!aside && rule.aside === true && isFull(s.rules)) {
+      throw new Error("Set one of the others aside first.");
     }
     rule.aside = aside;
   },
