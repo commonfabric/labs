@@ -1049,8 +1049,7 @@ against a server that others use.
    list or text that takes the page over its limit (finding 2). For a time zone
    that does not exist, [v40](notes/v40.md) reports the same, run on a server
    with 40. It could not be repeated in `cf test`: in thirteen small sources,
-   and in a copy of `medicines` without its check, the rest of the page stayed
-   open.
+   and in a copy of `medicines` without its check, the page stayed open.
 
 ### What a pattern can give away without an error
 
