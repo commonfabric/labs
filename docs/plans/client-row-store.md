@@ -286,6 +286,8 @@ value with a lifetime cannot be read at all. The change:
   `exec/src/client/image.rs` does it for whole rows today, on the next paint. A
   single field that expires needs code of its own. The host sets a timer for the
   earliest time.
+- `Worlds::collection` in `server/src/exec_core/world.rs` decides by the number of
+  rows whether a page can get a list. It then counts the live rows only.
 - The kernel refuses a label that offers an expiry as one alternative among others
   (`InvalidExpiryClause` in `kernel/src/factored.rs`). The compiler reports a
   lifetime in such a place as an error, with the line.
@@ -369,7 +371,7 @@ it, or if this view needs something that the browser does not have:
 | --- | --- |
 | A file | The view that has it, until R2.10 |
 | A reviewed control or a trusted surface | The view that has it |
-| Embedded patterns | The view that shows the pattern, if the server draws it or a value chooses it |
+| Embedded patterns | The view that shows the pattern, if the server draws it, a value chooses it or the page is of a version that does not learn which views it computes |
 | Embedded instances and member interfaces | The view that shows the instance. 12.5 removes most of this |
 | Answers to requests | The view that reads the answer |
 | Shared text and its editors | The view with the editor |

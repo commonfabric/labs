@@ -543,7 +543,8 @@ pub(crate) struct Applied {
 }
 
 /// Follows only applications on the path of the pressed control. Each step
-/// has to name a row present in the view of the previous step.
+/// has to name a row present in the view of the previous step. `computes` says
+/// whether the browser can compute views.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn review_path(
     source: &mut impl Source,
@@ -554,6 +555,7 @@ pub(crate) fn review_path(
     labels: &mut LabelDictionary,
     roster: &Roster,
     path: &[commonfabric_core_protocol::place::Step],
+    computes: bool,
 ) -> Option<Applied> {
     let mut trail = Trail::new(request.instance.as_slice().try_into().ok()?);
     let mut applied: Option<Applied> = None;
@@ -579,7 +581,8 @@ pub(crate) fn review_path(
         // A browser that computed the one row of the page's own view gave it
         // another identifier (CLIENT-46).
         let view = page.plan().templates.get(&template)?.view;
-        let only = view == request.view && client::views::single_summary(page.plan(), view);
+        let only =
+            computes && view == request.view && client::views::single_summary(page.plan(), view);
         let mut owners = projected::owners(page, request, display.clone(), image, labels)
             .ok()?
             .into_iter()
@@ -1534,6 +1537,8 @@ pub(crate) fn captured_world(
         policies: Default::default(),
         rows: Default::default(),
         tombstones: parent.tombstones.clone(),
+        partial: parent.partial,
+        held: Default::default(),
         existence: parent.existence.clone(),
         existence_ceilings: parent.existence_ceilings.clone(),
         omitted: Default::default(),
@@ -2124,7 +2129,7 @@ mod tests {
             &self.identity
         }
 
-        fn materialize(&self, _: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
+        fn materialize(&self, _: &Session, labels: &mut LabelDictionary) -> Result<World, Refusal> {
             self.reads.fetch_add(1, Ordering::Relaxed);
             Ok(public_world(&self.plan(), labels))
         }

@@ -806,6 +806,9 @@ fn read_looked_up(read: &mut Reader) -> Result<LookedUp> {
                 2 => Some(labels.pop().ok_or(Error::Encoding)?),
                 _ => return Err(Error::Encoding),
             };
+            if reason.is_some() && labels.len() != 1 {
+                return Err(Error::Encoding);
+            }
             let value = Field {
                 wrapped,
                 reason,
@@ -896,19 +899,29 @@ fn read_policy(
     } else {
         vec![]
     };
-    let computed = if read.remaining().starts_with(&(u32::MAX - 4).to_le_bytes()) {
+    let removed = if read.remaining().starts_with(&(u32::MAX - 4).to_le_bytes()) {
+        read.u32()?;
+        let rows = list(read, |r| Ok(id_from_bytes(&r.fixed()?)))?;
+        if !rows.is_sorted_by(|a, b| a < b) {
+            return Err(Error::Encoding);
+        }
+        rows
+    } else {
+        vec![]
+    };
+    let computed = if read.remaining().starts_with(&(u32::MAX - 5).to_le_bytes()) {
         read.u32()?;
         list(read, |r| Ok(ViewId(r.u32()?)))?.into_iter().collect()
     } else {
         Default::default()
     };
-    let links = if read.remaining().starts_with(&(u32::MAX - 5).to_le_bytes()) {
+    let links = if read.remaining().starts_with(&(u32::MAX - 6).to_le_bytes()) {
         read.u32()?;
         read_links(read)?
     } else {
         Default::default()
     };
-    let looked_up = if read.remaining().starts_with(&(u32::MAX - 6).to_le_bytes()) {
+    let looked_up = if read.remaining().starts_with(&(u32::MAX - 7).to_le_bytes()) {
         read.u32()?;
         read_looked_up(read)?
     } else {
@@ -954,6 +967,7 @@ fn read_policy(
     Ok(BrowserPolicy {
         mounts,
         undrawn,
+        removed,
         computed,
         links,
         looked_up,

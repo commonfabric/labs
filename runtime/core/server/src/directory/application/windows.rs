@@ -766,6 +766,8 @@ impl Live {
             &controls,
             plan,
             &projection.policy,
+            &projection.session,
+            &projection.complete,
             &mut projection.world,
             labels,
         )?;
@@ -940,6 +942,7 @@ impl Live {
                     labels,
                     &mounts::Roster::new(&with_members),
                     &at.path,
+                    peer.verified.computed_views,
                 )?;
                 let plan = part.plan.verified();
                 if plan.hash().0 != at.plan {

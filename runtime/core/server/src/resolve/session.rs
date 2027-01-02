@@ -248,12 +248,13 @@ impl Delivered {
     }
 
     /// Whether every identifier `value` names was sent to the session, or
-    /// belongs to one of the `own` rows of the tab that the event states.
-    fn known(&self, space: Identifier, value: &Datum, own: &BTreeSet<RowKey>) -> bool {
+    /// belongs to one of the `own` rows of the tab that the event states. Without
+    /// `own`, only the instances have to be known.
+    fn known(&self, space: Identifier, value: &Datum, own: Option<&BTreeSet<RowKey>>) -> bool {
         let check = |v| self.known(space, v, own);
         match &*value.value {
             Value::Reference(Reference::Row(row) | Reference::Field { row, .. }) => {
-                own.contains(row) || self.contains(space, *row.id.as_bytes())
+                own.is_none_or(|own| own.contains(row) || self.contains(space, *row.id.as_bytes()))
             }
             Value::Reference(Reference::ExternalInstance(target)) => {
                 target.0 != space && self.contains(target.0, *target.1.as_bytes())
@@ -411,12 +412,18 @@ impl SessionIds {
             })
         });
         let own: BTreeSet<_> = own.collect();
-        let rows = tab.lists.values().flatten().chain(tab.called_rows());
-        let mut listed = rows.flat_map(|row| row.fields.values());
-        if !listed.all(|value| table.known(space, value, &own))
+        // The tab can name a row that was sent to an earlier connection. The
+        // executor finds it only if this person may read it.
+        let mut listed = tab.lists.values().flatten().flat_map(|r| r.fields.values());
+        let mut called_fields = tab.called_rows().flat_map(|row| row.fields.values());
+        if !listed.all(|value| table.known(space, value, None))
+            || !called_fields.all(|value| table.known(space, value, Some(&own)))
             || !tab.fields.iter().all(|((row, _), value)| {
-                (called(row) || table.contains(space, *row.id.as_bytes()))
-                    && table.known(space, value, &own)
+                if called(row) {
+                    table.known(space, value, Some(&own))
+                } else {
+                    table.contains(space, *row.id.as_bytes()) && table.known(space, value, None)
+                }
             })
         {
             return false;
@@ -425,7 +432,7 @@ impl SessionIds {
             return true;
         }
         Core::pending_arguments(&event.arguments, &label)
-            .is_some_and(|args| table.known(space, &args, &own))
+            .is_some_and(|args| table.known(space, &args, Some(&own)))
     }
 }
 
