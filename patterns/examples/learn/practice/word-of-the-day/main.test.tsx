@@ -78,7 +78,7 @@ export const misses = test("ends after six tries", (t) => {
     ada.sends(game.guess, { text: "mossy", day: 19675 }),
     ada.sees(game.hint, undefined),
     ada.sends(game.guess, { text: "fjord", day: 19675 }),
-    ada.sees(game.hint, "A herb that goes well with tomatoes"),
+    ada.sees(game.hint, "An herb that goes well with tomatoes"),
     ada.sends(game.guess, { text: "plaza", day: 19675 }),
     ada.sees(game.answer, undefined),
     ada.sends(game.guess, { text: "ember", day: 19675 }),

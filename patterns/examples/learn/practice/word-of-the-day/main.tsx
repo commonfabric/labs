@@ -121,7 +121,8 @@ export default pattern((s: PatternState<State>, { time, utcDay }) => {
               Word of the day
             </h1>
             <p style={`${mutedStyle};padding-bottom:0.75rem`}>
-              Five letters, and six steps down to it.
+              Five letters, and six steps down to it. Any five letters count as
+              a try.
             </p>
             {[0, 1, 2, 3, 4, 5].map((step) => (
               <div
