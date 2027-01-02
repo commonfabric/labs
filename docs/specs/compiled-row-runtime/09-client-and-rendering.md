@@ -116,6 +116,11 @@ dedicated worker.
   long as a gesture that was made on them can wait. It forgets them as soon as
   the element stands for another row or view, or the person may no longer read
   a value of the row (CLIENT-21), and then refuses a gesture that needs them.
+  If the person loses a right in a view, for example because they left an
+  audience, the client forgets all earlier pages of that view. A new policy or
+  grant position alone is no reason to forget them, because most of them take
+  nothing from the person. Any other row that leaves the page stays in the
+  earlier pages until the client forgets them, and a gesture on it is refused.
   This holds for a gesture with evidence too. CLIENT-65 says which delivery
   its evidence names. A gesture that a separate confirmation follows counts as
   made at the confirmation, and the server refuses it if the control then
@@ -1740,10 +1745,15 @@ the server and in the browser.
   no part in its byline.
 - **CLIENT-62.** Each value is checked against the sink class of its hole and
   the viewer's clearance on the server, once, before any byte of the response
-  is produced. A value that fails is replaced by the refusal in every
-  representation the response carries: rows, support rows, filled holes,
-  diagnostics, and error text. A component property that stays in the
-  viewer's page is a display sink, whose audience is the viewer (CFC
+  is produced. A value that the viewer may not read is withheld from rows,
+  support rows, filled holes, diagnostics, and error text. When a component
+  property requires public data and the component's presence is public,
+  a private value the viewer may read leaves only that property empty.
+  Other holes that may show it keep the value. A failed check still refuses
+  the release for a guest input or when a private condition or list decides
+  whether the component appears (LABEL-30).
+  A component property that stays in the viewer's page is a display sink,
+  whose audience is the viewer (CFC
   section 8.10.6). Every other property takes public data only, except the
   `value` of a text control and the text of an editor. That text carries the
   label of its field (LABEL-95), and the editor's stream (CLIENT-82) sends it

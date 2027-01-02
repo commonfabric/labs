@@ -2208,6 +2208,9 @@ impl Runner<'_> {
                         if let Some(&label) = stored.field_labels.get(&k.0) {
                             field_labels.insert(k.0, label);
                         }
+                        if let Some(&labels) = stored.reference_labels.get(&k.0) {
+                            reference_labels.insert(k.0, labels);
+                        }
                         continue;
                     }
                     field_labels.insert(k.0, class(&v.label)?);
@@ -3732,22 +3735,37 @@ export const keep = test("a removed task", t => {
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
         let label = row.field_labels.get(&also).copied();
-        (row.fields.get(&also).cloned(), label)
+        let reference = row.reference_labels.get(&also).copied();
+        (row.fields.get(&also).cloned(), label, reference)
     };
     let (clear, steps) = test.steps.split_last().unwrap();
     let mut linked = None;
     for (i, step) in steps.iter().enumerate() {
         runner.step(&step.action).unwrap();
         if i == 1 {
+            let mut rows = runner.store.read(|s| s.scan_relation(key)).unwrap();
+            let mut row = rows.pop().unwrap();
+            let public = row.labels.existence;
+            row.reference_labels.insert(
+                also,
+                binding::ReferenceLabels {
+                    link: public,
+                    supplier: public,
+                    requirement: public,
+                },
+            );
+            runner.store.write(|tx| tx.upsert(key, &row)).unwrap();
             linked = Some(stored(&runner));
         }
     }
     let linked = linked.unwrap();
     assert!(matches!(linked.0, Some(Stored::Ref(_))), "{linked:?}");
+    assert!(linked.2.is_some());
     assert_eq!(stored(&runner), linked);
     // An event that writes the field replaces the reference.
     runner.step(&clear.action).unwrap();
-    assert_eq!(stored(&runner).0, None);
+    let (value, _, reference) = stored(&runner);
+    assert_eq!((value, reference), (None, None));
 }
 
 #[test]

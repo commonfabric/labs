@@ -458,6 +458,7 @@ impl Edits {
                     value
                 };
                 row.fields.remove(&field.0);
+                row.reference_labels.remove(&field.0);
                 row.field_labels.insert(field.0, resolve(&value.label)?);
                 if !matches!(*value.value, Value::Undefined) {
                     row.fields.insert(

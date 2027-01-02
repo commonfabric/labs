@@ -540,6 +540,15 @@ impl Windows {
             })
     }
 
+    /// Forgets what only the next paint would need.
+    pub(super) fn painted(&mut self) {
+        self.painted = None;
+        for entry in &mut self.entries {
+            entry.changes = Default::default();
+            entry.delivered = Default::default();
+        }
+    }
+
     /// The children that are drawn, each with the slot that shows it.
     pub(super) fn parts(&self) -> impl Iterator<Item = provenance::Part<'_>> {
         self.entries.iter().filter_map(|entry| {
