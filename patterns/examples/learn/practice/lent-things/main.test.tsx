@@ -1,0 +1,80 @@
+/** The clock of a test starts on November 14, 2023, and only `wait` moves it. */
+
+import {
+  button,
+  control,
+  field,
+  test,
+  wait,
+} from "@commonfabric/pattern-language/test";
+import LentThings from "./main.tsx";
+
+export const lends = test("counts the days from the day of lending", (t) => {
+  const ada = t.owner("Ada");
+  const page = LentThings({ loans: [] });
+  return [
+    ada.fills(field("What you lent"), " Long ladder "),
+    ada.presses(control("form", "Lend something")).refused("handler"),
+    ada.fills(field("Who has it"), "Tom"),
+    ada.presses(control("form", "Lend something")),
+    ada.sees(page.away, [{ what: "Long ladder", to: "Tom", days: 0 }]),
+    // The sentence is empty again, so a second press adds nothing.
+    ada.presses(button("Make a card")),
+    wait({ days: 3 }),
+    ada.sees(page.away, [{ what: "Long ladder", to: "Tom", days: 3 }]),
+  ];
+});
+
+export const corrects = test("takes another day for a loan", (t) => {
+  const ada = t.owner("Ada");
+  const page = LentThings({
+    loans: [
+      { what: "Drill", to: "Marek", since: "2023-11-01", back: false },
+      { what: "Tent", to: "Ines", since: "2023-11-04", back: false },
+    ],
+  });
+  return [
+    ada.sees(page.longest, "Drill"),
+    ada.fills(field("Day when Tent left"), "2023-10-31"),
+    ada.sees(page.longest, "Tent"),
+    ada.sees(page.away, [{ what: "Drill", days: 13 }, {
+      what: "Tent",
+      days: 14,
+    }]),
+    // The browser sends this date while a person types the year 2023.
+    ada.fills(field("Day when Tent left"), "0202-10-31"),
+    ada.sends(page.setSince, ({ read }) => ({
+      loan: read(page.loans)[0],
+      date: "2023-11-16",
+    })).refused("handler"),
+    // In the east, November 15 has begun. That counts as today.
+    ada.fills(field("Day when Drill left"), "2023-11-15"),
+    ada.sees(page.away, [{ what: "Drill", days: 0 }, {
+      what: "Tent",
+      days: 14,
+    }]),
+  ];
+});
+
+export const returns = test("keeps the card of a thing that is back", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const page = LentThings({
+    loans: [
+      { what: "Drill", to: "Marek", since: "2023-11-01", back: false },
+      { what: "Tent", to: "Ines", since: "2023-11-04", back: false },
+    ],
+  });
+  return [
+    ada.presses(button("Drill is back")),
+    ben.sees(page.home, ["Drill"]),
+    ben.sees(page.longest, "Tent"),
+    ben.presses(button("Drill is still away")),
+    ada.sees(page.home, []),
+    ada.sees(page.longest, "Drill"),
+    ada.presses(button("Drill is back")),
+    ada.presses(button("Throw the card of Drill away")),
+    ada.sees(page.home, []),
+    ada.sees(page.away, [{ what: "Tent" }]),
+  ];
+});
