@@ -386,15 +386,14 @@ export default pattern((s: PatternState<State>, { utcDay }) => {
                 role="status"
                 style="display:flex;align-items:center;gap:1rem"
               >
-                <span style="flex:1">{money(s.last.cents)} is removed.</span>
-                <cf-button
-                  color="accent"
-                  variant="ghost"
-                  aria-label="Undo"
-                  onClick={undo(s)}
-                >
+                {
+                  /* On the left. On the right, a second quick press would hit
+                    the "×" of the payment that comes back. */
+                }
+                <cf-button color="accent" variant="outline" onClick={undo(s)}>
                   Undo
                 </cf-button>
+                <span style="flex:1">{money(s.last.cents)} is removed.</span>
               </div>
             )}
           </section>
