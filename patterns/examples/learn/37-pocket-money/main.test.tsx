@@ -8,6 +8,7 @@ import {
   wait,
 } from "@commonfabric/pattern-language/test";
 
+import Profile from "../testing/profile.tsx";
 import PocketMoney from "./main.tsx";
 
 export const approves = test("a parent approves what a child asks", (t) => {
@@ -147,5 +148,37 @@ export const weekly = test("the weekly money comes once a week", (t) => {
     wait({ days: 7 }),
     ada.presses(button("Put in this week's $5.00")),
     ada.sees(page.left, 1000),
+  ];
+});
+
+export const owns = test("only the person who asked takes it back", (t) => {
+  const ada = t.owner("Ada");
+  const milo = t.writer("Milo");
+  const page = PocketMoney({});
+  return [
+    milo.sends(page.join, { name: "Milo" }),
+    milo.sends(page.ask, { what: "Kite", price: "5" }),
+    ada.sends(page.takeBack, ({ read }) => ({ ask: read(page.asks)[0] }))
+      .refused("handler"),
+    milo.sees(page.asks, [{ what: "Kite" }]),
+    // A child declines nothing, also not the wish of a brother or sister.
+    milo.sends(page.decline, ({ read }) => ({ ask: read(page.asks)[0] }))
+      .refused("role"),
+    milo.sends(page.takeBack, ({ read }) => ({ ask: read(page.asks)[0] })),
+    milo.sees(page.asks, []),
+  ];
+});
+
+export const hidden = test("a profile can become private later", (t) => {
+  const ada = t.owner("Ada");
+  const profile = Profile({});
+  const page = PocketMoney({ profile });
+  return [
+    ada.sends(profile.rename, { displayName: "Ada" }),
+    ada.sends(page.join, {}),
+    ada.sends(profile.hide, undefined),
+    ada.sends(page.ask, { what: "Kite", price: "5" }),
+    ada.presses(button("Give Ada $5.00 for Kite", page)),
+    ada.sees(page.purchases, [{ name: "Ada", approvedBy: "Ada" }]),
   ];
 });

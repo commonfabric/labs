@@ -44,7 +44,7 @@ import {
 } from "@commonfabric/pattern-language";
 
 import { Join, join } from "../join.tsx";
-import { nameOf, type People } from "../people.ts";
+import type { People } from "../people.ts";
 import { Jar } from "./jar.tsx";
 import { centsIn, dollars } from "./money.ts";
 
@@ -59,6 +59,12 @@ interface Ask {
   what: string;
   cents: number;
   by: Principal;
+
+  /**
+   * The name that the person joined with. `nameOf()` can give the name from a
+   * profile that has become private since then, and the server does not store a
+   * private name where others can read it. `approvedBy` is such a name too.
+   */
   name: string;
   declined: Default<boolean, false>;
 
@@ -153,7 +159,7 @@ const ask = handler<{ what?: string; price?: string }, State>(
     for (const old of s.asks.filter((a) => a.given && a.by === issuer)) {
       s.asks.remove(old);
     }
-    s.asks.push({ what, cents, by: issuer, name: nameOf(me) });
+    s.asks.push({ what, cents, by: issuer, name: me.name });
   },
 );
 
@@ -188,15 +194,16 @@ const decline = handler<RequiresOwner<{ ask: Ask }>, State>(({ ask }) => {
 
 /**
  * The one way to a purchase. The server has checked the role and the press
- * before this runs. The handler still checks what no press can show: that the
- * money is there.
+ * before this runs. A press counts only if the button is still on the page as
+ * it was, and a wish that was given or costs too much has no such button. The
+ * handler checks both again, so that a change to the page alone cannot overdraw
+ * the jar or pay twice.
  *
  * The wish stays in the list. If it left at once, the next one would come under
  * the pointer, and the second press of a double click would approve that too.
  */
 const approve = handler<RequiresOwner<{ ask: Ask }>, State>(
   ({ ask }, s, { issuer }) => {
-    // Another parent may have approved it in the same moment.
     if (ask.given) return;
     const parent = s.people.find((person) => person.principal === issuer);
     if (ask.cents > total(s.deposits) - total(s.purchases)) {
@@ -206,7 +213,7 @@ const approve = handler<RequiresOwner<{ ask: Ask }>, State>(
       what: ask.what,
       cents: ask.cents,
       name: ask.name,
-      approvedBy: parent === undefined ? "a parent" : nameOf(parent),
+      approvedBy: parent?.name ?? "a parent",
     });
     ask.given = true;
   },
