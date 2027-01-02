@@ -154,12 +154,7 @@ pub fn predictable(
                         | Operation::MyRole { .. }
                 );
         });
-        if !available
-            || needs.server
-            || needs.elsewhere
-            || needs.lookup
-            || needs.whole_list
-        {
+        if !available || needs.server || needs.elsewhere || needs.lookup || needs.whole_list {
             return false;
         }
     }
