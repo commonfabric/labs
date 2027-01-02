@@ -3137,6 +3137,43 @@ describe("Compiled-row shell", () => {
 });
 
 describe("T-SHARE-14 room creation", () => {
+  it("reviews a grant to everyone and skips review for a private room", async () => {
+    for (const subjects of [[], ["everyone"]]) {
+      const steps: string[] = [];
+      const step = (name: string) => {
+        steps.push(name);
+        return Promise.resolve();
+      };
+      await createRoom(
+        {
+          receipts: () => Promise.resolve(new Set<string>()),
+          acknowledge: () => Promise.resolve(),
+        },
+        "01".repeat(32),
+        subjects,
+        {
+          create: () => step("create"),
+          install: () => Promise.resolve("root"),
+          remaining() {
+            steps.push("members");
+            return Promise.resolve(subjects);
+          },
+          review: () => step("review"),
+          grant: (subject) => step("grant/" + subject),
+          record: () => step("record"),
+          offer: () => step("offer"),
+          callback: () => step("callback"),
+        },
+      );
+      expect(steps).toEqual([
+        "create",
+        ...(subjects.length ? ["members", "review", "grant/everyone"] : []),
+        "record",
+        "callback",
+      ]);
+    }
+  });
+
   for (
     const stop of [
       "intent",

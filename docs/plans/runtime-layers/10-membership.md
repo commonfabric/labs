@@ -168,9 +168,10 @@ the person who sent it. That person cannot read the offer in this space, because
 the space does not answer them. The declaration lets a pattern send back to them
 what they sent (change 6). The limits on number, size and rate stay.
 
-**What no longer exists:** see "Removed" below. Creating a space in a handler
-belongs to plan 9. Until then `space-run.ts`, `cf-space-act` for creating, and
-Home's `protocolRuns` stay.
+**What no longer exists:** see "Removed" below. A handler can call
+`createSpace(root)` with a linked pattern. The shell keeps `space-run.ts`,
+the creation control and Home's `protocolRuns` for rooms with proposed
+bindings, releases or grants and for unfinished runs.
 
 ## Changes
 

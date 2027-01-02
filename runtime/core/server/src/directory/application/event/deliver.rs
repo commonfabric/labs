@@ -12,7 +12,7 @@ use commonfabric_core_exec::{
     client::{BrowserPolicy, BrowserSession},
     eval::EventAllocations,
     runtime::{
-        Staged, admit_calls, caused_by,
+        Staged, caused_by,
         collaborative::{Address, TextWrite},
     },
 };
@@ -546,7 +546,7 @@ impl Execution<'_> {
             labels,
         )?;
         part.world = frame.world;
-        admit_calls(plan, handler, &mut part.world, labels).map_err(unlabeled)?;
+        self.admit_calls(plan, handler, &mut part.world, labels, calls.event)?;
         part.lenders.extend(self.lend(
             actor,
             (plan, handler),

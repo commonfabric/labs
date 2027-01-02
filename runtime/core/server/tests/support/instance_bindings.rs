@@ -1547,8 +1547,11 @@ async fn a_personal_text_in_a_shared_row_reaches_no_one() {
     let server = Server::start(dir.path(), 99).await;
     let items = (app, page.views.active["entry#Page.items"]);
     for person in [1, 3] {
-        let link = open(&server, person, (target.0, linked), &reader).await;
-        assert!(matches!(link, ServerMessage::Refusal(_)), "{link:?}");
+        let link = shows(
+            open(&server, person, (target.0, linked), &reader).await,
+            "nothing",
+        );
+        assert!(!contains_value(&link.rows, text("leaked")));
         let first = shows(open(&server, person, app, &page).await, "nothing");
         let texts = page.views.active["entry#Page.texts"];
         let mut tab = server.connect(person).await;
@@ -1596,6 +1599,68 @@ async fn a_personal_text_in_a_shared_row_reaches_no_one() {
         }
     }
     server.stop().await;
+}
+
+/// An existing link to a personal field gives every reader the declared default.
+#[tokio::test]
+async fn an_instance_with_a_link_to_a_personal_field_shows_the_default() {
+    for (name, shown, next) in [("note", "nothing", "not yet"), ("draft", "empty", "blank")] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (mut owner, target) = setup(&server).await;
+        let grant = SpaceVerb::Grant(person(2), Role::Reader);
+        commit(&mut owner, target, 10, grant).await;
+        let source = PERSONAL_TEXT.replace("TEXT", "Text");
+        let page = pattern(&mut owner, target, &source, 1).await;
+        let app = instance(&mut owner, target, &page, 2, &[]).await;
+        invoke_unit(&mut owner, app, "add", 3).await;
+        let reader = pattern(&mut owner, target, LINKED_TITLE, 9).await;
+        server.stop().await;
+
+        let relation = page.relations.active["entry#Page.items"];
+        let key = schema::RelationKey {
+            lineage: lineage(&page),
+            relation: RelationId(relation),
+        };
+        let database =
+            sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite");
+        let store = Store::open(&database).unwrap();
+        let edge = FieldSource {
+            instance: app.1,
+            relation,
+            row: store.read(|s| s.scan_relation(key)).unwrap()[0].id,
+            field: page.fields[&relation].active[name],
+        };
+        let (space, linked) = linked_instance(store, &reader, Label::default(), edge);
+        drop(space);
+        let linked = (target.0, linked);
+
+        let server = Server::start(dir.path(), 99).await;
+        for person in [1, 2] {
+            let opened = open(&server, person, linked, &reader).await;
+            shows(opened, shown);
+        }
+        let mut owner = server.connect(1).await;
+        invoke_unit(&mut owner, app, "write", 4).await;
+        let texts = page.views.active["entry#Page.texts"];
+        // Even the session that owns the draft reads the default through the link.
+        assert_value(&rows(&mut owner, app, texts, None).await, text("typed"));
+        let title = reader.views.active["entry#Page.title"];
+        assert_value(&rows(&mut owner, linked, title, None).await, text(shown));
+        for (person, own) in [(1, "private"), (2, "nothing")] {
+            let opened = open(&server, person, linked, &reader).await;
+            shows(opened, shown);
+            let mut tab = server.connect(person).await;
+            assert_value(&rows(&mut tab, app, texts, None).await, text(own));
+        }
+        let source = source.replace(shown, next);
+        let saved = upgrade(&mut owner, target, &source, &page, 5, 1).await;
+        assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+        for person in [1, 2] {
+            shows(open(&server, person, linked, &reader).await, next);
+        }
+        server.stop().await;
+    }
 }
 
 /// The positions of a shared range move with the text. When an update gives each
