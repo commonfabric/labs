@@ -66,7 +66,8 @@ decision before choosing input holds. An instance added to a space begins
 with finished views for the whole page. So does a root with a field private
 to one person, a computed link, title or image, a reviewed control, or a value
 of another instance. `exec_core/holds.rs` then tests which individual views can
-use rows.
+use rows. A view with such a link, title, image or control stays finished, and the
+other views of its page can use rows.
 
 143 of the 186 entries have a page. The table counts the reasons for finished
 views on a page that is the root of its space:
@@ -138,8 +139,9 @@ already arrive as changes of single rows. So the message format stays. The
 server has to do these things:
 
 - **Decide for each view.** A shared list can be independent of the page's
-  private fields. A checked link can depend on a field of the same list,
-  so the server keeps the whole page in that case.
+  private fields. A checked link can depend on a field of the same list.
+  The view with the link then stays finished, and another view of the list
+  can use its rows.
   "Not the root of its space" protects values that are not in the instance's own
   rows. The pattern that creates an instance passes inputs to it, and a field
   can be linked to a value of another instance. The server adds an input where
@@ -172,11 +174,13 @@ server has to do these things:
 The server keeps its projection for checking the next change. It considers
 holds for views that a predicted handler changes, including counts and lists
 outside the control's template. Unrelated lists keep their windows and
-delta resume. Pages with checked addresses, reviewed controls, projected parts or
-editors stay with the server for now. A tab keeps sending its selections for a collection even when
-its complete rows replace a window. Where the browser cannot identify
-all the controls needed for a later change of hold, the page keeps its
-finished windows.
+delta resume. A view with a checked address, a reviewed control or an editor of
+shared text stays with the server for now. So does a view with an embedded
+pattern, unless the page gives this pattern handlers that the browser can
+predict, and nothing else. A tab keeps sending its selections for a collection
+even when its complete rows replace a window. Where the browser cannot identify
+all the controls needed for a later change of hold, the views that read these
+controls keep their finished windows. If no view reads them, every view does.
 
 A reconnect tells the server the position of the page. That position
 cannot tell it whether an earlier frame replaced rows with a window.

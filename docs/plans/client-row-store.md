@@ -29,20 +29,21 @@ change of the [runtime layers plans](runtime-layers/README.md).
 
 ## Where the work stands
 
-A press waits for the server mostly because the page as a whole is sent as
-finished views. Counted at `e57a777f90`: 146 entries of `patterns/` draw a page,
-and the pages have 1,051 controls. 68 of these pages are finished on the server,
-with 886 controls. 120 of the 255 views on those 68 pages need nothing but rows.
+A press waits for the server mostly because a view that it changes comes finished.
+146 entries of `patterns/` draw a page, and the pages have 1,051 controls. 1,000
+of the controls change something that a view of their page reads. For 119 of these
+the browser can compute every view that changes, and for 260 it can compute some.
+`server/examples/count_pages.rs` counts this.
 
-1,000 of the 1,051 controls change something that a view of their page reads. The
-table says for how many of them the browser could show everything that changes.
-Each line includes the ones above it. It assumes that the person may read the
-rows and that the lists are short. The count treats each entry as the first page
-of its space.
+The table says for how many of the 1,000 controls the browser could show
+everything that changes. Each line includes the ones above it. It assumes that the
+person may read the rows and that the lists are short. The count treats each entry
+as the first page of its space.
 
 | The browser can also compute | Controls, of 1,000 |
 | --- | ---: |
-| Views that need nothing but rows, on every page (R2.1) | 178 |
+| What it computes now | 119 |
+| Every view that needs nothing but rows | 178 |
 | Views with links, titles and images | 253 |
 | Views that read looked-up values or other instances | 607 |
 | Pages with embedded patterns | 823 |
@@ -52,7 +53,7 @@ What exists and what this plan replaces:
 | Part | Today | After this plan |
 | --- | --- | --- |
 | Confirmed rows in the browser | A copy for each subscription, in maps (`Snapshot` in `exec/src/client/mod.rs`) | One row in one table, used by all subscriptions |
-| Which lists the browser has whole | Decided for the page: one view with a link turns it off for all (`Holds::new` in `server/src/exec_core/holds.rs`) | A record for each list or part of a list |
+| Which lists the browser has whole | Decided for each view when the page opens (`Holds::new` in `server/src/exec_core/holds.rs`) | A record for each list or part of a list |
 | Rows for predicted presses | Two mechanisms: held lists, and the rows of `prediction_rows` in `demand.rs` | One: the rows in the store |
 | Values of one tab | Their own overlay, messages, limits and recovery (CLIENT-53, 54 and 142 to 144) | Rows in the same tables, with the tab as their partition |
 | Rows after a reload | None | Read from disk |
@@ -295,38 +296,44 @@ These changes work on the present code, need no SQLite, and stay in use after R3
 
 | Change | Content | Where | Done when |
 | --- | --- | --- | --- |
-| R2.1 | Decide for each view, not for the page | `server/src/exec_core/holds.rs`, `demand.rs` | The 120 views that need only rows are computed in the browser |
+| R2.1 | Decide for each view, not for the page. Built | `server/src/exec_core/holds.rs`, `demand.rs` | A list beside a link, a reviewed control or an embedded frame changes before the answer |
 | R2.2 | Links, titles and images in the browser | `holds.rs`, `links.rs`, `projection.rs`, `exec/src/client/{views,projected}.rs`, `abi/src/browser/` | A press on a page with links shows its result at once |
 | R2.3 | Looked-up values as inputs | `holds.rs` (`inputs`), `demand.rs`, `exec/src/client/views.rs`, `abi/src/browser/` | A list that mixes own rows with names from Home shows a press at once |
 | R2.4 | Relative places, then longer lists | `holds.rs`, `exec_core.rs`, `abi/src/browser/`, `exec/src/client/` | Removing one row sends one row. 1,000 rows and 512 KiB for a page. The first message stays below that of the finished page, or the list is not held |
 | R2.5 | Keep the last pages open | `shell/src/row/{navigation,pattern-history,entry}.ts`, `client/src/host/row-client-host.ts` | Going back shows the page within one frame of the screen, with its scroll position |
 
-**R2.1.** Two places decide for the whole page. `finished` in `demand.rs` says that
-a page starts from finished views, and `Holds::new` replaces some of these views
-with their rows. It gives up for the whole page if one of about a dozen conditions
-holds. Each condition belongs to a view, a part or a handler. The new rule is that
-a view is computed on the server only if this view needs something that the
-browser does not have. A page still starts from finished views, and the rule
-decides for each of them whether its rows go instead.
+**R2.1.** A page starts from finished views if `finished` in `demand.rs` finds a
+reason for it. `Holds::new` then decides for each view whether its rows go
+instead. A view comes finished only if this view needs something that the browser
+does not have:
 
-| Condition today | Reaches after the change |
+| Condition | What stays finished |
 | --- | --- |
 | A checked link, title, image or value | The view that has it, until R2.2 |
 | A reviewed control or a trusted surface | The view that has it |
 | Embedded instances and member interfaces | The view that shows the instance. 12.5 removes most of this |
 | Answers to requests | The view that reads the answer |
 | Shared text and its editors | The view with the editor |
-| Rows from `prediction_rows` | Nothing. They are rows as all others |
-| References to other rows (`targets`) | The views that read the rows they lead to, until R3.2 sends a row once |
-| A reviewed writer | The handler |
-| Controls that the browser cannot assign to a view | The view that has them |
+| Rows that refer to other rows or to instances | The views that read these rows, until R2.3 and R3.2 |
+| A choice of this tab that the browser cannot assign to a view | The view that reads the choice, or all views if none reads it |
 
-**A refused link.** After this change a row can reach the browser through one view
-while another view on the page has a link that the server refused to make from the
-same row. That is allowed. The person and the display may read every field of the
-row, or it is not sent. What the server refused is to lead the person to the
-address, and the finished view has no link. CLIENT-110 says this with the change.
-A test has a refused link in one view and its row in another.
+On pages with a reason to start finished, 120 views need nothing but rows. The
+browser computes 41 of them. 29 change with no press that the browser can predict,
+so they stay windows. The server does not send the rows of the other 50 yet,
+because these rows refer to other rows or to instances, or because the view shows
+an embedded pattern.
+
+One rule still reaches further than its reason. If a template has a reviewed
+control, the browser draws the whole template from what the server confirmed
+(`Node::restore` in `exec/src/render/mod.rs`), with the lists in it. Only the
+surface that the person signs needs that. This narrows with R2.2, which touches
+the same place.
+
+**A refused link.** A row can reach the browser through one view while another view
+on the page has a link that the server refused to make from the same row. The
+person and the display may read every field of the row, or it is not sent. What the
+server refused is to lead the person to the address, and the finished view has no
+link (CLIENT-110).
 
 The same holds for taking rows back: one missing list turns only the views that
 read it into finished views. Which views are sent as rows follows only from the
@@ -709,20 +716,17 @@ uses the relative places of R2.4. R4 needs R1.2 and follows directly after R3. R
 R6 and R7 touch different files for the most part and can run at the same time
 after R3. R8 needs R5. R9.1 needs R4.3.
 
-The three changes that give the most for their size are R2.1, R2.2 and R2.3. They
-do not wait for SQLite.
+The changes that give the most for their size are R2.2 and R2.3. They do not wait
+for SQLite.
 
 | Depends on | Why |
 | --- | --- |
-| [labs#11755](https://github.com/commonfabric/labs/pull/11755) (12.5) | R2.1 and R5 assume that an embedded instance has its own subscription. R2.1 can start before it |
+| [labs#11755](https://github.com/commonfabric/labs/pull/11755) (12.5) | R5 assumes that an embedded instance has its own subscription |
 | [labs#11759](https://github.com/commonfabric/labs/pull/11759) (9.2) | R5.3 predicts what one commit does |
 | [labs#11765](https://github.com/commonfabric/labs/pull/11765) (5.4b) | R7.3 takes over its tests |
 | [labs#11459](https://github.com/commonfabric/labs/pull/11459) | What a creating handler reads, for R8 |
 | Steps 1, 6 and 7 of [lookups in views](lookups-in-views.md) | Which lists have a range, for R6 |
 | [specs#143](https://github.com/commonfabric/specs/pull/143) | Rulings 1 to 4. Code may land before it, with the marker |
-
-R2.1 edits `holds.rs` and `demand.rs`, and 12.5 removes parts of both. Whichever
-lands second takes the merge.
 
 ## Risks
 

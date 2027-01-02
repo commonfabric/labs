@@ -10,7 +10,7 @@
 
 use super::holds::Written;
 use super::{
-    demand::{Demand, dependencies, finished},
+    demand::{Demand, checked_destination, dependencies, finished},
     *,
 };
 use crate::directory::application::input_columns;
@@ -51,6 +51,9 @@ pub struct View {
     pub needs: BTreeSet<Need>,
     /// Whether the view reads rows other than the page's own fields.
     pub reads_rows: bool,
+    /// Whether the browser computes the view, as long as its rows are few and
+    /// the person may read all of them.
+    pub local: bool,
 }
 
 impl View {
@@ -107,11 +110,26 @@ pub enum Shown {
     Unknown,
 }
 
+impl Shown {
+    /// Sums up whether the browser can compute each view that changes.
+    fn of(views: impl Iterator<Item = bool>) -> Self {
+        let all: BTreeSet<_> = views.collect();
+        match (all.contains(&true), all.contains(&false)) {
+            (false, false) => Shown::Unread,
+            (true, false) => Shown::All,
+            (false, true) => Shown::None,
+            (true, true) => Shown::Part,
+        }
+    }
+}
+
 /// One event of an element in a template.
 #[derive(Debug)]
 pub struct Control {
     pub step: Step,
     pub shown: Shown,
+    /// How much of it the browser computes with the views that it has now.
+    pub local: Shown,
     /// Why the browser cannot compute the rest of what the control changes.
     pub held_by: BTreeSet<Need>,
     /// Whether the handler changes only this tab.
@@ -295,15 +313,7 @@ impl Facts<'_> {
                     needs.insert(Need::Parts);
                 }
             }
-            let checked = |hole: &Hole| {
-                matches!(
-                    hole.sink,
-                    SinkClass::InsideLink
-                        | SinkClass::OutsideLink
-                        | SinkClass::Title
-                        | SinkClass::BlobSource
-                )
-            };
+            let checked = |hole: &Hole| checked_destination(&hole.sink);
             if template.holes.values().any(checked) {
                 needs.insert(Need::Destination);
             }
@@ -320,7 +330,11 @@ impl Facts<'_> {
         if self.demand.text_properties.contains_key(&id) {
             needs.insert(Need::TextField);
         }
-        View { needs, reads_rows }
+        View {
+            needs,
+            reads_rows,
+            local: self.demand.holds.contains(id) || !self.demand.remote.contains(&id),
+        }
     }
 
     /// The needs of the query of `view` itself.
@@ -427,6 +441,7 @@ impl Facts<'_> {
             return Control {
                 step,
                 shown: Shown::Unknown,
+                local: Shown::Unknown,
                 held_by: BTreeSet::new(),
                 tab: false,
             };
@@ -436,16 +451,11 @@ impl Facts<'_> {
         let affected = views
             .iter()
             .filter(|(id, _)| written.affects(self.plan, self.policy, **id));
-        let (rows, held): (Vec<&View>, Vec<_>) = affected
-            .map(|(_, view)| view)
-            .partition(|view| view.follows_from_rows());
-        let shown = match (rows.is_empty(), held.is_empty()) {
-            (true, true) => Shown::Unread,
-            (false, true) => Shown::All,
-            (true, false) => Shown::None,
-            (false, false) => Shown::Part,
-        };
-        let mut held_by: BTreeSet<_> = held.iter().flat_map(|view| &view.needs).copied().collect();
+        let affected: Vec<&View> = affected.map(|(_, view)| view).collect();
+        let shown = Shown::of(affected.iter().map(|view| view.follows_from_rows()));
+        let local = Shown::of(affected.iter().map(|view| view.local));
+        let held = affected.iter().filter(|view| !view.follows_from_rows());
+        let mut held_by: BTreeSet<_> = held.flat_map(|view| &view.needs).copied().collect();
         held_by.remove(&Need::TextField);
         let mut relations = written.relations().peekable();
         Control {
@@ -455,6 +465,7 @@ impl Facts<'_> {
                 self.step(*id, handler, event, &written)
             },
             shown,
+            local,
             held_by,
             tab: relations.peek().is_some()
                 && relations.all(|id| self.plan.relations[&id].scope == Scope::PerSession),

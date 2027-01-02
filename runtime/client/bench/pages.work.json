@@ -33,7 +33,7 @@
     },
     "presses": {
       "Toggle Read": {
-        "local": false,
+        "local": true,
         "bytes": 5920,
         "rows": 8,
         "syncs": 1,
@@ -182,14 +182,14 @@
     },
     "presses": {
       "Add Expense": {
-        "local": false,
+        "local": true,
         "bytes": 7789,
         "rows": 6,
         "syncs": 1,
         "transactions": 1
       },
       "Remove expense 41": {
-        "local": false,
+        "local": true,
         "bytes": 6273,
         "rows": 15,
         "syncs": 1,
