@@ -1039,8 +1039,12 @@ impl SessionIds {
         }
     }
 
-    pub(crate) fn end(&mut self, space: Identifier, sub: u32) {
-        self.table().live.remove(&(space, sub, self.connection));
+    /// Returns whether this connection had received the view.
+    pub(crate) fn end(&mut self, space: Identifier, sub: u32) -> bool {
+        self.table()
+            .live
+            .remove(&(space, sub, self.connection))
+            .is_some()
     }
 
     pub(crate) fn once(&mut self, space: Identifier, first: &crate::protocol::FirstMessage) {

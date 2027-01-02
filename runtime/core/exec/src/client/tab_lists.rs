@@ -199,7 +199,7 @@ impl TabValues {
                     continue;
                 }
                 let mut stated = value.clone();
-                if value.has_failure() {
+                if value.first_gap().is_some() {
                     stated = lacking.clone();
                 } else {
                     let ty = &plan.relations[&row.relation].fields[field].ty;
@@ -388,10 +388,12 @@ pub(super) fn show(
         let mut fields = fields.clone();
         for (field, value) in own_fields {
             let lacks = without.as_ref().is_none_or(|output| {
-                (output.rows[0].field(FieldId(*field))).map_or(true, Datum::has_failure)
+                output.rows[0]
+                    .field(FieldId(*field))
+                    .map_or(true, |value| value.first_gap().is_some())
             });
             if lacks
-                && !value.has_failure()
+                && value.first_gap().is_none()
                 && let Ok(label) = labels.join_ids(&value.label, &around)
             {
                 fields.insert(*field, Datum::new((*value.value).clone(), label));
@@ -522,7 +524,7 @@ pub(super) fn of_called(
                     continue;
                 };
                 let mut value = value.clone();
-                fits &= !value.has_failure()
+                fits &= value.first_gap().is_none()
                     && views::joined(&value, labels)?.confidentiality.is_empty();
                 field_payload(plan, &def.fields[&id].ty, &mut value, labels)?;
                 stated.insert(id, value);

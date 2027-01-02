@@ -81,11 +81,7 @@ async fn a_verb_answers_alike_in_every_place() {
     let steps = [
         scalar(Reader, "total", json!(0)),
         far_call(call(Writer, "add", by(2))),
-        scalar(Reader, "total", json!(2)).while_away(
-            UnavailableReason::Syncing,
-            Refused(ReasonClass::NotFound),
-            "1.5",
-        ),
+        scalar(Reader, "total", json!(2)).while_away(UnavailableReason::Syncing),
         far_call(call(Agent, "add", by(3))),
         scalar(Agent, "total", json!(5)),
         far_call(call(Writer, "add", by(13)).refused(ReasonClass::Handler)),

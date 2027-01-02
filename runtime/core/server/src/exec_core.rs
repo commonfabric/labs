@@ -59,10 +59,8 @@ pub(crate) trait DirectoryLinks: Send + Sync {
     /// After how many milliseconds an event that needs `space` can be sent
     /// again, or `None` if this host cannot serve the space.
     fn returns_in_ms(&self, space: [u8; 32]) -> Option<u32>;
-    /// After how many milliseconds to open a view again that shows nothing now,
-    /// because another space that it reads is in use. `None` if no such space
-    /// can be read here later. The view may not need all of these spaces, so
-    /// the first that returns counts.
+    /// After how many milliseconds to retry a view that read a busy space.
+    /// The first space that can return here sets the delay (CLIENT-25).
     fn opens_in_ms(&self) -> Option<u32>;
     fn inside(&self, store: &Store, handle: [u8; 32]) -> Option<String>;
     fn outside(&self, url: &str) -> bool;
@@ -3926,6 +3924,10 @@ impl Bindings for BrowserBindings {
             .is_none_or(|links| links.make_room_elsewhere(sub))
     }
 
+    fn opens_in_ms(&self, id: SessionId) -> Option<u32> {
+        self.directory_links.get(&id)?.opens_in_ms()
+    }
+
     fn refused_views(&self, id: SessionId) -> Vec<u32> {
         self.refused_views(id)
     }
@@ -4173,9 +4175,7 @@ impl Bindings for BrowserBindings {
                 // wish does not read through the links.
                 let waits = match error.downcast_ref::<roots::WishRefused>() {
                     Some(wish) => wish.waits,
-                    None => {
-                        (self.directory_links.get(&actor.id)).and_then(|links| links.opens_in_ms())
-                    }
+                    None => self.opens_in_ms(actor.id),
                 };
                 if let Some(retry_after_ms) = waits {
                     return Ok(ViewReply::Refusal(Refusal::Busy { retry_after_ms }));
@@ -4648,6 +4648,11 @@ pub trait Bindings {
 
     fn make_room_elsewhere(&self, _id: SessionId, _sub: u32) -> bool {
         true
+    }
+
+    /// Retry delay for a busy space read by this view, if it can return here.
+    fn opens_in_ms(&self, _id: SessionId) -> Option<u32> {
+        None
     }
 
     fn refused_views(&self, _id: SessionId) -> Vec<u32> {
@@ -5486,6 +5491,10 @@ impl<B: Bindings> ExecSpaceCore<B> {
 impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
     fn make_room_elsewhere(&self, id: SessionId, sub: u32) -> bool {
         self.bindings.make_room_elsewhere(id, sub)
+    }
+
+    fn opens_in_ms(&self, id: SessionId) -> Option<u32> {
+        self.bindings.opens_in_ms(id)
     }
 
     fn refused_views(&self, id: SessionId) -> Vec<u32> {

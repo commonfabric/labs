@@ -5664,20 +5664,25 @@ impl Shared {
                 let stage = read.as_ref().map(|_| StageGuard::begin(id, peer, live));
                 let mut refused = None;
                 let mut repeats = false;
-                let mut turn = |slot: &mut SpaceSlot, message, permit: &mut Option<WritePermit>| {
+                let mut turn = |slot: &mut SpaceSlot,
+                                message,
+                                permit: &mut Option<WritePermit>|
+                 -> HostResult<bool> {
+                    let mut sent = false;
                     slot.update(|live| {
                         live.engine_turn(
                             peer,
                             message,
-                            options.once,
+                            options.once.then_some(&mut sent),
                             &self.policy,
                             permit,
                             &mut refused,
                             &mut repeats,
                         )
-                    })
+                    })?;
+                    Ok(sent)
                 };
-                turn(slot, message, permit)?;
+                let once_sent = turn(slot, message, permit)?;
                 if let Some((sub_id, instance, installed, view)) = read {
                     let subscribed = peer
                         .subs
@@ -5686,13 +5691,7 @@ impl Shared {
                         .get(&sub_id)
                         == Some(&id.to_vec());
                     let mut held = None;
-                    // The queue can have no session left for this browser.
-                    let connected = slot
-                        .live
-                        .as_ref()
-                        .and_then(|live| live.engine.as_ref())
-                        .is_some_and(|engine| engine.has_client(peer));
-                    if subscribed || options.once && connected {
+                    if subscribed || once_sent {
                         slot.update(|mut live| {
                             live.application.writer = Arc::downgrade(peer);
                             let (live, changed, at) = live.fire_read_issues(
@@ -9704,10 +9703,17 @@ export const Title = pattern((s: PatternState<{ title: Default<string, "Untitled
         Ok(())
     }
 
-    /// The queue refuses a read when it has no session left for the browser.
-    /// Such a read sends no event (VIEW-90).
+    /// A refused read sends no event, whether the browser has a session
+    /// or the queue has no session left for it (VIEW-90).
     #[tokio::test]
     async fn a_single_read_that_the_queue_refuses_sends_no_event() -> HostResult<()> {
+        for once in [false, true] {
+            retry_refused_read(once)?;
+        }
+        Ok(())
+    }
+
+    fn retry_refused_read(once: bool) -> HostResult<()> {
         const GREETING: &str = r#"
 import { pattern, once, handler, UI, type Default, type PerUser, type PatternState } from "@commonfabric/pattern-language";
 interface State {
@@ -9747,7 +9753,7 @@ export const Work = pattern((s: PatternState<State>) => {
         let (instance, ..) = install_setter(live, &author, GREETING)?;
         let plan = live.instance_plan(&first, instance, None).unwrap();
         let view = crate::http::root_view(&plan.plan).unwrap().0;
-        let mut read = |peer: &Arc<Peer>, once: bool| -> HostResult<bool> {
+        let mut read = |peer: &Arc<Peer>, once: bool, cursor: Vec<u8>| -> HostResult<bool> {
             let mut wrote = false;
             shared.serve(
                 &mut turn.slot,
@@ -9760,10 +9766,7 @@ export const Work = pattern((s: PatternState<State>) => {
                         instance: instance.to_vec(),
                         view,
                         parameters: vec![],
-                        window: ViewWindow {
-                            cursor: vec![],
-                            count: 10,
-                        },
+                        window: ViewWindow { cursor, count: 10 },
                         held_plan_hashes: vec![],
                         positions: None,
                         include_changes: false,
@@ -9781,15 +9784,21 @@ export const Work = pattern((s: PatternState<State>) => {
             )?;
             Ok(wrote)
         };
+        // The queue connects the browser but refuses its incomplete cursor.
+        assert!(!read(&first, true, vec![1])?);
+        assert!(matches!(
+            ServerMessage::decode(&first_out.try_recv()?.0)?,
+            ServerMessage::Refusal(_)
+        ));
         assert!(
-            read(&first, false)?,
+            read(&first, once, vec![])?,
             "the first person's page sends an event"
         );
         assert!(matches!(
             ServerMessage::decode(&first_out.try_recv()?.0)?,
             ServerMessage::First(_)
         ));
-        assert!(!read(&other, true)?, "a refused read sends no event");
+        assert!(!read(&other, true, vec![])?);
         assert!(matches!(
             ServerMessage::decode(&other_out.try_recv()?.0)?,
             ServerMessage::Refusal(_)
@@ -21765,11 +21774,11 @@ export const Pages=pattern((s:PatternState<State>)=>{
             &self,
             shared: &Shared,
             turn: &mut Turn,
-            (n, peer): (u8, &Arc<Peer>),
+            event: (u8, &Arc<Peer>),
             name: &str,
             argument: Option<commonfabric_core_protocol::argument::Argument>,
         ) -> HostResult<Option<crate::protocol::ReasonClass>> {
-            let reason = self.reason(shared, turn, (n, peer), name, argument)?;
+            let reason = self.reason(shared, turn, event, name, argument)?;
             Ok(reason.map(|reason| reason.class()))
         }
 
@@ -21778,34 +21787,44 @@ export const Pages=pattern((s:PatternState<State>)=>{
             &self,
             shared: &Shared,
             turn: &mut Turn,
-            (n, peer): (u8, &Arc<Peer>),
+            event: (u8, &Arc<Peer>),
             name: &str,
             argument: Option<commonfabric_core_protocol::argument::Argument>,
         ) -> HostResult<Option<call::ReceivedReason>> {
+            // An event can commit a request without changing a row.
+            Ok(match self.stopped(shared, turn, event, name, argument)? {
+                Some(Outcome::Refused { reason } | Outcome::Rejected { reason }) => Some(reason),
+                None | Some(Outcome::Committed { .. }) => None,
+                Some(Outcome::Receipt(receipt)) => match receipt.disposition {
+                    call::Disposition::Refused { reason } => Some(reason),
+                    call::Disposition::Committed { .. } => None,
+                    other => panic!("{name}: {other:?}"),
+                },
+                other => panic!("{name}: {other:?}"),
+            })
+        }
+
+        /// Returns the reply when the event does not publish a change.
+        fn stopped(
+            &self,
+            shared: &Shared,
+            turn: &mut Turn,
+            (n, peer): (u8, &Arc<Peer>),
+            name: &str,
+            argument: Option<commonfabric_core_protocol::argument::Argument>,
+        ) -> HostResult<Option<Outcome>> {
             let message = self.message(n, name, argument);
-            let mut refusal = None;
+            let mut stopped = None;
             turn.slot.update(|live| {
                 let effects = live.application.effects.clone();
                 let (live, outcome, publication) =
                     live.application_event(peer, &message, &shared.policy, &effects, None)?;
                 if publication.is_none() {
-                    // An event can commit a request without changing a row.
-                    refusal = match outcome {
-                        Some(Outcome::Refused { reason } | Outcome::Rejected { reason }) => {
-                            Some(reason)
-                        }
-                        Some(Outcome::Committed { .. }) => None,
-                        Some(Outcome::Receipt(receipt)) => match receipt.disposition {
-                            call::Disposition::Refused { reason } => Some(reason),
-                            call::Disposition::Committed { .. } => None,
-                            other => panic!("{name}: {other:?}"),
-                        },
-                        other => panic!("{name}: {other:?}"),
-                    };
+                    stopped = Some(outcome.expect("An event without a publication has a reply"));
                 }
                 Ok(live)
             })?;
-            Ok(refusal)
+            Ok(stopped)
         }
 
         /// `author` calls the verb `name` on a branch of `owner`, and `merger` merges
@@ -21913,16 +21932,27 @@ export const Pages=pattern((s:PatternState<State>)=>{
             turn: &mut Turn,
             edit: impl FnOnce(&mut Store) -> HostResult<()>,
         ) -> HostResult<()> {
-            turn.slot.update(|mut live| {
-                let mut store = live.core.into_store()?;
-                edit(&mut store)?;
-                live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
-                shared.policy.configure(&mut live.core);
-                live.application.clear_page();
-                live.with_space_engine(|engine| engine.open_directory(live.core.store(), self.id))?;
-                Ok(live)
-            })
+            assert_eq!(turn.id, self.id);
+            edit_space(shared, turn, edit)
         }
+    }
+
+    /// Changes the store of the open space that `turn` is for.
+    pub(crate) fn edit_space(
+        shared: &Shared,
+        turn: &mut Turn,
+        edit: impl FnOnce(&mut Store) -> HostResult<()>,
+    ) -> HostResult<()> {
+        let id = turn.id;
+        turn.slot.update(|mut live| {
+            let mut store = live.core.into_store()?;
+            edit(&mut store)?;
+            live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
+            shared.policy.configure(&mut live.core);
+            live.application.clear_page();
+            live.with_space_engine(|engine| engine.open_directory(live.core.store(), id))?;
+            Ok(live)
+        })
     }
 
     /// All instances of a pattern in a space keep their rows in the same
@@ -23826,11 +23856,17 @@ export const Relay=pattern((s:PatternState<State>)=>{
         /// How many events the first rule here has sent, with those that were
         /// refused.
         fn sent(&self, dir: &std::path::Path) -> HostResult<usize> {
-            let key = self.key(self.plan.rules.keys().next().unwrap().0);
+            Ok(self.sent_by_each(dir)?[0])
+        }
+
+        /// The same for every rule here.
+        fn sent_by_each(&self, dir: &std::path::Path) -> HostResult<Vec<usize>> {
             let file = super::super::sharded_path(&dir.join("data"), self.id);
             let rows =
                 commonfabric_core_store::binding::ParkedRead::open(file.join("space.sqlite"))?;
-            Ok(rows.snapshot().scan_relation(key)?.len())
+            let rules = self.plan.rules.keys();
+            let sent = rules.map(|rule| Ok(rows.snapshot().scan_relation(self.key(rule.0))?.len()));
+            sent.collect()
         }
     }
 
@@ -24509,6 +24545,73 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             shared.catalog.watching_rules(board.id)?,
             [watcher.id].into()
         );
+        Ok(())
+    }
+
+    /// Reads the number of a board for an event, for a rule and for an agent.
+    const READER: &str = r#"
+import {pattern,handler,once,agent,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{n:number}>;
+interface State {board?:Board; saved:Default<{n:number}[],[]>; copies:Default<{copy:number}[],[]>}
+const connect=handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const copy=handler<void,State>((_,s)=>{s.copies.push({copy:s.board===undefined?0:s.board.n});});
+const save=handler<{n:number},State>(({n},s)=>{s.saved.push({n});});
+export const Reader=pattern((s:PatternState<State>)=>{
+ const {board}=s;
+ const send=save(s);
+ return {connect:connect(s),copy:copy(s),send,
+ saved:once(send,board===undefined?undefined:{n:board.n},"first").pending,
+ asked:agent<string>(board===undefined?undefined:{prompt:`Look at ${board.n}`,key:"first"}).pending};
+});"#;
+
+    /// VIEW-84. A page shows a gap for a number that can still arrive. An event, a
+    /// rule and an agent do not run without the number. Here a relay reads it from
+    /// a space that is closed after a failure.
+    #[tokio::test]
+    async fn nothing_runs_with_a_number_that_can_still_arrive() -> HostResult<()> {
+        use crate::protocol::ReasonClass;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        // No worker answers the agent. Its lease must end before the
+        // directory can finish all its tasks.
+        let services = crate::connectors::Registry::with_agent_recipient(Some(
+            commonfabric_core_kernel::Recipient::LabeledService,
+        ));
+        let directory = open_with_services(dir.path(), Arc::new(services))?;
+        let reader = RuleSpace::install(&directory, &peer, READER, |_| {}).await?;
+        let relay = RuleSpace::install_seeded(&directory, &peer, 10, RELAY, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(relay.id).await.unwrap();
+        relay.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+        drop(turn);
+        // It would open again on its own after a moment.
+        shared
+            .hold_fences
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut turn = shared.turn(board.id).await.unwrap();
+        turn.slot.fence(&std::fmt::Error);
+        drop(turn);
+
+        let mut turn = shared.turn(reader.id).await.unwrap();
+        reader.act(shared, &mut turn, (2, &peer), "connect", Some(&relay))?;
+        let reply = reader.stopped(shared, &mut turn, (3, &peer), "copy", None)?;
+        assert!(matches!(reply, Some(Outcome::Busy { .. })), "{reply:?}");
+        drop(turn);
+        assert_eq!(reader.sent_by_each(dir.path())?, [0, 0]);
+
+        shared.reopen_fenced(shared.turn(board.id).await.unwrap());
+        let mut turn = shared.turn(board.id).await.unwrap();
+        board.act(shared, &mut turn, (4, &peer), "add", None)?;
+        drop(turn);
+        rules_have_run(shared).await?;
+        assert_eq!(reader.sent_by_each(dir.path())?, [1, 1]);
+        let mut turn = shared.turn(reader.id).await.unwrap();
+        // The handler has the number now. A field without declared readers counts
+        // as public, so it cannot store what only the readers of the board may read.
+        let refusal = reader.refusal(shared, &mut turn, (5, &peer), "copy", None)?;
+        assert_eq!(refusal, Some(ReasonClass::Label));
         Ok(())
     }
 

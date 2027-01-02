@@ -40,8 +40,8 @@ In `skip` mode the page leaves the row out, also if the person knows of it and
 only one field is private. Parts of the solution exist. A field of a view can
 hold a reason in place of a value, on the wire as well (`Field::reason`,
 VIEW-79). `isolate` in `exec/src/runtime/machine/isolation.rs` ends one
-expression and keeps the others, but only for `Error` (`Datum::failed`). Such a
-place shows nothing (LANG-92).
+expression and keeps the others for `Error` and `Syncing` (`Datum::gap`).
+Such a place shows nothing (LANG-92).
 
 `isRefused` works for a wish, a role and a value of another instance, and not
 for a stored field. VIEW-83 gives the answer the label of the value it asks
@@ -109,10 +109,11 @@ receipt gets nothing). +300 −80.
 `exec/src/runtime/machine/state.rs`), a value that the person may not read
 becomes `cfc::withheld`, before its label is observed, and whether it is
 present, absent or failed. So does a value in `pack_output` that the display may
-not show, and a refused member in `members.rs` and `remote.rs`. `Datum::failed`
-includes `Refused`, so `isolate` ends one expression. The row's own label still
-decides about the row, and a `skip` scan then keeps it. A filter that needs the
-field withholds the row (VIEW-82). In a text position `Builder::node` keeps
+not show, and a refused member in `members.rs` and `remote.rs`. Extend
+`Datum::gap` to include `Refused` so `isolate` ends one expression. The row's
+own label still decides about the row, and a `skip` scan then keeps it.
+A filter that needs the field withholds the row (VIEW-82). In a text position
+`Builder::node` keeps
 `Refused` and the renderer draws "Not shown to you"; attributes and component
 properties stay at their default. With `isRefused` a pattern draws its own text.
 *Removed:* `withheld()` for links and titles in `pack_output`, and
@@ -132,11 +133,7 @@ refused value. *Tests:* `exec/tests/execution/row_labels.rs`,
   stores that differ only in a hidden value that chose between a public and a
   private price send equal bytes.
 
-A value of another server that is still on its way, or whose server does not
-answer, also withholds only itself: it reads `Syncing`. Today it ends the page
-with `not-found`, and the next page of the same person shows it. *Tests:* the
-exceptions for 1.5 in `server/tests/places.rs`, and `Stage::late` in
-`support/places.rs`, go.
+The two exceptions for 1.5 in `server/tests/places.rs` go.
 
 *A person notices:* the shopping list opens. +450 −150. Depends on nothing.
 
@@ -146,8 +143,10 @@ exceptions for 1.5 in `server/tests/places.rs`, and `Stage::late` in
 `mounts.rs` and `projection.rs` in `server/src/exec_core/`,
 `exec/src/client/member.rs`). A refused nested query ends one expression,
 through `cfc::withheld`. Lists, regions and embedded patterns draw the mark,
-with no label, count or cause. An embedded instance already loses only its
-place, as a sub-pattern does, and its fixed text goes. *Removed:*
+with no label, count or cause. When a program reads an exported list that
+failed or is still loading, the list leaves a gap in its view. An embedded
+instance already loses only its place, as a sub-pattern does, and its fixed
+text goes. *Removed:*
 `UnavailableProjection` where the cause is a label. *Tests:*
 `exec/tests/execution/row_events.rs`, `runtime/client/test/renderer.test.ts` and
 `server/tests/support/instance_bindings.rs`: a second list stays; adding and

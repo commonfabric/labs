@@ -15,7 +15,7 @@ use commonfabric_core_exec::{
         collaborative::{Address, TextWrite, durable},
     },
 };
-use commonfabric_core_ir::identity::Id;
+use commonfabric_core_ir::{identity::Id, plan::UnavailableReason};
 use commonfabric_core_kernel::{Clearance, Label};
 use commonfabric_core_server::{
     directory,
@@ -1030,7 +1030,8 @@ impl Runner<'_> {
                 }
             } else {
                 if matches!(output, Err(Refusal::Unavailable))
-                    && let Some(failure) = counters.take_failure()
+                    && let Some(failure) = counters.take_gap()
+                    && failure.gap() == Some(UnavailableReason::Error)
                     && self
                         .labels
                         .can_access_id(snap.session.clearance(), &failure.label)?

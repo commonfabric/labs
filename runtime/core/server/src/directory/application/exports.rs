@@ -10,10 +10,10 @@ use super::{
 };
 use crate::{
     directory::remote::{Pass, SourceCut},
-    exec_core::{PublishedSpaceHead, roots::Snapshot},
+    exec_core::{PublishedSpaceHead, composition::Unreadable, roots::Snapshot},
     interconnect::GateRefusal,
 };
-use commonfabric_core_exec::client::views::Field;
+use commonfabric_core_exec::{Datum, Value, client::views::Field};
 use commonfabric_core_kernel::{Label, join_confidentiality};
 use std::{collections::BTreeSet, sync::Weak};
 
@@ -46,7 +46,7 @@ pub(crate) struct Exports {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Missing {
-    /// A source it reads was busy or elsewhere.
+    /// A source it reads was busy, elsewhere or closed after a failure.
     Waiting,
     /// Another plan of the instance's delegation chain declares it, or it goes
     /// with the label of another input.
@@ -243,6 +243,7 @@ impl SourceRead<'_> {
     ) -> Option<Exports> {
         let read_at = crate::lifecycle::now();
         let isolated = Isolated::new(&self.live.notes, self.path);
+        self.live.notes.remote.borrow_mut().exporting = true;
         let mut audience = views::members_label(self.live);
         // An empty clause admits no one.
         if audience.confidentiality.iter().any(Vec::is_empty) {
@@ -441,42 +442,55 @@ impl SourceRead<'_> {
                     .find(|field| field.name.current == output.name.current)?;
                 let current = String::from_utf16(&output.name.current.to_utf16()).ok()?;
                 let export = frame
-                    .export(
+                    .export_member(
                         &declaration,
                         &live.application.identity,
                         &mut nested.labels,
                         &current,
+                        None,
                         &mut counters,
                     )
                     .ok()?;
+                let (datum, waiting) = match export {
+                    Ok(export) => (export.datum, false),
+                    Err(Unreadable::Syncing(reason)) => {
+                        (Datum::new(Value::Undefined, reason), true)
+                    }
+                    Err(_) => return None,
+                };
                 // Check each part of the source field before it gets the
                 // receiving space's audience.
                 for clearance in [session.clearance(), &display] {
-                    if !commonfabric_core_exec::cfc::readable(
-                        &export.datum,
-                        clearance,
-                        &mut nested.labels,
-                    )
-                    .ok()?
+                    if !commonfabric_core_exec::cfc::readable(&datum, clearance, &mut nested.labels)
+                        .ok()?
                     {
                         return None;
                     }
                 }
                 let value = commonfabric_core_exec::across::transfer_observing(
-                    &export.datum,
+                    &datum,
                     &nested.labels,
                     &mut labels,
                     &audience,
                 )
                 .ok()?;
-                Field::pack(&declaration.plan, &column.ty, &value, &labels).ok()
+                if waiting {
+                    // A peer receives the reason without a label.
+                    let known = labels.resolve(&value.label).ok()?;
+                    return known
+                        .confidentiality_equivalent(labels.resolve(&audience).ok()?)
+                        .then_some(Err(Missing::Waiting));
+                }
+                Field::pack(&declaration.plan, &column.ty, &value, &labels)
+                    .ok()
+                    .map(Ok)
             })();
-            match field {
-                Some(field) => {
+            match field.unwrap_or(Err(Missing::Unavailable)) {
+                Ok(field) => {
                     fields.insert(name.clone(), field);
                 }
-                None => {
-                    missing.insert(name.clone(), Missing::Unavailable);
+                Err(reason) => {
+                    missing.insert(name.clone(), reason);
                 }
             }
         }

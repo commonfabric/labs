@@ -88,7 +88,7 @@ exception names the change that removes it.
 | Read a list | Another deployment | `not-found` | 9.6, 9.8 |
 | Wake a rule with a change to its source | Both peer cases | No value | 9.8, 9.9 |
 | See why a value is hidden | All five places | `not-found` | 1.5 |
-| Read while the peer is away | Both peer cases | `not-found` | 1.5 |
+| Read while the peer is away | Another deployment | `not-found` | 9.6 |
 | Store a change from a rule's source | Two spaces on one node | `policy` | 2.5 |
 | Draw a page inside another | Two spaces on one node | Page missing | 12.3 |
 | Draw a page inside another | Both peer cases | Page missing | 12.6 |

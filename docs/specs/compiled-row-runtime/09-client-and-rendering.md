@@ -480,7 +480,9 @@ states what a committed outcome and a refusal carry:
 - **CLIENT-25.** A `subscribe` or a `window` can also be answered `busy`
   when a space is over its memory budget, or when a space that the view
   reads, such as the viewer's home, is in use or cannot be read at the
-  moment. The client keeps what it shows, marks the view as loading, and
+  moment and the view cannot open without it (VIEW-79). A `subscribe` with
+  `once` gets no update later. It is also answered `busy` where the view
+  could open, if a space that it reads is in use. The client keeps what it shows, marks the view as loading, and
   asks again after the stated time. A `busy` that names the `subscribe` of
   an open view ends that view, for example because its space moves to
   another server, or because a commit made the view reach a bound that the

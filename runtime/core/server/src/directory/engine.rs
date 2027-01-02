@@ -1789,7 +1789,7 @@ impl Live {
         mut self,
         peer: &Arc<Peer>,
         message: ClientMessage,
-        once: bool,
+        once_sent: Option<&mut bool>,
         policy: &CreationPolicy,
         permit: &mut Option<crate::interconnect::WritePermit>,
         refused: &mut Option<crate::interconnect::GateRefusal>,
@@ -1797,6 +1797,7 @@ impl Live {
     ) -> HostResult<Self> {
         let id = self.core.space_id();
         let root = self.reader.borrow_mut().read(|s| s.root_instance())?;
+        let once = once_sent.is_some();
         let one_shot = match &message {
             ClientMessage::Subscribe(m) => {
                 let available = {
@@ -1967,8 +1968,9 @@ impl Live {
                 }
             }
         }
-        if let Some(sub) = one_shot {
-            peer.ids.lock().unwrap().end(id, sub);
+        if let (Some(sub), Some(sent)) = (one_shot, once_sent) {
+            // Only a First registers this one-shot view on the connection.
+            *sent = peer.ids.lock().unwrap().end(id, sub);
         }
         if opening {
             self.core = SpaceInstance::open(store, policy.sender_role)?;

@@ -985,7 +985,7 @@ impl BrowserCore {
                 continue;
             }
             if sends(&instance)
-                && !value.has_failure()
+                && value.first_gap().is_none()
                 && (returned || self.redeclared(space, instance, hash, &slot, &value)?)
             {
                 let ty = &plan.relations[&relation].fields[&field].ty;

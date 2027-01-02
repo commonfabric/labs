@@ -1394,7 +1394,7 @@ pub fn unresolved(plan: &ExecutablePlan, column: &FieldUse, value: &Datum) -> bo
             kind: RefKind::PatternRef { .. }
         }
     );
-    pattern && value.failed()
+    pattern && value.gap() == Some(UnavailableReason::Error)
 }
 
 pub(super) fn decode(

@@ -184,6 +184,22 @@ export default pattern((s:PatternState<{name:string;place:string}>)=>({
 }));
 "#;
 
+/// Shows the name of a profile on a public shelf, and of one that only the
+/// person who put it there may know about.
+const SHELF: &str = r#"
+import {pattern, handler, type PatternState, type InstanceRef, type Default, type Confidential,
+    type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Entry = {profile:InstanceRef<{name:string}>};
+type Own = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:CurrentPrincipal}];
+type State = {profiles:Default<Entry[],[]>; own:Confidential<Default<Entry[],[]>,Own>};
+const add = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
+const keep = handler<Entry,State>(({profile},s)=>{s.own.push({profile});});
+export default pattern((s:PatternState<State>)=>({
+    add:add(s), keep:keep(s), kind:"shelf",
+    name:s.profiles.at(0)?.profile.name, mine:s.own.at(0)?.profile.name
+}));
+"#;
+
 /// Stores lines, and gives the lines of its cards. One verb changes the line that
 /// it gets, and the other reads the cards itself.
 const LINES: &str = r#"
@@ -789,13 +805,45 @@ impl Host {
         let ServerMessage::First(first) = reply else {
             panic!("no first delivery: {reply:?}")
         };
+        if let Some(at) = self.file_location(&first.rows, false) {
+            return Ok(at);
+        }
+        self.wait_for_file(client, first.sub_id).await
+    }
+
+    /// Maintenance can hold the space of the file when the page opens. The
+    /// same subscription gets the file when the space answers (XSPACE-56).
+    async fn wait_for_file(&self, client: &mut Client, sub: u32) -> HostResult<Location> {
+        let arrival = async {
+            loop {
+                let message = client.next().await;
+                let ServerMessage::Frame(frame) = message else {
+                    panic!("expected an update to the file, got {message:?}")
+                };
+                for update in frame.deltas {
+                    if update.sub_id == sub
+                        && let Some(at) = self.file_location(&update.delta, true)
+                    {
+                        return at;
+                    }
+                }
+            }
+        };
+        Ok(tokio::time::timeout(Duration::from_secs(60), arrival).await?)
+    }
+
+    /// Returns nothing only while the picture is still loading.
+    fn file_location(&self, rows: &[u8], delta: bool) -> Option<Location> {
         let mut found = vec![];
-        for ((view, _), edits) in decode_projection(&first.rows, false).unwrap() {
+        let mut loading = false;
+        for ((view, _), edits) in decode_projection(rows, delta).unwrap() {
             for edit in edits {
                 let Edit::Update { id, fields, .. } = edit else {
                     continue;
                 };
                 for (column, field) in fields {
+                    loading |= field.as_ref().and_then(|field| field.reason)
+                        == Some(UnavailableReason::Syncing);
                     let path = match field.and_then(|field| field.value) {
                         Some(Stored::Blob(_)) => vec![],
                         Some(Stored::Record(parts))
@@ -815,8 +863,11 @@ impl Host {
                 }
             }
         }
+        if loading && found.is_empty() {
+            return None;
+        }
         assert_eq!(found.len(), 1);
-        Ok(found.remove(0))
+        found.pop()
     }
 
     /// Subscribes to an output and returns the one stored row that it names.
@@ -2011,8 +2062,12 @@ async fn a_view_tells_a_closed_space_from_one_that_nothing_shows_to_exist() -> H
     let mut viewer = host.connect();
     assert_eq!(host.subscribe(&mut viewer, "names").await?, ["syncing"]);
 
-    // This server serves the space now, but has never had it.
+    // The gate takes a turn to refresh the open page. A new reader during
+    // that turn can still see "syncing". Wait for the page to learn that
+    // this server has never had the space before opening another page.
     host.gate.open(&space, 2);
+    let updated = tokio::time::timeout(Duration::from_secs(10), viewer.texts()).await?;
+    assert_eq!(updated, ["unavailable"]);
     let mut viewer = host.connect();
     assert_eq!(host.subscribe(&mut viewer, "names").await?, ["unavailable"]);
     let mut turn = host.directory.shared.turn(ELSEWHERE).await?;
@@ -2150,6 +2205,59 @@ async fn an_export_that_needs_a_third_server_is_waited_for() -> HostResult<()> {
     assert!(greeting.basis.busy.is_empty() && greeting.basis.current(shared));
     let live = turn.slot.live.as_ref().unwrap();
     assert!(live.notes.remote.borrow().touched.is_empty());
+    Ok(())
+}
+
+/// VIEW-80, VIEW-83. A server that has closed a space after a failure tells the
+/// others that a value from there can still arrive, but not if the reason has
+/// readers of its own. The other exports arrive.
+#[tokio::test]
+async fn an_export_from_a_space_that_does_not_open_can_still_arrive() -> HostResult<()> {
+    use crate::directory::application::exports::Missing;
+    use commonfabric_core_store::members::Subject;
+    let mut host = Host::with(SHELF, RemoteLookup::Refused).await?;
+    let mut client = host.connect();
+    let shelf = host.open(&client, 4, PROFILE).await?;
+    let profile = std::mem::replace(&mut host.place, shelf);
+    for (id, verb) in [(1, "add"), (2, "keep")] {
+        let link = host.link(verb, profile.home, profile.people, id);
+        committed(host.settle(&mut client, link).await?);
+    }
+    let shared = &host.directory.shared;
+    let mut turn = shared.source_turn(host.home).await.unwrap();
+    // Somebody else can read the shelf, but not what its owner keeps there.
+    turn.slot.wake(shared, host.home)?;
+    tests::edit_space(shared, &mut turn, |store| {
+        store.set_member(Subject::Principal(PrincipalId([9; 32])), Some(Role::Reader))?;
+        Ok(())
+    })?;
+    let names = ["kind", "name", "mine"].map(str::to_owned).into();
+    let mut read = || -> HostResult<_> {
+        forget(&turn);
+        let exports = shared.read_source(&mut turn, &client.peer, &[], |source| {
+            source.exports(host.people, &names, 0)
+        })?;
+        Ok(exports.flatten().unwrap())
+    };
+    let open = read()?;
+    assert!(open.missing.is_empty(), "{:?}", open.missing);
+
+    // It would open again on its own after a moment.
+    shared.hold_fences.store(true, Ordering::Relaxed);
+    let mut source = shared.turn(profile.home).await?;
+    source.slot.fence(&std::fmt::Error);
+    drop(source);
+    let closed = read()?;
+    let expected = [("mine", Missing::Unavailable), ("name", Missing::Waiting)];
+    let expected = expected.map(|(name, missing)| (name.to_owned(), missing));
+    assert_eq!(closed.missing, expected.into());
+    assert!(closed.fields.contains_key("kind"));
+    // The space tells its readers when it is open. A peer that waited for a turn
+    // of it would ask again at once.
+    assert!(closed.basis.spaces().any(|space| space == profile.home));
+    assert!(closed.basis.busy.is_empty());
+    shared.reopen_fenced(shared.turn(profile.home).await?);
+    assert!(read()?.missing.is_empty());
     Ok(())
 }
 
@@ -2713,8 +2821,18 @@ async fn a_page_that_needs_the_home_for_its_only_list_opens_after_the_home() -> 
 #[tokio::test]
 async fn a_fetch_waits_for_the_other_spaces_that_its_file_needs() -> HostResult<()> {
     let (host, mut client, cover) = Host::with_cover().await?;
-    let at = host.locate(&mut client, "picture").await?;
     let shared = &host.directory.shared;
+    // The first image has no picture while the cover is in use.
+    forget(&shared.turn(host.home).await?);
+    let held = shared.turn(cover.home).await?;
+    host.request(&client, host.output("picture")).await?;
+    let reply = tokio::time::timeout(Duration::from_secs(60), client.next()).await?;
+    let ServerMessage::First(first) = reply else {
+        panic!("expected the album, got {reply:?}")
+    };
+    assert!(host.file_location(&first.rows, false).is_none());
+    drop(held);
+    let at = host.wait_for_file(&mut client, first.sub_id).await?;
     let read = || {
         let at = Location {
             path: at.path.clone(),

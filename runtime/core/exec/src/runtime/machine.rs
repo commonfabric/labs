@@ -43,7 +43,7 @@ enum FailureKind {
     Run(RunFault),
     /// A resource fault that names its bound.
     Bound(Limit, u64),
-    /// An operand that did not produce a value.
+    /// An operand that a view leaves a gap for.
     Unavailable(UnavailableReason),
     /// A read through a reference to a row that is gone, or that the browser
     /// does not have.
@@ -168,13 +168,31 @@ impl Failure {
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn unavailable() -> Self {
-        Self(Box::new(FailureKind::Unavailable(UnavailableReason::Error)))
+        Self::gap(UnavailableReason::Error)
+    }
+
+    fn gap(reason: UnavailableReason) -> Self {
+        Self(Box::new(FailureKind::Unavailable(reason)))
+    }
+
+    /// Whether an operand can still arrive.
+    fn waits(&self) -> bool {
+        matches!(
+            *self.0,
+            FailureKind::Unavailable(UnavailableReason::Syncing)
+        )
+    }
+
+    /// Returns the failure of an operand that can still arrive. Any other one
+    /// ranks first (VIEW-80), so it ends the operation.
+    fn waiting(self) -> Step<Self> {
+        if self.waits() { Ok(self) } else { Err(self) }
     }
 
     fn nested(reason: &crate::availability::Reason) -> Self {
         match UnavailableReason::from(reason) {
             UnavailableReason::Refused => Self::read_refused(),
-            reason => Self(Box::new(FailureKind::Unavailable(reason))),
+            reason => Self::gap(reason),
         }
     }
 
@@ -705,7 +723,7 @@ pub(crate) fn execute(
     let mut reached = None;
     let result = match result {
         Ok(value) => Ok(value),
-        // Nothing in the function could go on without the failed value.
+        // Nothing in the function could go on without the value.
         Err(failure) if vm.isolated && failure.reason().is_some() => {
             let label = vm.operation_label().map_err(Failure::refusal)?;
             vm.observe(&label).map_err(Failure::refusal)?;
@@ -960,9 +978,7 @@ impl<'p> Machine<'p, '_, '_> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn arg_ref<'f>(&mut self, frame: &'f Frame<'_>, id: ValueId) -> Step<Cow<'f, Datum>> {
         let value = self.datum_ref(frame.slot(id)?)?;
-        if self.isolated && value.failed() {
-            return Err(Failure::unavailable());
-        }
+        self.available(&value)?;
         Ok(value)
     }
 
@@ -971,21 +987,23 @@ impl<'p> Machine<'p, '_, '_> {
         self.arg_ref(frame, id).map(Cow::into_owned)
     }
 
-    /// Stops a computation of a view whose input failed (VIEW-80).
-    fn available(&self, value: Datum) -> Step<Datum> {
-        if self.isolated && value.failed() {
-            return Err(Failure::unavailable());
+    /// Stops a computation of a view whose input has no value (VIEW-80).
+    fn available(&self, value: &Datum) -> Step<()> {
+        if self.isolated
+            && let Some(reason) = value.gap()
+        {
+            return Err(Failure::gap(reason));
         }
-        Ok(value)
+        Ok(())
     }
 
-    /// Stops at a value of another instance that failed. A view goes on with
-    /// the parts that did not fail. Nothing else runs on a value of which a
-    /// part failed (VIEW-84), since a comparison would answer for that part.
+    /// Stops at a value of another instance that has none. A view goes on with
+    /// the parts that have one. Nothing else runs on a value of which a part
+    /// is missing (VIEW-84), since a comparison would answer for that part.
     fn whole(&mut self, value: &Datum, name: Option<&Text>) -> Step<()> {
         if matches!(*value.value, Value::Reason(_)) {
-            self.available(value.clone())?;
-        } else if self.isolated || !value.has_failure() {
+            self.available(value)?;
+        } else if self.isolated || value.first_gap().is_none() {
             return Ok(());
         }
         let label = value.joined_label(self.labels)?;
@@ -999,7 +1017,40 @@ impl<'p> Machine<'p, '_, '_> {
     /// Reads both operands in instruction order before any control observation.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn pair(&mut self, frame: &Frame<'_>, left: ValueId, right: ValueId) -> Step<(Datum, Datum)> {
-        Ok((self.arg(frame, left)?, self.arg(frame, right)?))
+        let (left, right) = self.pair_ref(frame, left, right)?;
+        Ok((left.into_owned(), right.into_owned()))
+    }
+
+    /// Reads both operands without copying immutable values. A failure on the
+    /// right takes precedence over a value still loading on the left (VIEW-80).
+    fn pair_ref<'f>(
+        &mut self,
+        frame: &'f Frame<'_>,
+        left: ValueId,
+        right: ValueId,
+    ) -> Step<(Cow<'f, Datum>, Cow<'f, Datum>)> {
+        let left = self.arg_ref(frame, left);
+        if left.as_ref().is_err_and(Failure::waits) {
+            self.arg_ref(frame, right)?;
+        }
+        Ok((left?, self.arg_ref(frame, right)?))
+    }
+
+    /// Reads operands in instruction order. An operand that failed ranks before
+    /// an earlier one that can still arrive (VIEW-80).
+    fn each(
+        &mut self,
+        ids: &[ValueId],
+        mut read: impl FnMut(&mut Self, ValueId) -> Step<Datum>,
+    ) -> Step<Vec<Datum>> {
+        let mut waits = None;
+        let values = try_map(ids, |&id| {
+            read(self, id).or_else(|failure| -> Step<Datum> {
+                waits.get_or_insert(failure.waiting()?);
+                Ok(Datum::new(Value::Undefined, self.labels.public()))
+            })
+        })?;
+        waits.map_or(Ok(values), Err)
     }
 
     /// Includes a potentially faulting operand in the control label.
@@ -1011,7 +1062,7 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     fn args(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Datum>> {
-        try_map(ids, |&id| self.arg(frame, id))
+        self.each(ids, |vm, id| vm.arg(frame, id))
     }
 
     /// The operand `id` as a new part of a container.
@@ -1046,7 +1097,7 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     fn parts(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Datum>> {
-        try_map(ids, |&id| self.part(frame, id))
+        self.each(ids, |vm, id| vm.part(frame, id))
     }
 
     /// Reads values that the operation only puts into a new container. The label
@@ -1071,20 +1122,30 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(members)
     }
 
+    /// Reads the key and the value that an operation adds to a map, as
+    /// [`pair`](Self::pair) and [`added`](Self::added) do.
+    fn entry(&mut self, frame: &Frame<'_>, key: ValueId, value: ValueId) -> Step<(Datum, Datum)> {
+        let key = self.arg(frame, key);
+        if key.as_ref().is_err_and(Failure::waits) {
+            self.arg(frame, value)?;
+        }
+        Ok((key?, self.added(|vm| vm.part(frame, value))?))
+    }
+
     fn frozen_arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
         let value = self.arg(frame, id)?;
         let mutable = value.has_aliases();
         let value = self.freeze(value, 0)?;
         // A collection inside this value can have become unavailable since the
         // value was made.
-        if self.isolated && mutable && value.has_failure() {
+        if self.isolated && mutable && value.first_gap().is_some() {
             self.inspect(&value, false)?;
         }
         Ok(value)
     }
 
     fn frozen_args(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Datum>> {
-        try_map(ids, |&id| self.frozen_arg(frame, id))
+        self.each(ids, |vm, id| vm.frozen_arg(frame, id))
     }
 
     /// Reads a value that a block, a variable or a result receives.
@@ -1153,14 +1214,23 @@ impl<'p> Machine<'p, '_, '_> {
 
     /// Bounds value walks and charges for a deep observation before inspecting children.
     fn inspect(&mut self, value: &Datum, storing: bool) -> Step<()> {
-        // Most values have no parts, and need no stack.
-        let mut root = Some((value, 0));
+        self.inspect_each(&[value], storing)
+    }
+
+    /// Inspects `values` in order. A part that failed ranks before one that can
+    /// still arrive (VIEW-80).
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn inspect_each(&mut self, values: &[&Datum], storing: bool) -> Step<()> {
+        let mut waits = None;
+        let mut roots = values.iter().map(|&value| (value, 0));
         let mut stack = Vec::new();
-        while let Some((value, depth)) = root.take().or_else(|| stack.pop()) {
+        while let Some((value, depth)) = stack.pop().or_else(|| roots.next()) {
             self.operand(&value.label)?;
             self.branch_on()?;
-            if self.isolated && value.failed() {
-                return Err(Failure::unavailable());
+            if self.isolated
+                && let Some(reason) = value.gap()
+            {
+                waits = Some(Failure::gap(reason).waiting()?);
             }
             let bytes = match &*value.value {
                 Value::Text(text) | Value::Principal(text) => text.index_key().len(),
@@ -1185,7 +1255,7 @@ impl<'p> Machine<'p, '_, '_> {
                 stack.push((child, depth + 1));
             }
         }
-        Ok(())
+        waits.map_or(Ok(()), Err)
     }
 
     /// Refuses to put `child` into another value. What is nested in it decided
@@ -1256,10 +1326,11 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     /// Reads a member that has no value. One that its provider failed to
-    /// supply makes only the expression around it in a view unavailable
-    /// (VIEW-80), and refuses an event by the member's name (VIEW-84). In any
-    /// other run, such as a rule, and for any other reason it ends the read.
-    /// Each carries the label of the reason (VIEW-83).
+    /// supply, or that can still arrive, makes only the expression around it in
+    /// a view unavailable (VIEW-80). An event is refused by the name of a member
+    /// that its provider failed to supply (VIEW-84). In any other run, such as a
+    /// rule, and for any other reason it ends the read. Each carries the label of
+    /// the reason (VIEW-83).
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn missing_member(
         &mut self,
@@ -1268,11 +1339,13 @@ impl<'p> Machine<'p, '_, '_> {
     ) -> Step<Option<Slot>> {
         if let Some(status) = status {
             self.use_label(&status.label)?;
-            let failed = status.reason() == Some(UnavailableReason::Error);
-            if failed && self.isolated {
-                return self.immutable_result(Value::Reason(UnavailableReason::Error));
+            let reason = status.reason();
+            if self.isolated
+                && let Some(gap @ (UnavailableReason::Error | UnavailableReason::Syncing)) = reason
+            {
+                return self.immutable_result(Value::Reason(gap));
             }
-            if failed && self.handler.is_some() {
+            if reason == Some(UnavailableReason::Error) && self.handler.is_some() {
                 return Err(Self::failed_member(name));
             }
         }
@@ -1631,10 +1704,20 @@ impl<'p> Machine<'p, '_, '_> {
                     if self.isolated && instruction.result.is_none() {
                         self.branch_on()?;
                     }
+                    // A call that does not run has the first-ranked reason of all its
+                    // inputs, also of one that the function would ask about.
+                    let mut first: Option<Failure> = None;
+                    let mut runs = true;
                     for (index, input) in inputs.iter().enumerate() {
-                        if self.isolated && input.datum.failed() && !self.guards(*callee, index)? {
-                            return Err(Failure::unavailable());
+                        if let Err(failure) = self.available(&input.datum) {
+                            runs = runs && self.guards(*callee, index)?;
+                            if first.as_ref().is_none_or(|f| f.waits() && !failure.waits()) {
+                                first = Some(failure);
+                            }
                         }
+                    }
+                    if let Some(failure) = first.filter(|_| !runs) {
+                        return Err(failure);
                     }
                     let dependencies = self.operands.clone();
                     Some(Slot::of(self.nested_call(

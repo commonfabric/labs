@@ -439,6 +439,9 @@ pub(super) struct Pass {
     /// decide a commit. A commit does not check that the remote cut is still
     /// current, so the remote values are withheld from that evaluation.
     pub display: bool,
+    /// A peer reads the exports of this space. A closed space here leaves
+    /// a gap in the exports that read it. A third server still has to wait.
+    pub exporting: bool,
     /// Whether the result is a request to a service. The values of a space that
     /// is in use are withheld from it, so that it does not depend on their
     /// absence.
