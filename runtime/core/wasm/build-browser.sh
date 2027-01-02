@@ -46,7 +46,8 @@ fi
   # Resolve LEB128 relocations at their final widths in the stripped module.
   cargo rustc "${flags[@]}" --lib --locked --package commonfabric-core-wasm --no-default-features \
     --target-dir "$target" --target wasm32-unknown-unknown --profile wasm-release \
-    --config "profile.wasm-release.strip=\"$strip\"" -- -C link-arg=--compress-relocations
+    --config "profile.wasm-release.strip=\"$strip\"" -- -C link-arg=--compress-relocations \
+    -C linker="$core/wasm/link.sh" -C linker-flavor=wasm-ld
 )
 
 input="$target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm"

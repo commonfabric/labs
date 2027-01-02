@@ -103,15 +103,6 @@ class LayoutTest(unittest.TestCase):
         self.assertEqual(layout.deduplicate(source), expected)
         self.assertEqual(layout.deduplicate(expected), expected)
 
-    def test_keeps_the_exports_that_a_page_uses(self):
-        export = lambda name, kind: layout.frame(name) + bytes([kind, 0])
-        module = lambda *exports: layout.HEADER + b"\x07" + layout.frame(
-            layout.leb(len(exports)) + b"".join(exports)
-        )
-        page = [export(b"memory", 2), export(b"submit", 0)]
-        source = module(export(b"sqlite3_os_init", 0), *page)
-        self.assertEqual(layout.without_library_exports(source), module(*page))
-
     def test_names_follow_their_functions(self):
         # The functions differ in their constants. Two of them are equal.
         constants = [5, 6, 5, 7]

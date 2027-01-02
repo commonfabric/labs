@@ -255,6 +255,10 @@ a `clang` that can compile for WebAssembly, as the one of Xcode and those of the
 Linux distributions can. Cargo reads `config.toml` only if it starts in
 `runtime/core` or below.
 
+Rust exports every C function of a library from the published module, which would
+keep all of SQLite in it whether a page calls it or not. `wasm/link.sh` links that
+module with only the exports that a page calls.
+
 ### GitHub Actions
 
 Every step under `.github/` that names an action outside this repository

@@ -403,8 +403,8 @@ an index. SQLite reads the list of all its tables for each new one, so to make m
 takes more time than their number says. R3.3 therefore makes only the tables of
 lists that the page holds.
 
-Nothing in a page uses the tables yet, so the published module has no SQLite in it.
-These are the times of a module of its own in V8, built for size like the published
+Nothing in a page uses the tables yet, so the linker leaves SQLite out of the
+published module. These are the times of a module of its own in V8, built for size like the published
 one, while other builds ran on the machine:
 
 | What | Time |
