@@ -363,6 +363,24 @@ async fn several_calls_and_a_write_commit_together() {
     shelves.server.stop().await;
 }
 
+/// Another person who has a called instance open sees what the calls changed there.
+#[tokio::test]
+async fn an_open_page_of_a_called_instance_shows_the_calls() {
+    let mut shelves = Shelves::new().await;
+    let view = shelves.shelf.views.active["entry#Page.notes"];
+    let url = format!("ws://{}/ws", shelves.server.addr);
+    let viewer = socket::authenticate_url(url, OTHER).await;
+    let (space, instance) = (shelves.a.0.to_vec(), shelves.a.1.to_vec());
+    let (mut viewer, _) = socket::subscription(viewer, space, instance, false, view).await;
+    shelves.commits("several").await;
+    let ServerMessage::Frame(update) = socket::receive(&mut viewer).await else {
+        panic!("expected a change of the open page")
+    };
+    assert_eq!(update.deltas.len(), 1);
+    assert!(holds(&update.deltas[0].delta, "[one, three]"), "{update:?}");
+    shelves.server.stop().await;
+}
+
 /// The writes of a handler come before the calls that it makes, and a called verb
 /// reads what its instance has at that point.
 #[tokio::test]

@@ -21,8 +21,8 @@ pub mod lifecycle;
 pub mod protocol;
 pub use commonfabric_core_oplib::text::MAX_STRING_UNITS;
 pub const MAX_IDENTIFIER_BYTES: usize = 65_536;
-/// How many bytes of a tab's values for the instances that an event calls the
-/// browser adds to the event.
+/// Up to how many bytes of a tab's encoded values, its own included, the browser adds
+/// optional values of other instances to an event or a subscription.
 pub const MAX_SESSION_VALUES: usize = 65_536;
 
 #[cfg(feature = "tooling")]

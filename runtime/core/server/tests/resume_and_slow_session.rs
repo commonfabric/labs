@@ -189,6 +189,11 @@ impl Server {
     }
 
     async fn commit(&self, writer: &mut Socket, id: u8, size: usize) -> FrameMessage {
+        self.send(writer, id, size).await;
+        Self::outcome(writer, id).await
+    }
+
+    async fn send(&self, writer: &mut Socket, id: u8, size: usize) {
         let mut event = browser_event(writer, 1, self.hash, &[id]);
         event.arguments.insert(
             DATA.0,
@@ -201,6 +206,9 @@ impl Server {
             .send(Message::Binary(Core::encode_event(&event).unwrap().into()))
             .await
             .unwrap();
+    }
+
+    async fn outcome(writer: &mut Socket, id: u8) -> FrameMessage {
         let ServerMessage::Frame(frame) = receive(writer).await else {
             panic!("Missing outcome")
         };
@@ -209,7 +217,7 @@ impl Server {
         let Outcome::Receipt(receipt) = &frame.replies[0].kind else {
             panic!("Missing durable receipt")
         };
-        assert_eq!(receipt.event.as_deref(), Some([id].as_slice()));
+        assert_eq!(receipt.event, Some(event_id(&[id])));
         assert!(
             matches!(&receipt.disposition,
                 Disposition::Committed { minted, .. } if minted.len() == 1
@@ -505,22 +513,27 @@ async fn byte_overflow_preserves_the_outcome_and_replaces_each_window() {
         };
         assert_eq!(second.seq, 2);
         // Each window fits by itself. The combined delta exceeds the budget.
-        let outcome = server.commit(&mut writer, 31, 64 * 1024).await;
-        assert_eq!(outcome.seq, 3);
-        assert!(outcome.deltas.is_empty());
-        let (_, fresh) = server.first(1).await;
+        server.send(&mut writer, 31, 64 * 1024).await;
+        let mut replaced = vec![];
         for id in [1, 2] {
             let ServerMessage::Frame(catch_up) = receive(&mut writer).await else {
                 panic!("Missing live catch-up")
             };
-            assert_eq!(catch_up.seq, 2 * u64::from(id) + 2);
+            assert_eq!(catch_up.seq, 2 * u64::from(id) + 1);
             assert_eq!(catch_up.deltas[0].sub_id, id);
             assert!(contains(&catch_up.deltas[0].delta, 31));
             let ServerMessage::First(first) = receive(&mut writer).await else {
                 panic!("Missing resync")
             };
-            assert_eq!(first.seq, 2 * u64::from(id) + 3);
+            assert_eq!(first.seq, 2 * u64::from(id) + 2);
             assert_eq!(first.sub_id, id);
+            replaced.push(first);
+        }
+        let outcome = Server::outcome(&mut writer, 31).await;
+        assert_eq!(outcome.seq, 7);
+        assert!(outcome.deltas.is_empty());
+        let (_, fresh) = server.first(1).await;
+        for first in replaced {
             assert_eq!(first.positions, fresh.positions);
             assert_eq!(first.rows, fresh.rows);
         }
@@ -542,19 +555,20 @@ async fn replacement_larger_than_the_queue_goes_to_the_waiting_writer() {
         let (mut writer, initial) = server.first(1).await;
         let mut client = Core::default();
         apply(&mut client, ServerMessage::First(initial));
-        let outcome = server.commit(&mut writer, 41, 64 * 1024).await;
-        assert!(outcome.deltas.is_empty());
-        apply(&mut client, ServerMessage::Frame(outcome));
+        server.send(&mut writer, 41, 64 * 1024).await;
         let catch_up = receive(&mut writer).await;
-        assert!(matches!(&catch_up, ServerMessage::Frame(f) if f.seq == 3));
+        assert!(matches!(&catch_up, ServerMessage::Frame(f) if f.seq == 2));
         apply(&mut client, catch_up);
         let replacement = receive(&mut writer).await;
         let ServerMessage::First(first) = &replacement else {
             panic!("Missing replacement")
         };
-        assert_eq!(first.seq, 4);
+        assert_eq!(first.seq, 3);
         assert!(first.rows.len() > BUDGET && contains(&first.rows, 41));
         apply(&mut client, replacement);
+        let outcome = Server::outcome(&mut writer, 41).await;
+        assert!(outcome.deltas.is_empty());
+        apply(&mut client, ServerMessage::Frame(outcome));
         let next = server.commit(&mut writer, 42, 128).await;
         assert_eq!(next.seq, 5);
         assert!(contains(&next.deltas[0].delta, 42));

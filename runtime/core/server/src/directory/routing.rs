@@ -2026,6 +2026,16 @@ impl Pending {
         held
     }
 
+    /// Settles the accounts of the events that ran, and puts the `rest` of those
+    /// that the turn took back in front.
+    fn ran(&mut self, batch: &[Waiting], rest: Vec<Waiting>) {
+        self.in_flight = 0;
+        self.bytes -= batch.iter().map(|w| w.bytes).sum::<usize>();
+        for item in rest.into_iter().rev() {
+            self.queue.push_front(item);
+        }
+    }
+
     fn idle(&self) -> bool {
         !self.running && self.aside.is_empty()
     }
@@ -2618,8 +2628,10 @@ impl Shared {
             let start = std::time::Instant::now();
             let mut batch_permits: Vec<Option<WritePermit>> = Vec::with_capacity(call_count);
             batch_permits.push(turn.permit.take());
-            let panics = batch.iter().map(|w| self.panics_of(&w.peer, w.event()));
-            let panics = panics.collect::<Vec<_>>();
+            let panics = batch[..call_count]
+                .iter()
+                .map(|w| self.panics_of(&w.peer, w.event()))
+                .collect::<Vec<_>>();
             for item in &mut batch[1..call_count] {
                 batch_permits.push(item.permit.take());
             }
@@ -2689,10 +2701,14 @@ impl Shared {
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
             if !matches!(result, Ok(Ok(()))) {
-                let mut pending = self.pending.lock().unwrap();
-                let lane = pending.get_mut(&id).unwrap();
-                lane.in_flight = 0;
-                lane.bytes -= batch.iter().map(|w| w.bytes).sum::<usize>();
+                // Only the events of the group ran. The others keep their places.
+                let rest = batch.split_off(call_count);
+                self.pending
+                    .lock()
+                    .unwrap()
+                    .get_mut(&id)
+                    .unwrap()
+                    .ran(&batch, rest);
             }
             let Ok(result) = result else {
                 turn.close_after_panic();
@@ -2720,15 +2736,12 @@ impl Shared {
             }
         }
         let rest = batch.split_off(committed.max(1));
-        {
-            let mut pending = self.pending.lock().unwrap();
-            let lane = pending.get_mut(&id).unwrap();
-            lane.in_flight = 0;
-            lane.bytes -= batch.iter().map(|w| w.bytes).sum::<usize>();
-            for item in rest.into_iter().rev() {
-                lane.queue.push_front(item);
-            }
-        }
+        self.pending
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .ran(&batch, rest);
         if committed == 0 {
             let Waiting {
                 mut admission,
@@ -7635,6 +7648,11 @@ impl Live {
         mut subscriber: Option<&mut Subscriber>,
         release: &Release,
     ) -> HostResult<()> {
+        let mut batch = batch;
+        if let Some(outcomes) = split_outcomes(&mut batch, crate::protocol::MAX_FRAME_BYTES)? {
+            self.send_batch(peer, batch, ended, policies, subscriber, release)?;
+            return self.send_batch(peer, outcomes, &[], &[], None, release);
+        }
         let mut message = ServerMessage::Frame(batch);
         let mut changes = vec![];
         if peer.verified.live_edits
@@ -7760,6 +7778,30 @@ pub(super) struct Ingress {
     events: SenderQueueQuota,
     // Parking within a rate window must preserve its charges.
     pub(super) charged: Option<u64>,
+}
+
+/// Takes the outcomes out of a frame that is too large with its views. The views
+/// are sent first, as when they do not fit into the queue of the session.
+fn split_outcomes(batch: &mut FrameMessage, max: usize) -> HostResult<Option<FrameMessage>> {
+    let tables = &batch.dictionaries;
+    let views = batch.deltas.iter().map(|d| d.delta.len()).sum::<usize>()
+        + tables.plans.len()
+        + tables.identifiers.len()
+        + tables.labels.len();
+    if batch.deltas.is_empty() || batch.replies.is_empty() {
+        return Ok(None);
+    }
+    let outcomes = FrameMessage {
+        replies: std::mem::take(&mut batch.replies),
+        ..frame()
+    };
+    let size = ServerMessage::Frame(outcomes.clone()).encode()?.len();
+    // The header of each view takes less than 64 bytes.
+    if views + size + 64 * (batch.deltas.len() + 1) <= max {
+        batch.replies = outcomes.replies;
+        return Ok(None);
+    }
+    Ok(Some(outcomes))
 }
 
 pub(super) fn preview_quota(policy: &super::CreationPolicy) -> SenderQueueQuota {
@@ -18500,6 +18542,116 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
             "{outcomes:?}"
         );
         assert_eq!(tries.lock().unwrap().len(), before);
+        Ok(())
+    }
+
+    /// An outcome goes into the frame of its views, unless the two are too large for
+    /// one frame.
+    #[test]
+    fn views_and_an_outcome_that_do_not_fit_into_one_frame_take_two() -> HostResult<()> {
+        let batch = || FrameMessage {
+            replies: vec![EventOutcome {
+                client_event_id: vec![1; 32],
+                kind: crate::queue::rejected(ReasonClass::Invalid),
+            }],
+            deltas: vec![SubscriptionDelta {
+                sub_id: 1,
+                request_id: None,
+                positions: Default::default(),
+                delta: vec![0; 1000],
+            }],
+            ..frame()
+        };
+        let mut whole = batch();
+        let max = ServerMessage::Frame(batch()).encode()?.len() + 128;
+        assert!(split_outcomes(&mut whole, max)?.is_none());
+        assert_eq!((whole.replies.len(), whole.deltas.len()), (1, 1));
+        let mut views = batch();
+        let outcomes = split_outcomes(&mut views, 1000)?.expect("two frames");
+        assert_eq!((views.replies.len(), views.deltas.len()), (0, 1));
+        assert_eq!((outcomes.replies.len(), outcomes.deltas.len()), (1, 0));
+        Ok(())
+    }
+
+    /// If another space has a rule about this one, a group has the events of one
+    /// session only. An event of another session that waits behind them runs after
+    /// a panic in the group, and the panic does not count for it.
+    #[tokio::test]
+    async fn a_panic_in_a_group_leaves_the_events_that_did_not_run() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            before_event: Some(Arc::new(|event: &EventMessage| {
+                assert_ne!(event.client_event_id[0], 11, "injected panic");
+            })),
+            ..three_spaces()
+        };
+        let directory =
+            super::super::Directory::with_effects(dir.path(), policy, Default::default())?;
+        let watcher = RuleSpace::install(&directory, &peer, WATCHER, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(watcher.id).await.unwrap();
+        watcher.act(shared, &mut turn, (2, &peer), "connect", Some(&board))?;
+        drop(turn);
+        assert!(shared.catalog.causes_rules(board.id)?);
+        shared
+            .hold_fences
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let lookups = Arc::new(crate::http::lookup_pool()?);
+        let mut sessions = (0..2).map(|_| connect(&host)).collect::<Vec<_>>();
+        let turn = shared.turn(board.id).await.unwrap();
+        let mut waits = vec![];
+        // The first event holds the space. The others wait together.
+        for (n, session) in [(10, 0), (11, 0), (12, 0), (13, 1)] {
+            let peer = sessions[session].1.clone();
+            peer.ids.lock().unwrap().sent(board.id, board.instance);
+            let event = ClientMessage::Event(board.message(n, "add", None));
+            let mut request = Request::View(event, Default::default());
+            let permit = shared.admit_local(board.id)?;
+            let place = Some(super::super::next_place());
+            let admission = shared.admit(&peer, &mut request, true, place).unwrap();
+            let (shared, lookups) = (shared.clone(), lookups.clone());
+            waits.push(tokio::spawn(async move {
+                shared
+                    .enqueue(
+                        &lookups,
+                        peer,
+                        (admission, permit),
+                        request,
+                        Default::default(),
+                    )
+                    .await
+            }));
+            tokio::task::yield_now().await;
+        }
+        drop(turn);
+        for wait in waits {
+            wait.await??;
+        }
+        let panics = [(0, 11), (0, 12), (1, 13)].map(|(session, n)| {
+            let peer: &Arc<Peer> = &sessions[session].1;
+            shared.panics_of(peer, &board.message(n, "add", None))
+        });
+        assert_eq!(panics, [1, 1, 0]);
+        for (session, answers) in [(0, 10..13), (1, 13..14)] {
+            for n in answers {
+                let (bytes, _) = sessions[session].2.try_recv()?;
+                let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes)? else {
+                    panic!("expected the answer to an event")
+                };
+                let outcome = frame.replies.iter().chain(&frame.outcomes).next().unwrap();
+                assert_eq!(outcome.client_event_id, [n; 32]);
+                let outcome = outcome.summary().kind;
+                assert_eq!(
+                    matches!(outcome, Outcome::Busy { .. }),
+                    n != 10,
+                    "{outcome:?}"
+                );
+            }
+        }
         Ok(())
     }
 

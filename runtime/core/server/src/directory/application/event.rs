@@ -982,6 +982,15 @@ impl Live {
             return Ok((self, Some(rejected(class)), None));
         }
         let ui = installed.ui.as_ref();
+        // CLIENT-18: a row that the session was never sent does not exist for it.
+        let space = self.core.space_id();
+        let unsent = |row: &Vec<u8>| {
+            let id = row.as_slice().try_into();
+            id.is_ok_and(|id| !peer.ids.lock().unwrap().contains(space, id))
+        };
+        if ui.is_none() && message.owning_row.as_ref().is_some_and(unsent) {
+            return Ok((self, Some(rejected(ReasonClass::NotFound)), None));
+        }
         if ui.is_none()
             && (!matches!(message.session_values.as_slice(), [] | [0, 0, 0, 0])
                 || message.owning_row.is_some())

@@ -3,7 +3,7 @@
 use super::{
     cross_space_verbs::described,
     edited_roles::{answer, press},
-    instance_bindings::{address, instance, open_view, pattern, root_instance},
+    instance_bindings::{address, instance, open_view, pattern, root_instance, space_for_root},
     *,
 };
 use commonfabric_core_compiler::PlanLock;
@@ -1389,4 +1389,43 @@ async fn a_tab_draws_a_part_with_a_session_field_on_each_page() {
         }
         server.stop().await;
     }
+}
+
+// T-ADDR-10. A session can name an instance in an argument only after the server
+// sent it the identifier, which the answer to an address also does.
+#[tokio::test]
+async fn t_addr_10_only_a_found_address_admits_an_identifier_in_an_argument() {
+    let shelf = r#"
+import {pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{title:Default<string,"shelf">}>)=>({title:s.title}));
+"#;
+    let desk = r#"
+import {handler,pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Shelf=InstanceRef<{title:string}>;
+type State={shelf?:Shelf};
+const put=handler<{shelf:Shelf},State>(({shelf},s)=>{s.shelf=shelf;});
+export const Page=pattern((s:PatternState<State>)=>({put:put(s),title:s.shelf?.title}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
+    let lock = pattern(&mut owner, space, shelf, 1).await;
+    let shelf = instance(&mut owner, space, &lock, 2, &[]).await;
+    let lock = pattern(&mut owner, space, desk, 3).await;
+    let desk = instance(&mut owner, space, &lock, 4, &[]).await;
+
+    let mut tab = server.connect(1).await;
+    for (n, id, found) in [(10, [7; 32], false), (20, shelf.1, true)] {
+        let put = || vec![("shelf", Argument::Handle(id))];
+        let refusal = send(&mut tab, desk, "put", n, put()).await;
+        assert_eq!(refusal, Some(ReasonClass::NotFound));
+        let row = hex::encode(id);
+        let address = format!("cf://{}/{}/cfrow1:{row}", server.addr, did(&space.0));
+        let resolved = lookup_address(&mut tab, address).await;
+        assert_eq!(matches!(resolved, Resolved::Found { .. }), found);
+        let refusal = send(&mut tab, desk, "put", n, put()).await;
+        assert_eq!(refusal, (!found).then_some(ReasonClass::NotFound));
+    }
+    server.stop().await;
 }

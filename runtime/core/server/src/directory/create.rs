@@ -1168,7 +1168,9 @@ pub(crate) struct Shared {
     /// How many deliveries of a space have failed one after the other.
     pub(super) failed_deliveries: Mutex<BTreeMap<SpaceId, u32>>,
     /// How often the server panicked during an event or while it took in the
-    /// answer to a request. A restart of the server forgets it.
+    /// answer to a request. An entry goes when the outcome of its event is
+    /// stored. If the server could only send a refusal, the entry stays, so a repeat of
+    /// the event does not run either. A restart of the server forgets them all.
     pub(super) interrupted: Mutex<BTreeMap<[u8; 32], u32>>,
     /// The deliveries of calls between spaces that have not finished.
     pub(super) calling: Mutex<BTreeMap<super::calls::Route, super::calls::Progress>>,

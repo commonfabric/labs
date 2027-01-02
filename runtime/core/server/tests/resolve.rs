@@ -723,7 +723,7 @@ async fn open(addr: SocketAddr, n: u8, instance: [u8; 32]) -> Socket {
 }
 
 #[tokio::test]
-async fn t_addr_10_and_7_only_a_found_reply_admits_the_same_event_on_the_same_socket() {
+async fn t_addr_7_an_address_gives_no_rights() {
     let dir = tempfile::tempdir().unwrap();
     let plan = fixture::fixture();
     let hash = executable_hash(&plan).unwrap();
@@ -805,20 +805,10 @@ async fn t_addr_10_and_7_only_a_found_reply_admits_the_same_event_on_the_same_so
         .encode()
         .unwrap()
     };
-    let refused = |bytes: &[u8]| {
-        let ServerMessage::Frame(frame) = ServerMessage::decode(bytes).unwrap() else {
-            panic!()
-        };
-        assert!(
-            matches!(&frame.replies[0].kind,Outcome::Rejected{reason} if reason.class()==ReasonClass::NotFound)
-        );
-    };
-    refused(&exchange(&mut s, event.clone()).await);
     let miss = ResolvedMessage::decode(&exchange(&mut s, request([0; 32])).await).unwrap();
     assert_eq!(miss.result, Resolved::NotFound);
-    refused(&exchange(&mut s, event.clone()).await);
     let hit = ResolvedMessage::decode(&exchange(&mut s, request(instance)).await).unwrap();
-    assert_eq!((hit.seq, hit.request_id), (4, 13));
+    assert_eq!((hit.seq, hit.request_id), (2, 13));
     let Resolved::Found {
         entity: id,
         canonical,
@@ -829,7 +819,7 @@ async fn t_addr_10_and_7_only_a_found_reply_admits_the_same_event_on_the_same_so
     };
     assert_eq!(id, instance);
     let ServerMessage::Frame(frame) =
-        ServerMessage::decode(&exchange(&mut s, event.clone()).await).unwrap()
+        ServerMessage::decode(&exchange(&mut s, event).await).unwrap()
     else {
         panic!()
     };
@@ -837,8 +827,6 @@ async fn t_addr_10_and_7_only_a_found_reply_admits_the_same_event_on_the_same_so
         matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
         "{frame:?}"
     );
-    let mut peer = open(addr, 1, instance).await;
-    refused(&exchange(&mut peer, event).await);
     let mut outsider = open(addr, 2, instance).await;
     let copy = Resolve {
         request_id: 13,
@@ -914,7 +902,7 @@ async fn t_addr_10_and_7_only_a_found_reply_admits_the_same_event_on_the_same_so
             assert!(matches!(reply, ServerMessage::First(_)));
         }
     }
-    drop((s, peer, outsider));
+    drop((s, outsider));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

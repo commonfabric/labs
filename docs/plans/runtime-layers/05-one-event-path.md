@@ -51,24 +51,22 @@ rules and the commit.
 | A refresh of a control (`is_refresh`) | every mounted page | no |
 | An event formed under an earlier plan (`upgraded_plan`, which finds each argument by its name where both plans state names) | yes | no |
 
-**Roles.** `page_role` asks for `writer` before it runs a handler that is not an
-exported verb, unless the handler only calls verbs and writes `PerSession` rows
-(`only_calls`, labs#11113). `invoke_application`, `event_preparer`, `evaluate`,
-`replay`, rules in `prepare`, and the test runner do the same for each verb
-without a declared role. A handler runs in the browser alone if it reads and
-writes only `PerSession` values. One that unfolds a list and looks at a stored
-value goes to the server, where a reader gets "not found".
-`m1-tracker/ui-handlers.ts` and `loom/main.tsx` in `patterns/` avoid this with
-`AdmitsSender`.
+**Roles.** What a handler writes decides which role its event needs
+(`needed_role` in `runtime/core/exec/src/space_instance/sender.rs`): `writer` for
+a `PerSpace` row, `reader` for a `PerUser` row and none for a `PerSession` row.
+A role that the handler declares takes the place of the first two. A handler
+runs in the browser alone if it reads and writes only `PerSession` values. One
+that unfolds a list and looks at a stored value goes to the server, where a
+reader gets "not found". `m1-tracker/ui-handlers.ts` and `loom/main.tsx` in
+`patterns/` avoid this with `AdmitsSender`.
 
-**Inputs of a person.** `compose_inputs`, `bind_local_roles`,
-`resolve_external_handles` and `Roots::attach` find homes, profiles, wishes and
-referenced instances for the queue; `project_with`, `compose_projection` and
-`project_handle` do for the directory, and `attach_root` (`application/root.rs`)
-does for a called handler, though not for an agent or a branch.
-`compose_handles` composes nothing in a rehearsal branch or for a front page. A
-stored reference that cannot be read is marked unavailable. One in the argument
-of an event still refuses the event.
+**Inputs of a person.** `project_with`, `compose_projection` and
+`project_handle` find homes, profiles, wishes and referenced instances for an
+event. `attach_root` (`application/root.rs`) does for a called handler, though
+not for an agent or a branch. `compose_inputs`, `bind_local_roles`,
+`resolve_external_handles` and `Roots::attach` do the same for the pages that
+`queue/worker.rs` delivers. A stored reference that cannot be read is marked
+unavailable. One in the argument of an event still refuses the event.
 
 **The front page.** `cf instantiate --root` stores a descriptor (`Installation`
 in `exec_core/install.rs`). A new shared row belongs to the instance,
