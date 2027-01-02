@@ -97,8 +97,9 @@ export default pattern((s: PatternState<State>) => {
           <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(17rem, 1fr));align-items:start;gap:1.5rem 2.5rem;box-sizing:border-box;width:100%;max-width:60rem;margin:0 auto;padding:0 1rem">
             {canEdit && held === undefined && (
               <p style={quiet}>
-                Press a card to change the name, to keep the guest away from
-                somebody, or to take a guest without a chair off the list.
+                Press a card to change the name, to say who should not sit
+                beside the guest and who may again, or to take a guest without a
+                chair off the list.
               </p>
             )}
             {canEdit && held !== undefined && (
@@ -155,7 +156,7 @@ export default pattern((s: PatternState<State>) => {
                     <span style="flex:1;min-width:0;overflow-wrap:anywhere">
                       {names}
                     </span>
-                    {canEdit && (
+                    {canEdit && (pair.a === s.held || pair.b === s.held) && (
                       <cf-button
                         variant="ghost"
                         size="sm"

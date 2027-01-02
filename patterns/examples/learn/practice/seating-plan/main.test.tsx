@@ -98,7 +98,10 @@ export const apart = test("warns about a pair around the circle", (t) => {
   const ada = t.owner("Ada");
   const plan = SeatingPlan({});
   return [
+    ada.lacks(button("They get along: Aunt Hilde and Uncle Bert")),
+    ada.sends(plan.pressChair, { table: 1, chair: 3, guest: 3, held: 0 }),
     ada.presses(button("They get along: Aunt Hilde and Uncle Bert")),
+    ada.lacks(button("Let go")),
     ada.sees(plan.summary, "16 of 20 guests have a chair."),
     // Rosa is on chair 1 and Teodor on chair 8 of 8.
     ada.sends(

@@ -150,8 +150,13 @@ export const keepApart = handler<{ guest: Guest; other: string }, State>(
   },
 );
 
+/**
+ * Forgets a pair and lets go of the card. The page offers this only for pairs
+ * with the held card, so a second quick press cannot hit the pair that moves up.
+ */
 export const makePeace = handler<{ pair: Apart }, State>(({ pair }, s) => {
   s.apart.remove(pair);
+  s.held = 0;
 });
 
 export const nameParty = handler<{ name: string }, State>(({ name }, s) => {
