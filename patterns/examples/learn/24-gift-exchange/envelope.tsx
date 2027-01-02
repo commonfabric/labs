@@ -7,9 +7,11 @@
 
 import {
   type Confidential,
+  handler,
   pattern,
   type PatternState,
   type Principal,
+  type RequiresOwner,
   type UserRole,
 } from "@commonfabric/pattern-language";
 
@@ -22,12 +24,21 @@ interface State {
    * `giver` and to nobody else. The label stays on everything that is copied or
    * computed from it.
    */
-  receiver: Confidential<Principal, readonly [UserRole<"giver">]>;
+  receiver?: Confidential<Principal, readonly [UserRole<"giver">]>;
 }
+
+/**
+ * Takes the name out. Removing an envelope from a list is not enough: it would
+ * stay in the space, and its giver could still read the name there.
+ */
+const empty = handler<RequiresOwner<void>, State>((_, s) => {
+  s.receiver = undefined;
+});
 
 const Envelope = pattern((s: PatternState<State>) => ({
   giver: s.giver,
   receiver: s.receiver,
+  empty: empty(s),
 }));
 
 export default Envelope;

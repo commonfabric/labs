@@ -26,6 +26,10 @@
  *   After the draw, an owner can make themself the giver of an envelope, with
  *   `cf bind` or with a new version, and read it. The page shows a broken seal
  *   only until the owner puts the giver back.
+ * - Whoever drew the names can take an envelope in the same way, also after
+ *   they have become a writer. Draw again before you take the role from them.
+ * - An owner can undo "Put all names back" with `cf undo`. Then the names of
+ *   that draw are in their envelopes again.
  * - Whoever runs the server can read its files.
  * - Everybody who can open the page sees who takes part and what they wish for.
  * - The names go around in one circle, so the person whose name you drew did
@@ -45,13 +49,18 @@ import {
   type RequiresOwner,
   TITLE,
   UI,
+  type Verb,
 } from "@commonfabric/pattern-language";
 
 import { Join } from "../join.tsx";
 import { join, nameOf, type People, pictureOf } from "../people.ts";
 import Envelope from "./envelope.tsx";
 
-type EnvelopeRef = InstanceRef<{ giver: Principal; receiver: Principal }>;
+type EnvelopeRef = InstanceRef<{
+  giver: Principal;
+  receiver?: Principal;
+  empty: Verb<void>;
+}>;
 
 interface Match {
   giver: Principal;
@@ -78,7 +87,8 @@ interface State extends People {
  * Puts all names in a hat and fills an envelope for each person.
  *
  * Only an owner may draw. Whoever creates an instance may also change its
- * inputs, so otherwise one more person could take an envelope.
+ * inputs for as long as they can write here, so otherwise one more person could
+ * take an envelope.
  */
 const draw = handler<RequiresOwner<void>, State>((_, s, { random }) => {
   if (s.people.length < 3) throw new Error("This needs three people.");
@@ -105,11 +115,15 @@ const draw = handler<RequiresOwner<void>, State>((_, s, { random }) => {
 });
 
 /**
- * Somebody may have bought a gift already, and nobody can bring a draw back.
- * Only an owner may do this, and the page asks first.
+ * Empties the envelopes and takes them off the list. Somebody may have bought a
+ * gift already, and this page has no way back. So only an owner may do this, and
+ * the page asks first.
  */
 const startOver = handler<RequiresOwner<void>, State>((_, s) => {
-  for (const match of [...s.matches]) s.matches.remove(match);
+  for (const match of [...s.matches]) {
+    match.envelope.empty();
+    s.matches.remove(match);
+  }
   s.asking = false;
 });
 
@@ -385,8 +399,8 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                 ? (
                   <div style={column}>
                     <p style="margin:0">
-                      Somebody may have bought a gift already, and nobody can
-                      bring this draw back.
+                      Somebody may have bought a gift already, and this page
+                      cannot bring the draw back.
                     </p>
                     <div style="display:flex;flex-wrap:wrap;gap:0.5rem">
                       <cf-button onClick={startOver(s)}>
