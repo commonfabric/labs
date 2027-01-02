@@ -2222,7 +2222,9 @@ collaboration were compared against the real-time targets:
   seal-acknowledgment timeout, the writer recovers the burst in creation
   order ahead of any rotated successor burst on the same target (waiting for
   `after_burst_id` to settle—whether `Committed` or `Refused`—before
-  sending the successor's standalone recovery, and encoding `after_burst_id`
+  sending the successor's standalone recovery, except that it does not wait
+  for a burst that an unknown answer left uncertain
+  ([CONN-28](17-connection-and-compatibility.md)), and encoding `after_burst_id`
   as ordering-only rather than a `CLIENT-44` read dependency so a refused
   predecessor setter never cancels an independently valid successor under
   CLIENT-47): for a standalone burst (with no second invocation), by sending

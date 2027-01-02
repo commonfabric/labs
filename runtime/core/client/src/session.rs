@@ -13,7 +13,7 @@ use commonfabric_core_identity::{
     verify_sign1,
 };
 use commonfabric_core_protocol::session::{
-    self, ClientKind, Control, Further, Limits, Open, Refused, Routing,
+    self, ClientKind, Closing, Control, Further, Limits, Open, Refused, Routing,
 };
 use commonfabric_core_protocol::{
     lifecycle::{D52_COMPACT, LOCK_EDITS, PROTOCOL, SIGNED_ACTS, WRITE_BOUND, missing},
@@ -135,6 +135,9 @@ pub struct Client {
     /// Sends this client's writes, where another session has to.
     pub(crate) writer: Option<Box<Client>>,
     pub(crate) auto_reconnect: bool,
+    /// The events that this session got an answer about that it does not know,
+    /// with the number of the answer.
+    pub(crate) uncertain: Arc<std::sync::Mutex<BTreeMap<Id, Json>>>,
     pub(crate) lock_edits: bool,
     pub(crate) signed_acts: bool,
     /// Whether the server reads what this client states with an event.
@@ -296,10 +299,14 @@ const UNDERSTANDS: [&str; 6] = [
 ];
 
 fn refusal(reason: Refused, features: Vec<String>, retry_after_ms: Option<u32>) -> Failure {
-    Failure(json!({
+    let mut reply = json!({
         "status": "refused", "reason": reason, "features": features,
         "retry_after_ms": retry_after_ms
-    }))
+    });
+    if let Refused::Unknown(number) = reason {
+        reply["number"] = json!(number);
+    }
+    Failure(reply)
 }
 
 fn wake_body(
@@ -351,10 +358,15 @@ fn control(bytes: &[u8]) -> Result<Option<Control>> {
         Some(Control::Closing {
             reason,
             retry_after_ms,
-        }) => Err(Failure(json!({
-            "status": "closing", "reason": reason, "retry_after_ms": retry_after_ms
-        }))
-        .into()),
+        }) => {
+            let mut reply = json!({
+                "status": "closing", "reason": reason, "retry_after_ms": retry_after_ms
+            });
+            if let Closing::Unknown(number) = reason {
+                reply["number"] = json!(number);
+            }
+            Err(Failure(reply).into())
+        }
         other => Ok(other),
     }
 }
@@ -558,7 +570,8 @@ impl Client {
     /// Sends every later write on `writer`, a session of the same principal
     /// with its own bound on reads, and none where it is `None`. This session
     /// goes on reading, and looks up an outcome that the server does not
-    /// disclose to `writer`. The two share one journal. A `writer` of another
+    /// disclose to `writer`. The two share one journal, and what they know about
+    /// events with an unknown answer. A `writer` of another
     /// principal, deployment or branch is refused and changes nothing.
     pub fn submit_through(&mut self, writer: Option<Self>) -> Result<()> {
         let Some(mut writer) = writer else {
@@ -577,6 +590,11 @@ impl Client {
         writer.space_keys = self.space_keys.clone();
         // An outcome is looked up here, by the generation known at the send.
         writer.generations = self.generations.clone();
+        // The writer can keep its session while this one is new. Its answers are
+        // copied first, because the two can already share one lock.
+        let known = writer.uncertain.lock().unwrap().clone();
+        self.uncertain.lock().unwrap().extend(known);
+        writer.uncertain = self.uncertain.clone();
         self.writer = Some(Box::new(writer));
         Ok(())
     }
@@ -735,6 +753,7 @@ impl Client {
             max_sessions: ready.max_sessions,
             writer: None,
             auto_reconnect: true,
+            uncertain: Default::default(),
             lock_edits: ready.lock_edits,
             signed_acts: ready.signed_acts,
             statements: ready.statements,

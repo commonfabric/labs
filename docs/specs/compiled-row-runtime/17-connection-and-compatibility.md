@@ -240,6 +240,17 @@ named features.
   server offers it. A new reason, class or kind of outcome is such an
   addition: a session that did not list its feature gets the known one that
   asks the same of the client.
+
+  A new reason of a refusal, a failed signed action, a save or a source reply
+  states its data in the message's list of fields, and never before that list.
+  These messages do not state the length of what comes before the list, so a
+  client that does not know the reason finds the list only if the reason brings
+  no data there.
+
+  A class of refusal added later sends anything that it states beside its name
+  as a detail, so its label has tag 2
+  ([CALL-28](20-invocation-and-outcomes.md)). A client that does not know the
+  class skips the detail and drops this label.
 - **CONN-7.** A client lists the features it understands and the features
   it requires. The server refuses a session that requires a feature the
   server does not offer, and a session that does not list a feature the
@@ -691,13 +702,18 @@ struct Welcome {
   - _An unknown kind of outcome leaves the event uncertain_, and so does an
     unknown answer to an `outcome` query, because the event may have taken
     effect. On this session the client neither sends it again nor reports it
-    as refused, and does not hold back later events for it. It removes the
-    event's prediction, and tells the person or the program that it does not
-    know whether the action took effect. After that session,
+    as refused, and does not hold back later events for it. Only later edits
+    in the same run of edits to one value, and an event that carries one, can
+    wait for it, because the server keeps the order of these edits
+    ([STORE-89](06-store-and-commit.md)). It removes the event's prediction,
+    and tells the person or the program that it does not know whether the
+    action took effect. After that session,
     CONN-15 and
-    [CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event) apply. An
-    unknown answer to another request that changes something, such as
-    `create`, is reported as uncertain too.
+    [CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event) apply. Where
+    a client reads on one session and writes on another, the two count as one
+    session here, which ends when both have ended. An unknown answer to another
+    request that changes something, such as `create`, is reported as uncertain
+    too.
 
 A part of CONN-27 is built. A page of the browser shell that opens or shows a
 pattern connects again by itself after a lost connection, `restart` and
@@ -721,8 +737,22 @@ CONN-28 is built in the browser client and the FUSE mount, for the end of a
 request and for an event. Three parts are not built. An event that stays
 uncertain is not reported as `Unknowable` after the retry window. An unknown
 result of a save, a `create` or an installation ends more than its own request.
-Guest code in an embedded view gets a fault for an uncertain event. The native
-client does not follow CONN-28.
+Guest code in an embedded view gets a fault for an uncertain event.
+
+The native client does what CONN-28 says, and also gives the number of the answer
+that it does not know.
+
+An edit in a run of edits to one value names the edit before it, and the server
+answers `busy` until that one is settled
+([STORE-89](06-store-and-commit.md)). So if the edit before it is uncertain and
+has no recorded outcome, the later edits in that run wait, and so does an event
+that carries one of them. Other events do not wait. In the next session
+the client can send the earlier edit again, and the later ones then follow. It
+can do so only within the retry window, and only if the server's history since
+that edit has no gap. After that, the earlier edit is `Unknowable`
+([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)), and the
+server never accepts the later edits that wait for it. The native client keeps
+the edits that wait in memory only, so they last as long as its program runs.
 
 ### Builds and assets
 

@@ -18,7 +18,7 @@ use commonfabric_core_protocol::protocol::{
 };
 use commonfabric_core_protocol::{
     administration::on_branch,
-    describe::{Describe, Described, Export, ExportKind, Type, row_binding},
+    describe::{Answer, Describe, Described, Export, ExportKind, Type, row_binding},
     resolve::{Kind, Resolve, Resolved, ResolvedMessage, released_rows},
 };
 
@@ -136,6 +136,7 @@ impl Client {
                 }
                 Err(Failure(reply).into())
             }
+            Resolved::Unknown(number) => Err(ClientError::unknown_answer(number).into()),
             Resolved::Unavailable { retry_after_ms } => {
                 Err(Failure(json!({"status":"busy","retry_after_ms":retry_after_ms})).into())
             }
@@ -203,7 +204,10 @@ impl Client {
                 self.scoped(request.encode())?,
             )
             .await?;
-        let reply = Described::decode(&bytes).ok_or("Expected described")?;
+        let reply = match Answer::decode(&bytes).ok_or("Expected described")? {
+            Answer::Known(described) => *described,
+            Answer::Unknown { kind, .. } => return Err(ClientError::unknown_answer(kind).into()),
+        };
         let (_, mut fields) = commonfabric_core_protocol::wire::Reader::message(&bytes)
             .map_err(|_| "Invalid description")?;
         fields.u64().map_err(|_| "Missing sequence")?;

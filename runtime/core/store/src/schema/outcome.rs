@@ -201,6 +201,10 @@ pub enum ReasonClass {
     Role(Role),
     Session(SessionReason),
     Unsupported(Unsupported),
+    /// The code of a class that this build does not know. A sender's reply can state it. No
+    /// check of this build does, and it cannot be written to a record.
+    #[cfg_attr(feature = "server", serde(skip))]
+    Unknown(u8),
 }
 
 impl ReasonClass {
@@ -224,6 +228,7 @@ impl ReasonClass {
             Self::Role(_) => 11,
             Self::Session(_) => 12,
             Self::Unsupported(_) => 13,
+            Self::Unknown(code) => code,
         }
     }
 
@@ -267,6 +272,7 @@ impl ReasonClass {
             Self::Role(_) => "role",
             Self::Session(_) => "session",
             Self::Unsupported(_) => "unsupported",
+            Self::Unknown(_) => "unknown",
         }
     }
 }
@@ -919,6 +925,14 @@ mod tests {
             assert_eq!(reason.class().code() as usize, code);
             assert_eq!(reason.class().name(), name);
             assert!(reason.detail().is_none());
+        }
+    }
+
+    #[test]
+    fn an_unknown_class_keeps_its_number() {
+        for code in [14, 200] {
+            let class = ReasonClass::Unknown(code);
+            assert_eq!((class.code(), class.name()), (code, "unknown"));
         }
     }
 }

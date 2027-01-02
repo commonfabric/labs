@@ -450,5 +450,7 @@ mod recorded_class_tests {
             let told = EventOutcome::Refused(RefusalReason::Denied(Reason::restored(class)));
             assert_eq!(EventOutcome::decode(&told.encode().unwrap()).unwrap(), told);
         }
+        let unknown = EventOutcome::Refused(ReasonClass::Unknown(200).into());
+        assert!(unknown.encode().is_err());
     }
 }

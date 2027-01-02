@@ -36,6 +36,9 @@ pub enum Resolved {
     Unavailable {
         retry_after_ms: u32,
     },
+    /// The number of an answer, or of the kind of target in one, that this build
+    /// does not know. It is only read.
+    Unknown(u8),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -181,6 +184,7 @@ impl ResolvedMessage {
 impl Resolved {
     fn write(&self, w: &mut Writer) -> Result<()> {
         match self {
+            Self::Unknown(_) => Err(Error::Encoding),
             Self::NotFound => w.byte(0),
             Self::Unavailable { retry_after_ms } => {
                 w.byte(1)?;
@@ -251,7 +255,7 @@ impl Resolved {
                             2 => ExportKind::Verb,
                             3 => ExportKind::Output,
                             4 => ExportKind::Title,
-                            _ => return Err(Error::Encoding),
+                            number => return Ok(Self::Unknown(number)),
                         },
                     },
                     3 => Kind::Row,
@@ -269,7 +273,7 @@ impl Resolved {
                                 .collect::<Result<_>>()?,
                         }
                     }
-                    _ => return Err(Error::Encoding),
+                    number => return Ok(Self::Unknown(number)),
                 };
                 return Ok(Self::Found {
                     kind,
@@ -278,7 +282,7 @@ impl Resolved {
                     canonical: address(r.rest())?.into(),
                 });
             }
-            _ => return Err(Error::Encoding),
+            number => return Ok(Self::Unknown(number)),
         };
         r.finish()?;
         Ok(result)
@@ -812,6 +816,7 @@ mod tests {
         let m = ResolvedMessage::decode(&bytes)?;
         let result = match &m.result {
             Resolved::NotFound => json!({"kind":"notFound"}),
+            Resolved::Unknown(_) => return None,
             Resolved::Unavailable { retry_after_ms } => {
                 json!({"kind":"unavailable","retryAfterMs":retry_after_ms})
             }

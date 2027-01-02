@@ -5,7 +5,6 @@ use crate::Label;
 use commonfabric_core_identity::{Kind, ReadsFor, Role};
 use commonfabric_core_protocol::lifecycle::open_bytes;
 use commonfabric_core_protocol::protocol::ClientMessage;
-use commonfabric_core_protocol::session::{Closing, Refused};
 use commonfabric_core_protocol::{cose, interaction};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::protocol::Role as SocketRole;
@@ -1278,6 +1277,17 @@ async fn describe_export(
     space: Id,
     query: commonfabric_core_protocol::describe::Export,
 ) -> Result<()> {
+    use commonfabric_core_protocol::describe::Type;
+    describe_verb(peer, space, query, Type::Record(vec![])).await
+}
+
+/// Describes a target with `query` and a verb that takes `event`.
+async fn describe_verb(
+    peer: &mut Socket,
+    space: Id,
+    query: commonfabric_core_protocol::describe::Export,
+    event: commonfabric_core_protocol::describe::Type,
+) -> Result<()> {
     use commonfabric_core_ir::plan::{LineageId, PlanHash};
     use commonfabric_core_protocol::{
         describe::{Callable, Describe, Described, Export, ExportKind, Type},
@@ -1303,7 +1313,7 @@ async fn describe_export(
         name: "reset".into(),
         kind: ExportKind::Verb,
         rows: None,
-        event: Some(Type::Record(vec![])),
+        event: Some(event),
         result: Some(Type::Record(vec![])),
         callable: Some(Callable::Meets),
         ..query.clone()
@@ -2893,3 +2903,5 @@ async fn request_lists_stay_on_the_authenticated_deployment() -> Result<()> {
     assert!(err.to_string().contains("another deployment"), "{err}");
     Ok(())
 }
+
+mod unknown;

@@ -511,6 +511,10 @@ pub enum Outcome {
         retry_after_ms: u32,
     },
     PlanChanged,
+    /// The number of a kind that this build does not know. The event may have
+    /// taken effect.
+    #[cfg(not(target_arch = "wasm32"))]
+    Unknown(u8),
 }
 
 /// Core-produced dictionaries for a particular session delivery.
@@ -602,6 +606,8 @@ pub enum Refusal {
     NotSupported,
     /// The visible instance exports no presentation.
     NoView,
+    /// The number of a reason that this build does not know. It is only read.
+    Unknown(u8),
 }
 
 /// A display-only text update to an opaque hole reference.
@@ -1023,6 +1029,7 @@ impl ServerMessage {
                     Refusal::Unavailable => w.u8(5)?,
                     Refusal::NotSupported => w.u8(6)?,
                     Refusal::NoView => w.u8(7)?,
+                    Refusal::Unknown(_) => return Err(CodecError("Unknown refusal reason")),
                 }
             }
             Self::Stream(m) => {
@@ -1330,7 +1337,8 @@ fn read_server(r: &mut Reader<'_>, tag: u8) -> Result<ServerMessage> {
                 5 => Refusal::Unavailable,
                 6 => Refusal::NotSupported,
                 7 => Refusal::NoView,
-                _ => return Err(CodecError("Invalid refusal reason")),
+                2 | 3 => return Err(CodecError("Invalid refusal reason")),
+                number => Refusal::Unknown(number),
             };
             ServerMessage::Refusal(RefusalMessage {
                 seq,
@@ -1450,9 +1458,10 @@ fn read_outcome(r: &mut Reader<'_>) -> Result<EventOutcome> {
     #[cfg(target_arch = "wasm32")]
     let kind = Outcome::Payload(bytes);
     #[cfg(not(target_arch = "wasm32"))]
-    let kind = call::Response::decode(Some(client_event_id.clone()), &bytes)
-        .and_then(Outcome::from_response)
-        .ok_or(CodecError("Invalid event outcome"))?;
+    let kind = Outcome::from_response(
+        call::Response::decode(Some(client_event_id.clone()), &bytes)
+            .ok_or(CodecError("Invalid event outcome"))?,
+    );
     Ok(EventOutcome {
         client_event_id,
         kind,
@@ -1497,13 +1506,13 @@ impl Outcome {
         }
     }
 
-    fn from_response(response: call::Response) -> Option<Self> {
-        Some(match response {
+    fn from_response(response: call::Response) -> Self {
+        match response {
             call::Response::Settled(receipt) => Self::Receipt(Box::new(receipt)),
             call::Response::Rejected { reason } => Self::Rejected { reason },
             call::Response::Busy { retry_after_ms } => Self::Busy { retry_after_ms },
-            call::Response::Unknown => return None,
-        })
+            call::Response::Unknown(kind) => Self::Unknown(kind),
+        }
     }
 
     fn response(self) -> call::Response {
@@ -1513,6 +1522,7 @@ impl Outcome {
             }
             Self::Rejected { reason } => return call::Response::Rejected { reason },
             Self::Busy { retry_after_ms } => return call::Response::Busy { retry_after_ms },
+            Self::Unknown(kind) => return call::Response::Unknown(kind),
             Self::Committed { allocations } => Disposition::Committed {
                 positions: call::Positions::default(),
                 result: Shown::Value(call::Value::Bytes(allocations)),
@@ -1543,13 +1553,13 @@ impl FrameMessage {
         }
         self.replies = std::mem::take(&mut self.replies)
             .into_iter()
-            .filter_map(|mut reply| {
+            .map(|mut reply| {
                 let mut response = reply.kind.response();
                 if let call::Response::Settled(receipt) = &mut response {
                     receipt.event = Some(reply.client_event_id.clone());
                 }
-                reply.kind = Outcome::from_response(response)?;
-                Some(reply)
+                reply.kind = Outcome::from_response(response);
+                reply
             })
             .collect();
         self.outcomes = self.replies.iter().map(EventOutcome::summary).collect();

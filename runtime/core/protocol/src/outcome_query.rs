@@ -33,6 +33,9 @@ pub enum SettledState {
         trimmed_before_ms: i64,
         restore: RestoreGeneration,
     },
+    /// The number of an answer that this build does not know. The event may have
+    /// taken effect.
+    Unknown(u8),
 }
 
 fn request(bytes: &[u8]) -> Option<u32> {
@@ -113,6 +116,7 @@ impl Settled {
                 state.len(reply.len()).ok()?;
                 state.bytes(&reply).ok()?;
             }
+            SettledState::Unknown(_) => return None,
             SettledState::Admitted => state.byte(1).ok()?,
             SettledState::NotRecorded { trimmed_before_ms }
             | SettledState::NotRecordedWithRestore {
@@ -151,17 +155,23 @@ impl Settled {
             0 => {
                 let event = r.take(32).ok()?.to_vec();
                 let len = r.u32().ok()? as usize;
-                let Response::Settled(receipt) = Response::decode(Some(event), r.take(len).ok()?)?
-                else {
-                    return None;
-                };
-                SettledState::Found(receipt)
+                match Response::decode(Some(event), r.take(len).ok()?)? {
+                    Response::Settled(receipt) => SettledState::Found(receipt),
+                    Response::Unknown(kind) => SettledState::Unknown(kind),
+                    Response::Busy { .. } | Response::Rejected { .. } => return None,
+                }
             }
             1 => SettledState::Admitted,
             2 => SettledState::NotRecorded {
                 trimmed_before_ms: i64::from_le_bytes(r.fixed().ok()?),
             },
-            _ => return None,
+            number => {
+                return Some(Self {
+                    seq: (seq != 0).then_some(seq)?,
+                    request_id: request(id)?,
+                    state: SettledState::Unknown(number),
+                });
+            }
         };
         r.finish().ok()?;
         let state = if let Some(bytes) = metadata {

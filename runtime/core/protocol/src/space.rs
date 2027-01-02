@@ -109,6 +109,8 @@ pub enum CreateResult {
     Busy {
         retry_after_ms: u32,
     },
+    /// The number of an answer that this build does not know. The space may exist.
+    Unknown(u8),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -207,6 +209,7 @@ impl Created {
                 body.u64(generation).ok()?;
                 body.bytes(&space_instance).ok()?;
             }
+            CreateResult::Unknown(_) => return None,
             CreateResult::Refused => body.byte(1).ok()?,
             CreateResult::Busy { retry_after_ms } => {
                 body.byte(2).ok()?;
@@ -234,7 +237,10 @@ impl Created {
             2 => CreateResult::Busy {
                 retry_after_ms: body.u32().ok()?,
             },
-            _ => return None,
+            number => {
+                body = Reader::payload(&[]);
+                CreateResult::Unknown(number)
+            }
         };
         body.finish().ok()?;
         (seq != 0).then_some(Self {

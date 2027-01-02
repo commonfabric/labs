@@ -74,8 +74,8 @@ pub enum Response {
     Rejected {
         reason: ReceivedReason,
     },
-    /// A kind that this build does not know. It is only read.
-    Unknown,
+    /// The number of a kind that this build does not know. It is only read.
+    Unknown(u8),
 }
 
 /// The highest number of a kind that [`Response`] has.
@@ -96,8 +96,9 @@ impl Response {
     /// Decodes a frame reply with its retry key or an installation without one.
     pub fn decode(event: Option<Vec<u8>>, bytes: &[u8]) -> Option<Self> {
         // Only the build that defines a kind can tell what follows it.
-        if *bytes.first()? > LAST_KIND {
-            return Some(Self::Unknown);
+        let kind = *bytes.first()?;
+        if kind > LAST_KIND {
+            return Some(Self::Unknown(kind));
         }
         let mut r = Reader::payload(bytes);
         let mut skipped_detail = false;
@@ -182,7 +183,7 @@ impl Response {
                 w.byte(3)?;
                 w.u32(*retry_after_ms)?;
             }
-            Self::Unknown => return Err(Error::Encoding),
+            Self::Unknown(_) => return Err(Error::Encoding),
             Self::Rejected { reason } => {
                 w.byte(LAST_KIND)?;
                 write_reason(w, reason)?;
@@ -334,7 +335,7 @@ fn read_reason(r: &mut Reader) -> Result<(ReceivedReason, bool)> {
     .get(code as usize)
     .copied() else {
         // A future class has no interpretable detail in this client.
-        return Ok((ReceivedReason::plain(Unavailable), !bytes.is_empty()));
+        return Ok((ReceivedReason::plain(Unknown(code)), !bytes.is_empty()));
     };
     if bytes.is_empty() {
         return Ok((ReceivedReason::plain(class), false));
@@ -366,7 +367,8 @@ fn read_reason(r: &mut Reader) -> Result<(ReceivedReason, bool)> {
                 true,
             ));
         }
-        NotFound | Unavailable | StaleRender | Role(_) | Session(_) | Unsupported(_) => {
+        NotFound | Unavailable | StaleRender | Role(_) | Session(_) | Unsupported(_)
+        | Unknown(_) => {
             return Err(Error::Encoding);
         }
     };
@@ -375,14 +377,18 @@ fn read_reason(r: &mut Reader) -> Result<(ReceivedReason, bool)> {
 }
 
 /// Reads a class that states a case beside its name. A class with a case that
-/// this client does not know stays the class that it is. There is no other role.
+/// this client does not know stays the class that it is. A later role is an
+/// unknown class without a detail.
 fn stated(code: u8, bytes: &[u8]) -> Option<ReasonClass> {
     let &[case] = bytes else {
         return None;
     };
     let case = usize::from(case);
     match code {
-        11 => Role::ALL.get(case).copied().map(ReasonClass::Role),
+        11 => {
+            let role = Role::ALL.get(case).copied();
+            Some(role.map_or(ReasonClass::Unknown(code), ReasonClass::Role))
+        }
         12 => {
             let reason = SessionReason::ALL.get(case).copied();
             Some(ReasonClass::Session(reason.unwrap_or(SessionReason::Other)))
@@ -402,6 +408,24 @@ fn observation_tag(receipt: &ReceivedOutcome) -> Option<u8> {
             ..
         } => Some(1),
         Disposition::Refused { reason } if reason.detail().is_some() => Some(2),
+        Disposition::Refused { reason } => match reason.class() {
+            ReasonClass::Invalid
+            | ReasonClass::NotFound
+            | ReasonClass::Expired
+            | ReasonClass::Dependency
+            | ReasonClass::Handler
+            | ReasonClass::Label
+            | ReasonClass::Guard
+            | ReasonClass::Evidence
+            | ReasonClass::Budget
+            | ReasonClass::Unavailable
+            | ReasonClass::StaleRender
+            | ReasonClass::Role(_)
+            | ReasonClass::Session(_)
+            | ReasonClass::Unsupported(_)
+            // A class added later that states a case has the tag 2 (CONN-6, CALL-28).
+            | ReasonClass::Unknown(_) => Some(5),
+        },
         Disposition::Undisclosed => None,
         // A reader that only understands result and detail labels skips
         // this extension and applies its fallback to the class.

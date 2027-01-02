@@ -226,6 +226,7 @@ impl Delivery {
             }
             CreateResult::Refused => Ok(Some(Delivered::refused(ReasonClass::Budget))),
             CreateResult::Busy { .. } => Err("Space creation is busy".into()),
+            CreateResult::Unknown(_) => Err("Invalid result of space creation".into()),
         }
     }
 }

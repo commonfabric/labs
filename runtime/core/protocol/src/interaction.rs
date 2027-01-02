@@ -836,6 +836,8 @@ pub enum Reason {
     ExpiredBurst(Id),
     StaleRender,
     BudgetBatchPair(u64),
+    /// The number of a reason that this build does not know. It is only read.
+    Unknown(u8),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -865,6 +867,7 @@ impl Failure {
                 w.byte(3)?;
                 w.u64(bound)?
             }
+            Reason::Unknown(_) => return Err(Error::Encoding),
         }
         if self.session == 0 {
             return w.finish_message();
@@ -888,7 +891,7 @@ impl Failure {
             1 => Reason::ExpiredBurst(r.fixed()?),
             2 => Reason::StaleRender,
             3 => Reason::BudgetBatchPair(r.u64()?),
-            _ => return Err(Error::Encoding),
+            number => Reason::Unknown(number),
         };
         let mut session = 0;
         for _ in 0..r.count(65536, 5)? {

@@ -515,7 +515,7 @@ impl Core {
                         Response::Busy { .. } => Outcome::Busy,
                         Response::Rejected { reason } => Outcome::NotRun(reason),
                         // The event may have taken effect, so it refuses no other.
-                        Response::Unknown => Outcome::Undisclosed,
+                        Response::Unknown(_) => Outcome::Undisclosed,
                         Response::Settled(receipt) => match receipt.disposition {
                             Disposition::Committed { minted, .. } => {
                                 allocations = minted

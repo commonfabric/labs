@@ -551,6 +551,13 @@ fn query_target(event: &EventMessage, branch: Option<u64>) -> Result<Id> {
     Ok(branch.map_or(target, |id| branch_target(target, id)))
 }
 
+fn is_final(outcome: &Json) -> bool {
+    !matches!(
+        outcome["status"].as_str(),
+        Some("busy" | "admitted" | "not-recorded" | "uncertain")
+    )
+}
+
 pub(crate) fn uncertain_miss(result: &Json, generation: Option<u64>, created: f64) -> Result<bool> {
     let trimmed = result["trimmed_before_ms"]
         .as_i64()
@@ -647,6 +654,36 @@ impl Client {
         })
         .await??;
         Box::pin(self.transmit(outage, entry, false)).await
+    }
+
+    /// What this session can conclude from an answer about event `id`. After an
+    /// answer that it does not know, the event may have taken effect, and only
+    /// an outcome that it knows settles it (CONN-28). So `not-recorded` then
+    /// permits neither to send the event again nor to give it up.
+    pub(crate) fn concluded(&self, id: Id, mut answer: LabeledOutcome) -> LabeledOutcome {
+        if is_final(&answer.json) {
+            self.uncertain.lock().unwrap().remove(&id);
+        }
+        if answer.json["status"] == "uncertain" {
+            let number = answer.json["number"].clone();
+            self.uncertain.lock().unwrap().insert(id, number);
+        } else if answer.json["status"] == "not-recorded"
+            && let Some(uncertain) = self.uncertain(id)
+        {
+            answer = uncertain;
+        }
+        answer
+    }
+
+    /// The state of event `id` if this session got an unknown answer about it.
+    pub(crate) fn uncertain(&self, id: Id) -> Option<LabeledOutcome> {
+        let number = self.uncertain.lock().unwrap().get(&id)?.clone();
+        Some(LabeledOutcome {
+            json: json!({
+                "status":"uncertain","number":number,"client_event_id":hex::encode(id)
+            }),
+            ..Default::default()
+        })
     }
 
     fn entry(&self, id: Id) -> Result<Entry> {
@@ -816,7 +853,8 @@ impl Client {
         if now().saturating_sub(entry.timestamp) >= self.retry_window_ms {
             return Err(usage("Retry window elapsed").into());
         }
-        if !self.busy.lock().unwrap().remove(&id)
+        let busy = self.busy.lock().unwrap().remove(&id);
+        if (!busy || self.uncertain(id).is_some())
             && let Some(result) = self.recover_call(&entry).await?
         {
             return self.record(entry, result).await;
@@ -826,12 +864,14 @@ impl Client {
     }
 
     // CALL-10. A missing receipt only licenses replay within retained history.
+    // After `None` the entry can be sent again, unless its answer is uncertain.
     async fn recover_call(&mut self, entry: &Entry) -> Result<Option<LabeledOutcome>> {
         let (created, reviewed) = match ClientMessage::decode_scoped(&entry.request) {
             Ok((ClientMessage::Event(event), _, _)) => {
                 (event.created_at_ms, event.evidence.is_some())
             }
             _ if entry.verb == "save" => (entry.timestamp as f64, false),
+            // The server has no query for the other requests.
             _ => return Ok(None),
         };
         let mut result = self.query_entry(entry, entry.client_event_id).await?;
@@ -955,6 +995,10 @@ impl Client {
                         .ok_or("Missing installation receipt")?,
                 )?;
                 let saved = self.saved(&bytes, id, false, &address)?;
+                if saved["status"] == "uncertain" {
+                    reply.json = saved;
+                    return Ok(self.concluded(id, reply));
+                }
                 if saved["status"] != "committed" {
                     return Err("Invalid installation receipt".into());
                 }
@@ -1001,21 +1045,25 @@ impl Client {
                 Key::Request(request.request_id),
                 request.encode().ok_or("Invalid outcome request")?,
             )
-            .await?;
-        let Some(Settled {
-            seq: _,
-            request_id: _,
-            state,
-        }) = Settled::decode(&bytes)
-        else {
-            return Err("Expected settled".into());
+            .await;
+        let state = match bytes {
+            Ok(bytes) => Settled::decode(&bytes).ok_or("Expected settled")?.state,
+            // The refusal of a question says nothing about the event.
+            Err(error) => match ClientError::unknown_number(error.as_ref()) {
+                Some(number) => SettledState::Unknown(number),
+                None => return Err(error),
+            },
         };
 
-        let mut reply = match state {
+        let reply = match state {
             SettledState::Found(receipt) if receipt.event.as_deref() == Some(id.as_slice()) => {
                 LabeledOutcome::from_receipt(values::receipt(&receipt, address)?, &receipt)
             }
             SettledState::Found(_) => return Err("Unexpected receipt ID".into()),
+            SettledState::Unknown(number) => LabeledOutcome {
+                json: json!({"status":"uncertain","number":number}),
+                ..Default::default()
+            },
             SettledState::Admitted => LabeledOutcome {
                 json: json!({"status":"admitted"}),
                 ..Default::default()
@@ -1048,13 +1096,15 @@ impl Client {
                 .unwrap()
                 .insert(request.space_id, generation);
         }
+        let mut reply = self.concluded(id, reply);
         reply.json["client_event_id"] = json!(hex::encode(id));
         reply.json["outcome_target"] = json!(hex::encode(target));
         reply.json["address"] = json!(address.to_string());
         Ok(reply)
     }
 
-    async fn record(&self, entry: Entry, mut outcome: LabeledOutcome) -> Result<LabeledOutcome> {
+    async fn record(&self, entry: Entry, outcome: LabeledOutcome) -> Result<LabeledOutcome> {
+        let mut outcome = self.concluded(entry.client_event_id, outcome);
         let journal = self.journal.clone();
         tokio::task::spawn_blocking(move || {
             Self::settle(&journal, &entry, &mut outcome.json)?;
@@ -1086,10 +1136,7 @@ impl Client {
 
     fn settle(journal: &Journal, entry: &Entry, result: &mut Json) -> Result<()> {
         Self::annotate(entry, result)?;
-        if !matches!(
-            result["status"].as_str(),
-            Some("busy" | "admitted" | "not-recorded")
-        ) {
+        if is_final(result) {
             let name = hex::encode(entry.client_event_id);
             let lock = journal.lock_entry(&name)?;
             Journal::read_entry(&name, &lock)?.check_same(entry)?;
@@ -1502,6 +1549,11 @@ impl Client {
             }
             Key::Request(request_id)
         };
+        // Another request can have got an unknown answer about the event since
+        // the server was asked about it.
+        if replay && let Some(uncertain) = self.uncertain(id) {
+            return self.record(entry, uncertain).await;
+        }
         let bytes = bytes.clone();
         let (key, bytes) = if replay {
             self.reissue(key, bytes)?

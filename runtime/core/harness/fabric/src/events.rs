@@ -125,6 +125,8 @@ pub(super) fn outcome(
             }
             .cloned();
         }
+        // The server's answer is one that this client does not know.
+        Some("uncertain") => out = failed(Class::unknown_effect(), false, &label),
         Some("fault") => out = failed(Class::fault(), false, &label),
         Some("plan-changed") => out = failed(Class::plan_changed(), false, &label),
         _ => return Err("Unrecognized server outcome".into()),
@@ -664,6 +666,17 @@ mod tests {
             outcome(refused, &ceiling, false, None).unwrap().label,
             Some(Label::default())
         );
+        for json in [
+            json!({"status":"refused","class":"unknown","number":200}),
+            json!({"status":"uncertain","number":200}),
+        ] {
+            let reply = LabeledOutcome {
+                json,
+                ..Default::default()
+            };
+            let out = outcome(reply, &ceiling, false, None).unwrap();
+            assert_eq!(out.label.as_ref(), Some(&ceiling));
+        }
         assert!(outcome(LabeledOutcome::default(), &ceiling, false, None).is_err());
     }
 
@@ -673,6 +686,21 @@ mod tests {
             ..Default::default()
         };
         outcome(reply, &Label::default(), save, None)
+    }
+
+    #[test]
+    fn t_conn_19_an_unknown_kind_of_outcome_is_an_unknown_effect() {
+        for (status, class) in [
+            ("uncertain", Class::unknown_effect()),
+            ("fault", Class::fault()),
+        ] {
+            let out = answered(json!({"status":status}), false).unwrap();
+            assert!(
+                matches!(&out.disposition, Disposition::Failed { class: found, .. } if *found == class),
+                "{:?}",
+                out.disposition
+            );
+        }
     }
 
     #[test]

@@ -18,6 +18,10 @@ fn a_closing_carries_the_number_of_its_reason() {
         assert_eq!(bytes.last(), Some(&(number as u8)));
         assert_eq!(Control::decode(&bytes), Some(message));
         *bytes.last_mut().unwrap() = 5;
-        assert_eq!(Control::decode(&bytes), None);
+        let unknown = Control::Closing {
+            reason: Closing::Unknown(5),
+            retry_after_ms: None,
+        };
+        assert_eq!(Control::decode(&bytes), Some(unknown));
     }
 }

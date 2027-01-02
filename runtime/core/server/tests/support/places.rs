@@ -784,6 +784,7 @@ impl Stage {
                             ReasonClass::Unavailable
                         }
                         Refusal::Limit { .. } => ReasonClass::Budget,
+                        Refusal::Unknown(number) => ReasonClass::Unknown(number),
                     });
                     let again = refused == Refused(ReasonClass::NotFound) && self.far.is_some();
                     if refused == *expected && !(again && start.elapsed() < patience) {

@@ -1,5 +1,5 @@
 //! First-immediate sender for one pure value-replacement handler.
-use crate::{Address, Client, Json, Result, session::Key};
+use crate::{Address, Client, Json, LabeledOutcome, Result, session::Key};
 use commonfabric_core_identity::{SigningKey, sha256, space_digest};
 use commonfabric_core_protocol::interaction::{
     Body, Id, LiveBurst, Micro, Opening, ReplayBurst, Session, Signed, Target, step_head,
@@ -106,13 +106,21 @@ impl Setter {
     }
 
     /// Query the oldest edit first. Only an unambiguous miss permits a new signature.
+    /// An edit with an unknown answer comes after the others. They still name it,
+    /// and the server answers `busy` to an edit until the one it names is settled.
+    /// `after` in the result is then the state of the uncertain edit it names.
     pub async fn recover_on(
         &mut self,
         client: &mut Client,
         address: &Address,
     ) -> Result<Option<Json>> {
         use commonfabric_core_protocol::protocol::{EventMessage, FrameMessage, Outcome};
-        let Some(edit) = self.pending.first() else {
+        let Some(edit) = self
+            .pending
+            .iter()
+            .find(|edit| client.uncertain(sha256(&edit.burst_id)).is_none())
+            .or(self.pending.first())
+        else {
             return Ok(None);
         };
         if client.branch.is_some()
@@ -146,7 +154,7 @@ impl Setter {
         );
         let mut result = client.query(address, sha256(&target), sha256(&id)).await?;
         if result["status"] != "not-recorded" {
-            if result["status"] != "admitted" {
+            if !matches!(result["status"].as_str(), Some("admitted" | "uncertain")) {
                 self.settled(id);
             }
             return Ok(Some(result));
@@ -159,13 +167,12 @@ impl Setter {
         }
         let instance = crate::at(address, crate::Entity::Row(self.target.instance), vec![])?;
         client.lookup(&instance).await?;
-        let bytes = self
-            .replay(
-                &self.binding,
-                &client.credentials.signer,
-                client.request_id()?.into(),
-            )?
-            .ok_or("Missing pending edit")?;
+        // Another request can have got an unknown answer about it meanwhile.
+        if let Some(uncertain) = client.uncertain(sha256(&id)) {
+            return Ok(Some(uncertain.json));
+        }
+        let invocation = edit.invocation.clone().recover(client.request_id()?.into());
+        let bytes = self.sign(&client.credentials.signer, Body::Invoke(invocation))?;
         let reply = client.exchange(Key::Burst(id), bytes).await?;
         let (frame, _) = FrameMessage::decode_batch(&reply)?;
         let item = frame
@@ -173,7 +180,21 @@ impl Setter {
             .iter()
             .find(|m| m.client_event_id == id)
             .ok_or("Missing burst reply")?;
-        let result = crate::values::outcome(&item.kind, address)?;
+        let mut result = client
+            .concluded(
+                sha256(&id),
+                LabeledOutcome {
+                    json: crate::values::outcome(&item.kind, address)?,
+                    ..Default::default()
+                },
+            )
+            .json;
+        if result["status"] == "busy"
+            && let Some(after) = edit.after_burst_id
+            && let Some(uncertain) = client.uncertain(sha256(&after))
+        {
+            result["after"] = uncertain.json;
+        }
         if matches!(item.kind, Outcome::Receipt(_)) {
             self.settled(id);
         }
@@ -345,25 +366,6 @@ impl Setter {
         });
     }
 
-    /// After CALL-18 permits replay, only the oldest unsettled burst may be sent.
-    /// Both a commit and a refusal retire its ordering constraint.
-    pub fn replay(
-        &self,
-        binding: &Session,
-        key: &SigningKey,
-        sequence: u64,
-    ) -> Result<Option<Vec<u8>>> {
-        let Some(burst) = self.pending.first() else {
-            return Ok(None);
-        };
-        self.sign_for(
-            binding,
-            key,
-            Body::Invoke(burst.invocation.clone().recover(sequence)),
-        )
-        .map(Some)
-    }
-
     pub fn pending(&self) -> &[PendingEdit] {
         &self.pending
     }
@@ -373,24 +375,20 @@ impl Setter {
     }
 
     fn sign(&self, key: &SigningKey, body: Body) -> Result<Vec<u8>> {
-        self.sign_for(&self.binding, key, body)
-    }
-
-    fn sign_for(&self, binding: &Session, key: &SigningKey, body: Body) -> Result<Vec<u8>> {
         let space = if matches!(body, Body::Seal { .. }) {
             space_digest(&self.space).to_vec()
         } else {
             self.space.clone()
         };
         let mut message = Signed {
-            session_slot: binding.session_slot,
+            session_slot: self.binding.session_slot,
             request_id: 0,
             space,
             body,
             signature: vec![],
         };
         let payload = message
-            .payload(binding.session_anchor, Some(&self.target), sha256)
+            .payload(self.binding.session_anchor, Some(&self.target), sha256)
             .map_err(|_| "Invalid burst")?;
         message.signature = key.try_sign_cose(&payload)?.to_vec();
         message.encode().map_err(|_| "Invalid burst".into())
