@@ -1089,9 +1089,55 @@ fn an_event_uses_the_dictionary_of_its_own_writer_connection() {
 }
 
 #[test]
+fn a_publication_reads_only_new_label_records_after_a_local_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("publication")).unwrap();
+    let mut writer = LabelStore::open(&store).unwrap();
+    let last = writer
+        .write(&mut store, |tx| {
+            for i in 0..128 {
+                tx.intern_class(private(&format!("owner-{i}")))?;
+            }
+            tx.intern_class(private("last"))
+        })
+        .unwrap();
+    let mut reader = store.reader().unwrap();
+    let cold = reader
+        .read(|s| Ok(LabelStore::load_with_writer(s, &store)))
+        .unwrap()
+        .unwrap();
+    let mut read = |store: &Store| {
+        reader.take_work();
+        store.take_work();
+        let labels = reader
+            .read(|s| Ok(LabelStore::load_with_writer(s, store)))
+            .unwrap()
+            .unwrap();
+        let work = reader.take_work();
+        let check = store.take_work();
+        assert!(work.rows_read + check.rows_read <= 5);
+        assert!(work.read_steps + check.read_steps < 200);
+        labels
+    };
+    store.record_installation(LINEAGE, b"local").unwrap();
+    let warm = read(&store);
+    assert!(!warm.is_public(last));
+    assert_eq!(warm.class_shape(last), cold.class_shape(last));
+    assert_ne!(warm.label(last), cold.label(last));
+    let next = writer
+        .write(&mut store, |tx| tx.intern_class(private("next")))
+        .unwrap();
+    let extended = read(&store);
+    assert_eq!(extended.class_shape(next), writer.class_shape(next));
+    assert_eq!(extended.class_shape(last), cold.class_shape(last));
+}
+
+#[test]
 fn a_reader_rejects_a_rewritten_class_even_after_a_local_commit() {
     for external_first in [true, false] {
-        for check_writer in [false, true] {
+        for (check_writer, publication) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("classes");
             let mut store = Store::open(&path).unwrap();
@@ -1100,7 +1146,14 @@ fn a_reader_rejects_a_rewritten_class_even_after_a_local_commit() {
                 .write(&mut store, |tx| tx.intern_class(private("owner")))
                 .unwrap();
             let mut reader = store.reader().unwrap();
-            let _ = load(&mut reader);
+            let load = |s: &commonfabric_core_store::binding::Snapshot<'_>, store: &Store| {
+                if publication {
+                    LabelStore::load_with_writer(s, store)
+                } else {
+                    LabelStore::load(s)
+                }
+            };
+            reader.read(|s| Ok(load(s, &store))).unwrap().unwrap();
             let replace_class = || {
                 Connection::open(&path)
                     .unwrap()
@@ -1119,7 +1172,7 @@ fn a_reader_rejects_a_rewritten_class_even_after_a_local_commit() {
                     if check_writer {
                         assert!(!labels.current_for_event(s, &store));
                     }
-                    assert!(matches!(LabelStore::load(s), Err(Error::Decode(_))));
+                    assert!(matches!(load(s, &store), Err(Error::Decode(_))));
                     Ok(())
                 })
                 .unwrap();

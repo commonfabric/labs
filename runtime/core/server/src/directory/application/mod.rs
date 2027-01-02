@@ -1653,7 +1653,11 @@ impl Execution<'_> {
                 {
                     return Ok(Some((*labels, s.image_positions()?, None)));
                 }
-                Ok(subscription::PublicationRead::load(s, publication))
+                Ok(subscription::PublicationRead::load(
+                    s,
+                    self.store,
+                    publication,
+                ))
             })
             .ok()??;
         let mut rows = vec![];
