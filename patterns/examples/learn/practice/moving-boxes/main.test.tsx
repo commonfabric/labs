@@ -3,7 +3,7 @@
  * so it sends the events that the box sends.
  */
 
-import { field, test } from "@commonfabric/pattern-language/test";
+import { button, field, test } from "@commonfabric/pattern-language/test";
 import MovingBoxes from "./main.tsx";
 
 export const packs = test("puts each thing into its own box", (t) => {
@@ -64,6 +64,36 @@ export const folds = test("folds only an empty box", (t) => {
       { number: 3 },
       { number: 4, room: "Hall" },
     ]),
+  ];
+});
+
+/** The second of two quick presses hits what moves up to the same place. */
+export const undoes = test("brings back what went last", (t) => {
+  const ada = t.owner("Ada");
+  const move = MovingBoxes({
+    boxes: [
+      { number: 1, room: "Kitchen" },
+      { number: 2, room: "Study" },
+      { number: 3, room: "Bedroom" },
+    ],
+    things: [{ name: "Kettle", box: 1 }, { name: "Mugs", box: 1 }],
+  });
+  return [
+    ada.lacks(button("Undo")),
+    ada.sends(move.takeOut, ({ read }) => ({ thing: read(move.things)[0] })),
+    ada.sends(move.takeOut, ({ read }) => ({ thing: read(move.things)[0] })),
+    ada.presses(button("Undo")),
+    ada.sees(move.things, [{ name: "Mugs", box: 1 }]),
+    ada.lacks(button("Undo")),
+    ada.sends(move.fold, ({ read }) => ({ box: read(move.boxes)[1] })),
+    ada.sends(move.fold, ({ read }) => ({ box: read(move.boxes)[1] })),
+    ada.presses(button("Undo")),
+    ada.sees(move.boxes, [{ number: 1 }, { number: 3, room: "Bedroom" }]),
+    // A new box can get the number of the one that was folded.
+    ada.sends(move.fold, ({ read }) => ({ box: read(move.boxes)[1] })),
+    ada.sends(move.addBox, { room: "Hall" }),
+    ada.lacks(button("Undo")),
+    ada.sees(move.boxes, [{ number: 1 }, { number: 2, room: "Hall" }]),
   ];
 });
 

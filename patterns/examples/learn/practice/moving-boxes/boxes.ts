@@ -36,6 +36,10 @@ export interface State {
     { name: "Desk lamp"; box: 3 },
     { name: "Folder with the contracts"; box: 3 },
   ]>;
+
+  // What was taken out or folded last, for `undo`. Only one of them is there.
+  lastThing?: { name: string; box: number };
+  lastBox?: { number: number; room: string };
 }
 
 function checked(text: string): string {
@@ -50,6 +54,8 @@ export const addBox = handler<{ room: string }, State>((e, s) => {
   const room = checked(e.room);
   const last = s.boxes.reduce((most, box) => Math.max(most, box.number), 0);
   s.boxes.push({ number: last + 1, room });
+  // It can have the number of the box that was folded last.
+  s.lastBox = undefined;
 });
 
 /** Somebody else may have folded the box a moment ago. */
@@ -58,7 +64,13 @@ export const put = handler<{ box: Box; name: string }, State>((e, s) => {
   s.things.push({ name: checked(e.name), box: e.box.number });
 });
 
+/**
+ * The next thing moves up, so the second of two quick presses can take that one
+ * out too. `undo` is for that one. The same holds for `fold`.
+ */
 export const takeOut = handler<{ thing: Thing }, State>(({ thing }, s) => {
+  s.lastThing = { name: thing.name, box: thing.box };
+  s.lastBox = undefined;
   s.things.remove(thing);
 });
 
@@ -68,5 +80,20 @@ export const fold = handler<{ box: Box }, State>(({ box }, s) => {
   if (s.things.some((thing) => thing.box === number)) {
     throw new Error("There is something in this box.");
   }
+  s.lastBox = { number, room: box.room };
+  s.lastThing = undefined;
   s.boxes.remove(box);
+});
+
+export const undo = handler<void, State>((_, s) => {
+  if (s.lastThing !== undefined) {
+    const { name, box } = s.lastThing;
+    s.things.push({ name, box });
+  }
+  if (s.lastBox !== undefined) {
+    const { number, room } = s.lastBox;
+    s.boxes.push({ number, room });
+  }
+  s.lastThing = undefined;
+  s.lastBox = undefined;
 });

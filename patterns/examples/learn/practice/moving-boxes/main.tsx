@@ -20,7 +20,7 @@ import {
 } from "@commonfabric/pattern-language";
 
 import { BoxCard } from "./box-card.tsx";
-import { addBox, fold, put, type State, takeOut } from "./boxes.ts";
+import { addBox, fold, put, type State, takeOut, undo } from "./boxes.ts";
 
 export default pattern((s: PatternState<State>) => {
   const role = myRole();
@@ -60,6 +60,21 @@ export default pattern((s: PatternState<State>) => {
               />
             ))}
           </div>
+          {canPack && (s.lastThing !== undefined || s.lastBox !== undefined) &&
+            (
+              <div
+                role="status"
+                style="position:sticky;bottom:1rem;display:flex;align-items:center;gap:1rem;box-sizing:border-box;max-width:24rem;padding:0.5rem 1rem;border:1px solid var(--cf-theme-color-border);border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-surface)"
+              >
+                <span style="flex:1;min-width:0;overflow-wrap:anywhere">
+                  {s.lastThing !== undefined &&
+                    `${s.lastThing.name} is out of box ${s.lastThing.box}.`}
+                  {s.lastBox !== undefined &&
+                    `Box ${s.lastBox.number} is folded.`}
+                </span>
+                <cf-button variant="outline" onClick={undo(s)}>Undo</cf-button>
+              </div>
+            )}
           {canPack && (
             <div style="max-width:24rem">
               <cf-message-input
