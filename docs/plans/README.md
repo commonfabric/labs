@@ -39,6 +39,9 @@ a record: archive it to `docs/history/plans/` following the procedure in
 - [Publish compiled patterns from main](compiled-row-index-publishing.md)
   tracks automatic repository publication after the runtime cutover.
 
+- [Examples that teach the pattern language in order](learning-examples/README.md)
+  adds forty small applications for personal use, each with a few ideas that the
+  earlier ones did not need.
 - [Improving pattern creation with an evaluation loop](pattern-creation-eval/README.md)
   splits pattern creation at a framework-agnostic spec seam into two evaluation
   pipelines sharing one calibrated judge: one that improves spec generation and
