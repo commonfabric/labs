@@ -188,7 +188,7 @@ read.
 | 23 to 25 | | |
 | 26 and 27 | yes | yes |
 | 28 to 30 | yes | |
-| 31 to 33 | yes | |
+| 31 to 33 | yes | yes |
 | 34 and 35 | yes | yes |
 | 36 and 37 | yes | yes |
 | 38 and 39 | yes | yes |
