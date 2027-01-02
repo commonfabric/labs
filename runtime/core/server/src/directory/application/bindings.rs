@@ -269,6 +269,19 @@ pub(super) fn is_directory(installed: &InstancePlan) -> bool {
     installed.branch.is_none() && !installed.ui.as_ref().is_some_and(Ui::configured)
 }
 
+/// Whether a row chooses a pattern that `plan` draws. It can be of another program,
+/// with inputs that only the server knows.
+fn chooses_parts(plan: &ExecutablePlan) -> bool {
+    let mut templates = plan.templates.values();
+    templates.any(|template| {
+        let sites = client::projected::sites(&template.root);
+        sites.into_iter().any(|node| {
+            matches!(node, TemplateNode::Application { sub_plan, .. }
+                if plan.interface.ref_sites.contains_key(sub_plan))
+        })
+    })
+}
+
 /// Whether `plan` draws an instance that one of its rows names.
 fn shows_instances(plan: &ExecutablePlan) -> bool {
     let mut templates = plan.templates.values();
@@ -381,14 +394,21 @@ fn draws_parts(installed: &InstancePlan, assets: Option<&crate::http::PlanAssets
     for hash in assets.part_hashes([installed.hash]).ok()? {
         let child = assets.entries.get(&hash)?.installed.verified();
         let plan = child.executable();
-        // The browser does not get the values of other instances for a part.
+        // The browser does not get the values of other instances for a part, and the
+        // server finds the editor of a shared text by the part that has it.
         let served = || {
             plan.shows_member_exports(plan.views.keys().copied())
                 || !plan.interface.opened_handlers.is_empty()
+                || plan.shared_editors().next().is_some()
         };
-        if hash != installed.hash
-            && (binds_kept && served()
-                || crate::exec_core::demand::needs_mounted_window(assets, &installed.plan, &child))
+        if binds_kept && chooses_parts(plan)
+            || hash != installed.hash
+                && (binds_kept && served()
+                    || crate::exec_core::demand::needs_mounted_window(
+                        assets,
+                        &installed.plan,
+                        &child,
+                    ))
         {
             return Some(true);
         }
