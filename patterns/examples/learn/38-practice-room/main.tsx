@@ -72,7 +72,9 @@ const COLUMN = "display:grid;gap:1rem;flex:1 1 20rem;min-width:0";
 const H2 = "margin:0;font-size:1.05rem;font-weight:600";
 const QUIET = "margin:0;color:var(--cf-theme-color-text-muted)";
 const ROW = "display:flex;flex-wrap:wrap;gap:0.6rem;align-items:center";
-/** A form submits only with a native button. */
+/** Enter submits a form only from a native field and with a native button. */
+const FIELD =
+  "box-sizing:border-box;min-width:0;min-height:2.125rem;padding:0 0.6rem;border:1px solid var(--cf-theme-color-border);border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-background);color:inherit;font-family:inherit;font-size:1rem";
 const SUBMIT =
   "min-height:2.125rem;padding:0 0.75rem;border:0;border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-primary);color:var(--cf-theme-color-primary-foreground);font-family:inherit;font-size:0.8125rem;cursor:pointer";
 
@@ -249,20 +251,20 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                   onSubmit={clearEntry(s)}
                   style={ROW}
                 >
-                  <cf-input
+                  <input
                     type="number"
                     aria-label="Minutes"
                     placeholder="Minutes"
                     value={s.minutes}
-                    oncf-input={(e) => typeMinutes(s)({ value: e.value })}
-                    style="width:7rem"
+                    onInput={typeMinutes(s)}
+                    style={`width:7rem;${FIELD}`}
                   />
-                  <cf-input
+                  <input
                     aria-label="Note"
                     placeholder="What to work on next"
                     value={s.note}
-                    oncf-input={(e) => typeNote(s)({ value: e.value })}
-                    style="flex:1 1 12rem"
+                    onInput={typeNote(s)}
+                    style={`flex:1 1 12rem;${FIELD}`}
                   />
                   {piece !== undefined && me !== undefined && (
                     <button
@@ -318,20 +320,20 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                     onSubmit={clearPiece(s)}
                     style={ROW}
                   >
-                    <cf-input
+                    <input
                       aria-label="Title"
                       placeholder="Title and composer"
                       value={s.newTitle}
-                      oncf-input={(e) => typeTitle(s)({ value: e.value })}
-                      style="flex:1 1 100%"
+                      onInput={typeTitle(s)}
+                      style={`flex:1 1 100%;${FIELD}`}
                     />
-                    <cf-input
+                    <input
                       type="number"
                       aria-label="Goal"
                       placeholder="Goal tempo"
                       value={s.newGoal}
-                      oncf-input={(e) => typeGoal(s)({ value: e.value })}
-                      style="width:8rem"
+                      onInput={typeGoal(s)}
+                      style={`width:8rem;${FIELD}`}
                     />
                     <select
                       aria-label="Beats in a bar"
