@@ -150,25 +150,25 @@ export default pattern((s: PatternState<State>, { viewer }) => {
             {me === undefined && !canWrite && (
               <p style={quiet}>You can look, but not change anything.</p>
             )}
-            {me === undefined && canWrite && ownName !== "" && (
-              <cf-button
-                color="primary"
-                variant="solid"
-                size="lg"
-                onClick={() => joinHere({})}
-              >
-                I was there too: {ownName}
-              </cf-button>
-            )}
-            {me === undefined && canWrite && ownName === "" && (
+            {me === undefined && canWrite && (
               <div style={column}>
-                <span>Were you there too? You have no profile yet.</span>
+                {ownName !== "" && (
+                  <cf-button
+                    color="primary"
+                    variant="solid"
+                    size="lg"
+                    onClick={() => joinHere({})}
+                  >
+                    I was there too: {ownName}
+                  </cf-button>
+                )}
                 <cf-message-input
                   aria-label="Your name"
-                  placeholder="Your name"
+                  placeholder={ownName === ""
+                    ? "Were you there too? Your name"
+                    : "Or under another name"}
                   buttonText="Join"
-                  oncf-send={(e) =>
-                    joinHere({ name: e.message })}
+                  oncf-send={(e) => joinHere({ name: e.message })}
                 />
               </div>
             )}

@@ -2,6 +2,7 @@
 
 import { button, field, test } from "@commonfabric/pattern-language/test";
 
+import Profile from "../testing/profile.tsx";
 import TripSplit from "./main.tsx";
 
 export const settles = test("splits what three people paid", (t) => {
@@ -127,5 +128,18 @@ export const adds = test("adds something that the sender paid", (t) => {
     ben.presses(button("Not paid by me: Ice cream")),
     ben.presses(button("Remove: Ice cream")),
     ada.sees(trip.total, 50175),
+  ];
+});
+
+export const typed = test("offers a typed name beside a profile", (t) => {
+  const ada = t.owner("Ada");
+  const card = Profile({});
+  const trip = TripSplit({ profile: card });
+  return [
+    ada.sends(card.rename, { displayName: "Ada Lovelace" }),
+    ada.sees(button("I was there too: Ada Lovelace", trip).count, 1),
+    ada.sees(field("Your name", trip).count, 1),
+    ada.sends(trip.join, { name: "Countess" }),
+    ada.sees(trip.people, [{ name: "Countess" }]),
   ];
 });
