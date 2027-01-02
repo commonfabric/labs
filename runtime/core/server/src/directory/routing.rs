@@ -12701,6 +12701,65 @@ export const Work = pattern((s: PatternState<State>) => {
         Ok(())
     }
 
+    /// Nothing takes the space's turn when the connection of a page ends.
+    #[tokio::test]
+    async fn a_space_becomes_quiet_when_the_connection_of_its_last_page_ends() -> HostResult<()> {
+        use std::time::Duration;
+        // The connection ends before the idle time is over, or long after it.
+        for wait in [0, 600] {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (lease, peer, mut out) = connect(&host);
+            let dir = tempfile::tempdir()?;
+            std::fs::write(
+                dir.path().join("parking.json"),
+                r#"{"idle_ms":100,"keep_ms":200,"sweep_ms":10}"#,
+            )?;
+            let policy = super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            };
+            let directory = super::super::Directory::open(dir.path(), policy)?;
+            let (id, instance) = create_space(&directory, &peer)?;
+            let shared = &directory.shared;
+            let request = SubscribeMessage {
+                sub_id: 1,
+                request_id: 1,
+                space: id.to_vec(),
+                instance: instance.to_vec(),
+                view: 1,
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 1,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            };
+            shared.dispatch(
+                Some(shared.turn(id).await?),
+                Default::default(),
+                &peer,
+                Request::View(ClientMessage::Subscribe(request), Default::default()),
+                Default::default(),
+                Default::default(),
+            )?;
+            let reply = ServerMessage::decode(&out.try_recv()?.0)?;
+            assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            assert_eq!(directory.open_spaces(), 1);
+            drop((lease, peer, out));
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while directory.open_spaces() > 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn upload_wakes_collection_in_an_already_subscribed_space() -> HostResult<()> {
         use std::time::Duration;
@@ -19798,6 +19857,81 @@ export const Notes=pattern((s:PatternState<State>)=>{
                 message_id: None,
             };
             assert_eq!(label.integrity(), [written], "{name}");
+        }
+        Ok(())
+    }
+
+    /// The browser holds the values of session state, so the pages of one person
+    /// can read one copy of the rows. A session value of a row is in the copy.
+    #[tokio::test]
+    async fn pages_of_one_person_share_a_copy_without_session_values() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        for (scope, copies) in [("PerSpace", 1), ("PerUser", 1), ("PerSession", 2)] {
+            let (_a, first, mut first_out) =
+                connect_writer(&host, AuthorityCase::EngineWrite(EngineCase::Publish));
+            let (_b, second, mut second_out) =
+                connect_writer(&host, AuthorityCase::EngineWrite(EngineCase::Publish));
+            assert_ne!(first.id, second.id);
+            let dir = tempfile::tempdir()?;
+            let policy = super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            };
+            let directory = super::super::Directory::open(dir.path(), policy)?;
+            let shared = &directory.shared;
+            let code = r#"
+import {pattern,UI,handler,type Confidential,type CurrentPrincipal,type Default,type PatternState,type PerSession,type PerSpace,type PerUser} from "@commonfabric/pattern-language";
+type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+interface State {tasks:Default<{text:string;open:SCOPE<Default<boolean,false>>}[],[]>;
+ draft:PerSession<Confidential<Default<string,"">,Own>>; shown:PerUser<Confidential<Default<number,50>,Own>>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+export const Tasks=pattern((s:PatternState<State>)=>({add:add(s),[UI]:<main>
+ <p>{s.draft}</p><p>{s.shown}</p>{s.tasks.map(task=><p>{task.text}{task.open?"open":"shut"}</p>)}</main>}));"#
+                .replace("SCOPE", scope);
+            let space = RuleSpace::install(&directory, &first, &code, |_| {}).await?;
+            let mut turn = shared.turn(space.id).await.unwrap();
+            turn.slot.wake(shared, space.id)?;
+            space.submit(shared, &mut turn, 1, &first, "add")?;
+            drop(turn);
+            let view = crate::http::root_view(&space.plan).unwrap();
+            for (peer, out) in [(&first, &mut first_out), (&second, &mut second_out)] {
+                peer.ids.lock().unwrap().sent(space.id, space.instance);
+                let request = Request::View(
+                    ClientMessage::Subscribe(SubscribeMessage {
+                        sub_id: 1,
+                        request_id: 1,
+                        space: space.id.to_vec(),
+                        instance: space.instance.to_vec(),
+                        view: view.0,
+                        parameters: vec![],
+                        window: crate::protocol::ViewWindow {
+                            cursor: vec![],
+                            count: 16,
+                        },
+                        held_plan_hashes: vec![],
+                        positions: None,
+                        include_changes: false,
+                        session_values: vec![],
+                    }),
+                    Default::default(),
+                );
+                shared.dispatch(
+                    Some(shared.turn(space.id).await.unwrap()),
+                    Admission::default(),
+                    peer,
+                    request,
+                    Options::default(),
+                    super::super::source::Compilations::default(),
+                )?;
+                let reply = ServerMessage::decode(&out.try_recv()?.0)?;
+                assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
+            }
+            let turn = shared.turn(space.id).await.unwrap();
+            let live = turn.slot.live.as_ref().unwrap();
+            let sharing = live
+                .projection_worker()?
+                .run(|worlds| Ok(worlds.sharing()))?;
+            assert_eq!(sharing, (2, copies), "{scope}");
         }
         Ok(())
     }

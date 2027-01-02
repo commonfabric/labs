@@ -368,6 +368,11 @@ pub struct Root {
 }
 
 impl Root {
+    /// Returns all bytes held by this space's live and historical images.
+    pub fn total_bytes(&self) -> usize {
+        self.positions.accounting.total_bytes()
+    }
+
     fn empty(arena: &MemoryAccounting, positions: Positions) -> Self {
         Self {
             positions: arena.allocate(positions, 0),

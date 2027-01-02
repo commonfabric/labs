@@ -357,7 +357,13 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
 - **SERVER-30.** A space parks when it has no subscription, no queued event,
   no turn in progress, and no upgrade under a follow in progress
   ([FOLLOW-17](25-releases-and-following.md#learning-of-a-release)), and has
-  been idle for the configured time. Under memory pressure the server first
+  been idle for the configured time. A space is quiet once nobody has used it
+  for `idle_ms`, 30 seconds by default. The quiet spaces that were used last
+  stay open for up to `keep_ms`, an hour by default, while there are at most
+  64 of them and their memory images take at most 1 GiB together. The other
+  quiet spaces park. `parking.json` in the server's private directory sets
+  both times, and a file that leaves `keep_ms` out parks every space after
+  `idle_ms`. Under memory pressure the server first
   asks the core to drop relations nobody reads, then parks the least
   recently used spaces that have no subscription.
   A session's request opens the parked space that it names only if the
