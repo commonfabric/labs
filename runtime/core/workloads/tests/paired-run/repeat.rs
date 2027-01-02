@@ -241,6 +241,8 @@ impl Run<'_> {
             detail["fractionY"] = json!(y);
         }
         let before = page.view.clone();
+        let second = || (now_ms() / 1000.0) as u64;
+        let pressed = second();
         let message = page.dispatch(index, &events, value.as_ref(), detail, signer);
         let message = message.await?;
         let predicted = page.view.clone();
@@ -274,6 +276,11 @@ impl Run<'_> {
             &predicted.elements,
             &answer.settled.elements,
         );
+        // The page and the server each read their own clock, so a time in the page
+        // can differ.
+        if class == Class::Different && second() != pressed {
+            return left_out("the second changed before the answer");
+        }
         let lacks = matches!(class, Class::Waited | Class::Partly | Class::Different)
             .then(|| lacks(unpredicted));
         Ok(Step::Pressed(Press {
