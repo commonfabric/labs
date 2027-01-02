@@ -45,8 +45,30 @@ export const edits = test("keeps the chosen book while it changes", (t) => {
     ada.presses(button("Status: Finished")),
     ada.sees(shelf.shown, ["Braiding Sweetgrass"]),
     ada.sees(shelf.selected, "The Left Hand of Darkness"),
+    ada.fills(field("Title"), "the dispossessed"),
+    ada.sees(shelf.selected, "the dispossessed"),
     ada.presses(button("Put it back")),
     ada.lacks(field("Title")),
+  ];
+});
+
+export const movesEdited = test("an edit moves the book", (t) => {
+  const ada = t.owner("Ada");
+  const shelf = BookShelf({});
+  return [
+    ada.presses(button("To read")),
+    ada.sees(shelf.shown, ["Middlemarch", "Pachinko", "Piranesi"]),
+    ada.presses(button("Middlemarch, To read")),
+    ada.fills(field("Title"), "my diary"),
+    ada.sees(shelf.shown, ["my diary", "Pachinko", "Piranesi"]),
+    ada.presses(button("Author")),
+    ada.fills(field("Author"), "Zadie Smith"),
+    ada.sees(shelf.shown, ["Pachinko", "Piranesi", "my diary"]),
+    ada.presses(button("Length")),
+    ada.fills(field("Pages"), "20"),
+    ada.sees(shelf.shown, ["my diary", "Piranesi", "Pachinko"]),
+    ada.presses(button("Remove this book")),
+    ada.sees(shelf.shown, ["Piranesi", "Pachinko"]),
   ];
 });
 

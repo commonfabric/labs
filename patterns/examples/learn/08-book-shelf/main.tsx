@@ -6,7 +6,8 @@
  * Press a spine to take the book out and change it.
  *
  * New here: a list that is filtered and sorted for display, a selected row
- * that is kept as a reference, and handlers that edit the fields of a row.
+ * that is kept as a reference, and fields that edit a row. `books.ts` has the
+ * starting books, and `styles.ts` the look of a book.
  */
 
 import {
@@ -19,16 +20,17 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 import type { Book, StartingBooks, Status } from "./books.ts";
-import { board, spineStyle, titleStyle } from "./spine.ts";
+import {
+  board,
+  cardStyle,
+  inputStyle,
+  labelStyle,
+  spineStyle,
+  titleStyle,
+} from "./styles.ts";
 
 type Show = Status | "All";
 type Order = "Title" | "Author" | "Length";
-
-const labelStyle =
-  "display:grid;gap:0.25rem;font-size:0.875rem;color:var(--cf-theme-color-text-muted)";
-
-const inputStyle =
-  "box-sizing:border-box;width:100%;padding:0.375rem 0;border:0;border-bottom:1px solid var(--cf-theme-color-border);border-radius:0;background:transparent;color:var(--cf-theme-color-text);font-family:Georgia, serif;font-size:1.125rem";
 
 interface State {
   books: Default<Book[], StartingBooks>;
@@ -64,7 +66,8 @@ const add = handler<{ title: string }, State>(({ title }, s) => {
     author: "",
     pages: 300,
     status: "To read",
-    cover: "#8c3b2e",
+    // The count of books turns the hue, so that neighbors differ.
+    cover: `hsl(${s.books.length * 47} 35% 30%)`,
   });
   s.show = "All";
   s.selected = s.books.at(-1);
@@ -97,6 +100,12 @@ const remove = handler<{ book: Book }, State>(({ book }, s) => {
   s.books.remove(book);
 });
 
+/** Below zero if `a` comes first, above zero if `b` does. */
+function compareTexts(a: string, b: string): number {
+  if (a.toLowerCase() === b.toLowerCase()) return 0;
+  return a.toLowerCase() < b.toLowerCase() ? -1 : 1;
+}
+
 export default pattern((s: PatternState<State>) => {
   const statuses: Status[] = ["To read", "Reading", "Finished"];
   const shows: Show[] = ["All", "To read", "Reading", "Finished"];
@@ -107,9 +116,9 @@ export default pattern((s: PatternState<State>) => {
   );
   // Sorting makes a new list for the view. The stored list keeps its order.
   const sorted = s.order === "Title"
-    ? shown.toSorted((a, b) => a.title < b.title ? -1 : 1)
+    ? shown.toSorted((a, b) => compareTexts(a.title, b.title))
     : s.order === "Author"
-    ? shown.toSorted((a, b) => a.author < b.author ? -1 : 1)
+    ? shown.toSorted((a, b) => compareTexts(a.author, b.author))
     : shown.toSorted((a, b) => a.pages - b.pages);
   const finished = s.books.filter((book) => book.status === "Finished");
   const book = s.selected;
@@ -129,7 +138,8 @@ export default pattern((s: PatternState<State>) => {
               role="status"
               style="margin:0.25rem 0 0;color:var(--cf-theme-color-text-muted)"
             >
-              {finished.length} of {s.books.length} books finished
+              {finished.length} of {s.books.length}{" "}
+              books finished. Press a book to take it out.
             </p>
           </header>
           <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:0.5rem 1.5rem">
@@ -186,72 +196,65 @@ export default pattern((s: PatternState<State>) => {
             ))}
             <div style={`flex:1000 0 0;${board}`} />
           </section>
-          {book === undefined
-            ? (
-              <p style="margin:0;text-align:center;color:var(--cf-theme-color-text-muted)">
-                Press a book to take it out. A ribbon marks a book that you are
-                reading.
-              </p>
-            )
-            : (
-              <section
-                aria-label="Selected book"
-                style={`display:grid;gap:1rem;padding:1.25rem;border:1px solid var(--cf-theme-color-border);border-left:10px solid ${book.cover};border-radius:4px 12px 12px 4px;background-color:var(--cf-theme-color-surface)`}
-              >
+          {book !== undefined && (
+            <section
+              aria-label="Selected book"
+              style={cardStyle(book)}
+            >
+              <label style={labelStyle}>
+                Title
+                <input
+                  aria-label="Title"
+                  style={inputStyle}
+                  value={book.title}
+                  onChange={(e) => rename(s)({ book, title: e.value })}
+                />
+              </label>
+              <div style="display:grid;grid-template-columns:2fr 1fr;gap:1rem">
                 <label style={labelStyle}>
-                  Title
+                  Author
                   <input
-                    aria-label="Title"
+                    aria-label="Author"
                     style={inputStyle}
-                    value={book.title}
-                    onChange={(e) => rename(s)({ book, title: e.value })}
+                    value={book.author}
+                    onChange={(e) =>
+                      setAuthor(s)({ book, author: e.value })}
                   />
                 </label>
-                <div style="display:grid;grid-template-columns:2fr 1fr;gap:1rem">
-                  <label style={labelStyle}>
-                    Author
-                    <input
-                      aria-label="Author"
-                      style={inputStyle}
-                      value={book.author}
-                      onChange={(e) =>
-                        setAuthor(s)({ book, author: e.value })}
-                    />
-                  </label>
-                  <label style={labelStyle}>
-                    Pages
-                    <input
-                      aria-label="Pages"
-                      style={inputStyle}
-                      type="number"
-                      value={String(book.pages)}
-                      onChange={(e) => setPages(s)({ book, pages: e.value })}
-                    />
-                  </label>
-                </div>
-                <div style="display:flex;flex-wrap:wrap;gap:0.5rem">
-                  {statuses.map((status) => (
-                    <cf-button
-                      variant={status === book.status ? "solid" : "outline"}
-                      aria-label={`Status: ${status}`}
-                      aria-pressed={status === book.status}
-                      onClick={() => setStatus(s)({ book, status })}
-                    >
-                      {status}
-                    </cf-button>
-                  ))}
-                </div>
-                <div style="display:flex;justify-content:space-between">
+                <label style={labelStyle}>
+                  Pages
+                  <input
+                    aria-label="Pages"
+                    style={inputStyle}
+                    type="number"
+                    value={String(book.pages)}
+                    onChange={(e) => setPages(s)({ book, pages: e.value })}
+                  />
+                </label>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:0.5rem">
+                {statuses.map((status) => (
                   <cf-button
-                    variant="ghost"
-                    onClick={() => remove(s)({ book })}
+                    variant={status === book.status ? "solid" : "outline"}
+                    aria-label={`Status: ${status}`}
+                    aria-pressed={status === book.status}
+                    onClick={() => setStatus(s)({ book, status })}
                   >
-                    Remove this book
+                    {status}
                   </cf-button>
-                  <cf-button onClick={putBack(s)}>Put it back</cf-button>
-                </div>
-              </section>
-            )}
+                ))}
+              </div>
+              <div style="display:flex;justify-content:space-between">
+                <cf-button
+                  variant="ghost"
+                  onClick={() => remove(s)({ book })}
+                >
+                  Remove this book
+                </cf-button>
+                <cf-button onClick={putBack(s)}>Put it back</cf-button>
+              </div>
+            </section>
+          )}
           <cf-message-input
             aria-label="Title of a new book"
             placeholder="Add a book by its title"

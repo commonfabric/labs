@@ -1,4 +1,4 @@
-/** The sizes and styles of a book that stands on the shelf. */
+/** The look of a book, on the shelf and taken out. */
 
 import type { Book } from "./books.ts";
 
@@ -32,3 +32,14 @@ export function titleStyle(book: Book): string {
     spineHeight(book)
   }px;height:${width}px;line-height:${width}px;padding:0 1.75rem;box-sizing:border-box;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;text-align:center;font-family:Georgia, serif;font-size:0.9375rem;transform-origin:left top;transform:translate(${width}px, 0) rotate(90deg)`;
 }
+
+/** The card of a book that is taken out has an edge in the color of its cover. */
+export function cardStyle(book: Book): string {
+  return `display:grid;gap:1rem;padding:1.25rem;border:1px solid var(--cf-theme-color-border);border-left:10px solid ${book.cover};border-radius:4px 12px 12px 4px;background-color:var(--cf-theme-color-surface)`;
+}
+
+export const labelStyle =
+  "display:grid;gap:0.25rem;font-size:0.875rem;color:var(--cf-theme-color-text-muted)";
+
+export const inputStyle =
+  "box-sizing:border-box;width:100%;padding:0.375rem 0;border:0;border-bottom:1px solid var(--cf-theme-color-border);border-radius:0;background:transparent;color:var(--cf-theme-color-text);font-family:Georgia, serif;font-size:1.125rem";
