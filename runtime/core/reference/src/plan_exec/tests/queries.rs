@@ -22,8 +22,12 @@ fn field_reader(
     relation: Option<RelationId>,
     field: FieldId,
 ) -> FunctionId {
+    let TypeDef::Row { fields } = &plan.types[row.0 as usize] else {
+        panic!("expected a row")
+    };
+    let ty = fields[&field].ty;
     let mut body = Body::new(&[row]);
-    let value = body.add(Operation::RowGet { row: v(0), field }, Some(INT));
+    let value = body.add(Operation::RowGet { row: v(0), field }, Some(ty));
     let mut effects = EffectSummary::default();
     if let Some(relation) = relation {
         effects.reads.relations.insert(relation);
@@ -32,7 +36,7 @@ fn field_reader(
     typed_function(
         plan,
         body.finish(ret(value.0)),
-        INT,
+        ty,
         &[],
         FunctionKind::Pure,
         effects,
@@ -639,13 +643,7 @@ fn summarize(body: &mut Body, index: ConstantId, rows: ValueId) -> [ValueId; 2] 
     [first, count]
 }
 
-// T-EFFECT-23
-/// No response is stored for the reference, so each request is pending. What
-/// the request holds decides which one it is.
-#[test]
-fn a_request_is_pending_with_the_label_of_everything_that_it_holds() {
-    let mut fixture = Fixture::new();
-    let (mut plan, _) = query_fixture(&mut fixture);
+fn demand_rule(plan: &mut ExecutablePlan) -> RuleId {
     let rule = RuleId(0);
     plan.rules.insert(
         rule,
@@ -662,6 +660,83 @@ fn a_request_is_pending_with_the_label_of_everything_that_it_holds() {
             },
         },
     );
+    rule
+}
+
+#[test]
+fn a_request_for_an_embedding_reads_the_service_answer_and_its_label() {
+    let mut fixture = Fixture::new();
+    let (mut plan, _) = query_fixture(&mut fixture);
+    let rule = demand_rule(&mut plan);
+    let bytes = add_type(&mut plan, TypeDef::Bytes);
+    plan.queries.get_mut(&QueryId(2)).unwrap().parameters = [TEXT, bytes]
+        .into_iter()
+        .enumerate()
+        .map(|(i, ty)| Parameter {
+            id: ParameterId(i as u32),
+            ty,
+            source: ParameterSource::Caller,
+        })
+        .collect();
+    let mut body = Body::new(&[TEXT]);
+    let asked = body.add(
+        Operation::Request {
+            rule,
+            arguments: vec![v(0)],
+            owner: None,
+        },
+        Some(ROW),
+    );
+    let main = handler(&mut plan, body.finish(ret(asked.0)), &[]);
+    for sink in ["pending", "failed", "embedder"] {
+        plan.effects.insert(
+            EffectId(rule.0),
+            EffectDef {
+                sink: text(sink),
+                request: FunctionId(0),
+                response: ROW,
+                repeatable: true,
+                receiver: HandlerId(0),
+                request_label: LabelExpr::Dynamic,
+            },
+        );
+        fixture.world.embeddings.insert(
+            sink.into(),
+            EmbeddingBinding {
+                model: [1; 32],
+                dimension: 2,
+                recipient: Recipient::Service,
+                response: fixture.secret.clone(),
+            },
+        );
+        let input = fixture.public(Value::Text(text("query")));
+        let result = fixture.run(&plan, main, vec![input], 256).result.unwrap();
+        let Value::Record(fields) = &*result.value else {
+            panic!()
+        };
+        assert_eq!(*fields[&1].value, Value::Bool(sink == "pending"));
+        assert_eq!(fields[&1].label, fixture.secret);
+        match sink {
+            "pending" => assert_eq!(fields.len(), 1),
+            "failed" => assert_eq!(*fields[&0].value, Value::Text(text("unavailable"))),
+            _ => {
+                assert_eq!(fields[&2].label, fixture.secret);
+                assert!(
+                    matches!(&*fields[&2].value, Value::Vector { components, .. } if components.len() == 2)
+                );
+            }
+        }
+    }
+}
+
+// T-EFFECT-23
+/// No response is stored for the reference, so each request is pending. What
+/// the request holds decides which one it is.
+#[test]
+fn a_request_is_pending_with_the_label_of_everything_that_it_holds() {
+    let mut fixture = Fixture::new();
+    let (mut plan, _) = query_fixture(&mut fixture);
+    let rule = demand_rule(&mut plan);
     let pending = FieldType {
         ty: BOOL,
         optional: false,
@@ -763,6 +838,67 @@ fn summarized(
     query.output = edge(output, row_type);
     plan.queries.insert(id, query);
     id
+}
+
+/// A count reads how many rows there are and none of their values. A hidden
+/// number hides it only if a filter has read the number.
+#[test]
+fn a_query_counts_its_rows() {
+    let mut fixture = Fixture::new();
+    let (mut plan, _) = query_fixture(&mut fixture);
+    let rows = add_type(&mut plan, TypeDef::Array { element: ROW });
+    let mut body = Body::new(&[rows]);
+    let count = body.add(Operation::ArrayLen { array: v(0) }, Some(INT));
+    let record = new_record(&mut body, ROW, &[(FIELD, count)]);
+    let elements = vec![record];
+    let counted = body.add(Operation::ArrayNew { elements }, Some(rows));
+    let function = typed_function(
+        &mut plan,
+        body.finish(ret(counted.0)),
+        rows,
+        &[],
+        FunctionKind::Pure,
+        EffectSummary::default(),
+        BTreeSet::new(),
+    );
+    // The rows of the first scan, and those that the filter keeps.
+    let mut queries = vec![];
+    for (node, expected) in [(0, 4), (2, 3)] {
+        let sources = vec![edge(node, ROW)];
+        let apply = Operator::Apply {
+            sources: sources.clone(),
+            function,
+        };
+        let with_arguments = Operator::ApplyWithArguments {
+            sources,
+            arguments: vec![],
+            function,
+            site: SiteId([7; 32]),
+        };
+        for operator in [apply, with_arguments] {
+            let id = QueryId(plan.queries.len() as u32);
+            let mut query = plan.queries[&QueryId(2)].clone();
+            query.nodes.truncate(node as usize + 1);
+            query.nodes.push(QueryNode {
+                row_type: ROW,
+                operator,
+            });
+            query.output = edge(node + 1, ROW);
+            plan.queries.insert(id, query);
+            queries.push((id, node == 2, expected));
+        }
+    }
+    for hidden in [false, true] {
+        if hidden {
+            hide_first(&mut fixture, 5);
+        }
+        for &(query, filtered, expected) in &queries {
+            let run = evaluate(&mut fixture, &plan, query, 4096);
+            assert_eq!(integers(&run, FIELD), [expected]);
+            let label = run.result.unwrap().label;
+            assert_eq!(label == fixture.secret, hidden && filtered, "{query:?}");
+        }
+    }
 }
 
 #[test]
@@ -881,6 +1017,155 @@ fn a_query_that_stops_has_the_label_of_the_rows_read_before() {
         assert_eq!(error.fault, RunFault::FuelExhausted);
         assert_eq!(error.label, fixture.secret, "{fuel} of {projected}");
     }
+}
+
+fn authored_by(labels: &mut LabelDictionary, sender: &str) -> TimedLabel {
+    labels
+        .intern(Label {
+            integrity: vec![IntegrityAtom::AuthoredBy {
+                sender: sender.into(),
+                message_id: None,
+            }],
+            ..Default::default()
+        })
+        .unwrap()
+}
+
+/// The minimum has one writer, and the maximum has two. The second copy of
+/// the maximum must count even if the first copy is the first row of the group.
+#[test]
+fn extrema_keep_what_the_matching_values_have_in_common() {
+    for ty in [INT, NUMBER] {
+        let mut fixture = Fixture::new();
+        let (mut plan, _) = query_fixture(&mut fixture);
+        let alice = authored_by(&mut fixture.labels, "alice");
+        let bob = authored_by(&mut fixture.labels, "bob");
+        let value = |n: i64| {
+            if ty == INT {
+                Value::Int(n)
+            } else {
+                Value::Number(Number::new(n as f64))
+            }
+        };
+        let ordered = fixture
+            .world
+            .rows
+            .iter_mut()
+            .filter(|(key, _)| key.relation == RELATION);
+        for ((_, row), (n, label)) in
+            ordered.zip([(2, &alice), (1, &alice), (2, &bob), (1, &alice)])
+        {
+            row.fields
+                .insert(FIELD, Datum::new(value(n), label.clone()));
+        }
+
+        plan.relations
+            .get_mut(&RELATION)
+            .unwrap()
+            .fields
+            .get_mut(&FIELD)
+            .unwrap()
+            .ty = required(ty);
+        plan.types[ROW.0 as usize] = TypeDef::Row {
+            fields: [(FIELD, required(ty))].into(),
+        };
+        let measure = field_reader(&mut plan, ROW, Some(RELATION), FIELD);
+        let mut body = Body::new(&[ROW]);
+        let zero = ConstantId(plan.constants.len() as u32);
+        plan.constants.push(Constant::Value {
+            ty: INT,
+            value: Literal::Int { value: 0 },
+        });
+        let key = body.add(Operation::Constant { constant: zero }, Some(INT));
+        let key = typed_function(
+            &mut plan,
+            body.finish(ret(key.0)),
+            INT,
+            &[],
+            FunctionKind::Pure,
+            EffectSummary::default(),
+            BTreeSet::new(),
+        );
+        let (low, high) = (FieldId(1), FieldId(2));
+        let row_type = add_type(
+            &mut plan,
+            TypeDef::Row {
+                fields: [
+                    (FIELD, required(INT)),
+                    (low, required(ty)),
+                    (high, required(ty)),
+                ]
+                .into(),
+            },
+        );
+        let pick = |kind| Aggregate {
+            kind,
+            value: Some(measure),
+            predicate: None,
+            empty: None,
+        };
+        let query = plan.queries.get_mut(&QueryId(0)).unwrap();
+        query.nodes.push(QueryNode {
+            row_type,
+            operator: Operator::Group {
+                from: edge(0, ROW),
+                key,
+                aggregates: [
+                    (low, pick(AggregateKind::Min)),
+                    (high, pick(AggregateKind::Max)),
+                ]
+                .into(),
+                site: SiteId([2; 32]),
+            },
+        });
+        query.output = edge(1, row_type);
+        let result = evaluate(&mut fixture, &plan, QueryId(0), 4096);
+        let rows = records(&result);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][&low.0], Datum::new(value(1), alice));
+        assert_eq!(rows[0][&high.0], fixture.public(value(2)));
+    }
+}
+
+/// A scalar distinct key is returned in first occurrence order. A key that
+/// two people supplied loses the first person's evidence.
+#[test]
+fn distinct_scalar_choices_keep_only_their_common_evidence() {
+    let mut fixture = Fixture::new();
+    let (mut plan, _) = query_fixture(&mut fixture);
+    let mark = authored_by(&mut fixture.labels, "alice");
+    let other = authored_by(&mut fixture.labels, "bob");
+    for (key, row) in &mut fixture.world.rows {
+        if key.relation == RELATION {
+            let slot = fixture.world.row_order[key].0;
+            row.fields.get_mut(&FIELD).unwrap().label = match slot {
+                0 | 1 => mark.clone(),
+                3 => other.clone(),
+                _ => fixture.public.clone(),
+            };
+        }
+    }
+    let reader = field_reader(&mut plan, ROW, Some(RELATION), FIELD);
+    let query = plan.queries.get_mut(&QueryId(0)).unwrap();
+    query.nodes.push(QueryNode {
+        row_type: INT,
+        operator: Operator::Distinct {
+            from: edge(0, ROW),
+            key: reader,
+            site: SiteId([3; 32]),
+        },
+    });
+    query.output = edge(1, INT);
+    let result = evaluate(&mut fixture, &plan, QueryId(0), 4096);
+    let values = &*result.result.unwrap().value;
+    assert_eq!(
+        *values,
+        Value::Array(vec![
+            Datum::new(Value::Int(1), mark),
+            fixture.public(Value::Int(2)),
+            fixture.public(Value::Int(-1)),
+        ])
+    );
 }
 
 #[test]
@@ -1151,6 +1436,7 @@ fn materialization_enforces_the_same_field_integrity_as_row_get() {
             enforcer: None,
         }],
         MemoPosition::default(),
+        None,
     );
     fixture.world.integrity.insert(requirement, floor);
     let target = fixture
@@ -1389,4 +1675,50 @@ fn scalar_distinct_projects_the_canonical_key_after_witnesses_reorder() {
         *initial.result.unwrap().value,
         Value::Array(vec![fixture.public(Value::Int(17))])
     );
+}
+
+#[test]
+fn a_literal_vector_and_a_number_list_have_the_same_distance_as_their_components() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let array = add_type(&mut plan, TypeDef::Array { element: NUMBER });
+    let vector = add_type(
+        &mut plan,
+        TypeDef::Vector {
+            source: VectorSource::Numbers,
+        },
+    );
+    let first = plan.constants.len() as u32;
+    plan.constants.push(Constant::Value {
+        ty: array,
+        value: Literal::Array {
+            elements: [4.0, 6.0]
+                .map(|n| Literal::Number {
+                    value: Number::new(n),
+                })
+                .into(),
+        },
+    });
+    plan.constants.push(Constant::Value {
+        ty: vector,
+        value: Literal::Vector {
+            origin: VectorOrigin::Numbers,
+            components: [1.0, 2.0].map(|n| Component::new(n).unwrap()).into(),
+        },
+    });
+    let mut body = Body::new(&[]);
+    let numbers = body.add(constant(first), Some(array));
+    let left = body.add(Operation::ToVector { numbers }, Some(vector));
+    let right = body.add(constant(first + 1), Some(vector));
+    let distance = body.add(
+        Operation::Distance {
+            left,
+            right,
+            metric: Metric::Euclidean,
+        },
+        Some(NUMBER),
+    );
+    let main = handler(&mut plan, body.finish(ret(distance.0)), &[]);
+    let result = fixture.run(&plan, main, vec![], 1024).result.unwrap();
+    assert_eq!(*result.value, Value::Number(Number::new(5.0)));
 }

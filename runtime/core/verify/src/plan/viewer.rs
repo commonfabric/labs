@@ -14,6 +14,7 @@
 #[rustfmt::skip]
 const DRAWN: &[(&str, &[&str])] = &[
     ("*", &["title"]),
+    ("cf-author", &["value"]),
     ("cf-avatar", &["alt", "name", "size"]),
     ("cf-badge", &["color", "size", "variant"]),
     ("cf-button", &["color", "disabled", "size", "variant"]),
@@ -36,6 +37,7 @@ const DRAWN: &[(&str, &[&str])] = &[
     ("cf-submit-input", &["buttonText", "disabled", "placeholder"]),
     ("cf-text", &["block", "tone", "truncate", "variant"]),
     ("cf-textarea", &["disabled", "error", "placeholder", "readonly", "rows", "size"]),
+    ("cf-tones", &["notes"]),
     ("cf-vstack", &[
         "align", "gap", "justify", "padding", "pb", "pl", "pr", "pt", "px", "py", "reverse",
     ]),
@@ -52,6 +54,8 @@ pub fn drawn_properties() -> impl Iterator<Item = (&'static str, &'static str)> 
 /// Every other property takes public data only.
 pub fn viewer_property(tag: &str, name: &str) -> bool {
     match (tag, name) {
+        // Only accessSpace can leave the page, to look up the root's title.
+        ("cf-access", "accessAct" | "accessSubject" | "accessRole" | "accessLimit" | "accessUntil" | "accessMembers") => true,
         // CLIENT-93: the renderer retains these arguments in the shell's
         // proposal. Only confirmation sends their values. Routing fields still
         // require a public sink.
@@ -59,7 +63,7 @@ pub fn viewer_property(tag: &str, name: &str) -> bool {
         // CLIENT-132: the shell writes this value after the `#` of the viewer's
         // own address bar.
         | ("cf-url-param", "value")
-        // The sink check refuses private Markdown that contains an image.
+        // The page draws a picture in Markdown as its `alt` text.
         | ("cf-markdown", "content") => true,
         // The editor binds its own title.
         ("cf-code-editor", "title") => false,
@@ -91,7 +95,6 @@ mod tests {
             ("cf-collapsible", "open"),
             ("cf-copy-button", "text"),
             ("cf-input", "value"),
-            ("cf-link-preview", "url"),
             ("cf-list-item", "expanded"),
             ("cf-map", "center"),
             ("cf-map", "markers"),
@@ -101,6 +104,7 @@ mod tests {
             ("cf-profile-badge", "variant"),
             ("cf-select", "items"),
             ("cf-select", "value"),
+            ("cf-access", "accessSpace"),
             ("cf-space-act", "space"),
             ("cf-submit-input", "value"),
             ("cf-textarea", "resize"),
@@ -110,10 +114,12 @@ mod tests {
             assert!(!viewer_property(tag, name), "{tag} {name}");
         }
         for (tag, name) in [
+            ("cf-author", "value"),
             ("cf-avatar", "name"),
             ("cf-checkbox", "title"),
             ("cf-markdown", "content"),
             ("cf-pattern-install", "patternTitle"),
+            ("cf-access", "accessSubject"),
             ("cf-space-act", "subject"),
             ("cf-url-param", "value"),
         ] {

@@ -1,4 +1,4 @@
-"""Give a CLI fixture one line of test input on a terminal, keeping both outputs separate."""
+"""Give a CLI fixture test input on a terminal, keeping both outputs separate."""
 
 import os
 import subprocess
@@ -6,7 +6,7 @@ import sys
 
 
 def main():
-    line = sys.stdin.buffer.readline()
+    line = sys.stdin.buffer.read()
     if not line.endswith(b"\n"):
         raise ValueError("Expected a complete line of terminal input")
     master, slave = os.openpty()

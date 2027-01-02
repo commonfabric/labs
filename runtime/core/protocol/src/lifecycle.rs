@@ -5,6 +5,15 @@ pub const PROTOCOL: &str = "cf-row-v1";
 pub const D52_COMPACT: &str = "d52-compact";
 pub const LOCK_EDITS: &str = "lock-edits";
 pub const WRITE_BOUND: &str = "acts-for-write-bound";
+
+/// A purpose in the signed description and its number on the space verb.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RootPurpose {
+    Home = 0,
+    Profile = 1,
+}
+
 /// A deployment can change its feature requirements while clients are connected.
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +43,9 @@ impl Features {
     }
 }
 
+/// Space events carry signed membership acts and recovery needs only the role.
+pub const SIGNED_ACTS: &str = "signed-acts";
+
 impl Default for Features {
     fn default() -> Self {
         Self {
@@ -43,6 +55,10 @@ impl Default for Features {
                 LOCK_EDITS.into(),
                 D52_COMPACT.into(),
                 crate::session::FIRST_VIEW.into(),
+                crate::session::HELD_PLANS.into(),
+                crate::collaborative::FEATURE.into(),
+                crate::statement::FEATURE.into(),
+                SIGNED_ACTS.into(),
             ],
             requires: vec!["base".into()],
         }

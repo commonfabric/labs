@@ -16,7 +16,7 @@ use commonfabric_core_protocol::session::{
     self, ClientKind, Control, Further, Limits, Open, Refused, Routing,
 };
 use commonfabric_core_protocol::{
-    lifecycle::{D52_COMPACT, LOCK_EDITS, PROTOCOL, WRITE_BOUND, missing},
+    lifecycle::{D52_COMPACT, LOCK_EDITS, PROTOCOL, SIGNED_ACTS, WRITE_BOUND, missing},
     lifecycle::{open_proof, renew_bytes, verify_description, welcome_bytes},
     protocol::{Refusal, ServerMessage},
 };
@@ -50,12 +50,16 @@ pub(crate) use routes::{Inbox, Key};
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Network deadlines and additional PEM certificates trusted by both transports.
+/// Network deadlines, additional PEM certificates trusted by both transports,
+/// and what the client's sessions work on.
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub ca_roots: Vec<Vec<u8>>,
+    /// How many firings of rules lead from an act of a person to the request
+    /// that this client works on (VIEW-70), or zero if it works on none.
+    pub hops: u32,
 }
 
 impl Default for ClientConfig {
@@ -64,6 +68,7 @@ impl Default for ClientConfig {
             connect_timeout: TIMEOUT,
             request_timeout: TIMEOUT,
             ca_roots: Vec::new(),
+            hops: 0,
         }
     }
 }
@@ -127,8 +132,13 @@ pub struct Client {
     reads_for: Option<ReadDelegation>,
     /// Session count bound advertised by the deployment.
     pub max_sessions: Option<u32>,
+    /// Sends this client's writes, where another session has to.
+    pub(crate) writer: Option<Box<Client>>,
     pub(crate) auto_reconnect: bool,
     pub(crate) lock_edits: bool,
+    pub(crate) signed_acts: bool,
+    /// Whether the server reads what this client states with an event.
+    pub(crate) statements: bool,
     pub(crate) system_patterns: Option<Arc<Json>>,
     pub(crate) credentials: Arc<Credentials>,
     pub(crate) endpoint: String,
@@ -276,7 +286,14 @@ async fn discover(authority: &str, tls: bool, config: &ClientConfig) -> Result<J
 }
 
 /// The features this client lists as understood in every `open`.
-const UNDERSTANDS: [&str; 5] = ["base", "d52", D52_COMPACT, WRITE_BOUND, LOCK_EDITS];
+const UNDERSTANDS: [&str; 6] = [
+    "base",
+    "d52",
+    D52_COMPACT,
+    WRITE_BOUND,
+    LOCK_EDITS,
+    SIGNED_ACTS,
+];
 
 fn refusal(reason: Refused, features: Vec<String>, retry_after_ms: Option<u32>) -> Failure {
     Failure(json!({
@@ -538,6 +555,32 @@ impl Client {
         self.auto_reconnect = false;
     }
 
+    /// Sends every later write on `writer`, a session of the same principal
+    /// with its own bound on reads, and none where it is `None`. This session
+    /// goes on reading, and looks up an outcome that the server does not
+    /// disclose to `writer`. The two share one journal. A `writer` of another
+    /// principal, deployment or branch is refused and changes nothing.
+    pub fn submit_through(&mut self, writer: Option<Self>) -> Result<()> {
+        let Some(mut writer) = writer else {
+            self.writer = None;
+            return Ok(());
+        };
+        if writer.principal != self.principal
+            || writer.deployment != self.deployment
+            || writer.branch != self.branch
+        {
+            return Err("The writing session belongs to another principal or deployment".into());
+        }
+        writer.auto_reconnect = false;
+        writer.writer = None;
+        writer.journal = self.journal.clone();
+        writer.space_keys = self.space_keys.clone();
+        // An outcome is looked up here, by the generation known at the send.
+        writer.generations = self.generations.clone();
+        self.writer = Some(Box::new(writer));
+        Ok(())
+    }
+
     /// Replaces this lease only after authenticating the same deployment.
     /// Handles and subscriptions on the prior lease remain bound to it.
     pub async fn reconnect(&mut self) -> ClientResult<()> {
@@ -560,6 +603,16 @@ impl Client {
         next.auto_reconnect = self.auto_reconnect;
         next.busy_retry = self.busy_retry;
         next.busy_hook.clone_from(&self.busy_hook);
+        if let Some(writer) = &self.writer {
+            let mut writer = next
+                .open_further_session_with_grant(
+                    writer.credentials.clone(),
+                    writer.reads_for.clone(),
+                )
+                .await?;
+            writer.branch = self.branch;
+            next.submit_through(Some(writer))?;
+        }
         Ok(next)
     }
 
@@ -620,7 +673,7 @@ impl Client {
         let (commands, ready) = Connection::start(
             socket,
             host,
-            destination.config.request_timeout,
+            &destination.config,
             destination.deployment.clone(),
             credentials.clone(),
             reads_for.clone(),
@@ -680,8 +733,11 @@ impl Client {
             retry_window_ms: ready.retry_window_ms,
             limits: ready.limits,
             max_sessions: ready.max_sessions,
+            writer: None,
             auto_reconnect: true,
             lock_edits: ready.lock_edits,
+            signed_acts: ready.signed_acts,
+            statements: ready.statements,
             system_patterns: None,
         }
     }
@@ -714,7 +770,8 @@ impl Client {
         // The server waits for an `open` once it is asked for a session, so a
         // delegation it would refuse is found before asking.
         for_server(&credentials, reads_for.as_ref(), &self.deployment)?;
-        let (opening, ready) = Opening::new(credentials.clone(), reads_for.clone(), true);
+        let hops = self.config.hops;
+        let (opening, ready) = Opening::new(credentials.clone(), reads_for.clone(), hops, true);
         let ready = timeout(self.config.request_timeout, async {
             self.commands
                 .send(Command::Further(Box::new(opening)))
@@ -741,6 +798,18 @@ impl Client {
         client.system_patterns.clone_from(&self.system_patterns);
         client.busy_retry = self.busy_retry;
         client.busy_hook.clone_from(&self.busy_hook);
+        Ok(client)
+    }
+
+    /// Opens another session on this socket for the same principal, branch and
+    /// grant. The server counts subscriptions by session, so a caller that
+    /// follows many views can spread them over several.
+    pub async fn open_parallel_session(&self) -> Result<Self> {
+        let mut client = self
+            .open_further_session_with_grant(self.credentials.clone(), self.reads_for.clone())
+            .await?;
+        client.branch = self.branch;
+        client.auto_reconnect = self.auto_reconnect;
         Ok(client)
     }
 
@@ -793,6 +862,8 @@ mod tests;
 struct Ready {
     interaction: commonfabric_core_protocol::interaction::Session,
     lock_edits: bool,
+    signed_acts: bool,
+    statements: bool,
     session: u32,
     principal: MlDsa65Did,
     routes: Arc<Routes>,
@@ -810,6 +881,7 @@ enum Command {
 struct Opening {
     credentials: Arc<Credentials>,
     reads_for: Option<ReadDelegation>,
+    hops: u32,
     further: bool,
     reply: oneshot::Sender<Result<Ready>>,
     proof: Option<Proof>,
@@ -832,6 +904,7 @@ impl Opening {
     fn new(
         credentials: Arc<Credentials>,
         reads_for: Option<ReadDelegation>,
+        hops: u32,
         further: bool,
     ) -> (Self, oneshot::Receiver<Result<Ready>>) {
         let (reply, ready) = oneshot::channel();
@@ -839,6 +912,7 @@ impl Opening {
             Self {
                 credentials,
                 reads_for,
+                hops,
                 further,
                 reply,
                 proof: None,
@@ -930,6 +1004,7 @@ impl Opening {
         });
         Routing {
             reads_for: grant.as_deref(),
+            hops: self.hops,
             ..Default::default()
         }
         .attach(open.encode().ok_or("Invalid open")?)
@@ -997,15 +1072,15 @@ impl Connection {
     fn start(
         socket: Socket,
         host: String,
-        request_timeout: Duration,
+        config: &ClientConfig,
         deployment: MlDsa65Did,
         credentials: Arc<Credentials>,
         reads_for: Option<ReadDelegation>,
     ) -> (mpsc::Sender<Command>, oneshot::Receiver<Result<Ready>>) {
-        let (opening, ready) = Opening::new(credentials, reads_for, false);
+        let (opening, ready) = Opening::new(credentials, reads_for, config.hops, false);
         let (tx, rx) = mpsc::channel(16);
         let mut connection = Self {
-            request_timeout,
+            request_timeout: config.request_timeout,
             socket,
             host,
             deployment,
@@ -1227,6 +1302,9 @@ impl Connection {
                 let ready = Ready {
                     interaction,
                     lock_edits: offers.iter().any(|name| name == LOCK_EDITS),
+                    signed_acts: offers.iter().any(|name| name == SIGNED_ACTS),
+                    statements: (offers.iter())
+                        .any(|name| name == commonfabric_core_protocol::statement::FEATURE),
                     session: id,
                     principal: proof.principal.clone(),
                     routes: routes.clone(),

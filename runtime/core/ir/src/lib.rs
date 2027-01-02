@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agent;
+
 pub mod identity;
 
 pub mod function;

@@ -29,7 +29,7 @@ use commonfabric_core_store::{
     space::AdminChange,
 };
 use commonfabric_core_verify::{PlanRejection, PlanSchema, verify_plan};
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use release_cli::{Server, database, did, setup};
 use serde_json::json;
 use std::{fs, path::Path};
@@ -50,11 +50,65 @@ type State = {title?: Wish<string,"home","title">};
 export const Page = pattern((s: PatternState<State>) => ({message: s.title ?? "Unavailable"}));
 "#;
 
+/// A board that keeps a card for each entry.
+const BOARD: &str = r#"
+import {handler, once, pattern, UI, type Default, type InstanceRef, type JSX, type PatternState} from '@commonfabric/pattern-language';
+interface Shown {title: string; copy: string; [UI]: JSX.Element}
+interface Entry {name: string; card?: InstanceRef<Shown>}
+type State = {entries: Default<Entry[], []>};
+"#;
+/// The rule of a card reads the name that the card was created with.
+const WITH_CARD: &str = r#"
+type Inside = {name: string; marks: Default<{text: string}[], []>; copy: Default<string, "none">};
+const mark = handler<{text: string}, Inside>(({text}, s) => {s.marks.push({text});});
+const copy = handler<{text: string}, Inside>(({text}, s) => {s.copy = text;});
+const Card = pattern((s: PatternState<Inside>) => {
+    const count = s.marks.length;
+    const event = count > 0 ? {text: s.name + (count > 1 ? " again" : " marked")} : undefined;
+    const send = copy(s);
+    const sent = once(send, event, count);
+    return {
+        title: s.name, copy: s.copy, mark: mark(s), send, pending: sent.pending,
+        [UI]: <b>{s.copy}</b>
+    };
+});
+const add = handler<{name: string}, State>(({name}, s) => {
+    const card: InstanceRef<Shown> = Card({name});
+    s.entries.push({name, card});
+});
+"#;
+const WITHOUT_CARD: &str = r#"
+const add = handler<{name: string}, State>(({name}, s) => {s.entries.push({name});});
+"#;
+const BOARD_PAGE: &str = r#"
+export const Page = pattern((s: PatternState<State>) => ({
+    add: add(s),
+    entries: s.entries.map(e => ({name: e.name, copy: e.card?.copy ?? "no card"})),
+}));
+"#;
+
 const LIST_ONLY: &str = r#"
 import {handler, pattern, type PatternState, type Default} from '@commonfabric/pattern-language';
 type State = {notes: Default<{text:string}[],[]>};
 const append = handler<{text:string},State>(({text},s) => {s.notes.push({text});});
 export const Profile = pattern((s: PatternState<State>) => ({append: append(s), notes: s.notes.length}));
+"#;
+
+/// A page that keeps the cards it makes, and shows their number.
+const CARDS: &str = r#"
+import {handler, pattern, type Default, type InstanceRef, type JSX, type PatternState, UI} from '@commonfabric/pattern-language';
+interface Bare {text: string}
+interface Shown {text: string; [UI]: JSX.Element}
+type CardInput = {title: Default<string,"a card">; rank: Default<number,1>};
+export const Card = pattern<CardInput,Shown>((s: PatternState<CardInput>) => ({text: s.title, [UI]: <p>{s.rank}</p>}));
+type State = {cards: Default<{piece: InstanceRef<Bare>}[],[]>};
+const make = handler<{},State>((_,s) => {
+    const piece: InstanceRef<Bare> = Card({});
+    s.cards.push({piece});
+});
+export const Profile = pattern((s: PatternState<State>) => ({
+    make: make(s), count: s.cards.length, [UI]: <main>{s.cards.length}</main>
+}));
 "#;
 
 struct Retained {
@@ -194,6 +248,7 @@ async fn assert_closed(s: &Server<'_>, old: &Retained) {
         session_values: vec![],
         owning_row: None,
         dependencies: vec![],
+        statement: vec![],
     });
     socket
         .send(Message::Binary(event.encode().unwrap().into()))
@@ -209,6 +264,10 @@ async fn assert_closed(s: &Server<'_>, old: &Retained) {
 // The random addresses in the envelope can contain the same letters as
 // the title. Check every value the scalar projection actually returned.
 fn assert_title(read: serde_json::Value, expected: &str) {
+    assert_value(&read, &expected.into());
+}
+
+fn assert_value(read: &serde_json::Value, expected: &serde_json::Value) {
     let fields: Vec<_> = read["edits"]
         .as_array()
         .unwrap()
@@ -566,19 +625,32 @@ impl<'a> RootSpace<'a> {
     fn save(&mut self, source: &str) -> serde_json::Value {
         fs::write(self.root.join("main.tsx"), source).unwrap();
         let revision = self.revision.to_string();
-        let reply = self.server.call(
-            1,
-            &[
-                "save",
-                &self.server.address(&self.path),
-                "main.tsx",
-                "--update-lock",
-                "--lock",
-                "profile.lock",
-                "--revision",
-                &revision,
-            ],
-        );
+        let address = self.server.address(&self.path);
+        let mut args: Vec<String> = ["save", &address, "main.tsx", "--update-lock", "--lock"]
+            .into_iter()
+            .chain(["profile.lock", "--revision", &revision])
+            .map(Into::into)
+            .collect();
+        // Nothing continues a name that the source has lost.
+        let reply = loop {
+            let given: Vec<_> = args.iter().map(String::as_str).collect();
+            let output = self.server.command(1, &given).output().unwrap();
+            let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            if output.status.success() {
+                break reply;
+            }
+            let asked = reply["diagnostics"][0]["message"].as_str().unwrap();
+            let Some((_, rest)) = asked.split_once("confirm renames or retirements in ") else {
+                panic!("{reply}")
+            };
+            let (section, rest) = rest.split_once(" (missing ").unwrap();
+            let (missing, _) = rest.split_once(", added ").unwrap();
+            let missing: Vec<String> = serde_json::from_str(missing).unwrap();
+            assert!(!missing.is_empty(), "{reply}");
+            for name in missing {
+                args.extend(["--retire".into(), format!("{section}:{name}")]);
+            }
+        };
         self.revision += 1;
         assert_eq!(reply["revision"], self.revision, "{reply}");
         fs::write(
@@ -844,8 +916,7 @@ fn an_owner_removes_state_that_setup_supplied() {
     home.assert_reads("notes", 1.0);
 }
 
-/// `ROOT` with a title per person. A collection of instances is the only
-/// field of the state that a space shares, so the title cannot be in it.
+/// `ROOT` with a title per person, so that its space shares no field.
 fn personal() -> String {
     let (before, rest) = ROOT.split_once("title: Confidential<").unwrap();
     let (_, after) = rest.split_once("]>").unwrap();
@@ -907,12 +978,100 @@ fn an_owner_removes_a_collection_of_instances_that_setup_made() {
     home.assert_reads("notes", 1.0);
 }
 
+/// Sets up a home whose space shares a collection of instances and other
+/// state, which one relation declares.
+fn a_home_starts_with_a_collection_beside(source: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let mut home = RootSpace::home(root, &cli, &with_pieces(source));
+    home.assert_reads("title", "empty");
+    home.server.call(1, &["call", &home.export("update"), "{}"]);
+    home.assert_reads("title", "Ada");
+    let marked = source
+        .replace(
+            "type State = {",
+            "type State = {mark: Default<string,\"unmarked\">; ",
+        )
+        .replace("title: s.title,", "title: s.title, mark: s.mark,");
+    home.save(&with_pieces(&marked));
+    home.assert_reads("mark", "unmarked");
+    let home = home.restart(&cli);
+    home.assert_reads("title", "Ada");
+    home.assert_reads("mark", "unmarked");
+}
+
+#[test]
+fn a_home_starts_with_a_collection_beside_a_public_title() {
+    a_home_starts_with_a_collection_beside(&public());
+}
+
+#[test]
+fn a_home_starts_with_a_collection_beside_a_title_with_a_policy() {
+    a_home_starts_with_a_collection_beside(ROOT);
+}
+
+#[test]
+fn a_home_starts_with_a_collection_beside_its_bound_owner() {
+    a_home_starts_with_a_collection_beside(&owned());
+}
+
+#[test]
+fn a_home_starts_with_a_collection_beside_a_list_and_a_title() {
+    a_home_starts_with_a_collection_beside(&listed(&public()));
+}
+
+#[test]
+fn a_home_starts_with_a_collection_beside_a_list_and_personal_state() {
+    a_home_starts_with_a_collection_beside(&listed(&personal()));
+}
+
+/// The refusal comes before setup makes the home, so another root can be set
+/// up afterwards.
+#[test]
+fn setup_names_a_collection_of_instances_that_a_root_cannot_have() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let server = Server::start(root, &cli);
+    let one = with_pieces(&personal());
+    let several = one
+        .replace(
+            "pieces: Members<Piece>;",
+            "pieces: Members<Piece>; spares: Members<Piece>;",
+        )
+        .replace(
+            "pieces: s.pieces",
+            "spares: s.spares.map(p => ({name: p.name})), pieces: s.pieces",
+        );
+    let scoped = one.replace("Members<Piece>;", "PerUser<Members<Piece>>;");
+    let setup = ["home", "setup", "main.tsx"];
+    for (source, reason) in [
+        (
+            &several,
+            "the same state has another collection of instances",
+        ),
+        (&scoped, "the space does not share it"),
+    ] {
+        fs::write(root.join("main.tsx"), source).unwrap();
+        let output = server.command(1, &setup).output().unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let message = reply["message"].as_str().unwrap();
+        assert!(
+            message.contains(&format!("entry#Profile.pieces: {reason}")),
+            "{reply}"
+        );
+        assert!(!output.status.success());
+    }
+    fs::write(root.join("main.tsx"), one).unwrap();
+    assert_eq!(server.call(1, &setup)["status"], "committed");
+}
+
 #[test]
 fn a_followed_release_adds_a_list_to_a_home() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let cli = setup(root);
-    // A release that changes a relation is refused under `ROOT`'s policy.
     let source = personal();
     let mut home = RootSpace::home(root, &cli, &source);
     home.server.call(1, &["call", &home.export("update"), "{}"]);
@@ -1391,6 +1550,7 @@ fn merge_release(delegated: bool) {
 fn writer_changes_follow_the_installers_auto_or_review_decision() {
     use commonfabric_core_exec::space_instance::{SpaceInstance, following::release_links};
     use commonfabric_core_server::directory::Directory;
+    use commonfabric_core_store::space::writer_audit::{WriterChanges, WriterGrant};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let cli = setup(root);
@@ -1467,7 +1627,11 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
     // Neither following space is resident when A publishes the successor.
     let s = Server::start(root, &cli);
     let source = s.address(source);
-    fs::write(file, code.replace("Append", "Post")).unwrap();
+    fs::write(
+        file,
+        code.replace("Append", "Post").replace("append", "post"),
+    )
+    .unwrap();
     let next = s.call(
         1,
         &[
@@ -1477,6 +1641,10 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
             "--lock",
             "lock",
             "--update-lock",
+            "--retire",
+            "handlers:entry#append",
+            "--retire",
+            "derivedSites:entry#append/row-create:items",
             "--revision",
             "1",
         ],
@@ -1510,6 +1678,27 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
         let approval = core.save_approval(author, saved).unwrap().unwrap();
         assert_eq!(approval.revision, 2);
         assert_eq!(hex::encode(approval.prior.unwrap()), first["plan_hash"]);
+        let WriterChanges::V1(edits) = &approval.changes;
+        let [edit] = edits.as_slice() else {
+            panic!("{edits:?}")
+        };
+        let [
+            WriterGrant::Paired {
+                handler: old,
+                action,
+                ..
+            },
+        ] = edit.before.as_slice()
+        else {
+            panic!("{edit:?}")
+        };
+        assert_eq!(action, "Append");
+        assert!(
+            matches!(edit.after.as_slice(),
+                [WriterGrant::Paired {handler, action, ..}] if handler != old && action == "Post"
+            ),
+            "{edit:?}"
+        );
         approval.changes
     };
     for ((space, _), manual) in [(&auto, false), (&review, true)] {
@@ -1578,6 +1767,120 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
                 .any(|link| link.record == admission.record && link.owner_applied == Some(manual))
         );
     }
+}
+
+/// Waits until a view shows `text`.
+async fn until_shown(
+    s: &Server<'_>,
+    (space, instance, view): ([u8; 32], [u8; 32], u32),
+    text: &str,
+) {
+    let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let shows = |bytes: &[u8]| bytes.windows(text.len()).any(|part| part == text);
+    let tab = socket::authenticate_url(format!("{}/ws", s.origin), 1).await;
+    let (mut tab, first) =
+        socket::subscription(tab, space.to_vec(), instance.to_vec(), false, view).await;
+    let mut shown = shows(&ServerMessage::First(first).encode().unwrap());
+    while !shown {
+        let update = tokio::time::timeout(std::time::Duration::from_secs(20), tab.next());
+        match update.await.expect("The view did not change") {
+            Some(Ok(Message::Binary(bytes))) => shown = shows(&bytes),
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The instances that a handler created keep the version that they have
+/// (LIFE-15). The space holds that version with the release that brought it.
+#[tokio::test]
+async fn a_followed_release_keeps_a_card_whose_pattern_it_lacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let file = root.join("main.tsx");
+    fs::write(&file, format!("{BOARD}{WITH_CARD}{BOARD_PAGE}")).unwrap();
+    let s = Server::start(root, &cli);
+    let catalog = s.call(1, &["create"]);
+    let source = catalog["address"].as_str().unwrap();
+    let first = s.call(1, &["save", source, "main.tsx", "--first"]);
+    let lineage = first["lineage"].as_str().unwrap();
+    let lock = first["lock"].as_str().unwrap();
+    fs::write(root.join("lock"), lock).unwrap();
+    s.call(1, &["publish", source, lineage, "--audience", "everyone"]);
+
+    let space = s.call(1, &["create"])["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let follow = ["follow", &space, lineage, "--source", source, "--publisher"];
+    let settings = ["--mode", "auto", "--hold-ms", "0"];
+    s.call(1, &[&follow[..], &[&did(1)], &settings].concat());
+    s.wake(source, lineage, &json!({"current":1}));
+    let app = s.call(1, &["instantiate", &space, lineage]);
+    let app = app["instance"].as_str().unwrap();
+    s.call(1, &["call", &format!("{app}/add"), r#"{"name":"one"}"#]);
+
+    // The server that runs keeps the file locked for writing.
+    let path = database(root, &space);
+    let db =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let card: [u8; 32] = db
+        .query_row("SELECT id FROM linked_instances", [], |row| row.get(0))
+        .unwrap();
+    drop(db);
+    let id = space.rsplit('/').next().unwrap();
+    let id = id
+        .parse::<commonfabric_core_identity::MlDsa65Did>()
+        .unwrap();
+    let view = PlanLock::parse(lock).unwrap().views.active["entry#Card.copy"];
+    let copy = (id.digest(), card, view);
+    let mark = format!("{space}/cfrow1:{}/mark", hex::encode(card));
+    s.call(1, &["call", &mark, r#"{"text":"first"}"#]);
+    until_shown(&s, copy, "one marked").await;
+    let entries = |s: &Server<'_>| {
+        let read = s.call(1, &["read", &s.address(&format!("{app}/entries"))]);
+        read["edits"].to_string()
+    };
+    let shown = entries(&s);
+    assert!(shown.contains("one marked"), "{shown}");
+
+    fs::write(&file, format!("{BOARD}{WITHOUT_CARD}{BOARD_PAGE}")).unwrap();
+    let save = [
+        "save",
+        source,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+    ];
+    s.call(1, &[&save[..], &["--revision", "1"]].concat());
+    s.call(1, &["publish", source, lineage, "--base", "1"]);
+    s.wake(source, lineage, &json!({"current":1}));
+    let shown = entries(&s);
+    assert!(shown.contains("one marked"), "{shown}");
+    s.call(1, &["call", &mark, r#"{"text":"second"}"#]);
+    until_shown(&s, copy, "one again").await;
+
+    drop(s);
+    let s = Server::start(root, &cli);
+    let shown = entries(&s);
+    assert!(shown.contains("one again"), "{shown}");
+    s.call(1, &["call", &s.address(&mark), r#"{"text":"third"}"#]);
+    s.call(
+        1,
+        &[
+            "call",
+            &s.address(&format!("{app}/add")),
+            r#"{"name":"two"}"#,
+        ],
+    );
+    let shown = entries(&s);
+    assert!(
+        shown.contains("one again") && shown.contains("no card"),
+        "{shown}"
+    );
 }
 
 // The store can contain a verified predecessor whose child identifies a
@@ -1815,4 +2118,107 @@ export const Child = pattern((s:PatternState<State>) => ({
             .contains(third["plan_hash"].as_str().unwrap()),
         "{merged}"
     );
+}
+
+/// Checks the number on a page of [`CARDS`], and reads each card at its own
+/// address: a list that a root page exports cannot be read with fields of its
+/// cards.
+fn assert_cards(space: &RootSpace, expected: usize) {
+    let count = space.server.call(1, &["read", &space.export("count")]);
+    assert_value(&count, &serde_json::json!(expected as f64));
+    let page = count["address"].as_str().unwrap();
+    let page = page.strip_suffix("/count").unwrap();
+    let home = space.server.address(&space.path);
+    let listed = space.server.call(1, &["instances", &home]);
+    let cards: Vec<_> = listed["edits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|edit| edit["op"] == "place" && edit["address"] != page)
+        .map(|edit| format!("{}/text", edit["address"].as_str().unwrap()))
+        .collect();
+    assert_eq!(cards.len(), expected, "{listed}");
+    for card in cards {
+        assert_title(space.server.call(1, &["read", &card]), "a card");
+    }
+}
+
+fn make(space: &RootSpace) {
+    space.server.call(1, &["call", &space.export("make"), "{}"]);
+}
+
+/// A release moves the page and not the cards that it made (LIFE-15).
+#[test]
+fn a_card_that_a_page_made_stays_a_card_after_a_release() {
+    let release = CARDS.replace("<main>", "<main>Cards: ");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let mut space = RootSpace::bound(root, &cli, CARDS, "{}");
+    // With six cards, one is likely to have a lower ID than the page.
+    for _ in 0..6 {
+        make(&space);
+    }
+    assert_cards(&space, 6);
+    space.follow_release(&release);
+    assert_cards(&space, 6);
+    make(&space);
+    let space = space.restart(&cli);
+    assert_cards(&space, 7);
+}
+
+/// A page can make no other card after a release that adds a field to them or
+/// changes the type of one. The owner then stops following and saves the released
+/// source, the one from before the release, or the released one with another name
+/// for the card's pattern.
+#[test]
+fn an_owner_makes_cards_again_after_a_release_changed_them() {
+    let added = CARDS.replace(
+        "type CardInput = {",
+        "type CardInput = {tone: Default<string,\"calm\">; ",
+    );
+    let retyped = CARDS.replace("rank: Default<number,1>", "rank: Default<string,\"low\">");
+    let renamed = retyped
+        .replace("const Card =", "const Ticket =")
+        .replace("= Card({})", "= Ticket({})");
+    assert_ne!(renamed, retyped);
+    for (release, own) in [
+        (&added, None),
+        (&retyped, Some(CARDS)),
+        (&retyped, Some(&*renamed)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cli = setup(root);
+        let mut space = RootSpace::bound(root, &cli, CARDS, "{}");
+        // With several cards, one is likely to have a lower ID than the page.
+        for _ in 0..3 {
+            make(&space);
+        }
+        assert_cards(&space, 3);
+
+        space.follow_release(release);
+        let press = ["call", &space.export("make"), "{}"];
+        let refused = space.server.command(1, &press).output().unwrap();
+        let refused: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+        assert_eq!(refused["class"], "unsupported", "{refused}");
+        assert_cards(&space, 3);
+
+        // The space holds the released source and its lock.
+        let home = space.server.address(&space.path);
+        let page = space.server.call(1, &["resolve", &format!("{home}/~root")]);
+        let plan = page["target"]["plan_hash"].as_str().unwrap();
+        let released = space.server.call(1, &["source", &home, plan]);
+        assert_eq!(released["revision"], space.revision);
+        let lock = released["lock"].as_str().unwrap();
+        fs::write(root.join("profile.lock"), lock).unwrap();
+        let released = released["modules"]["main.tsx"].as_str().unwrap();
+        assert_eq!(released, release);
+
+        space.save(own.unwrap_or(released));
+        make(&space);
+        assert_cards(&space, 4);
+        let space = space.restart(&cli);
+        assert_cards(&space, 4);
+    }
 }

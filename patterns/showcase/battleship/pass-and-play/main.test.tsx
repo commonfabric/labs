@@ -313,7 +313,7 @@ export const guards =
     return [
       guest.sends(game.playerReady, {}).refused("not-found"),
       reader.lacks(button("A1")),
-      reader.sends(game.playerReady, {}).refused("policy"),
+      reader.sends(game.playerReady, {}).refused("role"),
       owner.sends(game.fireShot, { row: 9, col: 0 }),
       owner.sees(game.currentTurn, 1),
       owner.presses(button("I'm Player 1 - Ready!")),
@@ -327,11 +327,12 @@ export const guards =
       owner.sees(game.shots1, (shots) => shots[0][0] === "empty"),
       owner.sees(game.currentTurn, 2),
       reader.sees(game.awaitingPass, true),
-      reader.sends(game.passDevice, {}).refused("policy"),
+      reader.sends(game.passDevice, {}).refused("role"),
       owner.presses(button("Pass to Player 2")),
       owner.presses(button("I'm Player 2 - Ready!")),
       reader.lacks(button("Pass to Player 2")),
-      reader.sends(game.fireShot, { row: 0, col: 0 }).refused("policy"),
+      reader.sends(game.fireShot, { row: 0, col: 0 }).refused("role"),
+      owner.sees(button("A1").all["data-pending-text"], ["Target: A1"]),
       owner.presses(button("A1")),
       owner.presses(button("Pass to Player 1")),
       owner.presses(button("I'm Player 1 - Ready!")),
@@ -339,9 +340,32 @@ export const guards =
       owner.sees(game.currentTurn, 1),
       owner.sees(game.awaitingPass, false),
       reader.sees(game.viewingAs, 1),
-      reader.sends(game.resetGame, {}).refused("policy"),
+      reader.sends(game.resetGame, {}).refused("role"),
       owner.presses(button("Reset Game")),
       owner.sees(game.viewingAs, undefined),
       owner.lacks(button("A10")),
+    ];
+  });
+
+export const suppliedBoard =
+  test("reset clears custom shots on a supplied board", (t) => {
+    const owner = t.owner("Ada");
+    const game = Battleship({
+      squares: [{
+        row: 0,
+        col: 0,
+        label: "A1",
+        first: "Carrier",
+        second: "",
+        shot1: "empty",
+        shot2: "unknown",
+      }],
+    });
+    return [
+      owner.sees(game.shots2, (shots) => shots[0][0] === "unknown"),
+      owner.sends(game.resetGame, {}),
+      owner.sees(game.shots2, (shots) => shots[0][0] === "empty"),
+      owner.sends(game.resetGame, {}),
+      owner.sees(game.shots2, (shots) => shots[0][0] === "empty"),
     ];
   });

@@ -1,9 +1,63 @@
 //! Stable mount identities and ordered-list changes.
 
+use std::cell::RefCell;
+
+use commonfabric_core_ir::identity::content_hash;
+
 use super::*;
+
+/// The hashes of the texts that the person entered in the text fields of a page.
+/// A field is often given back what it has sent, and that text is still the
+/// person's own.
+pub(crate) type Typed = Rc<RefCell<crate::Seen<[u8; 32]>>>;
+
+/// What a text field was given since it was created.
+#[derive(Clone)]
+pub(crate) struct Given {
+    pub hole: HoleId,
+    /// The labels of all these values, and whether each one labels some text.
+    pub labels: Vec<(TimedLabel, bool)>,
+    /// Every value was empty or a text that the person had entered.
+    pub entered: bool,
+}
+
+impl Given {
+    fn add(&mut self, mut value: &Datum, typed: &Typed) {
+        loop {
+            let text = match &*value.value {
+                Value::Text(text) => !text.index_key().is_empty(),
+                _ => false,
+            };
+            let entry = (value.label.clone(), text);
+            if !self.labels.contains(&entry) {
+                self.labels.push(entry);
+            }
+            match &*value.value {
+                Value::Some(inner) => value = inner,
+                Value::Text(shown) => {
+                    self.entered &= !text || typed.borrow().contains(&text_hash(shown));
+                    return;
+                }
+                Value::Undefined => return,
+                _ => {
+                    self.entered = false;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Nobody can write another text with this hash, so a text that has it is the
+/// one that the person entered.
+pub(crate) fn text_hash(text: &Text) -> [u8; 32] {
+    content_hash(text.index_key())
+}
 
 #[derive(Clone)]
 pub(crate) struct Mounted {
+    /// Two successive arms can have the same implicit address, row and template.
+    pub arm: Option<Rc<()>>,
     pub instance: InstanceRef,
     pub plan: PlanHash,
     pub template: TemplateId,
@@ -12,10 +66,53 @@ pub(crate) struct Mounted {
     pub(super) leaf_cost: usize,
     regions: Vec<(Option<u32>, Option<Mounted>)>,
     pub(super) lists: Vec<Vec<(Id, Mounted)>>,
+    reasons: Vec<Option<UnavailableReason>>,
     slots: Vec<Slot>,
+    condition: Option<TimedLabel>,
+    retained: Box<[TimedLabel]>,
+    given: Vec<Given>,
 }
 
 impl Mounted {
+    /// A root can appear or disappear while a press waits in another view.
+    pub(crate) fn root_changed(new: Option<&Self>, old: Option<&Self>) -> bool {
+        match (new, old) {
+            (Some(new), Some(old)) => new.changed(old),
+            (None, None) => false,
+            _ => true,
+        }
+    }
+
+    /// Compares the inputs to a gesture, including labels on shared values
+    /// and rows that supply arguments without supplying a visible hole.
+    pub(crate) fn changed(&self, old: &Self) -> bool {
+        if std::ptr::eq(self, old) {
+            return false;
+        }
+        self.instance != old.instance
+            || self.plan != old.plan
+            || self.template != old.template
+            || self.row.as_ref().map(|r| (r.id, &r.record))
+                != old.row.as_ref().map(|r| (r.id, &r.record))
+            || self.holes != old.holes
+            || self.condition != old.condition
+            || self.retained != old.retained
+            || self
+                .regions
+                .iter()
+                .map(|r| (r.0, r.1.is_some()))
+                .ne(old.regions.iter().map(|r| (r.0, r.1.is_some())))
+            || self
+                .lists
+                .iter()
+                .map(Vec::len)
+                .ne(old.lists.iter().map(Vec::len))
+            || self
+                .children()
+                .zip(old.children())
+                .any(|(a, b)| a.changed(b))
+    }
+
     pub fn rekey(&mut self, from: Id, to: Id, changes: &mut Vec<Change>) {
         if from == to {
             return;
@@ -77,6 +174,49 @@ impl Mounted {
         }
     }
 
+    /// Adds the templates from this one down to `instance`, or none if this one
+    /// does not contain it.
+    pub fn trail<'a>(&'a self, instance: &InstanceRef, trail: &mut Vec<&'a Self>) -> bool {
+        trail.push(self);
+        if self.instance == *instance || self.children().any(|c| c.trail(instance, trail)) {
+            return true;
+        }
+        trail.pop();
+        false
+    }
+
+    /// The labels of the row and condition that make this template visible,
+    /// including those of confirmed ancestors retained during prediction.
+    pub fn presence(&self) -> impl Iterator<Item = &TimedLabel> {
+        let row = self.row.as_ref().map(|row| &row.record.label);
+        self.condition.iter().chain(row).chain(&self.retained)
+    }
+
+    pub fn shown(&self, hole: HoleId) -> Option<&Datum> {
+        self.holes.get(&hole)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Datum> {
+        self.holes.values()
+    }
+
+    pub fn region(&self, index: usize) -> Option<&Self> {
+        self.regions.get(index)?.1.as_ref()
+    }
+
+    pub fn items(&self, list: usize) -> impl Iterator<Item = &Self> {
+        self.lists
+            .get(list)
+            .into_iter()
+            .flatten()
+            .map(|(_, item)| item)
+    }
+
+    /// What a text field was given, if a hole fills it.
+    pub fn given(&self, hole: HoleId) -> Option<&Given> {
+        self.given.iter().find(|given| given.hole == hole)
+    }
+
     pub fn find(&self, instance: &InstanceRef) -> Option<&Self> {
         if &self.instance == instance {
             return Some(self);
@@ -94,6 +234,7 @@ impl Mounted {
 pub(crate) struct Renderer {
     next_id: u32,
     registered: PlanKeys<(PlanHash, TemplateId)>,
+    pub typed: Typed,
 }
 
 impl Renderer {
@@ -104,11 +245,12 @@ impl Renderer {
 
     pub fn diff(
         &mut self,
+        subscription: u32,
         current: &mut Option<Mounted>,
         scene: Scene,
         batch: &mut RenderBatch,
     ) -> Result<(), Refusal> {
-        *current = self.render(current.as_ref(), scene, batch)?;
+        *current = self.render(subscription, current.as_ref(), scene, batch)?;
         Ok(())
     }
 
@@ -116,6 +258,7 @@ impl Renderer {
     /// published tree for event routing and rollback.
     pub(crate) fn render(
         &mut self,
+        subscription: u32,
         mut previous: Option<&Mounted>,
         scene: Scene,
         batch: &mut RenderBatch,
@@ -143,7 +286,7 @@ impl Renderer {
         let Some(node) = root else { return Ok(None) };
         let instance = match previous {
             Some(mount) => mount.instance.clone(),
-            None => self.mount(plan, node.template, Parent::Root, batch)?,
+            None => self.mount(plan, node.template, Parent::Root(subscription), batch)?,
         };
         self.update(plan, instance, previous, node, batch).map(Some)
     }
@@ -206,6 +349,7 @@ impl Renderer {
                 }
             }
         }
+        let given = self.given(previous, &node);
         let mut regions = Vec::with_capacity(node.regions.len());
         for (index, (arm, node)) in node.regions.into_iter().enumerate() {
             let region = index as u32;
@@ -247,8 +391,19 @@ impl Renderer {
                     batch,
                 )?,
             );
+            let reason = node.reasons[index];
+            if previous.and_then(|old| old.reasons[index]) != reason {
+                batch.changes.push(Change::ListReason { list, reason });
+            }
         }
+        let arm = match instance {
+            InstanceRef::Region(..) => {
+                Some(previous.and_then(|old| old.arm.clone()).unwrap_or_default())
+            }
+            InstanceRef::Explicit(_) => None,
+        };
         Ok(Mounted {
+            arm,
             instance,
             plan,
             template: node.template,
@@ -257,8 +412,31 @@ impl Renderer {
             leaf_cost: node.leaf_cost,
             regions,
             lists,
+            reasons: node.reasons,
             slots: node.slots,
+            condition: node.condition,
+            retained: node.retained,
+            given,
         })
+    }
+
+    /// Adds the present values of the text fields to what they were given before.
+    fn given(&self, previous: Option<&Mounted>, node: &Node) -> Vec<Given> {
+        let given = node.texts.iter().map(|&hole| {
+            let old = previous.and_then(|old| old.given(hole));
+            let mut given = old.cloned().unwrap_or_else(|| Given {
+                hole,
+                labels: Vec::new(),
+                entered: true,
+            });
+            if let Some(value) = node.holes.get(&hole)
+                && (old.is_none() || previous.and_then(|old| old.shown(hole)) != Some(value))
+            {
+                given.add(value, &self.typed);
+            }
+            given
+        });
+        given.collect()
     }
 
     fn list(

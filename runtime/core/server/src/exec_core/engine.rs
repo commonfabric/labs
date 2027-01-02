@@ -662,12 +662,15 @@ impl ExecSpaceCore {
     }
 
     /// Promotes a relation once on the read that needs its complete contents.
-    /// An index-only demand leaves the relation in the durable index.
+    /// An index-only demand leaves the relation in the durable index. Of the
+    /// relations that its rows can reference, the ones that `scans` accepts are
+    /// loaded with it, because several can load at the same time.
     pub(crate) fn directory_root(
         &mut self,
         store: &Store,
         plan: &ExecutablePlan,
         relation: RelationId,
+        scans: impl Fn(RelationId) -> bool,
         at: &image::Positions,
     ) -> HostResult<(image::Root, commonfabric_core_store::binding::Work)> {
         // Administrative commits and source replacement have no row report.
@@ -685,12 +688,15 @@ impl ExecSpaceCore {
         let image = self.image.as_mut().ok_or("Missing directory image")?;
         let mut work = commonfabric_core_store::binding::Work::default();
         if image.sequenced().relation(key(plan, relation)).is_none() {
+            let mut relations = [relation].into();
+            demand::include_targets(plan, &mut relations);
+            relations.retain(|&r| r == relation || scans(r));
             work = world::promote_counted(
                 &self.bindings.publication.dependencies,
                 image,
                 store,
                 plan,
-                [relation].into(),
+                relations,
             )?;
             self.bindings.publish(image.sequenced());
         }
@@ -714,6 +720,7 @@ impl ExecSpaceCore {
             let record = store
                 .read(|s| commonfabric_core_store::log::read_batch(s, head.generation, batch))?
                 .ok_or("Missing external batch")?;
+            changed.extend(record.space_row_keys()?);
             changed.extend(
                 record
                     .prior_rows
@@ -737,7 +744,9 @@ impl ExecSpaceCore {
                 image.publish_durable();
             }
         }
-        self.bindings.root = Some(image.sequenced().clone());
+        let changed: Vec<_> = changed.into_iter().collect();
+        self.bindings
+            .advance_root(image.sequenced(), head.batch, &changed);
         Ok(Some(BatchReport {
             durable: commonfabric_core_store::sequencer::SpacePositions {
                 generation: head.generation,
@@ -749,7 +758,9 @@ impl ExecSpaceCore {
                     .map(|(&id, &position)| (id, position))
                     .collect(),
             },
-            changed: changed.into_iter().collect(),
+            // The records do not tell which rows were made or removed.
+            reshaped: changed.iter().map(|&(relation, _)| relation).collect(),
+            changed,
             ..Default::default()
         }))
     }
@@ -758,6 +769,7 @@ impl ExecSpaceCore {
     pub(crate) fn directory_committed(
         &mut self,
         store: &Store,
+        labels: &LabelStore,
         report: &BatchReport,
     ) -> HostResult<()> {
         self.bindings.pages.advance(report);
@@ -767,7 +779,6 @@ impl ExecSpaceCore {
             // Plane writers can advance the durable head outside row admission.
             return self.open_directory(store, self.bindings.roots.space);
         }
-        let labels = LabelStore::open(store)?;
         self.bindings.publication.position = labels.position();
         self.bindings.publication.reconcile_instances(store)?;
         if report.changed.is_empty()
@@ -792,22 +803,23 @@ impl ExecSpaceCore {
         let state = &mut self.bindings.publication;
         state.changed(image.sequenced(), &report.changed);
 
-        for &(key, _) in &report.changed {
-            self.bindings.revisions.insert(key, report.durable.batch);
+        self.bindings
+            .advance_root(image.sequenced(), report.durable.batch, &report.changed);
+        self.bindings
+            .revisions
+            .commit(report.durable.batch, &report.changed);
+        for &key in &report.reshaped {
+            self.bindings.reshaped.insert(key, report.durable.batch);
         }
         let space = self.bindings.roots.space;
         if let Some(snapshot) = self.bindings.roots.local.get(&space)
             && let Some(next) =
-                snapshot.advance(space, store, image.sequenced(), &labels, &report.changed)?
+                snapshot.advance(space, store, image.sequenced(), labels, &report.changed)?
         {
             Arc::make_mut(&mut self.bindings.roots.local).insert(space, Arc::new(next));
         } else {
-            self.bindings.publish_roots(
-                store,
-                &labels,
-                image.sequenced(),
-                Some(&report.changed),
-            )?;
+            self.bindings
+                .publish_roots(store, labels, image, Some(&report.changed))?;
         }
         self.bindings.publish(image.sequenced());
         Ok(())
@@ -910,7 +922,7 @@ impl ExecSpaceCore {
         labels: &LabelStore,
         changed: &[Subject],
     ) -> HostResult<()> {
-        let image = self.image.as_ref().ok_or("Missing image")?;
+        let image = self.image.as_mut().ok_or("Missing image")?;
         let state = &mut self.bindings.publication;
         let position = labels.position();
         if position.policy < state.position.policy || position.grants < state.position.grants {
@@ -933,7 +945,7 @@ impl ExecSpaceCore {
         }
         state.position = position;
         self.bindings
-            .publish_roots(store, labels, image.sequenced(), Some(&[]))?;
+            .publish_roots(store, labels, image, Some(&[]))?;
         self.bindings.publication.authority_unavailable = false;
         self.bindings
             .publication
@@ -960,7 +972,7 @@ impl ExecSpaceCore {
             .iter()
             .flat_map(|p| p.demand.values())
         {
-            expiry.include(demand.expiry);
+            expiry.include(demand.next_expiry());
         }
         expiry
     }
@@ -1054,7 +1066,7 @@ impl ExecSpaceCore {
     /// recipients advance through the ordinary incremental release path.
     pub fn row_committed(
         &mut self,
-        resources: SpaceResources,
+        mut resources: SpaceResources,
         report: &BatchReport,
         exports: BTreeMap<Text, PublishedExport>,
     ) -> HostResult<BatchDelivery> {
@@ -1076,7 +1088,6 @@ impl ExecSpaceCore {
         {
             return Err("Noncontiguous row batch".into());
         }
-        let prepare = !exports.is_empty() && !self.bindings.root_required();
         let state = &self.bindings.publication;
         let mut exports_changed = false;
         for (key, next) in &exports {
@@ -1098,9 +1109,52 @@ impl ExecSpaceCore {
             }
         }
         install_report(image, resources.sequencer, report)?;
-        if prepare {
-            self.bindings
-                .prepare_exports(resources.sequencer.store(), image)?;
+        // A directory event can write through an index without loading
+        // the list. The parallel readers of a release have no local worlds.
+        // Give them one image of each complete list that an open page used.
+        if advance && self.bindings.peers.len() > 1 {
+            let store = resources.sequencer.store();
+            let changed = report
+                .changed
+                .iter()
+                .map(|(key, _)| *key)
+                .collect::<BTreeSet<_>>();
+            for relation in changed {
+                if image.sequenced().relation(relation).is_some() {
+                    continue;
+                }
+                let Some(hash) = resources.worlds.activated(relation) else {
+                    continue;
+                };
+                let Some(asset) = self.bindings.assets.installed_plan(hash) else {
+                    continue;
+                };
+                let plan = asset.installed.verified();
+                let mut required = BTreeSet::from([relation.relation]);
+                demand::include_targets(&plan, &mut required);
+                // A viewer's collection covers only that person's partition.
+                // The same restriction applies to referenced collections.
+                if required
+                    .iter()
+                    .any(|id| plan.relations[id].scope != Scope::PerSpace)
+                {
+                    continue;
+                }
+                // A page can run an earlier version of the table's plan.
+                if store.read(|s| {
+                    Ok(required
+                        .iter()
+                        .all(|&id| s.follows(key(&plan, id), &plan.relations[&id])))
+                })? {
+                    world::promote(
+                        &self.bindings.publication.dependencies,
+                        image,
+                        store,
+                        &plan,
+                        required,
+                    )?;
+                }
+            }
         }
         if !exports.is_empty() {
             let state = &mut self.bindings.publication;
@@ -1121,21 +1175,29 @@ impl ExecSpaceCore {
                 .mark_changed(report.changed.iter().copied());
             resources.worlds.committed(report);
         }
-        self.bindings.root = Some(image.sequenced().clone());
-        self.bindings.release_batch(
-            resources,
-            &[],
-            BatchReport {
-                durable: head.clone(),
-                changed: if advance {
-                    report.changed.clone()
-                } else {
-                    Vec::new()
-                },
-                ..Default::default()
+        let report = BatchReport {
+            durable: head.clone(),
+            parts: if advance {
+                report.parts.clone()
+            } else {
+                Default::default()
             },
-            exports_changed,
-        )
+            changed: if advance {
+                report.changed.clone()
+            } else {
+                Vec::new()
+            },
+            reshaped: if advance {
+                report.reshaped.clone()
+            } else {
+                BTreeSet::new()
+            },
+            ..Default::default()
+        };
+        self.bindings
+            .stage_release(&mut resources, image, &report)?;
+        self.bindings
+            .release_batch(resources, &[], report, exports_changed)
     }
 }
 

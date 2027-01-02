@@ -1,7 +1,11 @@
 /** Carries independently authenticated browser sessions over shared WebSockets. */
 
-import type { Bytes } from "../protocol/binary.ts";
-import { routeFrame } from "../protocol/codec.ts";
+import {
+  type Bytes,
+  FrameReader,
+  MAX_FRAME_BYTES,
+} from "../protocol/binary.ts";
+import { hasRoute, isEditorMessage, routeFrame } from "../protocol/codec.ts";
 import {
   decodeControl,
   encodeControl,
@@ -9,6 +13,46 @@ import {
   type Welcome,
 } from "../protocol/session.ts";
 import { decodeFailure, encodeFailure } from "../trusted/interaction.ts";
+import { signingQueue } from "./signing-queue.ts";
+
+const deflateProtocol = "cf-row-v1.deflate";
+
+/** Offers independent compression when the browser can expand a delivery. */
+function connectSocket(url: string) {
+  return new WebSocket(
+    url,
+    typeof DecompressionStream === "undefined"
+      ? "cf-row-v1"
+      : [deflateProtocol, "cf-row-v1"],
+  );
+}
+
+/** Expands one zlib stream into exactly one bounded CRAB delivery. */
+async function expand(bytes: Bytes): Promise<Bytes> {
+  const size = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    .getUint32(1, true);
+  if (size > MAX_FRAME_BYTES || size <= bytes.length) {
+    throw new RangeError("Invalid delivery size");
+  }
+  const frame = new Uint8Array(size);
+  const chunks = new Blob([bytes.subarray(5)]).stream().pipeThrough(
+    new DecompressionStream("deflate"),
+  );
+  let offset = 0;
+  await chunks.pipeTo(
+    new WritableStream({
+      write(chunk) {
+        frame.set(chunk, offset);
+        offset += chunk.length;
+      },
+    }),
+  );
+  const tag = new FrameReader(frame).u8();
+  if (offset !== size || (tag !== 4 && tag !== 5)) {
+    throw new TypeError("Invalid compressed delivery");
+  }
+  return frame;
+}
 
 /**
  * The deployment's key that a connection's first `welcome` carried, once a
@@ -49,6 +93,22 @@ export function rememberServerKey(
   }
 }
 
+/**
+ * Returns when the message that `socket` is delivering arrived, on the page's
+ * clock. A prepared connection or a compressed reply can delay delivery.
+ */
+export function arrivedAt(socket: WebSocket) {
+  return socket instanceof Channel && socket.arrived !== undefined
+    ? socket.arrived
+    : performance.now();
+}
+
+/**
+ * How long a prepared connection waits for its session. The server gives a
+ * proof 30 seconds and bounds the handshakes that wait for one.
+ */
+const PREPARED_LIMIT_MS = 10_000;
+
 /** Shares a deployment's ordered connections between independently proved
  * sessions (CONN-24). Each caller receives a binary socket with its own
  * challenge, renewal, close event and single-session row stream.
@@ -57,11 +117,28 @@ export class SessionSockets {
   readonly #wires = new Set<Wire>();
   readonly #waiting = new Set<Channel>();
   readonly #connect: (url: string) => WebSocket;
+  #prepared?: { channel: Channel; limit: ReturnType<typeof setTimeout> };
   #closed = false;
 
   /** Constructs an instance scoped to one deployment identity. */
-  constructor(connect = (url: string) => new WebSocket(url, "cf-row-v1")) {
+  constructor(connect = connectSocket) {
     this.#connect = connect;
+  }
+
+  /**
+   * Connects to `url` before anything has verified the deployment there. The
+   * next `open()` of a device session at that address takes the connection,
+   * and any other `open()` closes it. Until a session listens, what the
+   * server sends is held unread, so the server gets no proof.
+   */
+  prepare(url: URL) {
+    if (this.#closed || this.#prepared) return;
+    const channel = new Channel(url.href, false, true);
+    this.#start(channel);
+    this.#prepared = {
+      channel,
+      limit: setTimeout(() => this.#takePrepared()?.close(), PREPARED_LIMIT_MS),
+    };
   }
 
   /** Opens a session. A principal login starts on a fresh connection and
@@ -69,18 +146,46 @@ export class SessionSockets {
    */
   open(url: URL, keepAlive = false): WebSocket {
     if (this.#closed) throw new Error("Session sockets closed");
+    const prepared = this.#takePrepared();
+    if (
+      prepared?.usable && !keepAlive && prepared.url === url.href
+    ) return prepared;
+    prepared?.close();
     const channel = new Channel(url.href, keepAlive);
-    this.#waiting.add(channel);
-    this.#schedule();
+    this.#start(channel);
     return channel;
   }
 
-  /** Ends every session, including pending handshakes. */
+  /** Whether a session is open, or waits for its handshake. */
+  get inUse(): boolean {
+    return [...this.#waiting].some(isLive) ||
+      [...this.#wires].some((wire) => wire.inUse);
+  }
+
+  /**
+   * Ends every session, including pending handshakes. A connection first sends
+   * the messages its sessions are still signing: a page that is being left
+   * sends its last ones and calls this in the same step.
+   */
   close() {
     this.#closed = true;
+    this.#takePrepared();
     for (const channel of this.#waiting) channel.finish();
     this.#waiting.clear();
-    for (const wire of this.#wires) wire.stop();
+    for (const wire of this.#wires) wire.drain();
+  }
+
+  /** Hands over the prepared session, if one waits, and ends its limit. */
+  #takePrepared() {
+    const prepared = this.#prepared;
+    this.#prepared = undefined;
+    clearTimeout(prepared?.limit);
+    return prepared?.channel;
+  }
+
+  #start(channel: Channel) {
+    this.#waiting.add(channel);
+    this.#schedule();
   }
 
   /** Serializes further handshakes and falls back to a fresh socket at capacity. */
@@ -108,6 +213,11 @@ export class SessionSockets {
       wire.open(channel);
     }
   }
+}
+
+/** Whether the caller of a session still uses it. */
+function isLive(channel: Channel) {
+  return channel.readyState < WebSocket.CLOSING;
 }
 
 /** A binary event stream with the property listeners used by the row driver. */
@@ -145,13 +255,25 @@ class Channel extends EventTarget implements WebSocket {
   /** Slot assigned by the authenticated welcome. */
   slot?: number;
 
+  /** When the held message that is being delivered arrived. */
+  arrived?: number;
+
   #wire?: Wire;
+  #held?: { bytes: Bytes; arrived: number }[];
   #message: WebSocket["onmessage"] = null;
   #close: WebSocket["onclose"] = null;
 
-  /** Constructs an instance waiting for a challenge. */
-  constructor(readonly url: string, readonly keepAlive: boolean) {
+  /**
+   * Constructs an instance waiting for a challenge. With `hold`, it keeps
+   * what it receives until the first listener for messages is added.
+   */
+  constructor(
+    readonly url: string,
+    readonly keepAlive: boolean,
+    hold = false,
+  ) {
     super();
+    if (hold) this.#held = [];
   }
 
   /** The queued byte count across all sessions on this connection. */
@@ -195,6 +317,27 @@ class Channel extends EventTarget implements WebSocket {
     if (fn) (this as WebSocket).addEventListener("close", fn);
   }
 
+  /** @inheritDoc */
+  override addEventListener(
+    ...args: Parameters<EventTarget["addEventListener"]>
+  ) {
+    super.addEventListener(...args);
+    if (args[0] !== "message" || !this.#held) return;
+    // As on a new socket, the caller first adds its other listeners.
+    queueMicrotask(() => {
+      const held = this.#held ?? [];
+      this.#held = undefined;
+      for (const { bytes, arrived } of held) {
+        this.receive(bytes, arrived);
+      }
+    });
+  }
+
+  /** Whether neither this session nor its physical socket is closing. */
+  get usable() {
+    return this.readyState < WebSocket.CLOSING && !this.#wire?.closing;
+  }
+
   /** Associates a queued session with its physical transport. */
   attach(wire: Wire) {
     this.#wire = wire;
@@ -226,7 +369,11 @@ class Channel extends EventTarget implements WebSocket {
   }
 
   /** Delivers a complete binary frame unless the caller has closed this session. */
-  receive(bytes: Bytes) {
+  receive(bytes: Bytes, arrived?: number) {
+    if (this.#held) {
+      this.#held.push({ bytes, arrived: arrived ?? performance.now() });
+      return;
+    }
     if (this.readyState === WebSocket.CONNECTING) {
       this.readyState = WebSocket.OPEN;
       const event = new Event("open");
@@ -234,7 +381,9 @@ class Channel extends EventTarget implements WebSocket {
       this.onopen?.(event);
     }
     if (this.readyState === WebSocket.OPEN) {
+      this.arrived = arrived;
       this.dispatchEvent(new MessageEvent("message", { data: bytes.buffer }));
+      this.arrived = undefined;
     }
   }
 
@@ -257,8 +406,16 @@ class Wire {
   #proof = false;
   #next = 0;
   #max = 1;
+  #draining = false;
   #stopped = false;
   #share = true;
+  // A set preserves arrival order and lets a long burst of editor
+  // updates drain without shifting the remaining messages each time.
+  readonly #incoming = new Set<
+    { bytes: Bytes; arrived: number; editor: boolean }
+  >();
+  #incomingBytes = 0;
+  #incomingDeliveries = 0;
 
   /** Constructs an instance on a new physical socket. */
   constructor(
@@ -268,21 +425,41 @@ class Wire {
     this.#socket = socket;
     this.#changed = changed;
     socket.binaryType = "arraybuffer";
-    socket.addEventListener("close", () => this.stop(true));
+    socket.addEventListener("close", () => {
+      if (!this.#incoming.size) this.stop(true);
+    });
     socket.addEventListener("message", ({ data }) => {
-      if (this.#stopped) return;
+      if (this.#stopped || this.#draining) return;
       try {
         if (!(data instanceof ArrayBuffer)) {
           throw new TypeError("Expected binary reply");
         }
-        this.#receive(new Uint8Array(data));
+        const bytes = new Uint8Array(data);
+        if (!this.#incoming.size && bytes[0] !== 0) {
+          this.#receive(bytes);
+          return;
+        }
+        // As in RowClientHost, the page can have more open editors
+        // than view deliveries. All packets count toward the byte limit.
+        const editor = bytes[0] !== 0 && isEditorMessage(bytes[5]);
+        this.#incomingBytes += bytes.length;
+        if (!editor) this.#incomingDeliveries++;
+        if (
+          this.#incomingBytes > 2 * MAX_FRAME_BYTES ||
+          this.#incomingDeliveries > 256
+        ) {
+          this.stop();
+          return;
+        }
+        this.#incoming.add({ bytes, arrived: performance.now(), editor });
+        if (this.#incoming.size === 1) void this.#deliver();
       } catch {
         this.stop();
       }
     });
   }
 
-  /** Socket endpoint verified for this deployment. */
+  /** Address of the physical socket. */
   get url() {
     return this.#socket.url;
   }
@@ -297,10 +474,21 @@ class Wire {
     return !!this.#opening;
   }
 
+  /** Whether this connection carries a session, or opens one. */
+  get inUse() {
+    return !!this.#opening && isLive(this.#opening) ||
+      [...this.#sessions.values()].some(isLive);
+  }
+
+  /** Whether the physical socket is closing or closed. */
+  get closing() {
+    return this.#socket.readyState >= WebSocket.CLOSING;
+  }
+
   /** Whether another session can wait for a slot on this connection. */
   get available() {
     return !this.#stopped && this.#share && this.#next <= 65535 &&
-      this.#socket.readyState < WebSocket.CLOSING &&
+      !this.closing &&
       this.#sessions.size < this.#max && !this.#sessions.get(0)?.keepAlive;
   }
 
@@ -365,10 +553,24 @@ class Wire {
     }
   }
 
+  /**
+   * Stops at once, or after the messages its sessions are still signing. Its
+   * sessions receive nothing more, so no reply makes them sign another.
+   */
+  drain() {
+    this.#draining = true;
+    const signing = [...this.#sessions.values()].flatMap((channel) =>
+      signingQueue(channel)?.pending ?? []
+    );
+    if (signing.length) Promise.all(signing).then(() => this.stop());
+    else this.stop();
+  }
+
   /** Closes all remaining sessions and removes the transport from the pool. */
   stop(disconnected = false) {
     if (this.#stopped) return;
     this.#stopped = true;
+    this.#incoming.clear();
     this.#socket.close();
     const opening = this.#opening;
     // An idle connection can expire between selecting it and the server
@@ -389,7 +591,35 @@ class Wire {
     this.#changed();
   }
 
-  #receive(bytes: Bytes) {
+  /** Keeps later messages and the close event behind an expansion. */
+  async #deliver() {
+    try {
+      for (const message of this.#incoming) {
+        const { bytes, arrived, editor } = message;
+        let frame = bytes;
+        if (bytes[0] === 0) {
+          if (
+            this.#socket.protocol !== deflateProtocol ||
+            bytes.length > MAX_FRAME_BYTES
+          ) {
+            this.stop();
+            return;
+          }
+          frame = await expand(bytes);
+        }
+        if (this.#stopped || this.#draining) return;
+        this.#incomingBytes -= bytes.length;
+        if (!editor) this.#incomingDeliveries--;
+        this.#receive(frame, arrived);
+        this.#incoming.delete(message);
+      }
+      if (this.#socket.readyState === WebSocket.CLOSED) this.stop(true);
+    } catch {
+      this.stop();
+    }
+  }
+
+  #receive(bytes: Bytes, arrived?: number) {
     const tag = bytes[5];
     if (tag >= 13 && tag <= 19) {
       const message = decodeControl(bytes);
@@ -408,19 +638,19 @@ class Wire {
         const retain = message.kind === "closing" && channel.keepAlive &&
           channel.readyState === WebSocket.CLOSING &&
           message.reason === "restart" && message.retryAfterMs === undefined;
-        channel.receive(bytes);
+        channel.receive(bytes, arrived);
         channel.finish();
         this.#idle(retain);
       } else if (message.kind === "renewed") {
-        this.#sessions.get(slot)?.receive(bytes);
+        this.#sessions.get(slot)?.receive(bytes, arrived);
       } else if (!opening) {
         if (this.#max) throw new Error("Unexpected session control");
       } else if (message.kind === "challenge" && !this.#challenged) {
         this.#challenged = true;
-        opening.receive(bytes);
+        opening.receive(bytes, arrived);
       } else if (message.kind === "refused") {
         this.#opening = undefined;
-        opening.receive(bytes);
+        opening.receive(bytes, arrived);
         opening.finish();
         this.#idle();
       } else if (
@@ -433,7 +663,7 @@ class Wire {
         this.#sessions.set(slot, opening);
         opening.slot = slot;
         if (opening.readyState === WebSocket.CLOSING) this.release(opening);
-        else opening.receive(bytes);
+        else opening.receive(bytes, arrived);
         this.#changed();
       } else throw new Error("Invalid session handshake");
       return;
@@ -441,12 +671,12 @@ class Wire {
     if (tag === 43) {
       const failure = decodeFailure(bytes);
       const { session = 0, ...local } = failure;
-      this.#sessions.get(session)?.receive(encodeFailure(local));
+      this.#sessions.get(session)?.receive(encodeFailure(local), arrived);
       return;
     }
     // Unsupported message kinds have no known field list (CONN-6).
-    if (tag > 29 && (tag < 34 || tag > 38)) return;
+    if (!hasRoute(tag)) return;
     const frame = routeFrame(bytes);
-    this.#sessions.get(frame.session)?.receive(frame.bytes);
+    this.#sessions.get(frame.session)?.receive(frame.bytes, arrived);
   }
 }

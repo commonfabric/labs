@@ -136,7 +136,10 @@ export function consumeDeviceLinkFragment(): DeviceLinkFragment {
   // `top` is only meaningful in a browsing context — outside one (tests, SSR)
   // it is undefined, and a bare `top !== self` would then reject everything.
   const top = globalThis.top;
-  if (top && top !== globalThis.self) return { kind: "absent" };
+  if (top && top !== globalThis.self) {
+    entropy?.fill(0);
+    return { kind: "absent" };
+  }
 
   return entropy ? { kind: "entropy", entropy } : { kind: "malformed" };
 }

@@ -78,11 +78,13 @@ async fn submit(
         target: None,
         causes: Default::default(),
         session_values: Default::default(),
+        spare_values: Default::default(),
         created_at: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_millis() as f64,
         owning_row: None,
+        provenance: Default::default(),
         arguments: Default::default(),
         dependencies: vec![],
     };
@@ -285,6 +287,7 @@ async fn exercise() {
         ] {
             event
                 .session_values
+                .fields
                 .insert((row.clone(), FieldId(fields[name])), datum(value));
         }
     })

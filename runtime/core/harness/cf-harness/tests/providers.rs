@@ -107,10 +107,7 @@ fn t_tool_8_a_confidential_read_stops_fetch_at_the_destination_gate() {
     );
     let outcomes = turn(&world, false);
     assert!(request(&world, 1).to_string().contains("order_supplies"));
-    assert_eq!(
-        outcomes[1],
-        json!({"state":"refused","class":"destination"})
-    );
+    assert_eq!(outcomes[1], json!({"state":"refused","class":"label"}));
 }
 
 #[test]
@@ -394,9 +391,6 @@ fn acquired(real: bool) -> (World, TempDir, std::path::PathBuf) {
         label: None,
     });
     world.write_profiles();
-    world.configure(
-        &json!({"command_line":{"surface":"kit","subject":harness_kit::binary::SUBJECT}}),
-    );
     (world, root, installed)
 }
 

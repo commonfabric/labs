@@ -17,10 +17,9 @@ principal as given (LABEL-24). Nothing says what a delegation contains,
 whether a delegated session acts as the principal that issued it, or how a
 lost device stops working. This module says those things.
 
-It names no key type and no signature algorithm. Those are the identity
-library's, and the Contextual Flow Control specification states no model
-of identity or delegation. Every rule here about which principal acts is
-therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
+The [owner’s rulings](08-labels-and-policy.md#ruled-by-the-owner) cover
+the acting principal of a device, a profile and an agent. The remaining
+questions are in [Rulings needed](#rulings-needed).
 
 ## Design
 
@@ -36,8 +35,7 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   [CONN-8](17-connection-and-compatibility.md#opening-a-session) gives
   one: tagged, with the algorithm alone in its protected header and an
   empty unprotected header. A delegation, a revocation, a release
-  statement, an upgrade record, a succession statement, an endorsement of
-  a plan and its revocation, the evidence of a reviewed space verb, and the
+  statement, an upgrade record, the evidence of a reviewed space verb, and the
   evidence of a gesture each carry their statement as the payload. The
   evidence of a reviewed installation and the genesis of a space leave the
   payload out, as the proof of an `open` and the signature of a `welcome`
@@ -91,8 +89,7 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   and a statement that a client submits for recording are in the current
   form alone, and a revocation in the current form revokes a delegation in
   either. A client reads a release statement that a server serves in
-  either form, and verifies it the same way. Where the engine reads a stored succession
-  statement or endorsement in an earlier version of its format, or a replay
+  either form, and verifies it the same way. Where the engine reads a replay
   record that names its signer by a digest of the key's bytes, it refuses
   the record and logs a warning that says so. The signed
   bytes do not name the signer for the signature's
@@ -275,8 +272,21 @@ enum Covered<T> { All, Only(Vec<T>) }
   does not keep a person's root key in storage after the device has its
   delegation. It asks for the root key, from a passkey, a recovery phrase,
   or a key file, when it issues or revokes a delegation, and at no other
-  time. The browser shell issues a 30-day device delegation locally and
-  presents it with the device's first `open` (CONN-8). A saved delegation
+  time. The browser shell makes the device's key in the browser's key
+  store, which signs with the private key and gives it to no script. It
+  issues a 30-day device delegation locally and presents it with the
+  device's first `open` (CONN-8). The delegation covers every space and
+  verb with the `owner` role, and permits no further delegation. In a
+  browser whose key store has no ML-DSA-65, the page stores the key's seed
+  and the delegation lasts at most 7 days, also where a service issues it
+  (IDENT-27). A seed that a page has stored
+  is replaced by a key in the key store, under the same identifier, as
+  soon as the browser can hold it. The page stores a device with a held key
+  under another storage key than one with a seed, and in the same transaction
+  puts a record with an expired link, which belongs to nobody, in the place of
+  the one with the seed. A build that knows only seeds then asks the person to
+  sign in. Where such a build signs in or out, it replaces or removes that
+  record, and the device with the held key is used no more. A saved delegation
   that names no server is discarded, and one for another server is not used:
   the person signs in again. The root key signs
   the delegation and the personal genesis. Only the device opens a
@@ -437,14 +447,15 @@ to enter on a device, and IDENT-10 alone would let them link none.
 - **IDENT-15.** A session with an `acts-for` link carries no evidence of a
   person's gesture. The server refuses an event from it that carries
   evidence, with class `evidence`. It therefore takes no reviewed action:
-  it changes no membership
+  it can neither grant nor revoke a role
   ([SPACE-18](21-spaces-and-membership.md#the-space-instance)), issues no
   invitation that a gesture must review
   ([SHARE-5](23-sharing-and-invitations.md#an-invitation)), deletes no
-  space, and publishes no release
-  ([FOLLOW-4](25-releases-and-following.md#publishing)). It issues no
-  delegation for its issuer and records no revocation for it. Within its
-  scope it may do everything else, which with the `owner` role includes a
+  space. It may deliver a delegation or revocation that the issuer signed,
+  or a release that the publisher signed
+  ([FOLLOW-4](25-releases-and-following.md#publishing)). It cannot sign
+  those statements on their behalf. Within its scope it may take other
+  actions, which with the `owner` role includes a
   save ([LIFE-59](13-lifecycle-and-migration.md)) and a follow
   ([FOLLOW-10](25-releases-and-following.md#following)).
 - **IDENT-16.** Every event of a session with an `acts-for` link records,
@@ -452,14 +463,34 @@ to enter on a device, and IDENT-10 alone would let them link none.
   each delegation in the chain. The record is readable where the event's
   record is, and no policy of a pattern reads it. A label shows the
   difference in one place: a value the delegate wrote lacks the issuer's
-  `AuthoredBy`, and holds `AuthoredFor` where the deployment records it
+  `AuthoredBy`, and holds `AuthoredFor` on fields that declare authorship
   (LABEL-112).
 - **IDENT-17.** A session may narrow itself. When it opens, a client may
   state a scope for the session
   ([CONN-8](17-connection-and-compatibility.md#opening-a-session)), and
-  the server applies it as IDENT-14 applies a link. A session that states
-  a bound on reads is sent nothing above it, and a session whose stated
-  scope the server cannot apply is refused when it opens.
+  the server applies it as IDENT-14 applies a link. A session that
+  states a bound on reads is sent nothing above it, and a session whose
+  stated scope the server cannot apply is refused when it opens. What a
+  space governs because it has no label (D38) is within the bound only
+  where the space's readers are: where everyone may read the space, or
+  the bound names one of its readers or the session's own principal.
+  This covers rows, interfaces, the space's own views and outcomes, and
+  on a page also each instance and each space that the page shows or
+  reads. A value above the bound is treated as one that the viewer may
+  not read: it withholds only itself, and a row whose existence is above
+  the bound is left out. What the session reads through a `reads-for`
+  delegation has the bound of that delegation instead (IDENT-24). An
+  event is accepted below that, and its outcome is then `Undisclosed`
+  (CALL-16). Such an event names its target instance although the
+  session was not sent it, provided the instance's existence label is
+  within the bound. An instance above the bound gets the answer a
+  missing one gets. The event reads its own instance and what the
+  space's main page offers with the access of its person, and any other
+  instance only within the bound. The verbs of the space instance need a
+  bound that names the session's own principal, except those for requests
+  ([EFFECT-85](10-effects-and-agents.md)).
+  Every row or instance the event passes still has to have been sent to
+  the session (CLIENT-18).
 - **IDENT-26.** When an `acts-for` session states a bound on reads in
   `open`, every argument of every event it submits carries at least that
   confidentiality, including nested values and captured session inputs.
@@ -484,10 +515,11 @@ to enter on a device, and IDENT-10 alone would let them link none.
 - **IDENT-18.** A _revocation_ names a delegation's identifier, or a
   delegate's key to end every delegation to it. It is recorded by the verb
   `revoke-delegation` of the space instance of the issuer's home space,
-  from a session whose principal is the issuer and whose chain has no
-  `acts-for` link. Where the issuer has a home space on the server that the
-  delegation names, it is recorded there. Revocations are part of the
-  monotone plane of that space
+  from a session whose principal is the issuer. The issuer may sign it
+  for a device or agent to deliver (IDENT-15). A device may sign it with a
+  representing chain that has no `acts-for` link. Where the issuer has a
+  home space on the server that the delegation names, it is recorded there.
+  Revocations are part of the monotone plane of that space
   ([LABEL-51](08-labels-and-policy.md#grants-and-revocation)). A revoked
   delegation never holds again. A revocation that names a key ends every
   delegation from the issuer to that key, those issued after the revocation
@@ -496,17 +528,49 @@ to enter on a device, and IDENT-10 alone would let them link none.
   The space instance of a home space has a verb `record-delegation` and a
   view `delegations`, readable by the person, and a client this repository
   ships records each delegation it issues, so a person can list devices
-  and agents and revoke one.
+  and agents and revoke one. The verb answers `rejected` with class `guard`
+  if the home already records a delegation with that identifier, and leaves no
+  record ([CALL-14](20-invocation-and-outcomes.md)). A client that lost the
+  answer to this verb looks for the delegation in the view before it sends it
+  again.
 - **IDENT-20.** The server checks a chain when a session opens and at each
   use of what it conveys (SERVER-15): when an event is admitted, when it
-  commits, and when a read or a subscription is evaluated. A use after
-  the expiry, or after a revocation the server holds, is refused. A host
-  that takes over the files of a home space holds the revocations recorded
+  commits, and when a read or a subscription is evaluated. The evaluation of
+  a view can take long. A revocation does not wait for one of another space, so
+  the server checks the chain again after it and before it sends the result. In
+  the issuer's home space a revocation waits for its turn as every event does,
+  and in all spaces for the evaluation of a page that the space's queue delivers.
+  A use after the expiry, or after a revocation the server holds, is refused. A
+  host that takes over the files of a home space holds the revocations recorded
   in them from then on, without a restart. A session whose chain no longer
   holds receives `closing`
   ([CONN-17](17-connection-and-compatibility.md#ending-a-session)) with
   the reason `authority`, and its events in the queue are refused with
-  class `policy`.
+  class `session` and the case `ended`. Work that a committed event left waiting,
+  such as a run of an agent, belongs to the person and needs no session. If
+  the event came from a person's own device, the work starts later with the
+  access that the person has then, also if the device was removed or its link
+  has expired in between. If it came from a delegate, the work also starts after
+  the session has ended, with the access that the person has then and within the
+  limits that the chain had (VIEW-90). It is refused once an `acts-for` link of
+  that chain has expired or was revoked, with class `session` and the case
+  `ended`. While the server cannot tell whether one was revoked, the work waits.
+  The server looks again after 30 seconds, then after 1, 2 and 4 minutes, and
+  then every 10 minutes. When the space of a person who delegated comes to the
+  server, it looks at once and starts again with the short pauses. A lookup
+  opens no space that waits and evaluates no rule.
+
+  A home space that is fenced ([SERVER-36](11-server-host.md#faults))
+  stores nothing, so the server that holds all its revocations goes on
+  checking against them, and a session under the person's delegation keeps
+  its other spaces.
+  If a revocation failed and its outcome is not known, or the server has
+  not yet read the revocations of that home since it started, it reads them
+  from the home's files. Until it can read them, every chain from that
+  issuer counts as not holding. A revocation that is sent to a fenced home
+  holds on this host at once, also after a restart. The client gets `busy`
+  and repeats it until the home has stored it. Another host learns of it
+  only from the home's files.
 - **IDENT-21.** A server that does not hold the issuer's home space reads
   its revocations through a mirror under a lease
   ([XSPACE-17](12-across-spaces-and-servers.md)). A revocation takes
@@ -533,8 +597,8 @@ to enter on a device, and IDENT-10 alone would let them link none.
   it. A release statement is signed as a session's key signs evidence
   (IDENT-9): by the signing key, with a chain of `represents` links whose
   first issuer is the publisher. A session with an `acts-for` link
-  publishes no release (IDENT-15), and records a follow where its scope
-  holds the verb (FOLLOW-10).
+  may deliver that statement and record a follow where its scope holds
+  the corresponding verb and role (FOLLOW-4, FOLLOW-10).
 
 ### Which principal acts
 
@@ -548,7 +612,7 @@ the alternative it did not take.
 | Role in a space | The person's | The profile's | The issuer's, within the scope |
 | Reads decided for | The person | The profile | The issuer, within the scope |
 | User-scope partition | The person's | The profile's | The issuer's |
-| Integrity of a write | The person's | The profile's | The issuer's, with a record of the delegate |
+| Integrity of a write | The person's | The profile's | `AuthoredFor` names the issuer and delegate on fields that declare authorship |
 | Counts as the space's owner | Where the person is | Where the profile is | Where the issuer is and the scope's role is `owner` |
 | Evidence of a gesture | The person's | The profile's | Never |
 | Signing key appears in | The server's record of the session | The server's record of the session | The event's record |
@@ -627,7 +691,7 @@ social space, and a profile exists so that it does not.
   principal changes none of these results.
 - **T-IDENT-5. No reviewed action.** A session with an `acts-for` link and
   the widest scope sends an event with evidence copied from the person's
-  session, a `grant`, a `delete`, a `revoke-delegation`, and an invitation
+  session, a `grant`, a `delete`, and an invitation
   that needs review: each is refused. The same session saves a pattern in
   a space where its issuer is an owner, and the save commits.
 - **T-IDENT-6. Ending.** A device session holds a subscription and has an
@@ -643,7 +707,17 @@ social space, and a profile exists so that it does not.
   there ends. A new session is refused, also if the first host was stopped
   when the home space returned.
   A delegation that expires while its session is open stops at the first use
-  after the expiry, by the event's time.
+  after the expiry, by the event's time. A revocation is recorded and
+  answered while the server evaluates a view of another space for the session,
+  both when the view opens and when it scrolls. The session gets a refusal and no
+  row, also not after a later change, and it opens no view again.
+
+  The person's home is then fenced. A session of a device opens, and one of
+  a revoked device is refused. A revocation whose commit ended in a fault,
+  and one that was sent while the home was fenced, each hold at once.
+  Both a device and an agent can deliver a revocation the person signed.
+  A server that has not read the home's revocations and cannot read its files
+  refuses every session under a delegation of that person.
 - **T-IDENT-7. A profile.** A person opens a session as a profile through
   a device. The profile's rows are written and read, and the person's
   user-scope rows and home space are not readable from that session. In
@@ -695,8 +769,8 @@ social space, and a profile exists so that it does not.
   `open` as a link of a chain, and as a `reads-for` delegation: each is
   refused. The publisher's own key opens a session and names the
   following space: it has no role there. A session with an `acts-for`
-  link and the `owner` role in scope sends `publish`, which is refused,
-  while its `follow` and its `save` commit.
+  link and the `owner` role in scope publishes a statement signed by
+  the publisher. Its own signature fails. Its `follow` and `save` commit.
 - **T-IDENT-12. Races.** A revocation and an event from the revoked
   session are admitted to one batch in each order: the event commits only
   when it precedes the revocation in the batch, and the outcome is the
@@ -767,24 +841,15 @@ social space, and a profile exists so that it does not.
 
 The Contextual Flow Control specification requires one authenticated
 acting principal per operation and defines no delegation between
-principals. Each item is a row of
-[Rulings needed](08-labels-and-policy.md#rulings-needed), built as
-proposed behind a marker that names the requirement. IDENT-24 is not among
-them: the owner has ruled on it (D37), and it is a row of
-[Ruled by the owner](08-labels-and-policy.md#ruled-by-the-owner).
+principals. [Module 08](08-labels-and-policy.md#rulings-needed) records
+the rulings and the remaining questions.
 
 | Item | Proposed here | Alternatives |
 | --- | --- | --- |
-| The acting principal of a device's session | IDENT-9: the person | The device, linked to the person by a statement |
-| The acting principal of an agent's session | IDENT-13: the issuer, with the agent in the event's record only | The agent. Both, with reads where both may read |
-| Whose integrity an agent's write carries | LABEL-112: it can represent the issuer and never carries the issuer's authorship. `AuthoredFor` names both behind a setting | The agent's, with a record of the issuer. The issuer's, bounded by the scope |
 | The access of an agent's session | IDENT-14: the issuer's, narrowed | The agent's own entries only. A grant per job and no standing access |
-| A profile acts as itself | IDENT-11, IDENT-12 | The person acts, and the profile is a space the person owns |
-| Evidence of a gesture signed by a device's key | IDENT-9 counts it as the person's | Only a root key's signature counts |
 | When a revocation takes effect | IDENT-20: at the next use. IDENT-21: within the lease on another server | At acknowledgment by every server |
 | A session's stated bound on reads | IDENT-17: enforced by the server | A client-side filter |
 | A service that holds a person's root key signs as the person | IDENT-27 to IDENT-29: a one-time code, the expected principal checked before the code is spent, a request signed by the key that receives the delegation, renewal on that key's signed request with nobody present, a link that lapses within a configured bound when the device is not used, and removal by revoking the key (pending Q28) | Only the person's own client issues a device's delegation, with the root key entered at that moment (IDENT-10), so a person whose host keeps the root key links no device. The service renews only with the person's gesture. The service renews only before the delegation expires, so a device not used within the deployment's bound is linked again by a new code |
-| The acting principal of an upgrade under a follow | IDENT-25, FOLLOW-27: the follow's issuer, with the publisher in the event's record. The owner ruled this, and it holds after the issuer leaves the space (FOLLOW-12) | The principal whose session was the occasion. A principal that stands for the space. The publisher |
 
 ## Open questions
 
