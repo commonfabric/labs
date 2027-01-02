@@ -113,6 +113,7 @@ struct Scan {
     schema: Schema,
     table: String,
     estimate: usize,
+    count: usize,
 }
 
 impl Scan {
@@ -144,6 +145,7 @@ impl Scan {
             schema,
             table,
             estimate,
+            count,
         })
     }
 
@@ -185,7 +187,7 @@ impl Scan {
 
         if observed.is_some() || detached {
             let schema = &self.schema;
-            snapshot.scan_batches(key, |batch| {
+            snapshot.scan_image(key, self.count, |batch| {
                 for row in batch {
                     let mut row = Row::from(row);
                     let mut hashes = Vec::new();

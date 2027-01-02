@@ -1235,7 +1235,7 @@ impl BrowserBindings {
                     diagnostics::provider(&*error("Missing provider state"));
                     return Ok(Err(UnavailableReason::Error));
                 }
-                guard.activate(read, missing)?;
+                guard.activate(read, missing, super::projection::ProjectionMode::Live)?;
             }
         }
         self.compose_inputs(

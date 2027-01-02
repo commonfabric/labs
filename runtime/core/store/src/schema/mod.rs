@@ -144,6 +144,37 @@ impl Value {
             }
     }
 
+    /// Estimates the memory a clone retains, including upload evidence and
+    /// a tree node per nonempty record, even inside arrays.
+    pub fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Record(fields) => {
+                size_of::<Self>()
+                    + if fields.is_empty() {
+                        0
+                    } else {
+                        1024 + 128 * fields.len()
+                    }
+                    + fields.values().map(Self::retained_bytes).sum::<usize>()
+            }
+            Self::Array(items) => {
+                size_of::<Self>()
+                    + items
+                        .iter()
+                        .map(|v| {
+                            v.as_ref()
+                                .map_or(size_of::<Option<Self>>(), Self::retained_bytes)
+                        })
+                        .sum::<usize>()
+            }
+            Self::Union(_, Some(v)) => size_of::<Self>() + Self::retained_bytes(v),
+            Self::Blob(blob) => {
+                self.decoded_bytes() + blob.upload.as_deref().map_or(0, std::mem::size_of_val)
+            }
+            _ => self.decoded_bytes(),
+        }
+    }
+
     /// Uses the operator library's code-point text representation.
     pub fn text(text: &Text) -> Self {
         Self::Text(text.index_key().to_vec())
