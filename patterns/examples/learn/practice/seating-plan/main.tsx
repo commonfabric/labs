@@ -111,6 +111,11 @@ export default pattern((s: PatternState<State>) => {
                   onChange={(e) =>
                     rename(s)({ guest: held, name: e.value })}
                 />
+                {
+                  /* A select whose options come from a list can stay empty
+                    although its value is set. This one opens with "", which
+                    its first option has, and that one is written out. */
+                }
                 <select
                   aria-label="Should not sit beside"
                   value={s.other}

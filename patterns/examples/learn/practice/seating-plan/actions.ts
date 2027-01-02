@@ -61,7 +61,11 @@ export const pressChair = handler<ChairPress, State>((e, s) => {
   if (mover === undefined) {
     throw new Error("This guest does not come any more.");
   }
-  if (table === undefined || e.chair < 1 || e.chair > table.chairs) {
+  // A program can send any number, and nobody would see a guest on chair 6.5.
+  if (
+    table === undefined || !Number.isInteger(e.chair) || e.chair < 1 ||
+    e.chair > table.chairs
+  ) {
     throw new Error("This chair has been taken away.");
   }
   // The second of two quick presses finds the guest here already.
@@ -183,7 +187,7 @@ export const changeChairs = handler<{ table: Table; by: number }, State>(
       table.chairs = Math.min(10, table.chairs + 1);
       return;
     }
-    if (table.chairs <= 2) return;
+    if (by === 0 || table.chairs <= 2) return;
     // Whoever sits on the last chair waits for another one in the tray.
     const last = s.guests.find((guest) =>
       guest.table === table.number && guest.chair === table.chairs

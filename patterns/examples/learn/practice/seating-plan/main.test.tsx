@@ -175,3 +175,19 @@ export const invites = test("invites several guests at once", (t) => {
     cleo.lacks(control("textbox", "New guests")),
   ];
 });
+
+export const strange = test("takes only chairs that a table has", (t) => {
+  const ada = t.owner("Ada");
+  const plan = SeatingPlan({});
+  return [
+    ada.sends(plan.pressChair, { table: 1, chair: 6.5, guest: 0, held: 19 })
+      .refused("handler"),
+    ada.sends(plan.pressChair, { table: 1, chair: 0, guest: 0, held: 19 })
+      .refused("handler"),
+    ada.sends(
+      plan.changeChairs,
+      ({ read }) => ({ table: read(plan.tables)[1], by: 0 }),
+    ),
+    ada.sees(plan.tables, (tables) => tables[1].chairs === 8),
+  ];
+});
