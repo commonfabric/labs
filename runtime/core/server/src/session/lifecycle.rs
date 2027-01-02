@@ -493,7 +493,7 @@ impl Deployment {
             now(),
             *self.key.redaction_key(),
         )
-        .map_err(|_| invalid())?;
+        .map_err(|reason| refuse(reason, vec![]))?;
         let verified = Arc::new(verified);
         let signing_key = verified.public_key.clone();
         let interaction = commonfabric_core_protocol::interaction::Session {
@@ -673,7 +673,9 @@ impl Deployment {
         };
         // A refresh evicts only the sessions it finds. Check once this one is
         // registered, so that a concurrent revocation reaches it either way.
-        verified.live(now()).map_err(|_| invalid())?;
+        verified
+            .check_live(now())
+            .map_err(|reason| refuse(reason, vec![]))?;
         Ok((lease, welcome))
     }
 }

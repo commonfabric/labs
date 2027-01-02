@@ -61,7 +61,9 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
     : s.pocket.book.people;
   // A chosen question that was taken down gives way to none. Another one would
   // stand above a text that the viewer wrote for the first.
-  const lead = s.turned
+  // A tab can have a question without `turned`, from before this pattern had it.
+  const turned = s.turned || s.open !== undefined;
+  const lead = turned
     ? s.questions.find((q) => q === s.open)
     : s.questions.filter((q) => q.thanks === "").at(-1);
   const wanted = lead === undefined ? "" : lead.clues;
@@ -137,7 +139,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                   Do you know anyone who{" "}
                   {lead === undefined ? "…" : `${lead.text}?`}
                 </h1>
-                {lead === undefined && s.turned && (
+                {lead === undefined && turned && (
                   <p style="margin:22px 0 0;font-size:19px;line-height:27px">
                     This question was taken down.
                   </p>
