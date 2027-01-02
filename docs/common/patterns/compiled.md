@@ -2048,6 +2048,12 @@ A part that fails for another reason shows the same text. Where the browser
 draws the parts, they share the limits of the page. Reaching one of these
 limits ends the page.
 
+A page or a part can pass an instance that only computes values to one
+part. For example, given `const greeting = Greeting({ name: s.name })`,
+`<Shown greeting={greeting} />` can show `s.greeting.result`. The input
+of `Shown` declares `InstanceRef<{ result: string; [UI]?: JSX.Element }>`
+because `Greeting` has no view. The result follows changes to the name.
+
 A page can pass a stored field to a part, as in
 `<Rating stars={state.stars} />`. When the server draws the part, its handler
 can read and write that field. Declare the same scope on both sides. A change
