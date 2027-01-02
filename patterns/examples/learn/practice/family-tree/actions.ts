@@ -9,6 +9,7 @@ import {
 
 import {
   type Couple,
+  namedIn,
   type Person,
   readPerson,
   type Role,
@@ -75,9 +76,16 @@ export const cancel = handler<void, State>((_, s) => {
  */
 export const add = handler<{ text?: string; id?: number }, State>((e, s) => {
   const role = s.role;
+  // The next new person would get this number, and with it these relatives.
+  if (role !== undefined && namedIn(role).some((one) => one > s.lastId)) {
+    throw new Error("Nobody has had this number yet.");
+  }
   if (e.id !== undefined) {
     // The second of two quick presses finds no role.
     if (role === undefined) return;
+    if (!s.people.some((one) => one.id === e.id)) {
+      throw new Error("This person was removed.");
+    }
     if (unfit(s.people.slice(), s.couples.slice(), role).includes(e.id)) {
       throw new Error(
         "Nobody can be their own ancestor, or have a role twice.",

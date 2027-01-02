@@ -249,3 +249,19 @@ export const corrects = test("corrects a name and a year", (t) => {
     ada.sees(tree.born, 0),
   ];
 });
+
+export const strange = test("takes only numbers that somebody has", (t) => {
+  const ada = t.owner("Ada");
+  const tree = FamilyTree({});
+  return [
+    ada.presses(button("Add a partner")),
+    // The next new person gets the number 16. `ask` also takes such a number,
+    // and then `add` refuses it. A test cannot write a role.
+    ada.sends(tree.add, { id: 16 }).refused("handler"),
+    ada.sends(tree.add, { id: 0.5 }).refused("handler"),
+    ada.presses(button("Cancel")),
+    ada.sends(tree.add, { text: "Otto" }),
+    ada.sees(tree.middle, "Otto"),
+    ada.sees(tree.relatives, []),
+  ];
+});

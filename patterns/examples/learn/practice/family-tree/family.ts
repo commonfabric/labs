@@ -29,6 +29,12 @@ export type Role =
   | { kind: "partner"; of: number }
   | { kind: "child"; parent: number; other: number };
 
+/** The numbers of the people whom a role names. */
+export function namedIn(role: Role): number[] {
+  if (role.kind === "parent") return [role.child];
+  return role.kind === "partner" ? [role.of] : [role.parent, role.other];
+}
+
 export function personOf(
   people: readonly Person[],
   id: number,
