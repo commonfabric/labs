@@ -32,8 +32,9 @@ export interface Rehearsal {
   day?: number;
 
   /**
-   * Starting rows cannot know today's date. They say 1 for the next Thursday
-   * and 2 for the one after it, and `pinDays()` turns this into a day.
+   * Starting rows cannot know today's date. They say 1 for the next Thursday,
+   * which may be today, and 2 for the one after it. `pinDays()` turns this into
+   * a day.
    */
   week?: number;
   time: string;
