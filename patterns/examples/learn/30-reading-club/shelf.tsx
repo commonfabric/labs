@@ -15,7 +15,6 @@ import {
   type InstanceRef,
   pattern,
   type PatternState,
-  type PerSession,
   TITLE,
   UI,
 } from "@commonfabric/pattern-language";
@@ -31,9 +30,6 @@ interface Book {
 
 interface State {
   books: Default<Book[], []>;
-  title: PerSession<Default<string, "">>;
-  author: PerSession<Default<string, "">>;
-  pages: PerSession<Default<string, "">>;
 }
 
 /** What a reader of a shelf can use. */
@@ -51,36 +47,20 @@ const finish = handler<{ book: Book }, State>(({ book }) => {
   book.page = book.pages;
 });
 
-const add = handler<{ title: string; author: string; pages: string }, State>(
-  (e, s) => {
-    const title = e.title.trim();
-    const pages = Number(e.pages);
-    if (title === "") throw new Error("Which book is it?");
-    if (!(pages >= 1)) throw new Error("How many pages does it have?");
-    s.books.push({ title, author: e.author.trim(), pages: Math.floor(pages) });
-    s.title = "";
-    s.author = "";
-    s.pages = "";
-  },
-);
-
-const editTitle = handler<{ value: string }, State>(({ value }, s) => {
-  s.title = value;
-});
-const editAuthor = handler<{ value: string }, State>(({ value }, s) => {
-  s.author = value;
-});
-const editPages = handler<{ value: string }, State>(({ value }, s) => {
-  s.pages = value;
+/** Takes a line such as "Piranesi, Susanna Clarke, 272". */
+const add = handler<{ line: string }, State>(({ line }, s) => {
+  // The title comes first and may have commas of its own.
+  const parts = line.trim().match(/^(.+?)\s*,\s*([^,]+?)\s*,\s*(\d{1,5})$/);
+  if (parts === null || Number(parts[3]) === 0) {
+    throw new Error("Write the title, the author and the number of pages.");
+  }
+  s.books.push({ title: parts[1], author: parts[2], pages: Number(parts[3]) });
 });
 
 function place(page: number, pages: number): string {
   if (page === 0) return `${pages} pages, not begun`;
   return page >= pages ? "Finished" : `Page ${page} of ${pages}`;
 }
-
-const INPUT =
-  "box-sizing:border-box;min-width:0;padding:0.5rem 0.625rem;font-size:1rem;color:var(--cf-theme-color-text);background-color:var(--cf-theme-color-background);border:1px solid var(--cf-theme-color-border);border-radius:var(--cf-theme-border-radius)";
 
 export const Shelf = pattern((s: PatternState<State>) => ({
   title: "Bookshelf",
@@ -99,10 +79,11 @@ export const Shelf = pattern((s: PatternState<State>) => ({
       pages: book?.pages ?? 0,
     };
   },
+  add: add(s),
   [TITLE]: "Bookshelf",
   [UI]: (
     <cf-theme theme={{ accentColor: { light: "#8a3b3b", dark: "#f0a3a3" } }}>
-      <main style="display:grid;gap:1.25rem;box-sizing:border-box;width:100%;max-width:40rem;margin:0 auto;padding:1.5rem 1rem 3rem">
+      <div style="display:grid;gap:1.25rem;box-sizing:border-box;width:100%;max-width:40rem;margin:0 auto;padding:1.5rem 1rem 3rem">
         <h1 style="margin:0;font-size:1.5rem">Bookshelf</h1>
         {s.books.length === 0 && (
           <p style="margin:0;color:var(--cf-theme-color-text-muted)">
@@ -151,39 +132,14 @@ export const Shelf = pattern((s: PatternState<State>) => ({
         ))}
         <section style="display:grid;gap:0.5rem;padding-top:1rem;border-top:1px solid var(--cf-theme-color-border)">
           <h2 style="margin:0;font-size:1.125rem">Add a book</h2>
-          <input
-            aria-label="Title"
-            placeholder="Title"
-            value={s.title}
-            onInput={editTitle(s)}
-            style={INPUT}
+          <cf-message-input
+            aria-label="Title, author and pages"
+            placeholder="Piranesi, Susanna Clarke, 272"
+            buttonText="Add"
+            oncf-send={(e) => add(s)({ line: e.message })}
           />
-          <div style="display:grid;grid-template-columns:2fr 1fr;gap:0.5rem">
-            <input
-              aria-label="Author"
-              placeholder="Author"
-              value={s.author}
-              onInput={editAuthor(s)}
-              style={INPUT}
-            />
-            <input
-              aria-label="Pages"
-              placeholder="Pages"
-              value={s.pages}
-              onInput={editPages(s)}
-              style={INPUT}
-            />
-          </div>
-          <cf-button
-            color="primary"
-            variant="solid"
-            onClick={() =>
-              add(s)({ title: s.title, author: s.author, pages: s.pages })}
-          >
-            Put it on the shelf
-          </cf-button>
         </section>
-      </main>
+      </div>
     </cf-theme>
   ),
 }));

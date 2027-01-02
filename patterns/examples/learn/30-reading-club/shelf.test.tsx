@@ -47,10 +47,18 @@ export const add = test("adds a book that is typed in", (t) => {
     ada.sees(shelf.progress, { owned: false, page: 0, pages: 0 }).given(
       "Piranesi",
     ),
-    ada.fills(field("Title"), "Piranesi"),
-    ada.fills(field("Author"), "Susanna Clarke"),
-    ada.fills(field("Pages"), "272"),
-    ada.presses(button("Put it on the shelf")),
+    ada.fills(
+      field("Title, author and pages"),
+      " Eats, Shoots & Leaves , Lynne Truss, 209 ",
+    ),
+    ada.presses(field("Title, author and pages")),
+    ada.sees(shelf.progress, { owned: true, page: 0, pages: 209 }).given(
+      "Eats, Shoots & Leaves",
+    ),
+    ada.sends(shelf.add, { line: "Piranesi" }).refused("handler"),
+    ada.sends(shelf.add, { line: "Piranesi, Susanna Clarke, 0" })
+      .refused("handler"),
+    ada.sends(shelf.add, { line: "Piranesi, Susanna Clarke, 272" }),
     ada.sees(shelf.progress, { owned: true, page: 0, pages: 272 }).given(
       "Piranesi",
     ),

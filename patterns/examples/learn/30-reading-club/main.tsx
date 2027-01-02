@@ -79,9 +79,8 @@ interface State extends People {
 
 /** Makes a shelf in the space of the club, with the book of the month on it. */
 const startShelf = handler<void, State>((_, s, { issuer }) => {
-  if (s.members.some((member) => member.person === issuer)) {
-    throw new Error("You have a shelf here already.");
-  }
+  // The second of two quick presses finds the shelf of the first.
+  if (s.members.some((member) => member.person === issuer)) return;
   const book = s.chosen ?? s.picks.at(0);
   if (book === undefined) throw new Error("The club has no book yet.");
   const shelf: ShelfRef = Shelf({
@@ -218,7 +217,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
     [TITLE]: "Reading club",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#8a3b3b", dark: "#f0a3a3" } }}>
-        <main style="display:grid;gap:2rem;box-sizing:border-box;width:100%;max-width:56rem;margin:0 auto;padding:1.5rem 1rem 3rem">
+        <div style="display:grid;gap:2rem;box-sizing:border-box;width:100%;max-width:56rem;margin:0 auto;padding:1.5rem 1rem 3rem">
           {book !== undefined && (
             <section style="display:flex;flex-wrap:wrap;align-items:center;gap:1.5rem">
               <div
@@ -263,7 +262,13 @@ export default pattern((s: PatternState<State>, { viewer }) => {
             <div style="display:flex;flex-wrap:wrap;gap:0.5rem">
               {joined
                 ? (
-                  <cf-button variant="ghost" onClick={leave(s)}>
+                  // On the right, so that it does not come under the pointer of
+                  // somebody who has just pressed "Start a shelf" twice.
+                  <cf-button
+                    variant="ghost"
+                    style="margin-left:auto"
+                    onClick={leave(s)}
+                  >
                     Leave the club
                   </cf-button>
                 )
@@ -330,7 +335,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
               </article>
             ))}
           </section>
-        </main>
+        </div>
       </cf-theme>
     ),
   };

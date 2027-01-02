@@ -15,7 +15,8 @@ export const start = test("starts shelves with the book of the month", (t) => {
     ada.sees(club.places, ["Does not have it yet"]),
     ben.presses(button("Start a shelf with this book")),
     ada.sees(club.places, ["Does not have it yet", "Not begun"]),
-    ben.sends(club.startShelf, undefined).refused("handler"),
+    // A second quick press makes no other shelf.
+    ben.sends(club.startShelf, undefined),
     ada.sees(club.names, ["Someone", "Someone"]),
     ben.sends(club.join, { name: "Benny" }),
     ada.sees(club.names, ["Someone", "Benny"]),
