@@ -52,8 +52,9 @@ const check = handler<{ plan: Plan; done: boolean }, DayState>(
   },
 );
 
-const drop = handler<{ plan: Plan }, DayState>(({ plan }, s) => {
-  s.plans.remove(plan);
+/** Removes the plans that are ticked. */
+const clear = handler<void, DayState>((_, s) => {
+  for (const plan of s.plans.filter((plan) => plan.done)) s.plans.remove(plan);
 });
 
 function planStyle(done: boolean): string {
@@ -67,7 +68,6 @@ export const DayPage = pattern((s: PatternState<DayState>) => {
   const canEdit = role === "owner" || role === "writer";
   const addPlan = add(s);
   const checkPlan = check(s);
-  const dropPlan = drop(s);
   const inOrder = s.plans.toSorted((a, b) =>
     a.time < b.time ? -1 : a.time > b.time ? 1 : 0
   );
@@ -103,19 +103,16 @@ export const DayPage = pattern((s: PatternState<DayState>) => {
                 </span>
               )}
               <span style={planStyle(plan.done)}>{plan.text}</span>
-              {canEdit && (
-                <cf-button
-                  variant="ghost"
-                  size="sm"
-                  aria-label={`Remove ${plan.text}`}
-                  onClick={() => dropPlan({ plan })}
-                >
-                  ✕
-                </cf-button>
-              )}
             </div>
           ))}
         </div>
+        {canEdit && s.plans.some((plan) => plan.done) && (
+          <div>
+            <cf-button variant="ghost" size="sm" onClick={clear(s)}>
+              Remove what is done
+            </cf-button>
+          </div>
+        )}
         {canEdit && (
           <cf-message-input
             aria-label="New plan"

@@ -82,12 +82,17 @@ const addDay = handler<{ place: string }, State>(({ place }, s) => {
   s.open = day;
 });
 
-/** Removes the reference. The page itself stays at its address. */
+/**
+ * Removes the reference. The page itself stays at its address. Nobody has turned
+ * to the day that shows next, so the page offers no button to take it out. The
+ * second press of a double click would otherwise hit that button.
+ */
 const takeOut = handler<{ day: Day }, State>(({ day }, s) => {
   for (const one of s.pages.filter((one) => one.day === day)) {
     s.pages.remove(one);
   }
   s.days.remove(day);
+  s.open = undefined;
 });
 
 function tabNote(left: number | undefined): string {
@@ -123,7 +128,7 @@ export default pattern((s: PatternState<State>) => {
     [TITLE]: s.trip,
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#1f5f8b", dark: "#8cc8f0" } }}>
-        <main style="box-sizing:border-box;width:100%;max-width:44rem;margin:0 auto;padding:2rem 1rem;display:grid;gap:1.5rem">
+        <div style="box-sizing:border-box;width:100%;max-width:44rem;margin:0 auto;padding:2rem 1rem;display:grid;gap:1.5rem">
           <div style="padding:1.25rem 1rem 1rem;border-radius:1rem;background-color:#24506f">
             <h1 style="margin:0 0 1rem;font-size:1.5rem;color:white">
               {s.trip}
@@ -202,7 +207,7 @@ export default pattern((s: PatternState<State>) => {
               {page !== undefined && (
                 <a href={page}>Open this page on its own</a>
               )}
-              {canEdit && (
+              {canEdit && shown === s.open && (
                 <cf-button
                   variant="ghost"
                   size="sm"
@@ -221,7 +226,7 @@ export default pattern((s: PatternState<State>) => {
               oncf-send={(e) => add({ place: e.message })}
             />
           )}
-        </main>
+        </div>
       </cf-theme>
     ),
   };

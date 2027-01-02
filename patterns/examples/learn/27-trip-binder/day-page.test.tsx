@@ -23,8 +23,9 @@ export const plans =
         done: true,
       })),
       ada.sees(page.left, 2),
-      ada.presses(button("Remove Look for tiles")),
-      ada.sees(page.left, 1),
+      ada.presses(button("Remove what is done")),
+      ada.sees(page.plans, [{ text: "Look for tiles" }, { text: "Lunch" }]),
+      ada.lacks(button("Remove what is done")),
       ada.sends(page.add, { line: "   " }).refused("handler"),
     ];
   });
@@ -49,6 +50,7 @@ export const together = test("two people tick the same plan", (t) => {
     ben.sees(page.left, 0),
     ben.presses(control("checkbox", "Done: Fado")),
     ada.sees(page.left, 1),
+    ada.lacks(button("Remove what is done")),
   ];
 });
 

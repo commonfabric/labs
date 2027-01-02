@@ -51,6 +51,12 @@ export const addsDays = test("adds a day with an empty page", (t) => {
     ada.sends(binder.addDay, { place: " " }).refused("handler"),
     ada.sends(binder.addDay, { place: " Setúbal " }),
     ada.sees(binder.days, [{ place: "Setúbal", left: 0 }]),
+    ada.sends(binder.addDay, { place: "Sesimbra" }),
+    ada.presses(button("Take this day out")),
+    ada.sees(binder.days, [{ place: "Setúbal" }]),
+    // A second quick press must not take out the day that shows now.
+    ada.lacks(button("Take this day out")),
+    ada.presses(button("Day 1: Setúbal")),
     ada.presses(button("Take this day out")),
     ada.sees(binder.days, []),
   ];
