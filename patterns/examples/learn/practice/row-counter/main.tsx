@@ -77,6 +77,9 @@ export default pattern((s: PatternState<State>) => {
   const repeat = Math.floor(s.rows / s.rowsPerRepeat) + 1;
   // Back and forth on two needles, the odd rows show the right side.
   const side = s.rows % 2 === 0 ? "right side" : "wrong side";
+  // The chart has the numbers of wrong side rows on the left. After a repeat
+  // with an odd number of rows, the two sides change places.
+  const before = s.rows - s.rows % s.rowsPerRepeat;
   return {
     rows: s.rows,
     next,
@@ -160,7 +163,7 @@ export default pattern((s: PatternState<State>) => {
               row <= s.rowsPerRepeat && (
                 <div style={rowStyle(row, next)}>
                   <span style="width:1.5rem;text-align:right">
-                    {row % 2 === 0 ? row : ""}
+                    {(before + row) % 2 === 0 ? row : ""}
                   </span>
                   <svg viewBox="0 0 133 13" width="200" height="20">
                     <path
@@ -173,7 +176,7 @@ export default pattern((s: PatternState<State>) => {
                     />
                   </svg>
                   <span style="width:1.5rem">
-                    {row % 2 === 1 ? row : ""}
+                    {(before + row) % 2 === 1 ? row : ""}
                   </span>
                 </div>
               )
