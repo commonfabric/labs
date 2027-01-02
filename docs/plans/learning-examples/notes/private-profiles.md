@@ -64,6 +64,11 @@ beside a private name works if `title` is a field of the row itself and no condi
 around the component reads one of the three. In 39 the condition
 `photo.by.principal === viewer` around the "Remove" button was enough.
 
+The refusal does not need a profile. `cf test` shows it with a private field of the
+page itself, `note: PerUser<Confidential<Default<string, "">, Mine>>`, in the place of
+the name: `display refused: Refused`. `../FINDINGS.md` has the source. The refused
+press below did not appear in `cf test` with such a field.
+
 The expressions: in 37 `aria-label={isParent ? "Where it comes from" : "What you
 would like"}` on a `cf-input`, which is on the page only after joining. In 38
 `tempo={tempo}` and `beats={beats}` of the guest frame, which both depend on

@@ -20,7 +20,8 @@ length of the list      list.includes(-1)    set.has(-1)
 The `Set` is filled in the same event. Its numbers are close to what an empty loop
 allows. JavaScript programmers expect `includes` on 100 numbers to cost nothing.
 With a `Map`, a `Set` and a loop in the body of the pattern that fills the `Set`,
-the page works with 250 people. "Work with local arrays and records" in
+the page works with 250 people. These are limits of `cf test`. A server gives a view 16
+times as much fuel (`size-21-40.md`). "Work with local arrays and records" in
 `compiled.md` should have this table, next to the one that `b19-20.md` asks for.
 
 Confirmed by a second run. With 100 numbers, 90 calls of `includes`

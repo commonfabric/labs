@@ -115,7 +115,8 @@ const nights = s.nights.toSorted((a, b) => a.date < b.date ? -1 : a.date > b.dat
 
 The same happened with a fixed list of twelve months whose rows held computed
 texts: eight months worked, and nine did not, although one month took only 50,000
-of the 1,048,576 units. I did not find out which step repeats the work. The guide
+of the 1,048,576 units. I did not find out which step repeats the work. These are limits of `cf test`,
+and a server gives a view 16 times as much fuel (`size-21-40.md`). The guide
 should say: sort by stored fields, and compute in the row. The
 message names neither the limit nor the expression.
 

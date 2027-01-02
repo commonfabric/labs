@@ -86,6 +86,13 @@ The handler that closes a round could not remove old rows either
 policy`. Done instead: a public number counts the answers, and at 3,500 the page says
 that the quiz is full and stays open.
 
+Corrected by a later run in `cf test`. The label matters, and so does what the view does
+with the list. With 4,500 rows, a view was refused if it passed `slice(-2000)` of a
+list with `UserRole` readers to a function. With 3,600 it opened. The same view of a
+list without a label opened with 4,500 rows, and so did `slice(-50).map(…)` of a
+labeled list with 4,400. A page that does not use the labeled list opened with 4,500
+too. An array holds at most 4,096 elements, which fits these numbers.
+
 ### How far the two pages grow
 
 Kind: documentation. Severity: blocks. Checked: run with `cf test`.
@@ -101,7 +108,8 @@ pixel-canvas, pictures on the wall        refused with 5      100 open, then "us
 
 What helped: one pass through the answers for the whole page, in place of one for
 each player and each question. One pass through a picture for all eight colors. Four
-pictures at once on the wall. All tests had passed before this.
+pictures at once on the wall. All tests had passed before this. A server gives a view 16
+times the fuel of `cf test` (`size-21-40.md`), so its limits are higher.
 
 ### A role-only list: what an owner sees, and what not
 

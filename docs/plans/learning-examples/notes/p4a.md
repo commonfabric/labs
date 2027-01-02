@@ -20,7 +20,9 @@ What helped, for a text with about 24 different chords:
   `+=`. A single line of chords went from 500 characters to 1,500.
 
 The pattern now refuses a text of more than 2,500 characters or 200 chords. I
-found these numbers by trying texts of several shapes. The guide could say that
+found these numbers by trying texts of several shapes in `cf test`. A server gives a
+view 16 times as much fuel (`size-21-40.md`), so the pattern refuses earlier than it
+has to. The guide could say that
 whatever a handler accepts must also fit the work of the view, and a way to ask
 for the cost of a view would replace the trial.
 
