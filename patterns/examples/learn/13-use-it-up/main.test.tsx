@@ -1,0 +1,75 @@
+/** Only `wait` moves the clock of a test, so food grows old in these tests. */
+
+import {
+  button,
+  control,
+  field,
+  test,
+  wait,
+} from "@commonfabric/pattern-language/test";
+import UseItUp from "./main.tsx";
+
+export const sorts = test("puts what expires first at the top", (t) => {
+  const ada = t.owner("Ada");
+  const fridge = UseItUp({});
+  return [
+    ada.sees(fridge.unused, true),
+    ada.presses(button("Put in Milk")),
+    ada.presses(button("Put in Strawberries")),
+    ada.sees(fridge.unused, false),
+    ada.sees(fridge.shelf, [
+      { name: "Strawberries", urgency: "soon", left: "3 days left" },
+      { name: "Milk", urgency: "fine", left: "7 days left" },
+    ]),
+    ada.sees(fridge.advice, "Eat next: Strawberries"),
+  ];
+});
+
+export const ages = test("grows more urgent as time passes", (t) => {
+  const ada = t.owner("Ada");
+  const fridge = UseItUp({});
+  return [
+    ada.presses(button("Put in Chicken")),
+    ada.sees(fridge.advice, "Eat next: Chicken"),
+    wait({ hours: 36 }),
+    ada.sees(fridge.advice, "Eat today: Chicken"),
+    wait({ hours: 24 }),
+    ada.sees(fridge.advice, "Look and smell first: Chicken"),
+    ada.presses(button("One day more for Chicken")),
+    ada.sees(fridge.advice, "Eat today: Chicken"),
+  ];
+});
+
+export const takesBack = test("takes back the last removal", (t) => {
+  const ada = t.owner("Ada");
+  const fridge = UseItUp({});
+  return [
+    ada.presses(button("Put in Milk")),
+    wait({ days: 2 }),
+    ada.presses(button("Milk: thrown away")),
+    ada.sees(fridge.shelf, []),
+    ada.sees(fridge.wasted, 1),
+    ada.presses(button("Undo")),
+    // The food keeps its own time and does not start again.
+    ada.sees(fridge.shelf, [{ name: "Milk", left: "5 days left" }]),
+    ada.sees(fridge.wasted, 0),
+    ada.lacks(button("Undo")),
+    ada.presses(button("Milk: eaten")),
+    ada.sees(fridge.eaten, 1),
+  ];
+});
+
+export const learns = test("offers new food as a button afterwards", (t) => {
+  const ada = t.owner("Ada");
+  const fridge = UseItUp({});
+  return [
+    ada.presses(control("form", "Put in something else")).refused("handler"),
+    ada.fills(field("Something else"), "Hummus"),
+    ada.presses(control("form", "Put in something else")),
+    ada.presses(button("Put in Hummus")),
+    ada.sees(fridge.shelf, [
+      { name: "Hummus", left: "3 days left" },
+      { name: "Hummus", left: "3 days left" },
+    ]),
+  ];
+});
