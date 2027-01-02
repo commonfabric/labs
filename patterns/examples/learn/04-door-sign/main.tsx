@@ -5,8 +5,11 @@
  * A sign for the door. Everybody who opens the page sees what hangs there, and
  * nobody sees the next text until it is hung up.
  *
- * New here: a shared value beside a draft of it, sending what the page shows to
- * a handler, and parts of the page that exist only under a condition.
+ * New here: a shared value beside a draft of it, a form, and sending what the
+ * page shows to a handler.
+ *
+ * Whoever may only read the page can write a draft, but not hang it up. The
+ * server refuses that press, and the page says so without code for it here.
  */
 
 import {
@@ -44,11 +47,10 @@ const takeDown = handler<void, State>((_, s) => {
 });
 
 export default pattern((s: PatternState<State>) => {
-  const suggest = write(s);
+  const writeDraft = write(s);
   const hang = hangUp(s);
   return {
     sign: s.sign,
-    write: suggest,
     hangUp: hang,
     takeDown: takeDown(s),
     [TITLE]: "Door sign",
@@ -88,7 +90,7 @@ export default pattern((s: PatternState<State>) => {
                 </div>
               </section>
             )}
-          {/* Enter submits the form. The button sends the same event itself. */}
+          {/* Enter submits the form. A cf-button does not, so it calls hang(). */}
           <form
             role="form"
             aria-label="New sign"
@@ -101,7 +103,7 @@ export default pattern((s: PatternState<State>) => {
               <input
                 aria-label="Next sign"
                 value={s.draft}
-                onInput={write(s)}
+                onInput={writeDraft}
                 style="padding:0.625rem;border:1px solid var(--cf-theme-color-border);border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-surface);color:inherit;font-size:1rem"
               />
             </label>
@@ -109,13 +111,13 @@ export default pattern((s: PatternState<State>) => {
               <div style="display:flex;flex-wrap:wrap;gap:0.5rem">
                 <cf-button
                   color="neutral"
-                  onClick={() => suggest({ value: "Back at three" })}
+                  onClick={() => writeDraft({ value: "Back at three" })}
                 >
                   Back at three
                 </cf-button>
                 <cf-button
                   color="neutral"
-                  onClick={() => suggest({ value: "Come in, it is open" })}
+                  onClick={() => writeDraft({ value: "Come in, it is open" })}
                 >
                   Come in, it is open
                 </cf-button>

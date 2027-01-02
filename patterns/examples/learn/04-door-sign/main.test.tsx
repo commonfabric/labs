@@ -42,6 +42,33 @@ export const takesDown = test("takes the sign down", (t) => {
   ];
 });
 
+export const shares = test("shows others the sign and not the draft", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const door = DoorSign({});
+  return [
+    ada.fills(field("Next sign"), "Gone to the bakery"),
+    // Ben would have this button if the draft were his too.
+    ben.lacks(button("Hang it up")),
+    ada.presses(button("Hang it up")),
+    ben.sees(door.sign, "Gone to the bakery"),
+    ben.presses(button("Take the sign down")),
+    ada.sees(door.sign, ""),
+  ];
+});
+
+export const readsOnly = test("lets a reader write, but not hang up", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.reader("Ben");
+  const door = DoorSign({});
+  return [
+    ben.fills(field("Next sign"), "Party tonight"),
+    ben.presses(button("Hang it up")).refused("role"),
+    ben.presses(button("Take the sign down")).refused("role"),
+    ada.sees(door.sign, "Baby asleep. Please knock softly."),
+  ];
+});
+
 export const ignoresBlank = test("ignores a blank text", (t) => {
   const ada = t.owner("Ada");
   const door = DoorSign({});
