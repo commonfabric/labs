@@ -62,13 +62,45 @@ export const quickPresses = test("two quick presses count twice", (t) => {
   const gym = WorkoutLog({});
   return [
     // Both presses were made while the page still showed 40.
-    ada.sends(gym.changeKg, { shown: 40, by: 2.5 }),
-    ada.sends(gym.changeKg, { shown: 40, by: 2.5 }),
+    ada.sends(gym.changeKg, ({ read }) => ({
+      exercise: read(gym.exercises)[0],
+      shown: 40,
+      by: 2.5,
+    })),
+    ada.sends(gym.changeKg, ({ read }) => ({
+      exercise: read(gym.exercises)[0],
+      shown: 40,
+      by: 2.5,
+    })),
     ada.presses(button("Log set")),
     ada.sees(gym.sets, [{ kg: 45, reps: 5 }]),
-    ada.sends(gym.changeKg, { shown: 45, by: -100 }),
+    ada.sends(gym.changeKg, ({ read }) => ({
+      exercise: read(gym.exercises)[0],
+      shown: 45,
+      by: -100,
+    })),
     ada.presses(button("Log set")),
     ada.sees(gym.sets, [{ kg: 45, reps: 5 }, { kg: 0, reps: 5 }]),
+  ];
+});
+
+export const together = test("forgets a weight with its exercise", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const gym = WorkoutLog({});
+  return [
+    ben.presses(button("Show Deadlift")),
+    ben.presses(button("More weight")),
+    ben.presses(button("More reps")),
+    ada.presses(button("Show Deadlift")),
+    ada.presses(button("Remove something")),
+    ada.presses(button("Remove this exercise")),
+    // Ben's page now shows the first exercise, with its own numbers.
+    ben.presses(button("Log set")),
+    ben.sees(gym.sets, [{ kg: 40, reps: 5 }]),
+    ben.presses(button("More weight")),
+    ben.presses(button("Log set")),
+    ben.sees(gym.sets, [{ kg: 40, reps: 5 }, { kg: 42.5, reps: 5 }]),
   ];
 });
 

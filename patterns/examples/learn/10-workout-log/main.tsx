@@ -62,7 +62,7 @@ interface State {
   removing: PerSession<Default<boolean, false>>;
 }
 
-/** Three handlers share this. It forgets what was meant for another exercise. */
+/** Forgets what was meant for another exercise. */
 function show(s: PatternState<State>, exercise: Exercise | undefined): void {
   s.selected = exercise;
   s.kg = undefined;
@@ -74,16 +74,32 @@ const choose = handler<{ exercise: Exercise }, State>(({ exercise }, s) => {
   show(s, exercise);
 });
 
+type Step = { exercise: Exercise; shown: number; by: number };
+
 /**
  * `shown` is the number on the page. Two quick presses both send the same one,
  * so the second press has to start from the number that the first one stored.
+ *
+ * Without a selected exercise, older numbers were meant for another one. The
+ * four lines that forget them do not call `show`, because quick presses got lost
+ * in a browser when they did.
  */
-const changeKg = handler<{ shown: number; by: number }, State>((e, s) => {
-  s.kg = Math.max(0, (s.kg ?? e.shown) + e.by);
+const changeKg = handler<Step, State>(({ exercise, shown, by }, s) => {
+  if (s.selected === undefined) {
+    s.selected = exercise;
+    s.kg = undefined;
+    s.reps = undefined;
+  }
+  s.kg = Math.max(0, (s.kg ?? shown) + by);
 });
 
-const changeReps = handler<{ shown: number; by: number }, State>((e, s) => {
-  s.reps = Math.max(1, (s.reps ?? e.shown) + e.by);
+const changeReps = handler<Step, State>(({ exercise, shown, by }, s) => {
+  if (s.selected === undefined) {
+    s.selected = exercise;
+    s.kg = undefined;
+    s.reps = undefined;
+  }
+  s.reps = Math.max(1, (s.reps ?? shown) + by);
 });
 
 /** Each press counts, because somebody may log five equal sets in a row. */
@@ -91,14 +107,8 @@ const log = handler<
   { exercise: Exercise; kg: number; reps: number },
   State
 >(({ exercise, kg, reps }, s, ctx) => {
-  // The number of the day in UTC, as in 09.
-  const day = Math.floor(ctx.time / 86400);
-  s.sets.push({
-    exercise,
-    kg,
-    reps,
-    day: new Temporal.PlainDate(1970, 1, 1).add({ days: day }),
-  });
+  const day = new Temporal.PlainDate(1970, 1, 1).add({ days: ctx.utcDay });
+  s.sets.push({ exercise, kg, reps, day });
 });
 
 const startRemoving = handler<{ removing: boolean }, State>((e, s) => {
@@ -124,7 +134,10 @@ const rename = handler<{ exercise: Exercise; name: string }, State>((e) => {
   e.exercise.name = e.name.trim();
 });
 
-/** Without this check, sets would be left that belong to no exercise. */
+/**
+ * `some` says whether any row passes a test. Without this check, sets would be
+ * left that belong to no exercise.
+ */
 const removeExercise = handler<{ exercise: Exercise }, State>((e, s) => {
   if (s.sets.some((set) => set.exercise === e.exercise)) {
     throw new Error("Remove the sets of this exercise first.");
@@ -133,7 +146,10 @@ const removeExercise = handler<{ exercise: Exercise }, State>((e, s) => {
   show(s, undefined);
 });
 
-/** The heaviest weight of these sets, or the start if that is heavier. */
+/**
+ * The heaviest weight of these sets, or the start if that is heavier. `reduce`
+ * begins with the start and goes through the sets with the heaviest so far.
+ */
 function record(exercise: Exercise, sets: WorkoutSet[]): number {
   return sets.reduce((most, set) => Math.max(most, set.kg), exercise.start);
 }
@@ -143,10 +159,14 @@ export default pattern((s: PatternState<State>) => {
   // The reference in each set finds the sets of this exercise.
   const sets = s.sets.filter((set) => set.exercise === exercise);
   const last = sets.at(-1);
-  const kg = s.kg ?? last?.kg ?? exercise?.start ?? 20;
-  const reps = s.reps ?? last?.reps ?? 5;
+  // If somebody else removes the selected exercise, `s.selected` is undefined,
+  // and the numbers that were meant for it do not count any more.
+  const chosen = s.selected !== undefined;
+  const kg = (chosen ? s.kg : undefined) ?? last?.kg ?? exercise?.start ?? 20;
+  const reps = (chosen ? s.reps : undefined) ?? last?.reps ?? 5;
   const best = exercise === undefined ? 0 : record(exercise, sets);
   return {
+    exercises: s.exercises,
     best,
     sets: sets.map((set) => ({ kg: set.kg, reps: set.reps })),
     add: add(s),
@@ -225,7 +245,7 @@ export default pattern((s: PatternState<State>) => {
                       type="button"
                       style={stepStyle}
                       aria-label={by < 0 ? "Less weight" : "More weight"}
-                      onClick={() => changeKg(s)({ shown: kg, by })}
+                      onClick={() => changeKg(s)({ exercise, shown: kg, by })}
                     >
                       {by < 0 ? "−" : "+"}
                     </button>
@@ -238,7 +258,8 @@ export default pattern((s: PatternState<State>) => {
                       type="button"
                       style={stepStyle}
                       aria-label={by < 0 ? "Fewer reps" : "More reps"}
-                      onClick={() => changeReps(s)({ shown: reps, by })}
+                      onClick={() =>
+                        changeReps(s)({ exercise, shown: reps, by })}
                     >
                       {by < 0 ? "−" : "+"}
                     </button>
