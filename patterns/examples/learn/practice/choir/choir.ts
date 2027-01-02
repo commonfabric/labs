@@ -102,7 +102,11 @@ export interface State extends People {
    */
   notes: PerUser<Confidential<Default<Note[], []>, OnlyMe>>;
 
-  /** The note that is being written, with the same single reader. */
+  /**
+   * The note that is being written, with the same single reader. It is not
+   * `PerSession`, because the browser does not always send a private value of the
+   * tab to the server. `saveNote` would then be refused, and the text lost.
+   */
   draft: PerUser<Confidential<Default<string, "">, OnlyMe>>;
 
   /**
