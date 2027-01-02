@@ -5,8 +5,9 @@
  * Shows the plants on a windowsill. The leaves of a plant hang when it needs
  * water, and rise when somebody presses "Water".
  *
- * New here: a stored date that can be absent, the present day in a view and in
- * a handler, and values that are computed for each row.
+ * New here: dates with `Temporal.PlainDate`, a stored date that can be absent,
+ * the present day in a view and in a handler, `decode`, which reads a date from
+ * a text, and values that are computed for each row.
  */
 
 import {
@@ -36,11 +37,6 @@ function dateOf(day: number): Temporal.PlainDate {
   return new Temporal.PlainDate(1970, 1, 1).add({ days: day });
 }
 
-/** A handler gets the time of its event in seconds since 1970. */
-function dayOf(time: number): Temporal.PlainDate {
-  return dateOf(Math.floor(time / 86400));
-}
-
 /** The form in which a date field takes its value, such as "2027-01-02". */
 function dateText(date: Temporal.PlainDate | undefined): string {
   return date === undefined ? "" : date.toString();
@@ -61,8 +57,9 @@ function whenText(days: number): string {
   return `Water in ${days} days`;
 }
 
+/** `ctx.utcDay` is the number of the present day, as the page gets it below. */
 const water = handler<{ plant: Plant }, State>(({ plant }, _, ctx) => {
-  plant.watered = dayOf(ctx.time);
+  plant.watered = dateOf(ctx.utcDay);
 });
 
 const select = handler<{ plant: Plant }, State>(({ plant }, s) => {
@@ -81,12 +78,13 @@ const setWatered = handler<{ plant: Plant; date: string }, State>(
   ({ plant, date }, _, ctx) => {
     // It sends "" while the day does not exist yet.
     if (date === "") return;
+    // The result of `decode` says in `status` whether the text was a date.
     const day = decode<Temporal.PlainDate>(date);
     if (day.status !== "fulfilled") throw new Error("Enter a date.");
     if (day.value.year < 1000) return;
     // The server knows the day in UTC. In Sydney, the next day has already
     // begun for half of that day, so a date may be one day ahead.
-    const latest = dayOf(ctx.time).add({ days: 1 });
+    const latest = dateOf(ctx.utcDay + 1);
     if (Temporal.PlainDate.compare(day.value, latest) > 0) {
       throw new Error("Enter a day that is not in the future.");
     }
