@@ -83,15 +83,15 @@ export const Front = pattern((p: PatternState<FrontInput>) => ({
           {monthOf(p.today)}
         </div>
       </div>
-      <h1 style="flex:1;min-width:0;margin:0;font-size:1.625rem;line-height:1.2">
+      <h1 style="flex:1;min-width:0;margin:0;font-size:1.375rem;line-height:1.2">
         {p.hello}
       </h1>
       {/* A window lights up for each chore that is done. */}
       <div style="flex-shrink:0;color:var(--cf-theme-color-primary)">
         <svg
           viewBox="0 0 120 92"
-          width="112"
-          height="86"
+          width="88"
+          height="67"
           aria-hidden="true"
         >
           <path d="M88 8 h12 v26 h-12 Z" fill="currentColor" />
