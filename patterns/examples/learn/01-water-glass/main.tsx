@@ -76,7 +76,7 @@ export default pattern((s: PatternState<State>) => {
     [TITLE]: "Water today",
     [UI]: (
       <cf-theme theme={{ accentColor: { light: "#2a7fb8", dark: "#7cc4ee" } }}>
-        <main style="display:grid;justify-items:center;gap:1rem;padding:2rem 1rem;text-align:center">
+        <div style="display:grid;justify-items:center;gap:1rem;padding:2rem 1rem;text-align:center">
           <h1 style="margin:0;font-size:1.25rem">Water today</h1>
           {/* The text below says the same, so a screen reader skips this. */}
           <svg
@@ -123,7 +123,7 @@ export default pattern((s: PatternState<State>) => {
               </cf-button>
             </div>
           )}
-        </main>
+        </div>
       </cf-theme>
     ),
   };
