@@ -12,14 +12,13 @@ export const hangs = test("hangs up what was written", (t) => {
   const ada = t.owner("Ada");
   const door = DoorSign({});
   return [
-    ada.lacks(button("Hang it up")),
     ada.fills(field("Next sign"), "  Gone to the bakery "),
     ada.sees(door.sign, "Baby asleep. Please knock softly."),
     ada.presses(button("Hang it up")),
     ada.sees(door.sign, "Gone to the bakery"),
     // In a browser, the same press also submits the form.
     ada.presses(control("form", "New sign")),
-    ada.lacks(button("Hang it up")),
+    ada.sees(field("Next sign").value, ""),
   ];
 });
 
@@ -60,8 +59,8 @@ export const shares = test("shows others the sign and not the draft", (t) => {
   const door = DoorSign({});
   return [
     ada.fills(field("Next sign"), "Gone to the bakery"),
-    // Ben would have this button if the draft were his too.
-    ben.lacks(button("Hang it up")),
+    // Ben would see this text if the draft were his too.
+    ben.sees(field("Next sign").value, ""),
     ada.presses(button("Hang it up")),
     ben.sees(door.sign, "Gone to the bakery"),
     ben.presses(button("Take the sign down")),

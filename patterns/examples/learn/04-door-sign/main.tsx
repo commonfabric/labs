@@ -5,8 +5,8 @@
  * A sign for the door. Everybody who opens the page sees what hangs there, and
  * nobody sees the next text until it is hung up.
  *
- * New here: a shared value beside a draft of it, a form, and sending what the
- * page shows to a handler.
+ * New here: a shared value beside a draft of it, and a form whose button sends
+ * two events.
  *
  * Whoever may only read the page can write a draft, but not hang it up. The
  * server refuses that press, and the page says so without code for it here.
@@ -34,9 +34,13 @@ const write = handler<{ value: string }, State>((event, s) => {
   s.draft = event.value;
 });
 
-/** Takes the text from the page, so that it hangs up what the person saw. */
-const hangUp = handler<{ text: string }, State>((event, s) => {
-  const text = event.text.trim();
+/**
+ * The button sends no text, and the handler takes the stored draft. The text
+ * that the page shows can lack the last letter if somebody presses right after
+ * typing it. An agent, which writes no draft, sends a text.
+ */
+const hangUp = handler<{ text?: string }, State>((event, s) => {
+  const text = (event.text ?? s.draft).trim();
   if (text === "") return;
   s.sign = text;
 });
@@ -134,16 +138,15 @@ export default pattern((s: PatternState<State>) => {
             </div>
             {/* On two sides, so that a double click never presses both. */}
             <div style="display:flex;justify-content:space-between;min-height:2.5rem">
+              {/* Always here: without a button, Enter would only empty the field. */}
               <div>
-                {s.draft.trim() !== "" && (
-                  <button
-                    type="submit"
-                    onClick={() => hang({ text: s.draft })}
-                    style="padding:0.625rem 1rem;border:0;border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-primary);color:var(--cf-theme-color-primary-foreground);font-family:inherit;font-size:0.875rem;font-weight:500;cursor:pointer"
-                  >
-                    Hang it up
-                  </button>
-                )}
+                <button
+                  type="submit"
+                  onClick={() => hang({})}
+                  style="padding:0.625rem 1rem;border:0;border-radius:var(--cf-theme-border-radius);background-color:var(--cf-theme-color-primary);color:var(--cf-theme-color-primary-foreground);font-family:inherit;font-size:0.875rem;font-weight:500;cursor:pointer"
+                >
+                  Hang it up
+                </button>
               </div>
               {s.sign !== "" && (
                 <cf-button
